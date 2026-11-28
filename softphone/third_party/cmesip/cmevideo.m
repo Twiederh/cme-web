@@ -116,6 +116,8 @@ static NSString *const ROT_KEY = @"videoRotationAngleForHorizonLevelCapture";
 		if (!rc || !c)
 			return;
 		CGFloat a = rc.videoRotationAngleForHorizonLevelCapture;
+		info("cmevideo: Lage des Geräts %d Grad, Kamera %d Grad%s\n", (int)a, (int)c.videoRotationAngle,
+		     [c isVideoRotationAngleSupported:a] ? "" : " (nicht unterstützt)");
 		if (c.videoRotationAngle != a && [c isVideoRotationAngleSupported:a]) {
 			c.videoRotationAngle = a;
 			info("cmevideo: Kamera gedreht auf %d Grad\n", (int)a);
@@ -306,8 +308,10 @@ static int cam_alloc(struct vidsrc_st **stp, const struct vidsrc *vs, struct vid
 		if (@available(iOS 17.0, *)) {
 			d.conn = c;
 			dispatch_async(dispatch_get_main_queue(), ^{
-				if (!d.st || !d.conn)
-					return;   /* Kamera schon wieder zu */
+				if (!d.st || !d.conn) {
+					info("cmevideo: Drehung: Kamera schon wieder zu\n");
+					return;
+				}
 				AVCaptureDeviceRotationCoordinator *rc =
 					[[AVCaptureDeviceRotationCoordinator alloc] initWithDevice:cam previewLayer:nil];
 				d.rot = rc;
