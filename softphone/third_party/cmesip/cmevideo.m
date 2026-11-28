@@ -155,8 +155,17 @@ static NSString *const ROT_KEY = @"videoRotationAngleForHorizonLevelCapture";
 	f.fmt = VID_FMT_NV12;
 	f.size.w = (unsigned)CVPixelBufferGetWidth(pb);
 	f.size.h = (unsigned)CVPixelBufferGetHeight(pb);
+	/* Hochkant liefert die Kamera 720 Pixel Breite = 45 Makroblöcke (ungerade). Webex zeigte dann einen grünen
+	 * Streifen in der Bildmitte. Breite mittig auf ein Vielfaches von 32 beschneiden (720 → 704). */
+	unsigned off = 0;
+	if (f.size.w > 64 && f.size.w % 32) {
+		unsigned cw = f.size.w & ~31u;
+		off = ((f.size.w - cw) / 2) & ~1u;
+		f.size.w = cw;
+	}
 	for (int i = 0; i < 2; i++) {
-		f.data[i] = CVPixelBufferGetBaseAddressOfPlane(pb, i);
+		/* NV12: im UV-Teil belegen 2 Pixel 2 Bytes, der Versatz ist also in beiden Ebenen gleich */
+		f.data[i] = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, i) + off;
 		f.linesize[i] = (uint16_t)CVPixelBufferGetBytesPerRowOfPlane(pb, i);
 	}
 	st->frameh(&f, ts, st->arg);
