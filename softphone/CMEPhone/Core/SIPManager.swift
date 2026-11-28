@@ -589,9 +589,17 @@ final class SIPManager: ObservableObject {
         return dial(viaKamailio(uri), from: nil, replaces: nil, remote: uri, name: "", video: video && settings.videoEnabled)
     }
 
+    /// Nicht auf dem Hauptthread warten: Beim Annehmen startet baresip Ton und ggf. Kamera, und AVFoundation
+    /// braucht dafür teils den Hauptthread (sonst hängen beide, CallKit bekommt das fulfill nie).
     func accept(callId: String) {
-        let err = cmesip_answer(callId)
-        if err != 0 { log("Annehmen fehlgeschlagen: \(Self.errText(err))") }
+        let id = callId
+        DispatchQueue.global(qos: .userInitiated).async {
+            let err = cmesip_answer(id)
+            guard err != 0 else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { SIPManager.shared.log("Annehmen fehlgeschlagen: \(SIPManager.errText(err))") }
+            }
+        }
     }
 
     func terminate(callId: String) {

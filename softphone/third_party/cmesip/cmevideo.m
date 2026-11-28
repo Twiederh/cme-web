@@ -183,10 +183,14 @@ static void cam_destructor(void *arg)
 		CmeCamDelegate *d = CFBridgingRelease(st->delegate);
 		d.st = NULL;
 #if TARGET_OS_IPHONE
-		if (d.rot) {
-			[d.rot removeObserver:d forKeyPath:ROT_KEY];
-			d.rot = nil;
-		}
+		/* Koordinator gehört dem Hauptthread (siehe cam_alloc); dort abbauen, ohne zu warten */
+		dispatch_async(dispatch_get_main_queue(), ^{
+			if (d.rot) {
+				[d.rot removeObserver:d forKeyPath:ROT_KEY];
+				d.rot = nil;
+			}
+			d.conn = nil;
+		});
 #endif
 	}
 	if (st->test_pb)
@@ -296,13 +300,20 @@ static int cam_alloc(struct vidsrc_st **stp, const struct vidsrc *vs, struct vid
 		AVCaptureConnection *c = [out connectionWithMediaType:AVMediaTypeVideo];
 #if TARGET_OS_IPHONE
 		/* Ausrichtung folgt dem Gerät (hoch/quer), nicht mehr fest Hochformat */
+		/* AVCaptureDeviceRotationCoordinator ist an den Hauptthread gebunden. cam_alloc läuft im baresip-Thread,
+		 * während der Hauptthread beim Annehmen auf diesen wartet (cmesip run()) – direkt angelegt hingen beide
+		 * fest (Build 357–362: Anruf mit Video ließ sich auf iPhone/Vision Pro nicht annehmen). Deshalb asynchron. */
 		if (@available(iOS 17.0, *)) {
-			AVCaptureDeviceRotationCoordinator *rc =
-				[[AVCaptureDeviceRotationCoordinator alloc] initWithDevice:cam previewLayer:nil];
 			d.conn = c;
-			d.rot = rc;
-			[d applyRotation];
-			[rc addObserver:d forKeyPath:ROT_KEY options:0 context:NULL];
+			dispatch_async(dispatch_get_main_queue(), ^{
+				if (!d.st || !d.conn)
+					return;   /* Kamera schon wieder zu */
+				AVCaptureDeviceRotationCoordinator *rc =
+					[[AVCaptureDeviceRotationCoordinator alloc] initWithDevice:cam previewLayer:nil];
+				d.rot = rc;
+				[d applyRotation];
+				[rc addObserver:d forKeyPath:ROT_KEY options:0 context:NULL];
+			});
 		}
 #endif
 		(void)c;
