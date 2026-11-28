@@ -504,6 +504,9 @@ route[FROM_APP] {
 # Nonces (-4, -6), fehlende Zugangsdaten (-5) und Resync (-9) – das passiert auch richtigen Geräten.
 route[AUTH_FAILED] {
 	if ($var(ar) == -4 || $var(ar) == -5 || $var(ar) == -6 || $var(ar) == -9) return;
+	if ($sht(ha1=>$(au{s.tolower})) == $null) {
+		xlog("L_WARN", "Anmeldung: unbekannter Anmeldename '$au' für $tU von $si:$sp ($ua)\n");
+	}
 	$var(f2b) = "Anmeldung fehlgeschlagen (" + $var(ar) + ")";
 	route(F2B);
 }

@@ -40,7 +40,7 @@
 			<key>Key</key>
 			<string>extensionNumber</string>
 			<key>KeyboardType</key>
-			<string>NumberPad</string>
+			<string>NumbersAndPunctuation</string>
 			<key>Title</key>
 			<string>Nebenstelle</string>
 			<key>Type</key>
