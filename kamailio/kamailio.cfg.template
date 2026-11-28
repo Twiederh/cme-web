@@ -540,11 +540,18 @@ route[EXT_IDENT] {
 	}
 	# Anzeigename aus dem Tab Benutzer (sip-aliases, Schlüssel n=<name>)
 	$var(nk) = "n=" + $(var(id){uri.user}{s.tolower});
+	# Webex zeigt den Namen aus Remote-Party-ID, andere lesen P-Asserted-Identity: beide mit derselben Identität
+	$var(party) = "calling";
+	if ($rs != $null) {
+		$var(party) = "called";
+	}
 	if ($sht(alias=>$var(nk)) != $null) {
 		$var(nm) = $sht(alias=>$var(nk));
 		append_hf("P-Asserted-Identity: \"$var(nm)\" <$var(id)>\r\n");
+		append_hf("Remote-Party-ID: \"$var(nm)\" <$var(id)>;party=$var(party);screen=yes;privacy=off\r\n");
 	} else {
 		append_hf("P-Asserted-Identity: <$var(id)>\r\n");
+		append_hf("Remote-Party-ID: <$var(id)>;party=$var(party);screen=yes;privacy=off\r\n");
 	}
 }
 #!endif
