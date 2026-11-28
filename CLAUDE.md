@@ -93,6 +93,10 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
   - rtpengine hat dafür die Schnittstelle `ext` (öffentliche IP im SDP, `direction=ext`).
   - Das Zertifikat kommt aus `/data/push/tls` (cme-web, Tab Softphone → „Zertifikat für das SIP-Gateway“, `acme.py` mit lego per DNS-Challenge, Anbieter und Zugangsdaten wie im Nginx Proxy Manager, Verlängerung 30 Tage vor Ablauf). Fehlt es, kommt es aus Traefiks `acme.json`. Kamailio übernimmt ein neues binnen 20 s (`tls.reload`), braucht beim Start aber schon eins (sonst kein `WITH_EXT`).
   - Intern zeigt `sip-gw.wiederhol.de` auf docker01, und `_sip._tcp.wiederhol.de` im internen DNS zeigt auf CUCM/vcube.
+- **Übergabe zwischen Apps derselben Nummer** (iPhone → iPad): Für die CME sind alle Apps einer Nummer EIN Pool, sie schickt dazu keine dialog-NOTIFYs. Hält eine App, meldet sie Call-ID und Tags an `/client/v1/held`, cme-web schickt den übrigen Apps die Mitteilung „Übernehmen“ (Build 367).
+- Nimmt eine App an (200 OK), schickt Kamailio den übrigen geweckten Apps den Abbruch-Push (`$var(pc_keep)` = Adresse des annehmenden Geräts, bekommt keinen).
+- Die CME und Webex schreiben beim Halten abgelehnte Streams als `m=video 0 RTP/AVP 255`. rtpengine lehnt dann das ganze SDP ab. Kamailio setzt 255 vorher auf 0 (`route FIX_PT`).
+- Die Gültigkeit der Anmeldung steht bei den Apps nur im Contact (`;expires=`). `tobody.params` scheitert an `+u.sip!…`-Parametern, deshalb Regex.
 - **Test-Stolperstein:** Ruft ein Gerät derselben Nummer (iPad → -283) an, gehört der Anruf zum MOB-Pool. Die CME schickt dem MOB-Pool dann keine dialog-NOTIFYs, es gibt also keinen Push beim Halten. Zum Testen von einer anderen Nummer anrufen.
 
 **Jitsi (Jigasi)**
@@ -145,6 +149,13 @@ python3 tests/test_acme.py      # braucht flask und cryptography (z. B. im cme-w
 - Jede Anmeldung lässt Kamailio (tsilo) das INVITE erneut zustellen. Ein zweites INVITE mit bekannter Call-ID lehnt cmesip mit 482 ab, ein zweiter Push zum selben Anruf meldet nicht erneut an.
 - Feste `+sip.instance` (UserDefaults `sipInstanceUUID`), damit Kamailio die Anmeldung des Geräts ersetzt.
 - Protokoll live vom angeschlossenen iPhone: `xcrun devicectl device process launch --device <UDID> --terminate-existing --console de.wiederhol.cmephone` (mit `DEVELOPER_DIR` auf Xcode).
+
+**Video und Threads (28.11., Builds 363–375):**
+- Der Hauptthread wartet bei `cmesip_*`-Aufrufen auf den baresip-Thread (`run()`). Alles, was im baresip-Thread den Hauptthread braucht, hängt dann beide auf. Deshalb laufen `accept`/`terminate` im SIPManager auf einer Hintergrund-Queue, und `AVCaptureDeviceRotationCoordinator` wird per `dispatch_async` auf dem Hauptthread angelegt und abgebaut.
+- `startRunning`/`stopRunning` der Kamera laufen auf einer eigenen Queue (`cam_session_queue`). Synchron hielten sie das 200 OK beim Annehmen und das BYE beim Auflegen jeweils ~5 s auf.
+- `videnc_format nv12`: baresip wandelte sonst NV12 → YUV420P in einen Puffer, den es nur einmal in der Größe des ersten Bildes anlegt. Nach dem Drehen erschien ein grüner Streifen.
+- baresip-Patch: `video_destructor` stoppt zuerst die Kamera (sonst Zugriff auf freigegebene Sperren), `call_dialog_ltag/rtag` für `cmesip_call_tags`.
+- Die Video-Layer können nur in einer Ansicht hängen. Im Vollbild zeigt die Gesprächskarte einen Platzhalter, sonst holen sich beide den Layer bei jedem Neuzeichnen gegenseitig (Bild fror ein, App wurde beendet).
 
 **Swift-Stolperstein:** linphonesw hat eine eigene Klasse `Range`, die das Swift-`Range` überdeckt. Deshalb im Code `Swift.Range` schreiben.
 
