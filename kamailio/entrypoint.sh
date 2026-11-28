@@ -128,9 +128,81 @@ echo "kamailio: Apps ${HOST_IP}:${APP_PORT}, CME ${CME_IP}:${CME_PORT} über ${H
 
 [ "${1:-}" = "check" ] && exec kamailio -c -f /run/kamailio/kamailio.cfg
 
-kamailio -DD -E -f /run/kamailio/kamailio.cfg &
+# fail2ban: Fehlversuche aus dem Internet (Kamailio-Zeilen "F2B: … von <IP>", route F2B) – nach F2B_MAXRETRY
+# Versuchen in F2B_FINDTIME wird die Adresse für F2B_BANTIME an den Ports von draußen gesperrt (nftables, eigene
+# Tabelle). Braucht cap_add NET_ADMIN; F2B=0 schaltet ab. Sperren stehen in $DATA/fail2ban.sqlite3.
+F2BLOG=/run/kamailio/f2b.log
+F2B_ON=0
+if [ "$EXT" = 1 ] && [ "${F2B:-1}" = 1 ] && command -v fail2ban-server >/dev/null; then
+  if nft list tables >/dev/null 2>&1; then
+    F2B_ON=1
+  else
+    echo "kamailio: fail2ban aus – nftables nicht erlaubt (im Stack cap_add: NET_ADMIN setzen)" >&2
+  fi
+fi
+if [ "$F2B_ON" = 1 ]; then
+  : > "$F2BLOG"
+  rm -f /etc/fail2ban/jail.d/*.conf /etc/fail2ban/jail.d/*.local
+  IGNORE="127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 ${HOST_IP} ${SIP_PUBLIC_IP:-} ${F2B_IGNOREIP:-}"
+  cat > /etc/fail2ban/filter.d/cme-sip.conf <<'F2BF'
+[Definition]
+failregex = ^.*F2B: .* von <HOST>$
+ignoreregex =
+datepattern = {NONE}
+F2BF
+  cat > /etc/fail2ban/fail2ban.local <<F2BS
+[Definition]
+logtarget = STDERR
+dbfile = $DATA/fail2ban.sqlite3
+dbpurgeage = 7d
+F2BS
+  cat > /etc/fail2ban/jail.d/cme-sip.local <<F2BJ
+[cme-sip]
+enabled = true
+backend = polling
+filter = cme-sip
+logpath = $F2BLOG
+maxretry = ${F2B_MAXRETRY:-10}
+findtime = ${F2B_FINDTIME:-1h}
+bantime = ${F2B_BANTIME:-1d}
+bantime.increment = true
+bantime.maxtime = 4w
+ignoreip = $IGNORE
+action = nftables[type=multiport, actname=nft-tcp, name=cme-sip-tcp, port="${EXT_TCP_PORT},${EXT_TLS_PORT}", protocol=tcp]
+         nftables[type=multiport, actname=nft-udp, name=cme-sip-udp, port="${EXT_UDP_PORT}", protocol=udp]
+F2BJ
+  mkdir -p /run/fail2ban
+  ok=0
+  if fail2ban-client -t >/dev/null 2>&1; then
+    fail2ban-server -f -x &
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      fail2ban-client ping >/dev/null 2>&1 && { ok=1; break; }
+      sleep 1
+    done
+  fi
+  if [ "$ok" = 1 ]; then
+    echo "kamailio: fail2ban an – ${F2B_MAXRETRY:-10} Fehlversuche in ${F2B_FINDTIME:-1h} sperren TCP ${EXT_TCP_PORT},${EXT_TLS_PORT}/UDP ${EXT_UDP_PORT} für ${F2B_BANTIME:-1d}"
+  else
+    echo "kamailio: fail2ban startet nicht:" >&2
+    fail2ban-client -t >&2 || true
+    F2B_ON=0
+  fi
+fi
+
+# Ausgabe von Kamailio: unverändert ins Log des Containers, Zeilen "F2B:" zusätzlich in $F2BLOG für fail2ban
+LOGPIPE=/run/kamailio/log.pipe
+rm -f "$LOGPIPE"
+mkfifo "$LOGPIPE"
+awk -v f="$F2BLOG" -v on="$F2B_ON" '{ print; fflush() } on == 1 && / F2B: / { print >> f; fflush(f) }' < "$LOGPIPE" &
+kamailio -DD -E -f /run/kamailio/kamailio.cfg > "$LOGPIPE" 2>&1 &
 KPID=$!
-trap 'kill -TERM $KPID 2>/dev/null; wait $KPID; exit 0' TERM INT
+stop() {
+  kill -TERM $KPID 2>/dev/null || true
+  wait $KPID || true
+  [ "$F2B_ON" = 1 ] && fail2ban-client stop >/dev/null 2>&1 || true
+  exit 0
+}
+trap stop TERM INT
 
 # Neue Passwörter von cme-web übernehmen (alle 20 s), dann die htables neu laden
 while kill -0 $KPID 2>/dev/null; do
@@ -149,10 +221,13 @@ while kill -0 $KPID 2>/dev/null; do
     kamcmd -s unix:/run/kamailio/kamailio_ctl htable.reload conf >/dev/null 2>&1 || true
     echo "kamailio: Konferenzräume (Jitsi) aktualisiert"
   fi
+  # Datei für fail2ban klein halten (fail2ban merkt das Kürzen und liest von vorn)
+  if [ "$F2B_ON" = 1 ] && [ "$(wc -c < "$F2BLOG")" -gt 1048576 ]; then : > "$F2BLOG"; fi
   # erneuertes Zertifikat (Traefik verlängert es selbst) ohne Neustart übernehmen
   if [ "$EXT" = 1 ] && out=$(cert_update 2>/dev/null) && [ "$out" = "changed" ]; then
     kamcmd -s unix:/run/kamailio/kamailio_ctl tls.reload >/dev/null 2>&1 || true
     echo "kamailio: TLS-Zertifikat erneuert"
   fi
 done
-wait $KPID
+wait $KPID || true
+[ "$F2B_ON" = 1 ] && fail2ban-client stop >/dev/null 2>&1 || true

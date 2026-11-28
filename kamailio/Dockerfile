@@ -6,6 +6,7 @@ RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       kamailio kamailio-extra-modules kamailio-utils-modules kamailio-json-modules kamailio-tls-modules \
       ca-certificates python3 \
+      fail2ban nftables \
  && rm -rf /var/lib/apt/lists/*
 
 COPY kamailio.cfg.template /usr/local/share/kamailio/kamailio.cfg.template

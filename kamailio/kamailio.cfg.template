@@ -173,6 +173,8 @@ request_route {
 	if (is_method("REGISTER")) {
 #!ifdef WITH_EXT
 		if ($var(extsock) && $pr != "tls") {
+			$var(f2b) = "REGISTER ohne TLS";
+			route(F2B);
 			sl_send_reply("403", "Nur über TLS");
 			exit;
 		}
@@ -272,12 +274,20 @@ route[RELAY] {
 
 # Anmeldung einer App: Digest mit dem Anmeldenamen des Geräts, die Nummer im To muss dazu passen
 route[REGISTER] {
-	if (!is_present_hf("Authorization") || !pv_www_authenticate("${SIP_DOMAIN}", "$sht(ha1=>$(au{s.tolower}))", "1")) {
+	if (!is_present_hf("Authorization")) {
+		www_challenge("${SIP_DOMAIN}", "0");
+		exit;
+	}
+	if (!pv_www_authenticate("${SIP_DOMAIN}", "$sht(ha1=>$(au{s.tolower}))", "1")) {
+		$var(ar) = $rc;
+		route(AUTH_FAILED);
 		www_challenge("${SIP_DOMAIN}", "0");
 		exit;
 	}
 	if ($sht(num=>$(au{s.tolower})) != $tU) {
 		xlog("L_WARN", "REGISTER: $au gehört nicht zu $tU\n");
+		$var(f2b) = "Anmeldename passt nicht zur Nummer";
+		route(F2B);
 		sl_send_reply("403", "Forbidden");
 		exit;
 	}
@@ -402,12 +412,20 @@ onreply_route[MANAGE] {
 
 # Neue Anfragen der Apps (Anrufe, Übernehmen per Replaces ...): Digest, dann zur CME über den Pool-Socket
 route[FROM_APP] {
-	if (!is_present_hf("Proxy-Authorization") || !pv_proxy_authenticate("${SIP_DOMAIN}", "$sht(ha1=>$(au{s.tolower}))", "1")) {
+	if (!is_present_hf("Proxy-Authorization")) {
+		proxy_challenge("${SIP_DOMAIN}", "0");
+		exit;
+	}
+	if (!pv_proxy_authenticate("${SIP_DOMAIN}", "$sht(ha1=>$(au{s.tolower}))", "1")) {
+		$var(ar) = $rc;
+		route(AUTH_FAILED);
 		proxy_challenge("${SIP_DOMAIN}", "0");
 		exit;
 	}
 	if ($sht(num=>$(au{s.tolower})) != $fU) {
 		xlog("L_WARN", "$rm: $au gehört nicht zu $fU\n");
+		$var(f2b) = "Anmeldename passt nicht zur Nummer";
+		route(F2B);
 		sl_send_reply("403", "Forbidden");
 		exit;
 	}
@@ -437,6 +455,24 @@ route[FROM_APP] {
 	t_on_reply("MANAGE");
 	t_on_failure("FROM_APP");
 	route(RELAY);
+}
+
+# Digest falsch: Rückgabe von pv_*_authenticate in $var(ar). Nicht gezählt werden abgelaufene/wiederverwendete
+# Nonces (-4, -6), fehlende Zugangsdaten (-5) und Resync (-9) – das passiert auch richtigen Geräten.
+route[AUTH_FAILED] {
+	if ($var(ar) == -4 || $var(ar) == -5 || $var(ar) == -6 || $var(ar) == -9) return;
+	$var(f2b) = "Anmeldung fehlgeschlagen (" + $var(ar) + ")";
+	route(F2B);
+}
+
+# Fehlversuch aus dem Internet: fail2ban (entrypoint.sh) liest diese Zeilen und sperrt die Adresse nach
+# F2B_MAXRETRY Versuchen per nftables. Die Adresse steht immer am Zeilenende (Muster in der Filterdatei).
+route[F2B] {
+#!ifdef WITH_EXT
+	if ($var(pubsrc)) {
+		xlog("L_WARN", "F2B: $var(f2b) ($rm über $pr) von $si\n");
+	}
+#!endif
 }
 
 failure_route[FROM_APP] {
@@ -489,6 +525,8 @@ route[FROM_OUTSIDE] {
 	if (is_method("INVITE")) {
 		xlog("L_INFO", "von draußen abgelehnt: $ru von $si\n");
 	}
+	$var(f2b) = "unbekanntes Ziel";
+	route(F2B);
 	sl_send_reply("404", "Not Found");
 	exit;
 }

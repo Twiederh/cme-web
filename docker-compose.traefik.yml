@@ -205,6 +205,10 @@ services:
     # SIP-Signalisierung der Apps: vor den uebrigen Diensten, hinter Asterisk/Recorder
     cpu_shares: 2048
     network_mode: host
+    # fail2ban (im Kamailio-Image): sperrt Adressen aus dem Internet per nftables
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
     restart: unless-stopped
     environment:
       HOST_IP: ${VM_HOST_IP:?VM_HOST_IP = LAN-IP des Docker-Hosts setzen}
@@ -230,6 +234,14 @@ services:
       # 1 = SRTP zu den Apps (Standard), 0 = unverschlüsselt
       APP_SRTP: ${APP_SRTP:-1}
       KAMAILIO_LOG_LEVEL: ${KAMAILIO_LOG_LEVEL:-2}
+      # fail2ban für die Ports von draußen: F2B_MAXRETRY Fehlversuche (falsches Passwort, unbekanntes Ziel,
+      # REGISTER ohne TLS) in F2B_FINDTIME sperren für F2B_BANTIME (wächst bei Wiederholung); F2B=0 = aus
+      F2B: ${F2B:-1}
+      F2B_MAXRETRY: ${F2B_MAXRETRY:-10}
+      F2B_FINDTIME: ${F2B_FINDTIME:-1h}
+      F2B_BANTIME: ${F2B_BANTIME:-1d}
+      F2B_IGNOREIP: ${F2B_IGNOREIP:-}
+      SIP_PUBLIC_IP: ${SIP_PUBLIC_IP:-}
       TZ: Europe/Berlin
     volumes:
       # Anmeldungen der Apps (überstehen einen Neustart)
