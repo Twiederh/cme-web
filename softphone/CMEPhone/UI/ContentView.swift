@@ -385,6 +385,19 @@ private struct VideoFullScreen: View {
     let callId: String
     @EnvironmentObject private var sip: SIPManager
     @Environment(\.dismiss) private var dismiss
+    /// Knöpfe erst nach Tipp aufs Bild, nach 5 s ohne Bedienung wieder weg
+    @State private var showControls = false
+    @State private var hideTask: Task<Void, Never>?
+
+    private func revealControls() {
+        withAnimation(.easeInOut(duration: 0.2)) { showControls = true }
+        hideTask?.cancel()
+        hideTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.3)) { showControls = false }
+        }
+    }
 
     var body: some View {
         let call = sip.calls.first { $0.id == callId }
@@ -392,6 +405,10 @@ private struct VideoFullScreen: View {
         ZStack(alignment: .bottom) {
             Color.black.ignoresSafeArea()
             VideoLayerView(remote: true).ignoresSafeArea()
+            Color.clear.contentShape(Rectangle()).ignoresSafeArea()
+                .onTapGesture { if showControls { hideTask?.cancel(); withAnimation { showControls = false } } else { revealControls() } }
+                .accessibilityAddTraits(.isButton)
+                .accessibilityLabel(showControls ? "Bedienelemente ausblenden" : "Bedienelemente einblenden")
             VStack(spacing: 16) {
                 HStack {
                     Spacer()
@@ -416,10 +433,14 @@ private struct VideoFullScreen: View {
                 }
                 .padding(.vertical, 14).padding(.horizontal, 22)
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26))
+                .opacity(showControls ? 1 : 0)
+                .allowsHitTesting(showControls)
+                .simultaneousGesture(TapGesture().onEnded { revealControls() })   // Bedienung verlängert die 5 s
             }
             .padding(20)
         }
         .onChange(of: showing) { _, on in if !on { dismiss() } }
+        .onDisappear { hideTask?.cancel() }
     }
 }
 
