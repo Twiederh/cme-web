@@ -338,9 +338,16 @@ route[REGISTER] {
 	}
 	xlog("L_INFO", "angemeldet: $au ($tU) von $si:$sp/$pr, Expires $hdr(Expires)\n");
 	# cme-web (Anzeige "Softphone angemeldet") Bescheid geben
-	$var(exp) = $hdr(Expires);
-	if ($var(exp) == $null || $var(exp) == "") {
-		$var(exp) = $(ct{tobody.params}{param.value,expires});
+	# Gültigkeit: Expires-Header, sonst ;expires= im Contact. tobody.params scheiterte an den Parametern der Apps
+	# (+u.sip!devicename…="…"), $null wurde in $var zu 0 – cme-web zeigte jede App als "abgemeldet".
+	$var(exp) = "";
+	if (is_present_hf("Expires")) {
+		$var(exp) = $hdr(Expires);
+	} else if ($ct =~ ">[^<]*;expires=[0-9]+") {
+		$var(exp) = $(ct{re.subst,/^.*>[^<]*;expires=([0-9]+).*$/\1/});
+	}
+	if (!($var(exp) =~ "^[0-9]+$")) {
+		$var(exp) = "3600";
 	}
 	$uac_req(method) = "NOTIFY";
 	$uac_req(ruri) = "sip:cme-web@${HOST_IP}:${SHARED_LINE_PORT}";
