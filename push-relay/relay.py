@@ -208,6 +208,7 @@ def voip_payload(call: dict) -> dict:
             "call-id": call["call-id"],
             "uuid": uid,
             "send-time": time.strftime("%Y-%m-%d %H:%M:%S"),
+            **({"cancel": True} if call.get("cancel") else {}),
         },
         "from-uri": call.get("from-uri", ""),
         "display-name": call.get("display-name", ""),
@@ -215,6 +216,8 @@ def voip_payload(call: dict) -> dict:
         "customPayload": {},
         # zusaetzlich oben (aeltere Auswertungen)
         "call-id": call["call-id"],
+        # Anruf ist woanders angenommen bzw. abgebrochen (CANCEL der CME): App beendet den CallKit-Anruf
+        **({"cancel": True} if call.get("cancel") else {}),
     }
 
 
@@ -471,11 +474,14 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs) -> web.Application:
             "uuid": q.get("uid", ""),
             "video": False,
         }
+        cancel = q.get("cancel", "") == "1"
+        if cancel:
+            call["cancel"] = True
 
         hub.last_push = {"time": int(time.time()), "from": call["display-name"] or call["from-uri"], "via": ""}
 
-        # 1) Local Push
-        if await hub.notify(token, call):
+        # 1) Local Push (nur Anrufe; den Abbruch kennt die Extension nicht, er geht über APNs)
+        if not cancel and await hub.notify(token, call):
             hub.last_push["via"] = "local-push"
             log.info("Anruf %s per Local Push zugestellt", call["call-id"][:12])
             return web.json_response({"delivered": "local-push"})

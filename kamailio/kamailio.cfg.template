@@ -167,6 +167,9 @@ request_route {
 
 	if (is_method("CANCEL")) {
 		if (t_check_trans()) {
+			if ($si == "${CME_IP}") {
+				route(PUSH_CANCEL);
+			}
 			route(RELAY);
 		}
 		exit;
@@ -783,6 +786,32 @@ route[PUSH] {
 }
 
 # JSON-RPC (cme-web: ul.dump für den Anmeldestatus)
+# CME bricht ab (woanders angenommen, Anrufer hat aufgelegt): Geräte, die per Push geweckt wurden, aber noch
+# kein INVITE haben, kennen den Anruf nur aus CallKit – ohne diesen Push klingeln sie bis zum Zeitlimit der App.
+route[PUSH_CANCEL] {
+	if (!reg_fetch_contacts("location", "sip:$rU@${SIP_DOMAIN}", "c")) {
+		return;
+	}
+	$var(i) = 0;
+	while ($var(i) < $(ulc(c=>count))) {
+		$var(addr) = $(ulc(c=>addr)[$var(i)]);
+		$var(prid) = $(var(addr){uri.param,pn-prid});
+		$var(key) = $ci + "|" + $var(prid);
+		if ($var(prid) != "" && $sht(pushed=>$var(key)) != $null) {
+			$sht(pushed=>$var(key)) = $null;
+			$var(inst) = $(ulc(c=>instance)[$var(i)]);
+			$var(url) = "http://127.0.0.1:${RELAY_PORT}/push?cancel=1&pn-prid=" + $(var(prid){s.escape.param})
+				+ "&app-id=" + $(var(addr){uri.param,pn-param})
+				+ "&pn-provider=" + $(var(addr){uri.param,pn-provider})
+				+ "&call-id=" + $(ci{s.escape.param})
+				+ "&uid=" + $(var(inst){s.escape.param});
+			$var(rc) = http_client_query("$var(url)", "$var(res)");
+			xlog("L_INFO", "Abbruch-Push an $(var(prid){s.substr,0,12}): HTTP $var(rc) $var(res)\n");
+		}
+		$var(i) = $var(i) + 1;
+	}
+}
+
 event_route[xhttp:request] {
 	if ($Rp != ${RPC_PORT} || !($si =~ "^(127\.|172\.(1[6-9]|2[0-9]|3[01])\.|${HOST_IP_RE}$)")) {
 		xhttp_reply("403", "Forbidden", "text/plain", "");

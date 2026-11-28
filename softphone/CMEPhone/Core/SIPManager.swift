@@ -312,10 +312,12 @@ final class SIPManager: ObservableObject {
             ? "+u.sip!devicename.ccm.cisco.com=\"\(settings.deviceName)\";+u.sip!model.ccm.cisco.com=\"503\"" : nil
         let regHdr = settings.jabberMode ? "Supported: \(Self.ciscoSupported)" : nil
         var uriParams: String?
-        #if os(iOS)
         if viaGateway {
             // CME ordnet INVITEs dem Pool über den Gerätenamen im Contact zu (MOB<Nummer>, meldet cme-web an)
             hdrParams = "+u.sip!devicename.ccm.cisco.com=\"\(settings.mobilePoolName)\";+u.sip!model.ccm.cisco.com=\"503\""
+        }
+        #if os(iOS)
+        if viaGateway {
             // RFC 8599 wie liblinphone: Kamailio schickt darüber den VoIP-Push (push-relay)
             if let tok = voipToken {
                 #if DEBUG
@@ -882,7 +884,20 @@ final class SIPManager: ObservableObject {
         let from = payload["from-uri"] as? String ?? ""
         let name = payload["display-name"] as? String ?? ""
         let handle = from.isEmpty ? "Unbekannt" : Self.user(of: from)
+        let cancel = (aps["cancel"] as? Bool ?? false) || (payload["cancel"] as? Bool ?? false)
+        // iOS verlangt zu jedem VoIP-Push einen CallKit-Anruf – auch zum Abbruch (gleiche UUID: kein zweiter Anruf)
         CallCenter.shared.reportIncoming(callId: callId, handle: handle, displayName: name, hasVideo: false)
+        if cancel {
+            // CME hat abgebrochen (woanders angenommen, Anrufer aufgelegt). Kam das INVITE schon, beendet es das CANCEL.
+            log("Abbruch-Push für \(callId.prefix(8))")
+            recentlyEnded[callId] = Date()
+            if entries[callId] == nil {
+                pushPending.removeValue(forKey: callId)
+                CallCenter.shared.reportEnded(callId: callId, failed: false)
+                CallCenter.shared.forget(callId: callId)
+            }
+            return
+        }
         log("VoIP-Push für \(callId.prefix(8)) von \(handle)")
         if let ended = recentlyEnded[callId], Date().timeIntervalSince(ended) < 120 {
             log("Push für bereits beendeten Anruf \(callId.prefix(8)) – beende sofort")
