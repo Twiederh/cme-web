@@ -573,8 +573,13 @@ route[EXT_IDENT] {
 	# Anzeigename aus dem Tab Benutzer (sip-aliases, Schlüssel n=<name>)
 	$var(nk) = "n=" + $(var(id){uri.user}{s.tolower});
 	# Webex zeigt den Namen aus Remote-Party-ID, andere lesen P-Asserted-Identity: beide mit derselben Identität
+	# party: Antworten kommen immer vom Angerufenen. Bei Anfragen im Dialog (UPDATE/re-INVITE) die Rolle der
+	# CME übernehmen: Nimmt sie einen Anruf von draußen an, schickt sie den Namen per UPDATE mit party=called.
+	# Mit party=calling verwarf Webex den Namen (mit dem Kopf der CME zeigte es „Testnummer“).
 	$var(party) = "calling";
 	if ($rs != $null) {
+		$var(party) = "called";
+	} else if (is_present_hf("Remote-Party-ID") && $hdr(Remote-Party-ID) =~ ";party=called") {
 		$var(party) = "called";
 	}
 	if ($sht(alias=>$var(nk)) != $null) {
