@@ -267,8 +267,10 @@ route[WITHINDLG] {
 			sht_rm("ext", "$ci");
 #!endif
 		} else if (is_method("ACK") && has_body("application/sdp")) {
+			route(FIX_PT);
 			rtpengine_manage();
 		} else if (has_body("application/sdp")) {
+			route(FIX_PT);
 			route(MEDIA_OFFER);
 		}
 		t_on_reply("MANAGE");
@@ -449,7 +451,18 @@ onreply_route[MANAGE] {
 	}
 #!endif
 	if (has_body("application/sdp")) {
+		route(FIX_PT);
 		rtpengine_manage();
+	}
+}
+
+# Die CME schreibt in re-INVITEs (Halten/Fortsetzen) abgelehnte Streams als "m=video 0 RTP/AVP 255", Webex
+# antwortet genauso. 255 ist keine gültige Payload-Nummer, rtpengine lehnt dann das ganze SDP ab ("Incomplete
+# SDP specification") – es ginge unverankert mit der CME-Adresse 192.168.11.4 nach draußen, der Ton bräche ab.
+route[FIX_PT] {
+	if (search_body(" 0 RTP/[A-Z]+ 255")) {
+		subst_body("/(m=[a-z]+ 0 RTP\/[A-Z]+) 255/\1 0/g");
+		msg_apply_changes();
 	}
 }
 
