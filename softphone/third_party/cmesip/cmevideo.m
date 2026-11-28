@@ -94,9 +94,43 @@ struct vidsrc_st {
 
 @interface CmeCamDelegate : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 @property (nonatomic, assign) struct vidsrc_st *st;
+#if TARGET_OS_IPHONE
+@property (nonatomic, weak) AVCaptureConnection *conn;
+@property (nonatomic, strong) id rot;      /* AVCaptureDeviceRotationCoordinator (iOS 17) */
+#endif
 @end
 
+#if TARGET_OS_IPHONE
+static NSString *const ROT_KEY = @"videoRotationAngleForHorizonLevelCapture";
+#endif
+
 @implementation CmeCamDelegate
+#if TARGET_OS_IPHONE
+/* Bild so drehen, wie das Gerät gerade gehalten wird (hoch oder quer); die Gegenstelle und das Eigenbild
+ * bekommen es aufrecht. Breite und Höhe tauschen dabei, der Encoder öffnet sich dann neu. */
+- (void)applyRotation
+{
+	if (@available(iOS 17.0, *)) {
+		AVCaptureDeviceRotationCoordinator *rc = self.rot;
+		AVCaptureConnection *c = self.conn;
+		if (!rc || !c)
+			return;
+		CGFloat a = rc.videoRotationAngleForHorizonLevelCapture;
+		if (c.videoRotationAngle != a && [c isVideoRotationAngleSupported:a]) {
+			c.videoRotationAngle = a;
+			info("cmevideo: Kamera gedreht auf %d Grad\n", (int)a);
+		}
+	}
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
+	change:(NSDictionary<NSKeyValueChangeKey, id> *)change context:(void *)context
+{
+	(void)object; (void)change; (void)context;
+	if ([keyPath isEqualToString:ROT_KEY])
+		[self applyRotation];
+}
+#endif
 - (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sb
 	fromConnection:(AVCaptureConnection *)connection
 {
@@ -148,6 +182,12 @@ static void cam_destructor(void *arg)
 	if (st->delegate) {
 		CmeCamDelegate *d = CFBridgingRelease(st->delegate);
 		d.st = NULL;
+#if TARGET_OS_IPHONE
+		if (d.rot) {
+			[d.rot removeObserver:d forKeyPath:ROT_KEY];
+			d.rot = nil;
+		}
+#endif
 	}
 	if (st->test_pb)
 		CVPixelBufferRelease(st->test_pb);
@@ -255,10 +295,14 @@ static int cam_alloc(struct vidsrc_st **stp, const struct vidsrc *vs, struct vid
 			[s addOutput:out];
 		AVCaptureConnection *c = [out connectionWithMediaType:AVMediaTypeVideo];
 #if TARGET_OS_IPHONE
-		/* Hochformat wie das Telefon gehalten wird */
+		/* Ausrichtung folgt dem Gerät (hoch/quer), nicht mehr fest Hochformat */
 		if (@available(iOS 17.0, *)) {
-			if ([c isVideoRotationAngleSupported:90])
-				c.videoRotationAngle = 90;
+			AVCaptureDeviceRotationCoordinator *rc =
+				[[AVCaptureDeviceRotationCoordinator alloc] initWithDevice:cam previewLayer:nil];
+			d.conn = c;
+			d.rot = rc;
+			[d applyRotation];
+			[rc addObserver:d forKeyPath:ROT_KEY options:0 context:NULL];
 		}
 #endif
 		(void)c;
