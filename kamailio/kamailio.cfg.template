@@ -170,6 +170,7 @@ request_route {
 	if (is_method("CANCEL")) {
 		if (t_check_trans()) {
 			if ($si == "${CME_IP}") {
+				$var(pc_keep) = "";
 				route(PUSH_CANCEL);
 			}
 			route(RELAY);
@@ -435,6 +436,12 @@ onreply_route[TO_APP] {
 #!endif
 	if (t_check_status("2[0-9][0-9]") && isbflagset(1)) {
 		$sht(srtp=>$ci) = 1;
+	}
+	# Angenommen: die übrigen geweckten Apps hören auf zu klingeln. Zweige zu angemeldeten Apps bricht tm selbst
+	# ab, Apps, die nach dem Push noch nicht angemeldet waren, klingelten sonst bis zu ihrer Push-Wartezeit weiter.
+	if (t_check_status("2[0-9][0-9]") && $rm == "INVITE") {
+		$var(pc_keep) = $si;
+		route(PUSH_CANCEL);
 	}
 	if (has_body("application/sdp")) {
 		rtpengine_answer("replace-origin replace-session-connection ICE=remove via-branch=1");
@@ -838,8 +845,10 @@ route[PUSH] {
 # JSON-RPC (cme-web: ul.dump für den Anmeldestatus)
 # CME bricht ab (woanders angenommen, Anrufer hat aufgelegt): Geräte, die per Push geweckt wurden, aber noch
 # kein INVITE haben, kennen den Anruf nur aus CallKit – ohne diesen Push klingeln sie bis zum Zeitlimit der App.
+# Abbruch-Push an die per Push geweckten Apps dieses Anrufs. $var(pc_keep): Adresse des Geräts, das angenommen hat
+# (bekommt keinen – die App würde sonst das eben angenommene Gespräch beenden). $tU: auch in Antworten verfügbar.
 route[PUSH_CANCEL] {
-	if (!reg_fetch_contacts("location", "sip:$rU@${SIP_DOMAIN}", "c")) {
+	if (!reg_fetch_contacts("location", "sip:$tU@${SIP_DOMAIN}", "c")) {
 		return;
 	}
 	$var(i) = 0;
@@ -848,7 +857,14 @@ route[PUSH_CANCEL] {
 		$var(prid) = $(var(addr){uri.param,pn-prid});
 		$var(key) = $ci + "|" + $var(prid);
 		$var(go) = 0;
-		if ($var(prid) != "" && $sht(pushed=>$var(key)) != $null) {
+		$var(rcv) = $(ulc(c=>received)[$var(i)]);
+		if ($var(rcv) == $null) {
+			$var(rcv) = "";
+		}
+		if ($var(pc_keep) != "" && ($(var(addr){uri.host}) == $var(pc_keep)
+				|| ($var(rcv) != "" && $(var(rcv){uri.host}) == $var(pc_keep)))) {
+			$sht(pushed=>$var(key)) = $null;
+		} else if ($var(prid) != "" && $sht(pushed=>$var(key)) != $null) {
 			$sht(pushed=>$var(key)) = $null;
 			# erst ab Build 353 (cme-srtp=1 im Contact): ältere Apps zeigen den Abbruch-Push als neuen Anruf
 			if ($(var(addr){uri.param,cme-srtp}) == "1") {

@@ -122,6 +122,7 @@ final class SIPManager: ObservableObject {
         video_display cmedisp,app
         video_size 1280x720
         video_fps 30
+        videnc_format nv12
         video_bitrate 1500000
         opus_bitrate 32000
         opus_stereo no
