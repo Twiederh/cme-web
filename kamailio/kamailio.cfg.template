@@ -561,7 +561,9 @@ route[AST_CONTACT] {
 # Gegenüber draußen keine interne Adresse der CME zeigen (Remote-Party-ID/P-Asserted-Identity mit 192.168.11.4 ist
 # nicht rückrufbar): stattdessen die gewählte Adresse (To der Antwort bzw. From der Anfrage im Gespräch).
 route[EXT_IDENT] {
-	if (!is_present_hf("Remote-Party-ID") && !is_present_hf("P-Asserted-Identity")) return;
+	# Anfragen nur, wenn die CME selbst eine Identität mitschickt. Antworten (180/200 an einen Anrufer draußen)
+	# immer: die CME schreibt dort keine hinein, Webex zeigte so nie den Namen des Angerufenen.
+	if ($rs == $null && !is_present_hf("Remote-Party-ID") && !is_present_hf("P-Asserted-Identity")) return;
 	remove_hf("P-Asserted-Identity");
 	remove_hf("Remote-Party-ID");
 	$var(id) = $fu;
