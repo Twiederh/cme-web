@@ -17,6 +17,9 @@ struct ContentView: View {
     @FocusState private var addressFocused: Bool
     @State private var showDTMF = false
     @State private var showInfo = false
+    /// Gespräch, dessen Video im Vollbild läuft (iPad/Vision Pro automatisch, iPhone per Tipp aufs Bild)
+    @State private var videoFullCall: String?
+    @Environment(\.horizontalSizeClass) private var hSize
     @State private var dtmf = ""
     @AppStorage("lastDialed") private var lastDialed = ""
 
@@ -231,6 +234,21 @@ struct ContentView: View {
                         .padding(8)
                 }
                 .frame(maxHeight: 420)
+                .contentShape(Rectangle())
+                .onTapGesture { videoFullCall = call.id }
+                .overlay(alignment: .topLeading) {
+                    Button { videoFullCall = call.id } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right").font(.headline).padding(10)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    .padding(8)
+                    .accessibilityLabel("Video im Vollbild")
+                }
+                .onAppear { if hSize == .regular { videoFullCall = call.id } }
+                .fullScreenCover(isPresented: Binding(get: { videoFullCall == call.id },
+                                                      set: { if !$0 { videoFullCall = nil } })) {
+                    VideoFullScreen(callId: call.id).environmentObject(sip)
+                }
             }
 
             switch ph {
@@ -350,6 +368,50 @@ struct ContentView: View {
         }
         .padding(14)
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+}
+
+/// Video der Gegenstelle bildschirmfüllend, eigene Kamera klein, Knöpfe unten. Schließt sich, wenn das Video
+/// oder das Gespräch endet.
+private struct VideoFullScreen: View {
+    let callId: String
+    @EnvironmentObject private var sip: SIPManager
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let call = sip.calls.first { $0.id == callId }
+        let showing = call?.hasVideo == true && call?.isEstablished == true
+        ZStack(alignment: .bottom) {
+            Color.black.ignoresSafeArea()
+            VideoLayerView(remote: true).ignoresSafeArea()
+            VStack(spacing: 16) {
+                HStack {
+                    Spacer()
+                    VideoLayerView(remote: false)
+                        .frame(width: 150, height: 200)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.5)))
+                }
+                HStack(spacing: 26) {
+                    RoundButton(symbol: sip.micMuted ? "mic.slash.fill" : "mic.slash",
+                                color: sip.micMuted ? .orange : .gray, label: "Stumm", enabled: true) {
+                        CallKitProvider.shared.requestMute(callId: callId, muted: !sip.micMuted)
+                    }
+                    RoundButton(symbol: "video.slash.fill", color: .gray, label: "Video aus", enabled: true) {
+                        sip.setVideo(callId: callId, enabled: false)
+                    }
+                    RoundButton(symbol: "arrow.down.right.and.arrow.up.left", color: .gray, label: "Verkleinern",
+                                enabled: true) { dismiss() }
+                    RoundButton(symbol: "phone.down.fill", color: .red, label: "Auflegen", enabled: true) {
+                        CallKitProvider.shared.requestEnd(callId: callId)
+                    }
+                }
+                .padding(.vertical, 14).padding(.horizontal, 22)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26))
+            }
+            .padding(20)
+        }
+        .onChange(of: showing) { _, on in if !on { dismiss() } }
     }
 }
 

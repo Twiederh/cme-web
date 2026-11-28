@@ -603,8 +603,10 @@ final class SIPManager: ObservableObject {
         }
     }
 
+    /// Wie accept: nicht auf dem Hauptthread warten (Abbau von Ton und Kamera), CallKit bekommt sein fulfill sofort
     func terminate(callId: String) {
-        _ = cmesip_hangup(callId, 0)
+        let id = callId
+        DispatchQueue.global(qos: .userInitiated).async { _ = cmesip_hangup(id, 0) }
     }
 
     /// Eingehenden Anruf abweisen. An die Voicemail: 302 auf die Voicemail-Nummer – CME leitet dann den GANZEN

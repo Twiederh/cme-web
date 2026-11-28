@@ -104,3 +104,19 @@ index 4d8441c..da6dc8a 100644
  /**
   * Start registration of a User-Agent
   *
+diff --git a/src/video.c b/src/video.c
+index 545ce50..8ddc707 100644
+--- a/src/video.c
++++ b/src/video.c
+@@ -281,6 +281,11 @@ static void video_destructor(void *arg)
+ 
+ 	stream_enable(v->strm, false);
+ 
++	/* CME Phone: Kamera zuerst stoppen. Sie liefert Bilder aus einem eigenen Thread (vidsrc_frame_handler
++	 * sperrt lock_tx/lock_enc); weiter unten werden die Sperren freigegeben, ein Bild dazwischen griff auf
++	 * eine freigegebene Sperre zu. */
++	vtx->vsrc = mem_deref(vtx->vsrc);
++
+ 	/* transmit */
+ 	if (re_atomic_rlx(&vtx->run)) {
+ 		re_atomic_rlx_set(&vtx->run, false);
