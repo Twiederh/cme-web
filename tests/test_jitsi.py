@@ -55,7 +55,14 @@ check(q["org.jitsi.jigasi.xmpp.acc.USER_ID"] == "jigasi@auth.jitsi.example.de" a
       and q["org.jitsi.jigasi.xmpp.acc.ANONYMOUS_AUTH"] == "false", "Anmeldung mit dem Jigasi-Konto")
 check(q[J.K_ROOM] == "team@conference.jitsi.example.de" and q[f"{A}.Encodings.opus/48000"] == "0", "Standard-Raum, Codecs")
 check(J.K_TRUST not in q, "Zertifikatsprüfung bleibt an")
-for bad in ({"encodings": {c: 0 for c in J.CODECS}}, {"proxy": "a b"}, {"default_room": "Raum mit Leerzeichen"}, {"user_id": "a;b"}):
+ch = J.changes_for(p, {"encodings": {"H264/90000": 500, "VP8/90000": 0}}, "192.168.1.110", 5068)
+check(ch[f"{A}.Encodings.H264/90000"] == "500" and ch[f"{A}.Encodings.VP8/90000"] == "0", "Video-Codecs, Audio bleibt")
+sc = J.g722_script()
+import base64 as _b, io as _io, re as _re, tarfile as _tf
+blob = _re.search(r"<<'CME_G722'\n(.*?)CME_G722\n", sc, _re.S).group(1)
+names = _tf.open(fileobj=_io.BytesIO(_b.b64decode(blob)), mode="r:gz").getnames()
+check("jng722.c" in names and "g722_encode.c" in names and "LICENSE" in names and J.G722_LIB in sc, "G.722-Skript mit Quellen")
+for bad in ({"encodings": {c: 0 for c in J.AUDIO_CODECS}}, {"proxy": "a b"}, {"default_room": "Raum mit Leerzeichen"}, {"user_id": "a;b"}):
     try:
         J.changes_for(p, bad, "192.168.1.110", 5068)
         check(False, f"abgelehnt: {bad}")

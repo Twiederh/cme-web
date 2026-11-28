@@ -10,6 +10,7 @@
   }
   card.innerHTML = `<h2>Jitsi-Konferenzen (Jigasi)</h2><div class="body" id="jt-body"><div class="empty">Lädt …</div></div>`;
   const CODECS = [["opus/48000", "Opus"], ["G722/8000", "G.722"], ["PCMA/8000", "G.711 A-law"], ["PCMU/8000", "G.711 µ-law"]];
+  const VCODECS = [["H264/90000", "H.264"], ["VP8/90000", "VP8"], ["H263-1998/90000", "H.263+"]];
   let J = null, rooms = [];
   const post = (path, body) => api(path, { method: "POST", body: JSON.stringify(body) });
   const svc = (v) => v === "active" ? badge("ok", "läuft") : badge("bad", v || "?");
@@ -94,8 +95,16 @@
             <select name="transport" ${g.via_kamailio ? "disabled" : ""}>${["UDP", "TCP", "TLS"].map(t =>
               `<option ${t === g.transport ? "selected" : ""}>${t}</option>`).join("")}</select></div></div>
         </div>
-        <label>Codecs (Priorität, höher = bevorzugt, 0 = aus). Die CME hat keinen Transcoder: G.722 und G.711 sollten an sein.</label>
+        <label>Audio-Codecs zur SIP-Seite (Priorität, höher = bevorzugt, 0 = aus). Asterisk (Warteraum) wandelt um; G.711 sollte an sein.</label>
         <div class="row" style="grid-template-columns: repeat(4, 1fr)">${CODECS.map(([k, n]) =>
+          `<div><label>${n}</label><input type="number" min="0" max="1000" name="enc:${k}" value="${g.encodings[k] || 0}"></div>`).join("")}</div>
+        <div class="muted" style="margin:4px 0 8px">G.722-Bibliothek auf dem Jitsi-Server: ${g.g722_lib ? badge("ok", "vorhanden") :
+          badge(g.encodings["G722/8000"] ? "bad" : "warn", "fehlt")}
+          ${!g.g722_lib && g.encodings["G722/8000"] ? " – mit G.722 bricht Jigasi den Ton ab. G.722 auf 0 setzen oder die Bibliothek einrichten." : ""}
+          <button type="button" class="small" id="jt-g722" title="Baut libjng722.so aus den Quellen in cme-web (libg722, gemeinfrei) mit gcc auf dem Jitsi-Server und startet Jigasi neu">
+            ${g.g722_lib ? "G.722-Bibliothek neu bauen" : "G.722 für Jigasi einrichten"}</button> <span class="msg" id="m-jt-g722"></span></div>
+        <label>Video-Codecs zur SIP-Seite (0 = aus). Experimentell: Jigasi rechnet Video nicht um, die Gegenstelle muss denselben Codec wie die Konferenz sprechen.</label>
+        <div class="row" style="grid-template-columns: repeat(4, 1fr)">${VCODECS.map(([k, n]) =>
           `<div><label>${n}</label><input type="number" min="0" max="1000" name="enc:${k}" value="${g.encodings[k] || 0}"></div>`).join("")}</div>
         <label class="check"><input type="checkbox" name="xmpp_login" ${g.xmpp_login ? "checked" : ""}>
           Mit dem Jigasi-Konto (${esc(g.brewery_user || "acc-xmpp-1")}) in den Raum – nötig, wenn Jitsi Token/Anmeldung verlangt
@@ -239,6 +248,16 @@
         const r = await post("/api/jitsi/jigasi", body);
         showMsg($("#m-jt"), r.ok, r.ok ? (r.changed ? "Gespeichert, Jigasi startet neu." : "Keine Änderung.") : r.error);
         if (r.ok && r.changed) setTimeout(load, 1500);
+      };
+      $("#jt-g722").onclick = async () => {
+        if (!confirm("Die Bibliothek wird auf dem Jitsi-Server gebaut, danach startet Jigasi neu (laufende Telefon-Teilnehmer fliegen raus). Weiter?")) return;
+        const btn = $("#jt-g722");
+        btn.disabled = true;
+        showMsg($("#m-jt-g722"), true, "Baut …");
+        const r = await post("/api/jitsi/g722", {});
+        showMsg($("#m-jt-g722"), r.ok, r.ok ? (r.changed ? "Eingerichtet, Jigasi startet neu." : "War schon aktuell.") : r.error);
+        btn.disabled = false;
+        if (r.ok && r.changed) setTimeout(load, 4000);
       };
       $("#jt-log").onclick = async () => {
         const pre = $("#jt-logout");

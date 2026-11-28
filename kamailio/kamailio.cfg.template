@@ -538,7 +538,14 @@ route[EXT_IDENT] {
 	if ($rs != $null) {
 		$var(id) = $tu;
 	}
-	append_hf("P-Asserted-Identity: <$var(id)>\r\n");
+	# Anzeigename aus dem Tab Benutzer (sip-aliases, Schlüssel n=<name>)
+	$var(nk) = "n=" + $(var(id){uri.user}{s.tolower});
+	if ($sht(alias=>$var(nk)) != $null) {
+		$var(nm) = $sht(alias=>$var(nk));
+		append_hf("P-Asserted-Identity: \"$var(nm)\" <$var(id)>\r\n");
+	} else {
+		append_hf("P-Asserted-Identity: <$var(id)>\r\n");
+	}
 }
 #!endif
 
@@ -810,8 +817,15 @@ route[PUSH_CANCEL] {
 		$var(addr) = $(ulc(c=>addr)[$var(i)]);
 		$var(prid) = $(var(addr){uri.param,pn-prid});
 		$var(key) = $ci + "|" + $var(prid);
+		$var(go) = 0;
 		if ($var(prid) != "" && $sht(pushed=>$var(key)) != $null) {
 			$sht(pushed=>$var(key)) = $null;
+			# erst ab Build 353 (cme-srtp=1 im Contact): ältere Apps zeigen den Abbruch-Push als neuen Anruf
+			if ($(var(addr){uri.param,cme-srtp}) == "1") {
+				$var(go) = 1;
+			}
+		}
+		if ($var(go) == 1) {
 			$var(inst) = $(ulc(c=>instance)[$var(i)]);
 			$var(url) = "http://127.0.0.1:${RELAY_PORT}/push?cancel=1&pn-prid=" + $(var(prid){s.escape.param})
 				+ "&app-id=" + $(var(addr){uri.param,pn-param})

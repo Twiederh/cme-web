@@ -22,6 +22,7 @@ RUN pip install -r requirements.txt \
 COPY --from=lego /lego-bin /usr/local/bin/lego
 COPY *.py ./
 COPY static ./static
+COPY jigasi_g722 ./jigasi_g722
 
 USER cme
 EXPOSE 8080 8081

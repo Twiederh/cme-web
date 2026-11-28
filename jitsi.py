@@ -12,15 +12,19 @@ cme-web
   * schreibt die Räume für Kamailio nach PHONEAPP_DATA_DIR/conferences (kamailio/passwd2htable.py --conf)
   * schreibt die Dial-Peers der CME (je Raum eine Rufnummer, dazu einer für die Anrufe von Jigasi)
   * übernimmt auf Wunsch das Let's-Encrypt-Zertifikat des Jitsi-Servers für Prosody (Renewal-Hook)
+  * baut auf Wunsch die fehlende G.722-Bibliothek für Jigasi (libjng722.so aus jigasi_g722/, gcc auf dem Server)
 """
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
 import re
 import secrets
 import socket
+import tarfile
 import threading
 import time
 from pathlib import Path
@@ -39,7 +43,12 @@ K_XUSER = "org.jitsi.jigasi.xmpp.acc.USER_ID"
 K_XPASS = "org.jitsi.jigasi.xmpp.acc.PASS"
 K_XANON = "org.jitsi.jigasi.xmpp.acc.ANONYMOUS_AUTH"
 K_SIPPORT = "org.jitsi.jigasi.SIP_PORT"
-CODECS = ["opus/48000", "G722/8000", "PCMA/8000", "PCMU/8000"]
+AUDIO_CODECS = ["opus/48000", "G722/8000", "PCMA/8000", "PCMU/8000"]
+VIDEO_CODECS = ["H264/90000", "VP8/90000", "H263-1998/90000"]
+CODECS = AUDIO_CODECS + VIDEO_CODECS
+# Seit Jigasi 1.1-422 fehlt die native G.722-Bibliothek (UnsatisfiedLinkError: no jng722, der Medien-Thread stürzt ab)
+G722_SRC = BASE / "jigasi_g722"
+G722_LIB = "/usr/share/jigasi/lib/libjng722.so"
 PEER_DESC = "Jitsi-Konferenz"
 OUT_DESC = "Jitsi-Konferenz: Jigasi waehlt hinaus"
 URI_CLASS = "JITSI"
@@ -167,8 +176,8 @@ def changes_for(props: dict[str, str], form: dict, host_ip: str, conf_port: int)
                 if not 0 <= v <= 1000:
                     raise JitsiError("Codec-Priorität: 0–1000 (0 = aus).")
                 ch[p + "Encodings." + c] = str(v)
-        if not any(int(form["encodings"].get(c, 0) or 0) for c in CODECS):
-            raise JitsiError("Mindestens ein Codec muss an sein.")
+        if not any(int(form["encodings"].get(c, props.get(p + "Encodings." + c, 0)) or 0) for c in AUDIO_CODECS):
+            raise JitsiError("Mindestens ein Audio-Codec muss an sein.")
         ch[p + "OVERRIDE_ENCODINGS"] = "true"
     if "default_room" in form:
         r = str(form["default_room"]).strip().lower()
@@ -517,6 +526,35 @@ echo ALLOW=neu
 """
 
 
+def g722_script(src: Path = G722_SRC, lib: str = G722_LIB) -> str:
+    """Shell-Skript (root, sh -s): libjng722.so aus den mitgelieferten Quellen bauen und für Jigasi ablegen"""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for f in sorted(src.iterdir()):
+            if f.suffix in (".c", ".h") or f.name == "LICENSE":
+                tar.add(f, arcname=f.name)
+    b64 = base64.encodebytes(buf.getvalue()).decode()
+    d = os.path.dirname(lib)
+    return f"""set -e
+[ -d {d} ] || {{ echo "{d} fehlt – ist Jigasi installiert?" >&2; exit 1; }}
+command -v gcc >/dev/null || {{ echo "gcc fehlt – auf dem Jitsi-Server: apt install gcc" >&2; exit 1; }}
+JDK=$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")
+H=$(find "$JDK" /usr/lib/jvm -maxdepth 3 -name jni.h -path '*/include/*' 2>/dev/null | head -1)
+[ -n "$H" ] || {{ echo "jni.h fehlt – auf dem Jitsi-Server: apt install default-jdk-headless" >&2; exit 1; }}
+I=$(dirname "$H")
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+base64 -d > "$T/src.tgz" <<'CME_G722'
+{b64}CME_G722
+tar xzf "$T/src.tgz" -C "$T"
+gcc -O2 -shared -fPIC -Wall -I"$I" -I"$I/linux" "$T"/*.c -o "$T/libjng722.so"
+for s in encoder_1open encoder_1process decoder_1open decoder_1process; do
+  nm -D "$T/libjng722.so" | grep -q "g722_1$s" || {{ echo "Symbol $s fehlt" >&2; exit 1; }}
+done
+if cmp -s "$T/libjng722.so" {lib}; then echo G722=gleich; else
+  install -m 644 -o root -g root "$T/libjng722.so" {lib}; echo G722=neu; systemctl restart jigasi; fi
+"""
+
+
 def jicofo_trust_script(auth_domain: str) -> str:
     """sh-Skript (als root): Domain des Jigasi-Kontos in jicofo.xmpp.trusted-domains, damit Jicofo die Konferenz auch
     für Jigasi ohne Token eröffnet (Gäste warten dann wegen muc_wait_for_host in der Lobby). Ausgabe TRUST=schon/neu."""
@@ -685,7 +723,8 @@ def register(app, router, apply, demo: bool, cfgdir: Path, ami=None) -> None:
                          f"/etc/prosody/conf.d/{m['domain']}.cfg.lua 2>/dev/null || true; "
                          "sudo -n grep -h 'trusted-domains' /etc/jitsi/jicofo/jicofo.conf 2>/dev/null | sed 's/^/TD=/' || true; "
                          f"sudo -n awk '/^Component /{{c=0}} /^Component \"lobby.{m['domain']}\" \"muc\"/{{c=1}} "
-                         f"c && /\"{LOBBY_MODULE}\";/{{print \"LOBBY=1\"}}' /etc/prosody/conf.d/{m['domain']}.cfg.lua 2>/dev/null || true")
+                         f"c && /\"{LOBBY_MODULE}\";/{{print \"LOBBY=1\"}}' /etc/prosody/conf.d/{m['domain']}.cfg.lua 2>/dev/null || true; "
+                         f"test -f {G722_LIB} && echo G722LIB=1 || echo G722LIB=0")
             lines = st.splitlines()
             m["services"] = dict(zip(["jigasi", "prosody", "jicofo", "videobridge"], lines[:4]))
             info = "\n".join(lines[4:])
@@ -697,6 +736,7 @@ def register(app, router, apply, demo: bool, cfgdir: Path, ami=None) -> None:
             jid = props.get(XMPP_ACC + "USER_ID", "").lower()
             al = "\n".join(l for l in lines if l.startswith("AL="))
             out["lobby"]["installed"] = "LOBBY=1" in info
+            m["g722_lib"] = "G722LIB=1" in info
             m["token_rooms"] = {"verification": "TV=1" in info, "jigasi": jid,
                                 "allowed": bool(jid) and f'"{jid}"' in al.lower(),
                                 "trusted": bool(jid) and any(f'"{jid.split("@")[-1]}"' in l.lower()
@@ -797,6 +837,12 @@ def register(app, router, apply, demo: bool, cfgdir: Path, ami=None) -> None:
                           s.get("jigasi_ip", ""), dialout, codec)
         res = apply(lines) if lines else {"ok": True, "config": []}
         return jsonify(ok=res["ok"], error=res.get("error"), config=lines)
+
+    @app.post("/api/jitsi/g722")
+    def jitsi_g722():
+        with lock:
+            out = ssh("sudo -n sh -s", stdin=g722_script(), timeout=120)
+        return jsonify(ok=True, changed="G722=neu" in out)
 
     @app.post("/api/jitsi/prosody-allow")
     def jitsi_prosody_allow():

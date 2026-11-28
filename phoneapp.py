@@ -88,6 +88,11 @@ def tail(n: str) -> str:
 
 
 RE_ALIAS = re.compile(r"^[a-z0-9._+-]{1,64}$")
+RE_ALIAS_NAME_BAD = re.compile(r"[^\w .'-]")      # Anzeigename für P-Asserted-Identity (ohne : " < > \\)
+
+
+def alias_name(name) -> str:
+    return re.sub(r"\s+", " ", RE_ALIAS_NAME_BAD.sub("", str(name or ""))).strip()[:60]
 RE_ALIAS_NUM = re.compile(r"^\+?[0-9]{2,32}$")
 RE_SIPDOM = re.compile(r"^(?=.{4,200}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 
@@ -241,9 +246,10 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         seen: set[str] = set()
         if dom:
             try:
-                users = json.loads((cfgdir / "cme-users.json").read_text()).get("users", {})
+                ud = json.loads((cfgdir / "cme-users.json").read_text())
             except (OSError, ValueError):
-                users = {}
+                ud = {}
+            users, seen_users = ud.get("users", {}), ud.get("seen", {})
             try:
                 faxnums = {x["number"] for x in (app.config.get("FAX") or {}).get("numbers", list)()}
             except Exception:  # noqa: BLE001
@@ -255,7 +261,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                 nums = [n for n in nums if n in apps] + [n for n in nums if n not in apps]
                 if d in doms and RE_ALIAS.match(local) and nums and local not in seen:
                     seen.add(local)
-                    lines.append(f"{local} {nums[0]}")
+                    # Name für die Gegenstelle draußen: eingetragen oder aus der letzten Anmeldung (OIDC)
+                    nm = alias_name(u.get("name") or (seen_users.get(key) or {}).get("name"))
+                    lines.append(f"{local} {nums[0]} {nm}".rstrip())
         try:
             _write(aliases_path, "\n".join(lines) + "\n", 0o644)
         except OSError as e:

@@ -12,7 +12,7 @@ Exit 0 = geschrieben (oder unverändert), 1 = Eingabe fehlt/ungültig (alte Tabe
 
 Mit --aliases <datei> <db_text-verzeichnis>: Adressen für Anrufe von draußen (cme-web, phoneapp.write_sip_aliases)
     version:1
-    <name> <rufnummer>
+    <name> <rufnummer> [Anzeigename]   Anzeigename zusätzlich unter "n=<name>" (P-Asserted-Identity nach draußen)
     @d <domain>               weitere Domain (Schlüssel "@d=<domain>"): name@<domain> wie name@SIP_PUBLIC_DOMAIN
 in die Tabelle sip_alias (htable "alias", Schlüssel = Name in Kleinbuchstaben).
 
@@ -32,7 +32,7 @@ LINE = re.compile(r"^([^@\s]+)@\S+ md5:([0-9a-f]{32}) ; ([A-Za-z0-9._-]+)$")
 HEADER = "key_name(str) key_type(int) value_type(int) key_value(str) expires(int)\n"
 
 
-ALIAS = re.compile(r"^([a-z0-9._+-]{1,64}) (\+?[0-9]{2,32})$")
+ALIAS = re.compile(r"^([A-Za-z0-9._+-]{1,64}) (\+?[0-9]{2,32})(?: ([\w .'-]{1,60}))?$")
 ALIAS_DOM = re.compile(r"^@d ([a-z0-9.-]{4,200})$")   # weitere Domain: name@<domain> wie name@SIP_PUBLIC_DOMAIN
 
 
@@ -40,7 +40,7 @@ def write_tables(dbdir: Path, tables) -> bool:
     dbdir.mkdir(parents=True, exist_ok=True)
     changed = False
     for table, data in tables:
-        # db_text trennt Spalten mit ":" - Werte enthalten keins (HA1 hex, Rufnummer, Name aus [A-Za-z0-9._+-])
+        # db_text trennt Spalten mit ":" - Werte enthalten keins (HA1 hex, Rufnummer, Namen ohne ":")
         body = HEADER + "".join(f"{k}:0:0:{v}:0\n" for k, v in sorted(data.items()))
         path = dbdir / table
         if not path.exists() or path.read_text() != body:
@@ -60,9 +60,11 @@ def aliases(src: Path, dbdir: Path) -> int:
         return 1
     data = {}
     for raw in lines[1:]:
-        m = ALIAS.match(raw.strip().lower())
+        m = ALIAS.match(raw.strip())
         if m:
-            data[m.group(1)] = m.group(2)
+            data[m.group(1).lower()] = m.group(2)
+            if m.group(3) and m.group(3).strip():
+                data["n=" + m.group(1).lower()] = m.group(3).strip()
         m = ALIAS_DOM.match(raw.strip().lower())
         if m:
             data["@d=" + m.group(1)] = "1"

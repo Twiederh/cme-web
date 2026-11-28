@@ -142,6 +142,23 @@ check(c.put("/api/users/Anna.B@Example.de", json={"numbers": ["+4961874191279", 
 c.put("/api/users/carl@anders.de", json={"numbers": ["+4961874191284"]}, headers=HX)
 al = [open(p + "/sip-aliases").read() for p in (d + "/push", P) if os.path.exists(p + "/sip-aliases")]
 check(al and al[0] == "version:1\nanna.b +4961874191283\n", f"sip-aliases {al} (Nummer mit CME Phone zuerst)")
+# Anzeigename aus der letzten Anmeldung (seen) für P-Asserted-Identity nach draußen
+for uf in (d + "/cfg/cme-users.json", tempfile.gettempdir() + "/cme-web-demo-vm/config/cme-users.json"):
+    if os.path.exists(uf):
+        ud = json.load(open(uf))
+        ud.setdefault("seen", {})["anna.b@example.de"] = {"name": "Anna <Bär>: \"B.\""}
+        json.dump(ud, open(uf, "w"))
+c.put("/api/users/carl@anders.de", json={"numbers": ["+4961874191285"]}, headers=HX)
+al = [open(p + "/sip-aliases").read() for p in (d + "/push", P) if os.path.exists(p + "/sip-aliases")]
+check(al and al[0] == "version:1\nanna.b +4961874191283 Anna Bär B.\n", f"sip-aliases mit Namen {al}")
+import importlib.util as _iu
+_s = _iu.spec_from_file_location("p2h", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kamailio", "passwd2htable.py"))
+p2h = _iu.module_from_spec(_s); _s.loader.exec_module(p2h)
+_db = tempfile.mkdtemp()
+open(_db + "/al", "w").write(al[0])
+p2h.aliases(__import__("pathlib").Path(_db + "/al"), __import__("pathlib").Path(_db))
+tab = open(_db + "/sip_alias").read()
+check("anna.b:0:0:+4961874191283:0" in tab and "n=anna.b:0:0:Anna Bär B.:0" in tab, f"htable mit Namen {tab}")
 c.delete("/api/users/anna.b@example.de", headers=HX)
 al = [open(p + "/sip-aliases").read() for p in (d + "/push", P) if os.path.exists(p + "/sip-aliases")]
 check(al[0] == "version:1\n", "Benutzer gelöscht -> Adresse weg")
