@@ -121,6 +121,7 @@ python3 tests/test_sharedline.py
 python3 tests/test_phoneapp.py
 python3 tests/test_relay.py
 python3 tests/test_jitsi.py
+python3 tests/test_dnscheck.py
 python3 tests/test_acme.py      # braucht flask und cryptography (z. B. im cme-web-Container)
 ```
 

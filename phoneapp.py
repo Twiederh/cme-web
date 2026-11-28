@@ -444,6 +444,19 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         write_sip_aliases()
         return jsonify(ok=True)
 
+    @app.get("/api/phoneapp/dnscheck")
+    def admin_dnscheck():
+        """SRV-Einträge der SIP-Domains und A-Eintrag des Gateways im öffentlichen DNS prüfen"""
+        import dnscheck
+        gw = os.environ.get("SIP_GW_NAME", "").strip()
+        doms = sip_domains()
+        if not gw or not doms:
+            raise AppError("Zugang von außen ist aus (SIP_GW_NAME bzw. SIP_PUBLIC_DOMAIN fehlt).")
+        ports = {"tcp": int(os.environ.get("EXT_SIP_PUBLIC_PORT", "5060") or 5060),
+                 "udp": int(os.environ.get("EXT_UDP_PUBLIC_PORT", "5060") or 5060),
+                 "tls": int(os.environ.get("EXT_TLS_PUBLIC_PORT", "5061") or 5061)}
+        return jsonify(ok=True, **dnscheck.check(doms, gw, ports, os.environ.get("DNS_CHECK_SERVER", "1.1.1.1").strip()))
+
     @app.get("/api/phoneapp/devices")
     def admin_devices():
         saved = creds_all()

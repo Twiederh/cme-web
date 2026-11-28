@@ -132,7 +132,9 @@ telephony-service
         <div class="hint">Kamailio nimmt Anrufe an <span class="mono">name@&lt;weitere Domain&gt;</span> wie an
           <span class="mono">name@${esc(j.public_domain || "SIP_PUBLIC_DOMAIN")}</span> an (Aliasse aus dem Tab Benutzer, Jitsi-Räume).
           Im DNS der Domain müssen <span class="mono">_sips._tcp</span>/<span class="mono">_sip._tcp</span>/<span class="mono">_sip._udp</span>
-          auf das Gateway zeigen. Kamailio übernimmt die Liste in spätestens 20 s.</div>
+          auf das Gateway zeigen. Kamailio übernimmt die Liste in spätestens 20 s.
+          <button class="small" type="button" data-act="dnscheck" ${j.public_domain ? "" : "disabled"}>DNS prüfen</button></div>
+        <div id="pa-dns"></div>
         <div class="kv"><span class="muted">Local-Push-Secret</span><span><span class="mono">${secretTxt(j.secret)}</span>
           <button class="small" type="button" data-act="renew" data-what="secret">Neu erzeugen</button></span></div>
         <div class="hint">Die Ports müssen zum Stack passen (<span class="mono">SIP_GW_PORT</span>, <span class="mono">RELAY_LOCALPUSH_PORT</span>).
@@ -173,6 +175,20 @@ telephony-service
     const b = e.target.closest("button[data-act]");
     if (!b) return;
     e.preventDefault();
+    if (b.dataset.act === "dnscheck") {
+      const box = $("#pa-dns");
+      box.innerHTML = '<div class="hint">Frage den öffentlichen DNS …</div>';
+      const r = await api("/api/phoneapp/dnscheck");
+      if (!r.ok) { box.innerHTML = `<div class="msg bad" style="display:block">${esc(r.error || "Fehler")}</div>`; return; }
+      const row = (ok, name, want, found, msg) => `<tr><td>${badge(ok ? "ok" : "bad", ok ? "ok" : "fehlt")}</td>
+        <td class="mono">${esc(name)}</td><td class="mono">${esc(want)}</td><td class="mono">${found.map(esc).join("<br>") || "–"}</td><td>${esc(msg || "")}</td></tr>`;
+      box.innerHTML = `<table style="margin-top:6px"><thead><tr><th></th><th>Eintrag</th><th>Soll</th><th>Ist (${esc(r.server)})</th><th></th></tr></thead><tbody>
+        ${row(r.gateway_ok, r.gateway, "A <öffentliche IP>", r.gateway_ips || [], r.gateway_msg || "passt")}
+        ${r.domains.map(d => d.entries.map(e => row(e.ok, e.name, e.want, e.found, e.msg)).join("")).join("")}
+        </tbody></table>
+        <div class="hint">${r.ok ? "Alle Einträge passen." : "Fehlende Einträge beim DNS-Anbieter der Domain anlegen (Priorität 10, Gewicht 0); Änderungen brauchen je nach TTL einige Minuten."}</div>`;
+      return;
+    }
     const act = b.dataset.act;
     if (act === "reveal") { reveal = !reveal; return load(); }
     if (act === "copy") { await navigator.clipboard?.writeText(b.dataset.v); b.textContent = "Kopiert"; return; }
