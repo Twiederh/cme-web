@@ -351,7 +351,7 @@ exten => confwait,1,Set(ROOM=${{FILTER(a-z0-9._@,${{TOLOWER(${{PJSIP_HEADER(read
  same => n,Set(WHO=${{FILTER(A-Za-z0-9 ._,${{CALLERID(name)}})}})
  same => n,ExecIf($["${{WHO}}" = ""]?Set(WHO=${{FILTER(0-9+,${{CALLERID(num)}})}}))
  same => n,Set(TRIES=0)
- same => n,Dial({dial},20,b(cme-confwait-hdr^s^1(${{ROOM}})))
+ same => n,Dial({dial},12,b(cme-confwait-hdr^s^1(${{ROOM}})))
  same => n,GotoIf($["${{DIALSTATUS}}" = "ANSWER"]?bye)
  same => n,Verbose(1,Warteraum: ${{WHO}} wartet auf den Gastgeber von ${{ROOM}} (${{DIALSTATUS}}))
  same => n,Answer()
@@ -359,7 +359,7 @@ exten => confwait,1,Set(ROOM=${{FILTER(a-z0-9._@,${{TOLOWER(${{PJSIP_HEADER(read
  same => n,Wait(0.5)
  same => n(again),ExecIf($[${{TRIES}} % 4 = 0]?Playback(conf-waitforleader))
  same => n,Set(TRIES=$[${{TRIES}} + 1])
- same => n,Dial({dial},20,{mopt}b(cme-confwait-hdr^s^1(${{ROOM}})))
+ same => n,Dial({dial},12,{mopt}b(cme-confwait-hdr^s^1(${{ROOM}})))
  same => n,GotoIf($["${{DIALSTATUS}}" = "ANSWER"]?bye)
  same => n,{hold}
  same => n,GotoIf($[${{TRIES}} < 60]?again)

@@ -23,6 +23,8 @@
 
 ####### Global ##########
 debug=${LOG_LEVEL}
+# Puffer für Ausgaben mit Variablen (SDP von Webex ist ~5 KB)
+pv_buffer_size=16384
 log_stderror=yes
 memdbg=5
 memlog=5
@@ -160,6 +162,7 @@ request_route {
 #!ifdef WITH_EXT
 	route(EXT_CHECK);
 #!endif
+	route(AST_CONTACT);
 	route(WITHINDLG);
 
 	if (is_method("CANCEL")) {
@@ -230,6 +233,7 @@ route[WITHINDLG] {
 			}
 		}
 		if (!$var(extsock) && $sht(ext=>$ci) != $null) {
+			route(EXT_IDENT);
 			$var(np) = $(nh(P){s.tolower});
 			if ($var(np) == "udp") {
 				force_send_socket(udp:${HOST_IP}:${EXT_UDP_PORT});
@@ -422,6 +426,12 @@ failure_route[TO_APP] {
 }
 
 onreply_route[MANAGE] {
+	route(AST_CONTACT);
+#!ifdef WITH_EXT
+	if ($si == "${CME_IP}" && $sht(ext=>$ci) != $null) {
+		route(EXT_IDENT);
+	}
+#!endif
 	if (has_body("application/sdp")) {
 		rtpengine_manage();
 	}
@@ -491,6 +501,30 @@ route[F2B] {
 	}
 #!endif
 }
+
+# Asterisk (Warteraum) nennt sich im Contact <sip:${HOST_IP}:5060> – auf dieser Adresse hört Kamailio selbst
+# (TCP ${EXT_TCP_PORT}). loose_route hielt Folgeanfragen dann für an sich selbst gerichtet und schickte ACK/BYE im
+# Kreis (Webex-Anruf nach 32 s beendet). Mit ;transport=udp ist es eindeutig Asterisk (UDP 5060 gehört Kamailio nicht).
+route[AST_CONTACT] {
+	if ($sp != 5060 || !($si == "${HOST_IP}" || $si =~ "^172\.(1[6-9]|2[0-9]|3[01])\.")) return;
+	if (!is_present_hf("Contact") || $ct =~ "transport=") return;
+	subst_hf("Contact", "/(sip:[^>;]*:5060)>/\1;transport=udp>/", "f");
+}
+
+#!ifdef WITH_EXT
+# Gegenüber draußen keine interne Adresse der CME zeigen (Remote-Party-ID/P-Asserted-Identity mit 192.168.11.4 ist
+# nicht rückrufbar): stattdessen die gewählte Adresse (To der Antwort bzw. From der Anfrage im Gespräch).
+route[EXT_IDENT] {
+	if (!is_present_hf("Remote-Party-ID") && !is_present_hf("P-Asserted-Identity")) return;
+	remove_hf("P-Asserted-Identity");
+	remove_hf("Remote-Party-ID");
+	$var(id) = $fu;
+	if ($rs != $null) {
+		$var(id) = $tu;
+	}
+	append_hf("P-Asserted-Identity: <$var(id)>\r\n");
+}
+#!endif
 
 failure_route[FROM_APP] {
 	if (is_method("INVITE")) {
