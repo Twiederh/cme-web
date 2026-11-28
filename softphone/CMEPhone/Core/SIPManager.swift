@@ -1112,7 +1112,8 @@ final class SIPManager: ObservableObject {
         }
         recordingCalls.formIntersection(Set(calls.map(\.id)))
         updateRinger()
-        if calls.isEmpty { durationTimer?.invalidate(); durationTimer = nil; speakerOn = false }
+        // ohne Gespräch: Stummschaltung zurücksetzen, sonst begänne der nächste Anruf stumm
+        if calls.isEmpty { durationTimer?.invalidate(); durationTimer = nil; speakerOn = false; if micMuted { micMuted = false } }
     }
 
     private func startDurationTimer() {

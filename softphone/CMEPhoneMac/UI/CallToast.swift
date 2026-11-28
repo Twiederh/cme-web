@@ -164,12 +164,12 @@ final class ToastController: ObservableObject {
 
     // MARK: Fenster
 
-    static let width: CGFloat = 380
+    static let width: CGFloat = 440
     static let toastHeight: CGFloat = 84
 
     private func presentPanel() {
         if panel == nil {
-            let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 380, height: 84),
+            let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 84),
                             styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
             p.isFloatingPanel = true
             p.level = .statusBar
@@ -284,6 +284,7 @@ struct CallToastView: View {
     @EnvironmentObject private var rec: RecordingController
     @EnvironmentObject private var settings: PhoneSettings
     @ObservedObject private var screen = ScreenShare.shared
+    @ObservedObject private var sip = SIPManager.shared
     @State private var hover = false
     @State private var showInfo = false
 
@@ -308,7 +309,7 @@ struct CallToastView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
-                .frame(width: 380, height: 84)
+                .frame(width: ToastController.width, height: 84)
                 .background(
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
                         .fill(.ultraThinMaterial)
@@ -394,7 +395,7 @@ struct CallToastView: View {
     }
 
     @ViewBuilder private func buttons(_ t: ToastController.Toast) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: t.phase == .active ? 8 : 12) {
             switch t.phase {
             case .incoming:
                 RoundKey(symbol: "recordingtape", color: Color(white: 0.5), help: "An die Voicemail") { model.voicemail() }
@@ -420,6 +421,13 @@ struct CallToastView: View {
                              help: sharing ? "Bildschirmfreigabe beenden (wieder Kamera)"
                                            : "Bildschirm, App oder Fenster statt Kamera senden") {
                         if sharing { screen.stop() } else { screen.start(callId: id) }
+                    }
+                }
+                if case .softphone = t.source {
+                    RoundKey(symbol: sip.micMuted ? "mic.slash.fill" : "mic.fill",
+                             color: sip.micMuted ? .orange : Color(white: 0.5),
+                             help: sip.micMuted ? "Mikrofon wieder einschalten" : "Stummschalten (Mikrofon aus)") {
+                        sip.setMuted(!sip.micMuted)
                     }
                 }
                 RoundKey(symbol: rec.isOn ? "stop.fill" : "record.circle",
@@ -510,7 +518,7 @@ struct RoundKey: View {
             Image(systemName: symbol)
                 .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 46, height: 46)
+                .frame(width: 42, height: 42)
                 .background(Circle().fill(color.opacity(hover ? 1 : 0.92)))
         }
         .buttonStyle(.plain)
