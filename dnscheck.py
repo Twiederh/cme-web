@@ -97,7 +97,7 @@ def check(domains: list[str], gateway: str, ports: dict[str, int], server: str =
           resolve=query) -> dict:
     """Ergebnis je Domain: Einträge mit Soll, Ist und Meldung; dazu der A-Eintrag des Gateways"""
     gw = gateway.lower().rstrip(".")
-    res = {"gateway": gw, "server": server, "domains": [], "ok": True}
+    res = {"gateway": gw, "server": server, "domains": [], "all_ok": True}
     try:
         ips = resolve(gw, T_A, server)
         res["gateway_ips"] = ips
@@ -106,7 +106,7 @@ def check(domains: list[str], gateway: str, ports: dict[str, int], server: str =
             res["gateway_msg"] = f"{gw} hat keinen A-Eintrag im öffentlichen DNS."
     except (DnsError, OSError) as e:
         res.update(gateway_ips=[], gateway_ok=False, gateway_msg=f"{gw}: {e}")
-    res["ok"] &= res["gateway_ok"]
+    res["all_ok"] &= res["gateway_ok"]
     for d in domains:
         d = d.lower().rstrip(".")
         entries = []
@@ -129,7 +129,7 @@ def check(domains: list[str], gateway: str, ports: dict[str, int], server: str =
                     e["msg"] = f"zeigt nicht auf {gw}"
             except (DnsError, OSError) as ex:
                 e["msg"] = f"Abfrage fehlgeschlagen: {ex}"
-            res["ok"] &= e["ok"]
+            res["all_ok"] &= e["ok"]
             entries.append(e)
         res["domains"].append({"domain": d, "entries": entries, "ok": all(e["ok"] for e in entries)})
     return res

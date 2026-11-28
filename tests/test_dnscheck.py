@@ -30,7 +30,8 @@ recs = {"sip-gw.example.de": ["1.2.3.4"],
         "_sip._tcp.b.de": [(10, 0, 5062, "sip-gw.example.de")], "_sip._udp.b.de": [(10, 0, 5060, "cucm.b.de")]}
 r = D.check(["a.de", "B.de"], "sip-gw.example.de", {"tcp": 5060, "udp": 5060, "tls": 5061}, resolve=lambda n, t, s: recs.get(n, []))
 a, b = r["domains"]
-check(r["gateway_ok"] and a["ok"] and not r["ok"], "a.de passt, Gesamt nicht")
+check(r["gateway_ok"] and a["ok"] and not r["all_ok"], "a.de passt, Gesamt nicht")
+check("ok" not in r, "kein Schlüssel ok (sonst Konflikt mit jsonify(ok=True, **…))")
 msgs = {e["name"]: e["msg"] for e in b["entries"]}
 check("falscher Port" in msgs["_sip._tcp.b.de"] and "zeigt nicht" in msgs["_sip._udp.b.de"]
       and msgs["_sips._tcp.b.de"].startswith("fehlt – anlegen: _sips._tcp.b.de. SRV 10 0 5061 sip-gw.example.de."), "Meldungen für b.de")

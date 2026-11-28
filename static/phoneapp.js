@@ -186,7 +186,7 @@ telephony-service
         ${row(r.gateway_ok, r.gateway, "A <öffentliche IP>", r.gateway_ips || [], r.gateway_msg || "passt")}
         ${r.domains.map(d => d.entries.map(e => row(e.ok, e.name, e.want, e.found, e.msg)).join("")).join("")}
         </tbody></table>
-        <div class="hint">${r.ok ? "Alle Einträge passen." : "Fehlende Einträge beim DNS-Anbieter der Domain anlegen (Priorität 10, Gewicht 0); Änderungen brauchen je nach TTL einige Minuten."}</div>`;
+        <div class="hint">${r.all_ok ? "Alle Einträge passen." : "Fehlende Einträge beim DNS-Anbieter der Domain anlegen (Priorität 10, Gewicht 0); Änderungen brauchen je nach TTL einige Minuten."}</div>`;
       return;
     }
     const act = b.dataset.act;
