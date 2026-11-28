@@ -202,6 +202,7 @@ final class SIPManager: ObservableObject {
     private static let cleanQuitKey = "lastQuitUnregistered"
     private static let runningKey = "sipRunning"
     private var forbiddenRetry: DispatchWorkItem?
+    private var connectFailures = 0     // Verbindungsfehler in Folge (für den Abstand der Wiederholung)
     private var applyGeneration = 0
     private var accountActive = false
 
@@ -941,6 +942,7 @@ final class SIPManager: ObservableObject {
             }
         case CMESIP_REGISTER_OK:
             forbiddenRetry?.cancel(); forbiddenRetry = nil
+            connectFailures = 0
             if registration != .ok { log("Registrierung: Ok \(e.text)") }
             registration = .ok
             subscribeOwnLine()
@@ -948,17 +950,27 @@ final class SIPManager: ObservableObject {
             log("Registrierung: Failed \(e.text)")
             registration = .failed(e.text)
             // Alte Anmeldung hält CME noch fest: alle 10 s neu versuchen, bis sie abgelaufen ist
-            if settings.jabberMode, e.text.contains("403"), forbiddenRetry == nil {
+            // Keine SIP-Antwort, sondern ein Verbindungsfehler (Kamailio startet neu, Netz weg: "Connection refused [61]",
+            // "Broken pipe [32]"): bald wieder versuchen (5, 10, 20 … höchstens 60 s) statt auf baresips lange Pause zu
+            // warten. Ablehnungen des Servers (401/403 …) nicht – fail2ban zählt sie als Fehlversuche.
+            let sipStatus = e.text.prefix(3).allSatisfy(\.isNumber) && e.text.count >= 3
+            let retryConnect = !sipStatus && accountActive
+            if (settings.jabberMode && e.text.contains("403") || retryConnect), forbiddenRetry == nil {
+                var delay = 10.0
+                if retryConnect {
+                    delay = min(60, 5 * pow(2, Double(min(connectFailures, 4))))
+                    connectFailures += 1
+                }
                 let item = DispatchWorkItem { [weak self] in
                     MainActor.assumeIsolated {
                         guard let self else { return }
                         self.forbiddenRetry = nil
-                        self.log("Erneuter Anmeldeversuch nach 403")
+                        self.log("Erneuter Anmeldeversuch (\(retryConnect ? "Verbindungsfehler" : "403"))")
                         _ = cmesip_register()
                     }
                 }
                 forbiddenRetry = item
-                DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: item)
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
             }
         case CMESIP_UNREGISTERED:
             registration = .cleared
