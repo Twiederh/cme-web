@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <semaphore.h>
 #include <string.h>
+#include <strings.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <errno.h>
@@ -56,6 +57,27 @@ static void log_handler(uint32_t level, const char *msg)
 static struct log lg = { .h = log_handler };
 
 
+
+/* SIP INFO im Gespräch: Webex/Cisco fordern per „application/media_control+xml“ (picture_fast_update) ein neues
+ * Videobild an, mehrmals pro Sekunde, solange es fehlt. Ohne Handler antwortete baresip 488, und nach
+ * Paketverlust blieb das Bild der Gegenseite gestört bis zum nächsten regulären Keyframe. */
+static bool sip_info_handler(struct call *call, const char *ctype, const uint8_t *body, size_t len,
+			     const struct sip_msg *msg, void *arg)
+{
+	struct pl b = PL_INIT;
+	(void)msg; (void)arg;
+
+	if (!ctype || 0 != strncasecmp(ctype, "application/media_control+xml", 29))
+		return false;
+	b.p = (const char *)body;
+	b.l = len;
+	if (0 == re_regex(b.p, b.l, "picture_fast_update")) {
+		struct video *v = call_video(call);
+		if (v)
+			video_req_keyframe(v);
+	}
+	return true;   /* 200 OK */
+}
 static void event_handler(enum bevent_ev ev, struct bevent *event, void *arg)
 {
 	struct call *call = bevent_get_call(event);
@@ -95,9 +117,13 @@ static void event_handler(enum bevent_ev ev, struct bevent *event, void *arg)
 	case BEVENT_REGISTER_FAIL:    emit(CMESIP_REGISTER_FAIL, NULL, NULL, txt); break;
 	case BEVENT_UNREGISTERING:    emit(CMESIP_UNREGISTERED, NULL, NULL, txt); break;
 	case BEVENT_CALL_INCOMING:
+		call_set_sip_info_handler(call, sip_info_handler, NULL);
 		emit(CMESIP_CALL_INCOMING, cid, peer, call ? call_peername(call) : NULL);
 		break;
-	case BEVENT_CALL_OUTGOING:    emit(CMESIP_CALL_OUTGOING, cid, peer, txt); break;
+	case BEVENT_CALL_OUTGOING:
+		call_set_sip_info_handler(call, sip_info_handler, NULL);
+		emit(CMESIP_CALL_OUTGOING, cid, peer, txt);
+		break;
 	case BEVENT_CALL_RINGING:     emit(CMESIP_CALL_RINGING, cid, peer, txt); break;
 	case BEVENT_CALL_PROGRESS:    emit(CMESIP_CALL_PROGRESS, cid, peer, txt); break;
 	case BEVENT_CALL_ESTABLISHED: emit(CMESIP_CALL_ESTABLISHED, cid, peer, txt); break;
