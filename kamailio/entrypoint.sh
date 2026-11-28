@@ -193,7 +193,7 @@ fi
 LOGPIPE=/run/kamailio/log.pipe
 rm -f "$LOGPIPE"
 mkfifo "$LOGPIPE"
-awk -v f="$F2BLOG" -v on="$F2B_ON" '{ print; fflush() } on == 1 && / F2B: / { print >> f; fflush(f) }' < "$LOGPIPE" &
+awk -W interactive -v f="$F2BLOG" -v on="$F2B_ON" '{ print; fflush() } on == 1 && / F2B: / { print >> f; fflush(f) }' < "$LOGPIPE" &
 kamailio -DD -E -f /run/kamailio/kamailio.cfg > "$LOGPIPE" 2>&1 &
 KPID=$!
 stop() {
