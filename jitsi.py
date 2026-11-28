@@ -761,6 +761,18 @@ def register(app, router, apply, demo: bool, cfgdir: Path, ami=None) -> None:
             write_props(set_props(text, ch))
         return jsonify(ok=True, user=user)
 
+    @app.post("/api/jitsi/moh")
+    def jitsi_moh():
+        """Wartemusik des Warteraums (Klasse aus dem Tab Voicemail), gilt sofort"""
+        moh = str((request.get_json(force=True) or {}).get("moh", "")).strip()
+        if moh not in [c["id"] for c in moh_classes(_read(cfgdir / "musiconhold.conf"))]:
+            raise JitsiError("Diese Wartemusik gibt es nicht (Tab Voicemail).")
+        s = settings()
+        s["moh"] = moh
+        save(s)
+        write_confwait(s)
+        return jsonify(ok=True)
+
     @app.post("/api/jitsi/rooms")
     def jitsi_rooms():
         d = request.get_json(force=True) or {}

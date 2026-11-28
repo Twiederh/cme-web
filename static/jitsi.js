@@ -139,9 +139,9 @@
       </div>
       <div style="margin:6px 0"><label>Wartemusik im Warteraum</label>
         <select id="jt-moh">${(J.moh || []).map(c => `<option value="${esc(c.id)}" ${c.id === s.moh ? "selected" : ""}>${esc(c.name)}</option>`).join("")
-          || `<option value="">keine (Stille)</option>`}</select>
+          || `<option value="">keine (Stille)</option>`}</select> <span class="msg" id="m-jt-moh" style="display:inline"></span>
         <div class="hint">Ist noch kein Gastgeber im Raum, nimmt Asterisk Telefon-Anrufer an: Ansage „Die Konferenz beginnt, sobald der
-          Leiter eintrifft“, dann Wartemusik (Klassen aus dem Tab Voicemail). Die Einträge unter „Benachrichtigen“ bekommen eine Mitteilung.
+          Leiter eintrifft“, dann die gewählte Wartemusik (hochgeladen im Tab Voicemail, gilt sofort). Die Einträge unter „Benachrichtigen“ bekommen eine Mitteilung.
           Alle 15 s versucht Asterisk den Raum erneut, höchstens etwa 30 Minuten lang.</div></div>
       <button class="primary" id="jt-save-rooms">Räume übernehmen (Kamailio und CME)</button>
       <div class="msg" id="m-jt-rooms"></div>
@@ -200,6 +200,11 @@
       const r = await post("/api/jitsi/prosody-allow", {});
       showMsg($("#m-jt-allow"), r.ok, r.ok ? (r.changed ? "Jigasi ist freigeschaltet." : "Jigasi war schon freigeschaltet.") : r.error);
       if (r.ok) setTimeout(load, 4000); else al.disabled = false;
+    };
+    const mo = $("#jt-moh");
+    if (mo) mo.onchange = async () => {
+      const r = await post("/api/jitsi/moh", { moh: mo.value });
+      showMsg($("#m-jt-moh"), r.ok, r.ok ? "Übernommen." : r.error);
     };
     const lb = $("#jt-lobby");
     if (lb) lb.onclick = async () => {
