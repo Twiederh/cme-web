@@ -215,7 +215,18 @@ route[WITHINDLG] {
 		route(EXT_SDP);
 	}
 #!endif
-	if (loose_route()) {
+	$var(toast) = 0;
+#!ifdef WITH_EXT
+	# Anrufer draußen -> Asterisk (Warteraum): topos setzt als Ziel Asterisks Contact <sip:${HOST_IP}:5060>. Auf
+	# dieser Adresse hört Kamailio selbst (TCP), loose_route hielte das für strict routing und schickte ACK/BYE an
+	# sich selbst (Asterisk bekam kein ACK und legte nach 32 s auf). Deshalb direkt an Asterisk.
+	if ($var(extsock) && $sht(ext=>$ci) != $null && $rd == "${HOST_IP}") {
+		remove_hf("Route");
+		$du = "sip:${ASTERISK_SIP};transport=udp";
+		$var(toast) = 1;
+	}
+#!endif
+	if ($var(toast) == 1 || loose_route()) {
 		# Konferenz: CME und Jigasi sehen Kamailio immer auf ${CONF_PORT} (Dial-Peer der CME prüft den Port)
 		if ($Rp == ${CONF_PORT}) {
 			force_send_socket(udp:${HOST_IP}:${CONF_PORT});
