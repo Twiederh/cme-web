@@ -223,15 +223,23 @@ struct ContentView: View {
 
             // Video: Gegenstelle groß, eigene Kamera klein unten rechts
             if ph == .active && call.hasVideo {
+                // Die Video-Layer können nur in EINER Ansicht hängen: solange das Vollbild offen ist, hier nur ein
+                // Platzhalter – sonst holten sich Karte und Vollbild die Layer bei jedem Neuzeichnen gegenseitig weg
+                // (Bild fror ein, Hauptthread hing).
                 ZStack(alignment: .bottomTrailing) {
-                    VideoLayerView(remote: true)
-                        .aspectRatio(3 / 4, contentMode: .fit)
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
-                    VideoLayerView(remote: false)
-                        .frame(width: 84, height: 112)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.4)))
-                        .padding(8)
+                    if videoFullCall == call.id {
+                        RoundedRectangle(cornerRadius: 14).fill(.black)
+                            .aspectRatio(3 / 4, contentMode: .fit)
+                    } else {
+                        VideoLayerView(remote: true)
+                            .aspectRatio(3 / 4, contentMode: .fit)
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                        VideoLayerView(remote: false)
+                            .frame(width: 84, height: 112)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.4)))
+                            .padding(8)
+                    }
                 }
                 .frame(maxHeight: 420)
                 .contentShape(Rectangle())
