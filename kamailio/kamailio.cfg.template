@@ -574,6 +574,10 @@ route[EXT_IDENT] {
 	$var(nk) = "n=" + $(var(id){uri.user}{s.tolower});
 	# Webex zeigt den Namen aus Remote-Party-ID, andere lesen P-Asserted-Identity: beide mit derselben Identität
 	$var(party) = "called";
+	# Adresse mit dem Gateway-Namen statt der gewählten Domain: Webex übernahm den Namen nicht, solange die
+	# Identität gleich der gewählten Adresse war („Testnummer“ kam mit einer anderen). Rückruf geht auch so.
+	$var(id) = "sip:" + $(var(id){uri.user}) + "@${EXT_NAME}";
+	xlog("L_INFO", "Identität an draußen ($rm $rs): $var(id) Name '$sht(alias=>$var(nk))'\n");
 	if ($sht(alias=>$var(nk)) != $null) {
 		$var(nm) = $sht(alias=>$var(nk));
 		append_hf("P-Asserted-Identity: \"$var(nm)\" <$var(id)>\r\n");
