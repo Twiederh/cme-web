@@ -895,18 +895,45 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             mobile_save(m)
         return jsonify(ok=True)
 
+    @app.post("/client/v1/held")
+    def client_held():
+        """{"device": "MOBiPhone", "held": "1"|"0", "callId", "localTag", "remoteTag", "remoteURI", "remoteName"}:
+        eine App hält ein Gespräch bzw. nicht mehr. Für die CME sind alle Apps einer Nummer EIN Pool (MOB…), sie
+        schickt dazu keine dialog-NOTIFYs – die übrigen Apps der Nummer bekommen hier die Mitteilung „Übernehmen“."""
+        d = request.get_json(force=True) or {}
+        name = str(d.get("device", "")).strip()
+        m = mobiles()
+        key = next((k for k in m if k.lower() == name.lower()), None)
+        if key is None:
+            return jsonify(ok=True, sent=0)          # z. B. Mac an der CME: sieht die Shared Line selbst
+        call_id = str(d.get("callId", "")).strip()
+        if not call_id or len(call_id) > 200:
+            raise AppError("Call-ID fehlt.")
+        held = str(d.get("held", "")).lower() in ("1", "true")
+        dlg = {"call_id": call_id, "remote_name": str(d.get("remoteName", ""))[:80]}
+        if held:
+            for k, f in (("local_tag", "localTag"), ("remote_tag", "remoteTag"), ("remote_uri", "remoteURI")):
+                dlg[k] = str(d.get(f, "")).strip()[:200]
+            if not (dlg["local_tag"] and dlg["remote_tag"] and dlg["remote_uri"].startswith("sip:")):
+                raise AppError("Dialog-Daten fehlen.")
+        number = m[key].get("number", "")
+        n = notify_held("held" if held else "end", number, dlg, key, exclude=key)
+        return jsonify(ok=True, sent=n)
+
     def queue_push(token: str, env: str, payload: dict, collapse: str = "", alert: bool = True) -> None:
         """Auftrag für den push-relay (gemeinsames Volume): er verschickt ihn per APNs und löscht die Datei."""
         job = {"time": time.time(), "token": token, "env": env, "payload": payload, "collapse": collapse,
                "type": "alert" if alert else "background"}
         _write(outbox / f"{time.time_ns()}-{secrets.token_hex(3)}.json", json.dumps(job), 0o600)
 
-    def notify_held(kind: str, number: str, d: dict, holder: str) -> None:
-        """sharedline: auf einem anderen Gerät gehalten -> Mitteilung „Übernehmen“; fortgesetzt -> wieder entfernen."""
-        targets = [v["apns"] for v in mobiles().values()
-                   if tail(v.get("number", "")) == tail(number) and v.get("apns", {}).get("token")]
+    def notify_held(kind: str, number: str, d: dict, holder: str, exclude: str = "") -> int:
+        """sharedline: auf einem anderen Gerät gehalten -> Mitteilung „Übernehmen“; fortgesetzt -> wieder entfernen.
+        exclude: Mobilgerät, das selbst hält (/client/v1/held), bekommt keine Mitteilung."""
+        targets = [v["apns"] for k, v in mobiles().items()
+                   if tail(v.get("number", "")) == tail(number) and v.get("apns", {}).get("token")
+                   and k.lower() != exclude.lower()]
         if not targets:
-            return
+            return 0
         call_id = d.get("call_id", "")
         collapse = "held-" + re.sub(r"[^\w-]", "", call_id)[:40]
         if kind == "held":
@@ -926,6 +953,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             payload = {"aps": {"content-available": 1}, "heldEnd": {"callId": call_id}}
             for t in targets:
                 queue_push(t["token"], t.get("env", "prod"), payload, "", alert=False)
+        return len(targets)
 
     # Ereignisse für die Apps (z.B. „jemand wartet in der Lobby“): iOS per Push, Mac per Long-Poll auf /client/v1/events
     events: list[dict] = []

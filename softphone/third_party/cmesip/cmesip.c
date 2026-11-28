@@ -724,6 +724,23 @@ int cmesip_call_info(const char *call_id, char *buf, size_t size)
 }
 
 
+int cmesip_call_tags(const char *call_id, char *buf, size_t size)
+{
+	if (!buf || !size)
+		return EINVAL;
+	return run(^int(void) {
+		struct call *call = find_call(call_id);
+		if (!call)
+			return ENOENT;
+		const char *l = call_dialog_ltag(call), *r = call_dialog_rtag(call);
+		if (!l || !r)
+			return ENOENT;
+		re_snprintf(buf, size, "%s %s", l, r);
+		return 0;
+	});
+}
+
+
 int cmesip_call_count(void)
 {
 	__block int n = 0;

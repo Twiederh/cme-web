@@ -97,6 +97,32 @@ jobs = [json.load(open(f)) for p in (d + "/push", tempfile.gettempdir() + "/cme-
         for f in glob.glob(p + "/outbox/*.json")]
 check(len(jobs) == 1 and jobs[0]["token"] == "ab" * 32 and jobs[0]["payload"]["aps"]["category"] == "HELD_CALL"
       and jobs[0]["payload"]["held"]["localTag"] == "5006ab", "Mitteilung „gehalten“ für den Relay")
+# Eine App hält selbst (alle Apps einer Nummer sind für die CME EIN Pool): Mitteilung an die ANDEREN Apps
+mf = tempfile.gettempdir() + "/cme-web-demo-vm/config/cme-phoneapp-mobile.json"
+mm = json.load(open(mf)); mm["MOBipad"] = {"number": "+4961874191283", "password": "y",
+                                           "apns": {"token": "cd" * 32, "env": "sandbox"}}
+json.dump(mm, open(mf, "w"))
+for p in (d + "/push", tempfile.gettempdir() + "/cme-web-demo-push"):
+    for f in glob.glob(p + "/outbox/*.json"): os.remove(f)
+def outjobs():
+    return [json.load(open(f)) for p in (d + "/push", tempfile.gettempdir() + "/cme-web-demo-push")
+            for f in sorted(glob.glob(p + "/outbox/*.json"))]
+r = c.post("/client/v1/held", json={"device": "MOBIphone", "held": "1", "callId": "AF49@192.168.11.4",
+           "localTag": "c1a0", "remoteTag": "1609", "remoteURI": "sip:thomas@192.168.11.4", "remoteName": "Thomas"},
+           headers=H)
+j = outjobs()
+check(r.get_json().get("sent") == 1 and len(j) == 1 and j[0]["token"] == "cd" * 32 and j[0]["env"] == "sandbox"
+      and j[0]["payload"]["held"] == {"callId": "AF49@192.168.11.4", "localTag": "c1a0", "remoteTag": "1609",
+                                      "remoteURI": "sip:thomas@192.168.11.4", "remoteName": "Thomas", "holder": "MOBIphone"},
+      "App hält: Mitteilung nur an die andere App derselben Nummer")
+r = c.post("/client/v1/held", json={"device": "MOBIphone", "held": "0", "callId": "AF49@192.168.11.4"}, headers=H)
+j = outjobs()
+check(r.get_json().get("sent") == 1 and j[-1]["payload"] == {"aps": {"content-available": 1}, "heldEnd": {"callId": "AF49@192.168.11.4"}}
+      and j[-1]["type"] == "background", "App setzt fort: stiller Push zum Entfernen")
+check(c.post("/client/v1/held", json={"device": "MOBIphone", "held": "1", "callId": "x"}, headers=H).status_code == 400,
+      "ohne Tags -> 400")
+check(c.post("/client/v1/held", json={"device": "SIPMacMini", "held": "1", "callId": "x"}, headers=H).get_json()["sent"] == 0,
+      "Gerät ohne Mobil-Eintrag (Mac an der CME): nichts")
 
 # Voicemail in der App (Demo-Postfach 101) und Gesprächsaufnahmen der Nebenstelle
 vmj = c.get("/client/v1/voicemail?ext=101", headers=H).get_json()

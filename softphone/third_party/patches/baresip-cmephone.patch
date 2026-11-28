@@ -1,16 +1,18 @@
 diff --git a/include/baresip.h b/include/baresip.h
-index e1d5ed2..e9a5abd 100644
+index e1d5ed2..291d3d8 100644
 --- a/include/baresip.h
 +++ b/include/baresip.h
-@@ -238,6 +238,7 @@ void call_hangupf(struct call *call, uint16_t scode, const char *reason,
+@@ -238,6 +238,9 @@ void call_hangupf(struct call *call, uint16_t scode, const char *reason,
  int  call_set_close_headers(struct call *call, const char *fmt, ...);
  int  call_modify(struct call *call);
  int  call_hold(struct call *call, bool hold);
 +int  call_set_reinvite_hdrs(struct call *call, const char *hdrs);
++const char *call_dialog_ltag(const struct call *call);
++const char *call_dialog_rtag(const struct call *call);
  void call_set_audio_ldir(struct call *call, enum sdp_dir dir);
  void call_set_video_ldir(struct call *call, enum sdp_dir dir);
  int  call_set_video_dir(struct call *call, enum sdp_dir dir);
-@@ -1004,6 +1005,7 @@ void ua_presence_status_set(struct ua *ua, enum presence_status status);
+@@ -1004,6 +1007,7 @@ void ua_presence_status_set(struct ua *ua, enum presence_status status);
  void ua_set_catchall(struct ua *ua, bool enabled);
  int ua_add_xhdr_filter(struct ua *ua, const char *hdr_name);
  int  ua_set_custom_hdrs(struct ua *ua, struct list *custom_hdrs);
@@ -19,10 +21,10 @@ index e1d5ed2..e9a5abd 100644
  		       const struct pl *value);
  int  ua_rm_custom_hdr(struct ua *ua, struct pl *name);
 diff --git a/src/call.c b/src/call.c
-index 9c14665..90c1f80 100644
+index 9c14665..4b648d5 100644
 --- a/src/call.c
 +++ b/src/call.c
-@@ -1461,6 +1461,23 @@ bool call_has_video(const struct call *call)
+@@ -1461,6 +1461,36 @@ bool call_has_video(const struct call *call)
   *
   * @return 0 if success, otherwise errorcode
   */
@@ -40,6 +42,19 @@ index 9c14665..90c1f80 100644
 +		return EINVAL;
 +
 +	return sipsess_set_reinvite_hdrs(call->sess, hdrs);
++}
++
++
++/* CME Phone: Tags des SIP-Dialogs (Übernehmen per Replaces von einem anderen Gerät) */
++const char *call_dialog_ltag(const struct call *call)
++{
++	return call && call->sess ? sip_dialog_ltag(sipsess_dialog(call->sess)) : NULL;
++}
++
++
++const char *call_dialog_rtag(const struct call *call)
++{
++	return call && call->sess ? sip_dialog_rtag(sipsess_dialog(call->sess)) : NULL;
 +}
 +
 +

@@ -626,6 +626,32 @@ final class SIPManager: ObservableObject {
         entries[callId]?.heldLocal = held
         log(held ? "Gespräch gehalten" : "Gespräch fortgesetzt")
         refreshCalls()
+        reportHeld(callId: callId, held: held)
+    }
+
+    /// Gehalten/fortgesetzt an cme-web melden: Für die CME sind alle Apps einer Nummer EIN Pool (MOB…), sie meldet
+    /// das Halten den anderen Apps nicht. cme-web schickt ihnen dann die Mitteilung „Übernehmen“ (Replaces mit
+    /// Call-ID und Tags dieses Dialogs), beim Fortsetzen/Ende den stillen Push zum Entfernen.
+    private func reportHeld(callId: String, held: Bool) {
+        guard settings.hasCmeWeb, !settings.jabberMode, !settings.deviceLabel.isEmpty, let e = entries[callId] else { return }
+        var localTag = "", remoteTag = ""
+        if held {
+            var buf = [CChar](repeating: 0, count: 256)
+            let err = cmesip_call_tags(callId, &buf, buf.count)
+            guard err == 0 else { log("Halten melden: keine Dialog-Tags (\(Self.errText(err)))"); return }
+            let parts = String(cString: buf).split(separator: " ").map(String.init)
+            guard parts.count == 2 else { return }
+            localTag = parts[0]; remoteTag = parts[1]
+        }
+        let device = settings.deviceLabel, uri = e.remoteURI, name = e.displayName
+        Task { @MainActor in
+            do {
+                try await ClientAPI.reportHeld(device: device, held: held, callId: callId, localTag: localTag,
+                                               remoteTag: remoteTag, remoteURI: uri, remoteName: name)
+            } catch {
+                self.log("Halten melden: \(error.localizedDescription)")
+            }
+        }
     }
 
     func setMuted(_ muted: Bool) {
@@ -1043,6 +1069,7 @@ final class SIPManager: ObservableObject {
         refreshCalls()
         if let newState { notifyHandlers(entry, newState) }
         if newState == .End {
+            if entry.heldLocal { reportHeld(callId: id, held: false) }
             callKit.reportEnded(callId: id, failed: false)
             #if os(iOS)
             recentlyEnded[id] = Date()

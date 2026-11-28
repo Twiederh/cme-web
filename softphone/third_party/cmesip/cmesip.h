@@ -74,6 +74,8 @@ int  cmesip_mute(const char *call_id, bool mute);
 int  cmesip_send_dtmf(const char *call_id, char key);
 /* Kurzinfo für die Anzeige: "codec=G722/16000 menc=srtp" */
 int  cmesip_call_info(const char *call_id, char *buf, size_t size);
+/* Tags des SIP-Dialogs als "<lokal> <entfernt>" (Übergabe an ein anderes Gerät per Replaces) */
+int  cmesip_call_tags(const char *call_id, char *buf, size_t size);
 /* Anzahl laufender Gespräche */
 int  cmesip_call_count(void);
 /* SIP-Nachrichten als CMESIP_TRACE-Ereignisse melden (für das Log der App) */

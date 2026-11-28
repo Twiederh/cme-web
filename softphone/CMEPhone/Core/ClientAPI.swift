@@ -150,6 +150,16 @@ enum ClientAPI {
                            as: ErrorResponse.self)
     }
 
+    /// Gespräch gehalten (mit Dialog-Daten für „Übernehmen“ auf den anderen Apps) bzw. nicht mehr gehalten
+    static func reportHeld(device: String, held: Bool, callId: String, localTag: String, remoteTag: String,
+                           remoteURI: String, remoteName: String) async throws {
+        _ = try await load(try request("/client/v1/held", method: "POST",
+                                       body: ["device": device, "held": held ? "1" : "0", "callId": callId,
+                                              "localTag": localTag, "remoteTag": remoteTag,
+                                              "remoteURI": remoteURI, "remoteName": remoteName]),
+                           as: ErrorResponse.self)
+    }
+
     // MARK: Voicemail und Gesprächsaufnahmen (cme-web: Postfach bzw. Aufnahmen der Nebenstelle)
 
     struct VoicemailMessage: Decodable {
