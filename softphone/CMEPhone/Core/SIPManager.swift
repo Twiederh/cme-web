@@ -928,11 +928,15 @@ final class SIPManager: ObservableObject {
             // CME hat abgebrochen (woanders angenommen, Anrufer aufgelegt). Kam das INVITE schon, beendet es das CANCEL.
             log("Abbruch-Push für \(callId.prefix(8))")
             recentlyEnded[callId] = Date()
-            if entries[callId] == nil {
-                pushPending.removeValue(forKey: callId)
-                CallCenter.shared.reportEnded(callId: callId, failed: false)
-                CallCenter.shared.forget(callId: callId)
-            }
+            // Nur ein angenommenes Gespräch auf diesem Gerät bleibt stehen. Sonst sofort beenden: Kam der Push kurz
+            // nach dem SIP-CANCEL (Anruf schon „End“, Eintrag noch 0,5 s da), hatte reportNewIncomingCall den
+            // beendeten Anruf wieder klingeln lassen.
+            let ringingStates: Set<CallState> = [.Idle, .IncomingReceived, .PushIncomingReceived, .IncomingEarlyMedia,
+                                                 .EarlyUpdating, .EarlyUpdatedByRemote, .End, .Error, .Released]
+            if let e = entries[callId], !ringingStates.contains(e.state) { return }
+            pushPending.removeValue(forKey: callId)
+            CallCenter.shared.reportEnded(callId: callId, failed: false)
+            CallCenter.shared.forget(callId: callId)
             return
         }
         log("VoIP-Push für \(callId.prefix(8)) von \(handle)")
