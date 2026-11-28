@@ -70,7 +70,8 @@ final class VideoLayerHostView: PlatformView {
         videoLayer = layer
         super.init(frame: .zero)
         #if os(iOS)
-        backgroundColor = .black      // Layer erst übernehmen, wenn die Ansicht im Fenster ist (fit)
+        backgroundColor = .black
+        self.layer.addSublayer(layer)
         #else
         wantsLayer = true
         self.layer?.backgroundColor = NSColor.black.cgColor
@@ -83,9 +84,7 @@ final class VideoLayerHostView: PlatformView {
     private func fit() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        // Nur eine sichtbare Ansicht holt den Layer zu sich (eine Ansicht außerhalb eines Fensters nicht)
-        if videoLayer.superlayer !== hostLayer, window != nil { hostLayer?.addSublayer(videoLayer) }
-        guard videoLayer.superlayer === hostLayer else { return }
+        if videoLayer.superlayer !== hostLayer { hostLayer?.addSublayer(videoLayer) }
         videoLayer.frame = bounds
         CATransaction.commit()
     }
@@ -99,7 +98,6 @@ final class VideoLayerHostView: PlatformView {
     }
 
     #if os(iOS)
-    override func didMoveToWindow() { super.didMoveToWindow(); if window != nil { setNeedsLayout() } }
     override func layoutSubviews() { super.layoutSubviews(); fit() }
     #else
     override func layout() { super.layout(); fit() }
