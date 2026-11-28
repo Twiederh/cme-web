@@ -87,6 +87,8 @@ loadmodule "uac.so"
 #!ifdef WITH_EXT
 loadmodule "tls.so"
 loadmodule "pike.so"
+loadmodule "sdpops.so"
+loadmodule "textopsx.so"
 #!endif
 
 modparam("jsonrpcs", "transport", 1)
@@ -199,6 +201,12 @@ request_route {
 # Anfragen im Gespräch (Halten/Fortsetzen, UPDATE, BYE, Replaces-Folgeanfragen ...)
 route[WITHINDLG] {
 	if (!has_totag()) return;
+#!ifdef WITH_EXT
+	# SDP vom Anrufer draußen: vor loose_route (msg_apply_changes verträgt keine Route-Änderungen davor)
+	if ($var(extsock) && $sht(ext=>$ci) == 1 && has_body("application/sdp")) {
+		route(EXT_SDP);
+	}
+#!endif
 	if (loose_route()) {
 		# Konferenz: CME und Jigasi sehen Kamailio immer auf ${CONF_PORT} (Dial-Peer der CME prüft den Port)
 		if ($Rp == ${CONF_PORT}) {
@@ -212,6 +220,15 @@ route[WITHINDLG] {
 		}
 		# CME -> Anrufer draußen: Socket passend zum Transport des nächsten Hops (das Record-Route nennt den
 		# Socket, über den der Anruf kam - der Proxy des Anrufers will auf dem Rückweg evtl. UDP)
+		# Anrufer draußen -> CME/Asterisk: topos baut die Route neu, loose_route behielte den Socket von draußen
+		# (protocol/port mismatch, ACK und BYE kämen nicht an). Ziel CME: ${CME_EXT_PORT}, sonst Konferenz ${CONF_PORT}.
+		if ($var(extsock) && $sht(ext=>$ci) != $null) {
+			if ($nh(d) == "${CME_IP}") {
+				force_send_socket(udp:${HOST_IP}:${CME_EXT_PORT});
+			} else {
+				force_send_socket(udp:${HOST_IP}:${CONF_PORT});
+			}
+		}
 		if (!$var(extsock) && $sht(ext=>$ci) != $null) {
 			$var(np) = $(nh(P){s.tolower});
 			if ($var(np) == "udp") {
@@ -531,6 +548,25 @@ route[FROM_OUTSIDE] {
 	exit;
 }
 
+# SDP eines Anrufers draußen (Aliasse, Konferenzen): SRTP nur, wenn er es verlangt (RTP/SAVP, $sht(ext) = 2).
+# Bietet er es nur an (RTP/AVP mit a=crypto, "best effort", z. B. Webex), fliegt a=crypto raus und beide Seiten
+# sprechen RTP: Webex nahm die SDES-Antwort von rtpengine nicht an, schickte RTP und spielte unser SRTP als Rauschen.
+route[EXT_SDP] {
+	xlog("L_INFO", "SDP von draußen ($rm über $pr): $(rb{re.subst,#inline:[A-Za-z0-9+/=]+#inline:***#g})\n");
+	if ($sht(ext=>$ci) == $null) {
+		if (search_body("m=audio [0-9]+ RTP/SAVP")) {
+			$sht(ext=>$ci) = 2;
+		} else {
+			$sht(ext=>$ci) = 1;
+		}
+	}
+	if ($sht(ext=>$ci) == 1 && search_body("a=crypto:")) {
+		sdp_remove_line_by_prefix("a=crypto:");
+		msg_apply_changes();
+		xlog("L_INFO", "SRTP-Angebot von draußen entfernt (best effort), RTP zum Anrufer\n");
+	}
+}
+
 # Anruf aus dem Internet an <name>@${PUBLIC_DOMAIN}: an die Rufnummer bei der CME über ${HOST_IP}:${CME_EXT_PORT}
 route[FROM_EXT] {
 	$var(num) = $sht(alias=>$(rU{s.tolower}));
@@ -545,17 +581,13 @@ route[FROM_EXT] {
 	if (nat_uac_test("18")) {
 		set_contact_alias();
 	}
+	route(EXT_SDP);
 	remove_hf("Replaces");
 	remove_hf("Referred-By");
 	record_route();
 	xlog("L_INFO", "Anruf von draußen: $fu an $rU@$rd -> $var(num)\n");
 	$ru = "sip:" + $var(num) + "@${CME_IP}:${CME_PORT}";
 	$du = "sip:${CME_IP}:${CME_PORT};transport=udp";
-	if (search_body("a=crypto:")) {
-		$sht(ext=>$ci) = 2;
-	} else {
-		$sht(ext=>$ci) = 1;
-	}
 	if ($var(pubsrc)) {
 		rtpengine_offer("RTP/AVP rtcp-mux-demux replace-origin replace-session-connection ICE=remove direction=ext direction=int");
 	} else {
@@ -584,14 +616,10 @@ route[FROM_EXT_CONF] {
 	if (nat_uac_test("18")) {
 		set_contact_alias();
 	}
+	route(EXT_SDP);
 	remove_hf("Replaces");
 	remove_hf("Referred-By");
 	$var(room) = $sht(conf=>$var(ck));
-	if (search_body("a=crypto:")) {
-		$sht(ext=>$ci) = 2;
-	} else {
-		$sht(ext=>$ci) = 1;
-	}
 	$var(rtpdir) = "";
 	if ($var(pubsrc)) {
 		$var(rtpdir) = " direction=ext direction=int";
