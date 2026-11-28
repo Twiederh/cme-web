@@ -851,8 +851,9 @@ final class SIPManager: ObservableObject {
     /// App kommt nach vorn: Anmeldung auffrischen (im Hintergrund schläft baresip, die TCP-Verbindung ist evtl. weg)
     func ensureRegistered() {
         guard started else { start(); return }
-        guard accountActive else { return }
-        _ = cmesip_network_changed()
+        guard accountActive else { log("Neu anmelden übersprungen: kein Konto aktiv"); return }
+        let err = cmesip_network_changed()
+        log("Verbindungen neu aufgebaut, Anmeldung läuft\(err == 0 ? "" : " (Fehler \(Self.errText(err)))")")
     }
 
     /// Von Local Push: Anmeldung erneuern, damit Kamailio das INVITE zustellt
@@ -1007,7 +1008,9 @@ final class SIPManager: ObservableObject {
                         guard let self else { return }
                         self.forbiddenRetry = nil
                         self.log("Erneuter Anmeldeversuch (\(retryConnect ? "Verbindungsfehler" : "403"))")
-                        _ = cmesip_register()
+                        // Nach einem Verbindungsfehler die Verbindungen verwerfen: cmesip_register allein schrieb
+                        // nach dem Aufwachen durch den Push wieder in die tote TLS-Verbindung („Broken pipe“)
+                        if retryConnect { self.ensureRegistered() } else { _ = cmesip_register() }
                     }
                 }
                 forbiddenRetry = item
