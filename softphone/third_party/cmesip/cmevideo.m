@@ -174,6 +174,18 @@ static NSString *const ROT_KEY = @"videoRotationAngleForHorizonLevelCapture";
 @end
 
 
+/* Starten/Stoppen der AVCaptureSession: startRunning blockiert bis zu Sekunden. Im baresip-Thread hielt es das
+ * 200 OK beim Annehmen auf (Kamera-LED sofort an, die anderen Geräte klingelten noch ~5 s). Eine Queue für
+ * beides hält die Reihenfolge (Stoppen erst nach dem Starten). */
+static dispatch_queue_t cam_session_queue(void)
+{
+	static dispatch_queue_t q;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{ q = dispatch_queue_create("cmevideo.session", DISPATCH_QUEUE_SERIAL); });
+	return q;
+}
+
+
 static void cam_destructor(void *arg)
 {
 	struct vidsrc_st *st = arg;
@@ -184,7 +196,7 @@ static void cam_destructor(void *arg)
 	}
 	if (st->session) {
 		AVCaptureSession *s = CFBridgingRelease(st->session);
-		[s stopRunning];
+		dispatch_sync(cam_session_queue(), ^{ [s stopRunning]; });
 	}
 	if (st->queue) {
 		dispatch_queue_t q = CFBridgingRelease(st->queue);
@@ -354,7 +366,7 @@ static int cam_alloc(struct vidsrc_st **stp, const struct vidsrc *vs, struct vid
 		st->session = (void *)CFBridgingRetain(s);
 		st->delegate = (void *)CFBridgingRetain(d);
 		st->queue = (void *)CFBridgingRetain(q);
-		[s startRunning];
+		dispatch_async(cam_session_queue(), ^{ [s startRunning]; });
 		info("cmevideo: Kamera %s (%s)\n", cam.localizedName.UTF8String, preset.UTF8String);
 	}
 	*stp = st;
