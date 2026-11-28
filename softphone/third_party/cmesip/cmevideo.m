@@ -194,17 +194,21 @@ static void cam_destructor(void *arg)
 		dispatch_source_t t = CFBridgingRelease(st->timer);
 		dispatch_source_cancel(t);
 	}
-	if (st->session) {
-		AVCaptureSession *s = CFBridgingRelease(st->session);
-		dispatch_sync(cam_session_queue(), ^{ [s stopRunning]; });
-	}
+	CmeCamDelegate *d = st->delegate ? CFBridgingRelease(st->delegate) : nil;
 	if (st->queue) {
+		/* Auf der Rückruf-Queue abkoppeln: danach greift kein Bild mehr auf st zu */
 		dispatch_queue_t q = CFBridgingRelease(st->queue);
-		dispatch_sync(q, ^{});   /* letzter Rückruf ist durch */
+		dispatch_sync(q, ^{ d.st = NULL; });
 	}
-	if (st->delegate) {
-		CmeCamDelegate *d = CFBridgingRelease(st->delegate);
+	else
 		d.st = NULL;
+	if (st->session) {
+		/* Nicht warten: stopRunning dauert, und baresip schickt das BYE erst nach dem Abbau der Medien
+		 * (Auflegen dauerte ~5 s). Die Queue hält die Reihenfolge zu einem noch laufenden startRunning. */
+		AVCaptureSession *s = CFBridgingRelease(st->session);
+		dispatch_async(cam_session_queue(), ^{ [s stopRunning]; });
+	}
+	if (d) {
 #if TARGET_OS_IPHONE
 		/* Koordinator gehört dem Hauptthread (siehe cam_alloc); dort abbauen, ohne zu warten */
 		dispatch_async(dispatch_get_main_queue(), ^{
