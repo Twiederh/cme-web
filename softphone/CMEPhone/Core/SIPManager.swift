@@ -923,7 +923,7 @@ final class SIPManager: ObservableObject {
         let handle = from.isEmpty ? "Unbekannt" : Self.user(of: from)
         let cancel = (aps["cancel"] as? Bool ?? false) || (payload["cancel"] as? Bool ?? false)
         // iOS verlangt zu jedem VoIP-Push einen CallKit-Anruf – auch zum Abbruch (gleiche UUID: kein zweiter Anruf)
-        CallCenter.shared.reportIncoming(callId: callId, handle: handle, displayName: name, hasVideo: false)
+        CallCenter.shared.reportIncoming(callId: callId, handle: handle, displayName: name, hasVideo: false, fromPush: true)
         if cancel {
             // CME hat abgebrochen (woanders angenommen, Anrufer aufgelegt). Kam das INVITE schon, beendet es das CANCEL.
             log("Abbruch-Push für \(callId.prefix(8))")

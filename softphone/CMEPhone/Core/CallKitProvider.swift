@@ -42,13 +42,19 @@ final class CallKitProvider: NSObject {
     /// Meldet einen eingehenden Anruf. Mehrfachaufrufe mit derselben Call-ID werden ignoriert
     /// (VoIP-Push, Local Push und das eigentliche INVITE können alle eintreffen).
     func reportIncoming(callId: String, handle: String, displayName: String?, hasVideo: Bool,
-                        completion: (() -> Void)? = nil) {
+                        fromPush: Bool = false, completion: (() -> Void)? = nil) {
         if let existing = uuidByCallId[callId] {
             // Ggf. Anzeige aktualisieren (Push kannte evtl. nur die Nummer)
             let update = CXCallUpdate()
             update.remoteHandle = CXHandle(type: handle.contains("@") ? .emailAddress : .phoneNumber, value: handle)
             if let displayName, !displayName.isEmpty { update.localizedCallerName = displayName }
             update.hasVideo = hasVideo
+            if fromPush {
+                // Jeder VoIP-Push braucht reportNewIncomingCall, sonst beendet iOS die App (0xBAADCA11) – auch der
+                // Abbruch-Push zu einem schon gemeldeten Anruf. Mit derselben UUID antwortet CallKit nur
+                // „callUUIDAlreadyExists“, das zählt für PushKit trotzdem als gemeldet.
+                provider.reportNewIncomingCall(with: existing, update: update) { _ in }
+            }
             provider.reportCall(with: existing, updated: update)
             if pendingAnswer.remove(callId) != nil { sip.accept(callId: callId) }
             completion?()
