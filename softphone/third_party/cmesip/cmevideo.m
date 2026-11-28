@@ -306,13 +306,24 @@ static int cam_alloc(struct vidsrc_st **stp, const struct vidsrc *vs, struct vid
 		}
 #endif
 		(void)c;
+		/* Bildrate nur setzen, wenn ein Bereich des aktuellen Formats sie abdeckt (min UND max) – sonst
+		 * wirft AVFoundation NSInvalidArgumentException und die App stürzt ab (Mac, 28.11., Build 342/353) */
 		if (prm && prm->fps > 0 && [cam lockForConfiguration:nil]) {
-			CMTime dur = CMTimeMake(1, (int32_t)prm->fps);
-			for (AVFrameRateRange *r in cam.activeFormat.videoSupportedFrameRateRanges) {
-				if (r.maxFrameRate >= prm->fps) {
-					cam.activeVideoMinFrameDuration = dur;
-					break;
+			@try {
+				for (AVFrameRateRange *r in cam.activeFormat.videoSupportedFrameRateRanges) {
+					if (r.minFrameRate <= prm->fps && prm->fps <= r.maxFrameRate) {
+						CMTime dur = CMTimeMakeWithSeconds(1.0 / prm->fps, 1000000);
+						if (CMTimeCompare(dur, r.minFrameDuration) < 0)
+							dur = r.minFrameDuration;
+						if (CMTimeCompare(dur, r.maxFrameDuration) > 0)
+							dur = r.maxFrameDuration;
+						cam.activeVideoMinFrameDuration = dur;
+						break;
+					}
 				}
+			}
+			@catch (NSException *ex) {
+				warning("cmevideo: Bildrate %.0f nicht einstellbar (%s)\n", prm->fps, ex.reason.UTF8String);
 			}
 			[cam unlockForConfiguration];
 		}
