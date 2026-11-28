@@ -99,6 +99,8 @@ modparam("ctl", "binrpc", "unix:/run/kamailio/kamailio_ctl")
 modparam("tm", "fr_timer", 5000)
 modparam("tm", "fr_inv_timer", 30000)
 modparam("rr", "enable_full_lr", 1)
+# xlog-Puffer: SDP von Webex im Log ist ~5 KB
+modparam("xlog", "buf_size", 16384)
 modparam("rr", "append_fromtag", 1)
 
 # db_text: Änderungen sofort auf die Platte (Anmeldungen überstehen einen Neustart)
@@ -396,8 +398,8 @@ branch_route[TO_APP] {
 		$var(rtpdir) = " direction=int direction=ext";
 	}
 #!endif
-	# iOS-Geräte (Contact mit pn-provider) bekommen SRTP, der Mac unverschlüsseltes RTP
-	if ($ru =~ "pn-provider=") {
+	# SRTP für Apps, die es können: Contact mit cme-srtp=1 (Mac und iOS ab Build 353) oder pn-provider (ältere iOS-Builds)
+	if ($ru =~ "pn-provider=|cme-srtp=1") {
 		setbflag(1);
 		rtpengine_offer("${APP_MEDIA} replace-origin replace-session-connection ICE=remove via-branch=1$var(rtpdir)");
 	} else {

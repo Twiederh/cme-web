@@ -267,12 +267,10 @@ final class SIPManager: ObservableObject {
         }.joined(separator: ",")
     }
 
-    /// SRTP (SDES): iOS über das Gateway immer – Kamailio/rtpengine verschlüsseln die Strecke zu den iOS-Geräten.
+    /// SRTP (SDES): über das Gateway immer (iOS und Mac) – Kamailio/rtpengine verschlüsseln die Strecke zu den Apps.
     /// Nicht verpflichtend (baresip "srtp": unverschlüsseltes RTP wird weiter angenommen). Sonst die Einstellung.
     private var useSRTP: Bool {
-        #if os(iOS)
         if settings.useGateway && !settings.jabberMode { return true }
-        #endif
         return settings.mediaEncryption == .srtp
     }
 
@@ -311,7 +309,8 @@ final class SIPManager: ObservableObject {
         var hdrParams = settings.jabberMode
             ? "+u.sip!devicename.ccm.cisco.com=\"\(settings.deviceName)\";+u.sip!model.ccm.cisco.com=\"503\"" : nil
         let regHdr = settings.jabberMode ? "Supported: \(Self.ciscoSupported)" : nil
-        var uriParams: String?
+        // Kamailio gibt Apps mit cme-srtp=1 im Contact SRTP (SDES) statt RTP
+        var uriParams: String? = viaGateway ? "cme-srtp=1" : nil
         if viaGateway {
             // CME ordnet INVITEs dem Pool über den Gerätenamen im Contact zu (MOB<Nummer>, meldet cme-web an)
             hdrParams = "+u.sip!devicename.ccm.cisco.com=\"\(settings.mobilePoolName)\";+u.sip!model.ccm.cisco.com=\"503\""
@@ -325,7 +324,7 @@ final class SIPManager: ObservableObject {
                 #else
                 let provider = "apns"
                 #endif
-                uriParams = "pn-provider=\(provider);pn-prid=\(tok):voip;pn-param=\(Self.teamID).de.wiederhol.cmephone.voip"
+                uriParams = "cme-srtp=1;pn-provider=\(provider);pn-prid=\(tok):voip;pn-param=\(Self.teamID).de.wiederhol.cmephone.voip"
             } else {
                 log("Noch kein VoIP-Token – Anmeldung ohne Push")
             }
