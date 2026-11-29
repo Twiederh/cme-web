@@ -21,7 +21,7 @@ index e1d5ed2..291d3d8 100644
  		       const struct pl *value);
  int  ua_rm_custom_hdr(struct ua *ua, struct pl *name);
 diff --git a/src/call.c b/src/call.c
-index 9c14665..a571b38 100644
+index 9c14665..314fa06 100644
 --- a/src/call.c
 +++ b/src/call.c
 @@ -36,6 +36,7 @@ struct call {
@@ -77,7 +77,7 @@ index 9c14665..a571b38 100644
  int call_hold(struct call *call, bool hold)
  {
  	struct le *le;
-@@ -2134,6 +2166,77 @@ static void sipsess_send_info_handler(int err, const struct sip_msg *msg,
+@@ -2134,6 +2166,81 @@ static void sipsess_send_info_handler(int err, const struct sip_msg *msg,
  }
  
  
@@ -120,6 +120,10 @@ index 9c14665..a571b38 100644
 +	int err;
 +
 +	if (!call || call->state != CALL_STATE_ESTABLISHED)
++		return;
++	/* nicht während einer Neuverhandlung (re-INVITE offen): die CME
++	 * beantwortete das re-INVITE dann nicht mehr und legte auf */
++	if (!call_refresh_allowed(call))
 +		return;
 +	if (!call->picup) {
 +		call->picup = mem_zalloc(sizeof(*call->picup), NULL);

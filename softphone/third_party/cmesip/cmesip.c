@@ -1121,8 +1121,10 @@ int cmesip_set_screen(const char *call_id, bool on)
 		const struct config *cfg = conf_config();
 		int err = on ? video_set_source(v, "cmescreen", "")
 			: video_set_source(v, "cmecam", cfg->video.src_dev);
-		if (!err && on)
-			err = call_set_video_dir(call, SDP_SENDRECV);   /* Video war evtl. aus */
+		/* Video war evtl. aus: nur dann neu verhandeln. Sonst ging bei jedem Umschalten ein re-INVITE raus,
+		 * das die CME (mit Webex) zeitweise nicht beantwortete – nach 5 s kam BYE. */
+		if (!err && on && sdp_media_ldir(stream_sdpmedia(video_strm(v))) != SDP_SENDRECV)
+			err = call_set_video_dir(call, SDP_SENDRECV);
 		return err;
 	});
 }
