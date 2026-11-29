@@ -24,7 +24,7 @@ final class ScreenShare: NSObject, ObservableObject, SCContentSharingPickerObser
         super.init()
         let p = SCContentSharingPicker.shared
         var cfg = SCContentSharingPickerConfiguration()
-        cfg.allowedPickerModes = [.singleWindow, .singleApplication, .singleDisplay]
+        cfg.allowedPickerModes = [.singleApplication, .singleDisplay]
         cfg.excludedBundleIDs = [Bundle.main.bundleIdentifier ?? ""]
         p.defaultConfiguration = cfg
         p.maximumStreamCount = 1
@@ -52,8 +52,8 @@ final class ScreenShare: NSObject, ObservableObject, SCContentSharingPickerObser
     func start(callId id: String) {
         pendingCall = id
         let menu = NSMenu()
-        for (title, mode) in [("Bildschirm …", SCShareableContentStyle.display), ("App …", .application),
-                              ("Fenster …", .window)] {
+        for (title, mode) in [("Fenster …", SCShareableContentStyle.window), ("App …", .application),
+                              ("Bildschirm …", .display)] {
             let item = NSMenuItem(title: title, action: #selector(pick(_:)), keyEquivalent: "")
             item.target = self
             item.tag = mode.rawValue
@@ -65,6 +65,16 @@ final class ScreenShare: NSObject, ObservableObject, SCContentSharingPickerObser
 
     @objc private func pick(_ item: NSMenuItem) {
         guard let style = SCShareableContentStyle(rawValue: item.tag) else { return }
+        if style == .window {
+            // eigene Übersicht: Klick teilt sofort
+            WindowPicker.shared.present(onPick: { [weak self] w in
+                self?.apply(SCContentFilter(desktopIndependentWindow: w))
+            }, onCancel: { [weak self] in
+                SIPManager.shared.log("Fensterauswahl geschlossen")
+                if self?.callId == nil { self?.pendingCall = nil }
+            })
+            return
+        }
         let p = SCContentSharingPicker.shared
         p.isActive = true
         // Menüleisten-App: ohne Aktivierung wertet macOS den Klick auf ein Fenster als Abbruch

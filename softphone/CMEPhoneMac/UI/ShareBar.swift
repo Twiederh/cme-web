@@ -181,6 +181,10 @@ private struct ShareBarView: View {
                              help: bar.expanded ? "Videobild einklappen" : "Videobild ausklappen", size: 32) {
                         bar.expanded.toggle()
                     }
+                    RoundKey(symbol: "macwindow.on.rectangle", color: Color(white: 0.5),
+                             help: "Anderes Fenster, App oder Bildschirm teilen", size: 32) {
+                        if let id = screen.callId { screen.start(callId: id) }
+                    }
                     RoundKey(symbol: "rectangle.inset.bottomright.filled", color: Color(white: 0.5),
                              help: "Stattdessen Videofenster rechts unten mit Toast", size: 32) { bar.layout = .corner }
                     RoundKey(symbol: "rectangle.on.rectangle.slash", color: .blue,
