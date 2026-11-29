@@ -827,6 +827,12 @@ route[PUSH] {
 	if (!reg_fetch_contacts("location", "sip:$rU@${SIP_DOMAIN}", "c")) {
 		return;
 	}
+	# Video im Angebot der CME (Port > 0): CallKit meldet den Anruf als Video und holt die App nach dem Annehmen
+	# auf dem gesperrten iPhone nach vorn
+	$var(video) = "0";
+	if (has_body("application/sdp") && search_body("m=video [1-9]")) {
+		$var(video) = "1";
+	}
 	$var(i) = 0;
 	while ($var(i) < $(ulc(c=>count))) {
 		$var(addr) = $(ulc(c=>addr)[$var(i)]);
@@ -841,7 +847,8 @@ route[PUSH] {
 				+ "&call-id=" + $(ci{s.escape.param})
 				+ "&from-uri=" + $(fu{s.escape.param})
 				+ "&from-name=" + $(fn{s.escape.param})
-				+ "&uid=" + $(var(inst){s.escape.param});
+				+ "&uid=" + $(var(inst){s.escape.param})
+				+ "&video=" + $var(video);
 			$var(rc) = http_client_query("$var(url)", "$var(res)");
 			xlog("L_INFO", "Push an $(var(prid){s.substr,0,12}): HTTP $var(rc) $var(res)\n");
 			$var(pushed) = $var(pushed) + 1;

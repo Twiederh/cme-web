@@ -1,6 +1,7 @@
 import Foundation
 import CallKit
 import AVFoundation
+import UIKit
 
 /// Plattformneutraler Name, den der gemeinsame Kern (SIPManager) verwendet.
 /// Auf macOS gibt es stattdessen eine eigene `CallCenter`-Klasse ohne CallKit.
@@ -29,7 +30,9 @@ final class CallKitProvider: NSObject {
         config.maximumCallsPerCallGroup = 1
         config.supportedHandleTypes = [.phoneNumber, .emailAddress, .generic]
         config.includesCallsInRecents = true
-        config.iconTemplateImageData = nil
+        // Symbol für den App-Knopf im Anruffenster von iOS: öffnet CME Phone (auf dem Sperrbildschirm nach Face ID)
+        config.iconTemplateImageData = UIImage(systemName: "phone.bubble.fill",
+                                               withConfiguration: UIImage.SymbolConfiguration(pointSize: 40))?.pngData()
         provider = CXProvider(configuration: config)
         super.init()
         provider.setDelegate(self, queue: .main)

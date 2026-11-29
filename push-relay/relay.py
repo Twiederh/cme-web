@@ -216,6 +216,8 @@ def voip_payload(call: dict) -> dict:
         "customPayload": {},
         # zusaetzlich oben (aeltere Auswertungen)
         "call-id": call["call-id"],
+        # Video angeboten: CallKit meldet einen Videoanruf (iOS holt die App nach dem Annehmen nach vorn)
+        **({"video": True} if call.get("video") else {}),
         # Anruf ist woanders angenommen bzw. abgebrochen (CANCEL der CME): App beendet den CallKit-Anruf
         **({"cancel": True} if call.get("cancel") else {}),
     }
@@ -472,7 +474,7 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs) -> web.Application:
             "from-uri": q.get("from-uri", ""),
             "display-name": q.get("from-name", "") or q.get("display-name", ""),
             "uuid": q.get("uid", ""),
-            "video": False,
+            "video": q.get("video", "") == "1",
         }
         cancel = q.get("cancel", "") == "1"
         if cancel:

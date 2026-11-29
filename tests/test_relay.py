@@ -48,4 +48,6 @@ assert pl["aps"]["call-id"] == "92BB@192.168.11.4" and pl["aps"]["uuid"] == "<ur
 assert pl["aps"]["loc-key"] == "IC_MSG" and pl["aps"]["loc-args"] == ["Thomas"] and pl["from-uri"] == "sip:0179@192.168.11.4"
 pc = relay.voip_payload({"call-id": "X1", "cancel": True})
 assert pc["aps"]["cancel"] is True and pc["cancel"] is True and "cancel" not in pl and "cancel" not in pl["aps"], pc
+pv = relay.voip_payload({"call-id": "V1", "video": True})
+assert pv["video"] is True and "video" not in pl, pv
 print("voip_payload ok")

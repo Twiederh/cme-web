@@ -927,7 +927,9 @@ final class SIPManager: ObservableObject {
         let handle = from.isEmpty ? "Unbekannt" : Self.user(of: from)
         let cancel = (aps["cancel"] as? Bool ?? false) || (payload["cancel"] as? Bool ?? false)
         // iOS verlangt zu jedem VoIP-Push einen CallKit-Anruf – auch zum Abbruch (gleiche UUID: kein zweiter Anruf)
-        CallCenter.shared.reportIncoming(callId: callId, handle: handle, displayName: name, hasVideo: false, fromPush: true)
+        // Video im Angebot: als Videoanruf melden – iOS holt die App dann nach dem Annehmen auf dem Sperrbildschirm nach vorn
+        let video = settings.videoEnabled && (payload["video"] as? Bool ?? false)
+        CallCenter.shared.reportIncoming(callId: callId, handle: handle, displayName: name, hasVideo: video, fromPush: true)
         if cancel {
             // CME hat abgebrochen (woanders angenommen, Anrufer aufgelegt). Kam das INVITE schon, beendet es das CANCEL.
             log("Abbruch-Push für \(callId.prefix(8))")
@@ -1046,7 +1048,8 @@ final class SIPManager: ObservableObject {
                 entries[id] = c; order.append(id); entry = c
             }
             newState = .IncomingReceived
-            callKit.reportIncoming(callId: id, handle: Self.party(of: e.peer), displayName: e.text, hasVideo: false)
+            callKit.reportIncoming(callId: id, handle: Self.party(of: e.peer), displayName: e.text,
+                                   hasVideo: settings.videoEnabled && cmesip_call_video(id))
         case CMESIP_CALL_OUTGOING:
             newState = .OutgoingProgress
             callKit.reportOutgoingStarted(callId: id)
