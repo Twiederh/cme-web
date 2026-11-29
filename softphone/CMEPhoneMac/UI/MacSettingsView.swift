@@ -182,6 +182,10 @@ private struct MediaTab: View {
                     ForEach(ShareLayout.allCases) { Text($0.title).tag($0) }
                 }
                 .disabled(!settings.videoEnabled)
+                Picker("Zweiter Anruf beim Teilen", selection: $shareBar.secondCall) {
+                    ForEach(ShareSecondCall.allCases) { Text($0.title).tag($0) }
+                }
+                .disabled(!settings.videoEnabled)
             } header: { Text("Video") } footer: {
                 Text("Das Bild erscheint in einem eigenen Fenster: verschieben am Bild, Größe an den Rändern ändern. "
                      + "Position und Größe bleiben für das nächste Gespräch gespeichert. Beim Bildschirmteilen zeigt "

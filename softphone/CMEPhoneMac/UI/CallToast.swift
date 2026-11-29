@@ -44,7 +44,7 @@ final class ToastController: ObservableObject {
     @Published var dismissed = Set<String>()
 
     private var panel: NSPanel?
-    /// Bildschirmteilen mit Leiste oben: Toast des laufenden Gesprächs ausblenden (die Leiste übernimmt)
+    /// Bildschirmteilen mit Leiste oben: Toast ausblenden, die Leiste zeigt Gespräch und zweiten Anruf
     var suppressActive = false {
         didSet { if oldValue != suppressActive, toast != nil { presentPanel() } }
     }
@@ -194,7 +194,7 @@ final class ToastController: ObservableObject {
             panel = p
         }
         guard let panel, let screen = NSScreen.main else { return }
-        if suppressActive, toast?.phase == .active { panel.orderOut(nil); return }
+        if suppressActive, toast?.phase != .held { panel.orderOut(nil); return }
         let height = Self.toastHeight
         if !panel.isVisible {
             let f = screen.visibleFrame

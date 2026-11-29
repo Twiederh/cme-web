@@ -689,6 +689,8 @@ final class SIPManager: ObservableObject {
     // MARK: - Klingeln (baresip spielt keinen Rufton – eigener Ton über AVAudioPlayer)
 
     private var ringerEnabled = true
+    /// Mac beim Bildschirmteilen: kein Dauerklingeln für einen zweiten Anruf (die Leiste zeigt ihn klein)
+    var ringerQuiet = false { didSet { if oldValue != ringerQuiet { updateRinger() } } }
     private var ringPlayer: AVAudioPlayer?
 
     /// Telefonsteuerung: der Mac klingelt über die Shared Line nur stumm mit (Toast), es klingelt das Tischtelefon.
@@ -699,7 +701,7 @@ final class SIPManager: ObservableObject {
 
     private func updateRinger() {
         #if os(macOS)   // iOS: CallKit klingelt
-        let ringing = ringerEnabled && entries.values.contains { $0.incoming && $0.state == .IncomingReceived }
+        let ringing = ringerEnabled && !ringerQuiet && entries.values.contains { $0.incoming && $0.state == .IncomingReceived }
         if ringing {
             if ringPlayer == nil {
                 ringPlayer = try? AVAudioPlayer(data: Self.ringTone)

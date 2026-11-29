@@ -10,6 +10,14 @@ enum ShareLayout: String, CaseIterable, Identifiable {
     var title: String { self == .bar ? "Leiste oben" : "Fenster rechts unten" }
 }
 
+/// Zweiter Anruf während des Teilens: klein in der Leiste (ohne Dauerklingeln) oder gleich an die Voicemail
+/// (ohne Voicemail-Nummer bzw. wenn das Umleiten scheitert: abgewiesen, 486 besetzt)
+enum ShareSecondCall: String, CaseIterable, Identifiable {
+    case small, voicemail
+    var id: String { rawValue }
+    var title: String { self == .small ? "klein anzeigen" : "an die Voicemail, sonst abweisen" }
+}
+
 @MainActor
 final class ShareBarController: ObservableObject {
     static let shared = ShareBarController()
@@ -22,8 +30,16 @@ final class ShareBarController: ObservableObject {
         didSet { UserDefaults.standard.set(expanded, forKey: "shareBarExpanded"); resize(animate: true) }
     }
 
+    @Published var secondCall: ShareSecondCall {
+        didSet { UserDefaults.standard.set(secondCall.rawValue, forKey: "shareSecondCall"); checkCalls() }
+    }
+    /// zweiter Anruf, der gerade klingelt (klein in der Leiste)
+    @Published private(set) var incoming: SIPManager.CallInfo?
+
     private var panel: NSPanel?
     private var sub: AnyCancellable?
+    private var callsSub: AnyCancellable?
+    private var diverted = Set<String>()
 
     static let width: CGFloat = 480
     static let barHeight: CGFloat = 52
@@ -32,13 +48,49 @@ final class ShareBarController: ObservableObject {
     private init() {
         layout = ShareLayout(rawValue: UserDefaults.standard.string(forKey: "shareLayout") ?? "") ?? .bar
         expanded = UserDefaults.standard.bool(forKey: "shareBarExpanded")
+        secondCall = ShareSecondCall(rawValue: UserDefaults.standard.string(forKey: "shareSecondCall") ?? "") ?? .small
+        callsSub = SIPManager.shared.$calls.receive(on: RunLoop.main).sink { [weak self] _ in
+            MainActor.assumeIsolated { self?.checkCalls() }
+        }
         sub = ScreenShare.shared.$callId.removeDuplicates().sink { [weak self] _ in
             // nach dem Setzen auswerten (sink kommt vor der Zuweisung)
             DispatchQueue.main.async { self?.apply() }
         }
     }
 
+    private static let ringing: Set<SIPManager.CallState> = [.IncomingReceived, .PushIncomingReceived, .IncomingEarlyMedia]
+
+    /// Zweiten Anruf während des Teilens behandeln
+    private func checkCalls() {
+        let sip = SIPManager.shared
+        guard let shared = ScreenShare.shared.callId else {
+            sip.ringerQuiet = false
+            if incoming != nil { incoming = nil; resize(animate: true) }
+            diverted.removeAll()
+            return
+        }
+        sip.ringerQuiet = true
+        let ring = sip.calls.filter { $0.id != shared && $0.isIncoming && Self.ringing.contains($0.state) }
+        if secondCall == .voicemail {
+            for c in ring where !diverted.contains(c.id) {
+                diverted.insert(c.id)
+                sip.log("Zweiter Anruf beim Bildschirmteilen (\(c.remote)): an die Voicemail")
+                sip.decline(callId: c.id, toVoicemail: true)
+            }
+        }
+        let next = secondCall == .small ? ring.first : nil
+        if next?.id != incoming?.id {
+            // einmal kurz anklopfen statt Klingelton
+            if next != nil { NSSound(named: NSSound.Name("Pop"))?.play() }
+            incoming = next
+            resize(animate: true)
+        } else {
+            incoming = next
+        }
+    }
+
     private func apply() {
+        checkCalls()
         let sharing = ScreenShare.shared.callId != nil
         let bar = sharing && layout == .bar
         ToastController.shared.suppressActive = bar
@@ -46,7 +98,10 @@ final class ShareBarController: ObservableObject {
         if bar { present() } else { panel?.orderOut(nil); panel?.contentView = nil }
     }
 
-    private var height: CGFloat { Self.barHeight + (expanded ? Self.videoHeight + 6 : 0) }
+    static let incomingHeight: CGFloat = 40
+    private var height: CGFloat {
+        Self.barHeight + (incoming != nil ? Self.incomingHeight + 6 : 0) + (expanded ? Self.videoHeight + 6 : 0)
+    }
 
     private func present() {
         if panel == nil {
@@ -123,6 +178,31 @@ private struct ShareBarView: View {
                         .fill(.ultraThinMaterial)
                         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(white: 0.28).opacity(0.72)))
                         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.white.opacity(0.12)))
+                        .overlay(WindowDragArea())
+                )
+            }
+            if let c = bar.incoming {
+                HStack(spacing: 8) {
+                    Image(systemName: "phone.arrow.down.left.fill").font(.system(size: 12)).foregroundStyle(.green)
+                    Text(c.displayName.isEmpty ? c.remote : "\(c.displayName) · \(c.remote)")
+                        .font(.system(size: 12, weight: .medium)).lineLimit(1)
+                    Spacer(minLength: 6)
+                    RoundKey(symbol: "recordingtape", color: Color(white: 0.5), help: "An die Voicemail", size: 26) {
+                        sip.decline(callId: c.id, toVoicemail: true)
+                    }
+                    RoundKey(symbol: "phone.down.fill", color: .red, help: "Ablehnen", size: 26) {
+                        sip.decline(callId: c.id, toVoicemail: false)
+                    }
+                    RoundKey(symbol: "phone.fill", color: .green, help: "Annehmen", size: 26) {
+                        CallCenter.shared.requestAnswer(callId: c.id)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(height: ShareBarController.incomingHeight)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(.ultraThinMaterial)
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(white: 0.28).opacity(0.72)))
                         .overlay(WindowDragArea())
                 )
             }
