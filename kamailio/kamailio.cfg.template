@@ -253,9 +253,13 @@ route[WITHINDLG] {
 		# Anrufer draußen -> CME/Asterisk: topos baut die Route neu, loose_route behielte den Socket von draußen
 		# (protocol/port mismatch, ACK und BYE kämen nicht an). Ziel CME: ${CME_EXT_PORT}, sonst Konferenz ${CONF_PORT}.
 		if ($sht(ext=>$ci) == 3 && $si == "${CME_IP}") {
-			# Rückruf über die CME: keine interne Identität (192.168.11.4) nach draußen
+			# Rückruf über die CME: keine interne Identität (192.168.11.4) nach draußen, sondern unsere
 			remove_hf("P-Asserted-Identity");
 			remove_hf("Remote-Party-ID");
+			if ($sht(xo=>l$ci) != $null) {
+				$var(lo) = $sht(xo=>l$ci);
+				route(EXT_OUT_HDR);
+			}
 		}
 		if ($sht(ext=>$ci) == 3) {
 			# Anruf einer App nach draußen: draußen über TLS, zur App über ihren Transport (TLS oder TCP 5062)
@@ -295,6 +299,7 @@ route[WITHINDLG] {
 #!ifdef WITH_EXT
 			sht_rm("ext", "$ci");
 			sht_rm("xo", "$ci");
+			sht_rm("xo", "l$ci");
 #!endif
 		} else if (is_method("ACK") && has_body("application/sdp")) {
 			route(FIX_PT);
@@ -520,6 +525,10 @@ onreply_route[MANAGE] {
 	if ($si == "${CME_IP}" && $sht(ext=>$ci) == 3) {
 		remove_hf("P-Asserted-Identity");
 		remove_hf("Remote-Party-ID");
+		if ($sht(xo=>l$ci) != $null) {
+			$var(lo) = $sht(xo=>l$ci);
+			route(EXT_OUT_HDR);
+		}
 	} else if ($si == "${CME_IP}" && $sht(ext=>$ci) != $null) {
 		route(EXT_IDENT);
 	}
@@ -698,15 +707,28 @@ route[CME_TO_EXT] {
 	route(RELAY);
 }
 
-# Absender nach draußen aus dem Namen $var(lo): <name>@<Domain der E-Mail-Adresse> mit Anzeigename -> $var(id)
+# Absender nach draußen aus dem Namen $var(lo): <name>@<Domain der E-Mail-Adresse> mit Anzeigename -> $var(id).
+# Auch der Anzeigename im From (die CME schreibt sonst den Namen des Telefons hinein, Webex zeigt ihn an).
 route[EXT_OUT_ID] {
+	route(EXT_OUT_HDR);
+	$var(nk) = "n=" + $var(lo);
+	if ($sht(alias=>$var(nk)) != $null) {
+		$var(dn) = "\"" + $sht(alias=>$var(nk)) + "\"";
+	} else {
+		$var(dn) = "";
+	}
+	uac_replace_from("$var(dn)", "$var(id)");
+	$sht(xo=>l$ci) = $var(lo);
+}
+
+# P-Asserted-Identity und Remote-Party-ID (party=calling) für $var(lo), auch in Folgenachrichten der CME
+route[EXT_OUT_HDR] {
 	$var(ek) = "e=" + $var(lo);
 	$var(dom) = "${PUBLIC_DOMAIN}";
 	if ($sht(alias=>$var(ek)) != $null) {
 		$var(dom) = $sht(alias=>$var(ek));
 	}
 	$var(id) = "sip:" + $var(lo) + "@" + $var(dom);
-	uac_replace_from("$var(id)");
 	remove_hf("P-Asserted-Identity");
 	remove_hf("Remote-Party-ID");
 	remove_hf("P-Preferred-Identity");
