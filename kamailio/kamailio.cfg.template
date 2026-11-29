@@ -358,7 +358,8 @@ route[REGISTER] {
 		+ "\r\nX-CME-Expires: " + $var(exp) + "\r\nX-CME-Source: " + $si + "\r\nX-CME-UA: " + $ua + "\r\n";
 	uac_req_send();
 	# wartet ein Anruf auf dieses Gerät (Push), jetzt anhängen
-	ts_append("location", "sip:$tU@${SIP_DOMAIN}");
+	$var(tsa) = ts_append("location", "sip:$tU@${SIP_DOMAIN}");
+	xlog("L_INFO", "ts_append $tU nach Anmeldung von $si:$sp: $var(tsa)\n");
 	exit;
 }
 
@@ -403,6 +404,7 @@ branch_route[TO_APP] {
 	if ($rp == ${WAIT_PORT}) {
 		return;
 	}
+	xlog("L_INFO", "Zweig $T_branch_idx an $ru über $du\n");
 	# tote TCP-Verbindung (App schläft): nicht selbst aufbauen, der Push weckt das Gerät
 	set_forward_no_connect();
 	if (!has_body("application/sdp")) {
@@ -429,6 +431,9 @@ branch_route[TO_APP] {
 }
 
 onreply_route[TO_APP] {
+	if ($rm == "INVITE") {
+		xlog("L_INFO", "Antwort $rs $rr von $si:$sp\n");
+	}
 #!ifdef WITH_EXT
 	if (!($si =~ "^(10\.|127\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)") && nat_uac_test("18")) {
 		set_contact_alias();
