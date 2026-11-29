@@ -106,13 +106,16 @@ final class SIPManager: ObservableObject {
     #endif
 
     private var baresipConfig: String {
-        // 5060 wie ein Cisco-Telefon (s. CLAUDE.md: UDM-SIP-Helfer); auf allen Schnittstellen, UDP und TCP
+        // 5060 wie ein Cisco-Telefon (s. CLAUDE.md: UDM-SIP-Helfer); auf allen Schnittstellen, UDP und TCP.
+        // dns_getaddrinfo: Namen über den Resolver des Systems. baresips eigene DNS-UDP-Sockets legt es nur einmal an,
+        // iOS macht sie im Ruhezustand unbrauchbar – nach dem Push scheiterte jede Anmeldung mit „Broken pipe“.
         let port = settings.jabberMode ? 5060 : 0
         let m = Self.audioModule
         let out = settings.audioOutputId.isEmpty ? "default" : settings.audioOutputId
         let inp = settings.audioInputId.isEmpty ? "default" : settings.audioInputId
         return """
         sip_listen 0.0.0.0:\(port)
+        dns_getaddrinfo yes
         audio_player \(m),\(out)
         audio_source \(m),\(inp)
         audio_alert \(m),\(out)
