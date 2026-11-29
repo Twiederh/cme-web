@@ -94,6 +94,7 @@ struct vidsrc_st {
 
 @interface CmeCamDelegate : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 @property (nonatomic, assign) struct vidsrc_st *st;
+@property (atomic, assign) unsigned frames;   /* gelieferte Bilder (Prüfung, ob die Kamera wirklich läuft) */
 #if TARGET_OS_IPHONE
 @property (nonatomic, weak) AVCaptureConnection *conn;
 @property (nonatomic, strong) id rot;      /* AVCaptureDeviceRotationCoordinator (iOS 17) */
@@ -143,6 +144,8 @@ static NSString *const ROT_KEY = @"videoRotationAngleForHorizonLevelCapture";
 	CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sb);
 	if (!pb || CVPixelBufferGetPlaneCount(pb) < 2)
 		return;
+	if (self.frames++ == 0)
+		info("cmevideo: Kamera liefert Bilder %zux%zu\n", CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb));
 	emit(false, pb);
 
 	CMTime t = CMSampleBufferGetPresentationTimeStamp(sb);
@@ -371,6 +374,16 @@ static int cam_alloc(struct vidsrc_st **stp, const struct vidsrc *vs, struct vid
 		st->delegate = (void *)CFBridgingRetain(d);
 		st->queue = (void *)CFBridgingRetain(q);
 		dispatch_async(cam_session_queue(), ^{ [s startRunning]; });
+		/* Nach dem Bildschirmteilen lief die Sitzung laut AVFoundation, lieferte aber kein Bild (Mac, 29.11.).
+		 * Kommt nach 3 s nichts, die Sitzung einmal neu starten. */
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), cam_session_queue(), ^{
+			if (!d.st || d.frames > 0)
+				return;
+			warning("cmevideo: Kamera liefert kein Bild (läuft: %d) – Neustart\n",
+				s.isRunning);
+			[s stopRunning];
+			[s startRunning];
+		});
 		info("cmevideo: Kamera %s (%s)\n", cam.localizedName.UTF8String, preset.UTF8String);
 	}
 	*stp = st;
