@@ -14,6 +14,8 @@ Mit --aliases <datei> <db_text-verzeichnis>: Adressen für Anrufe von draußen (
     version:1
     <name> <rufnummer> [Anzeigename]   Anzeigename zusätzlich unter "n=<name>" (P-Asserted-Identity nach draußen)
     @d <domain>               weitere Domain (Schlüssel "@d=<domain>"): name@<domain> wie name@SIP_PUBLIC_DOMAIN
+    @e <name> <domain>        Domain der E-Mail-Adresse, falls nicht SIP_PUBLIC_DOMAIN (Schlüssel "e=<name>"):
+                              Identität nach draußen <name>@<domain>
 in die Tabelle sip_alias (htable "alias", Schlüssel = Name in Kleinbuchstaben).
 
 Mit --conf <datei> <db_text-verzeichnis>: Konferenzräume in Jitsi (cme-web, jitsi.write_conf)
@@ -34,6 +36,7 @@ HEADER = "key_name(str) key_type(int) value_type(int) key_value(str) expires(int
 
 ALIAS = re.compile(r"^([A-Za-z0-9._+-]{1,64}) (\+?[0-9]{2,32})(?: ([\w .'-]{1,60}))?$")
 ALIAS_DOM = re.compile(r"^@d ([a-z0-9.-]{4,200})$")   # weitere Domain: name@<domain> wie name@SIP_PUBLIC_DOMAIN
+ALIAS_EMAIL = re.compile(r"^@e ([a-z0-9._+-]{1,64}) ([a-z0-9.-]{4,200})$")   # Domain der E-Mail-Adresse
 
 
 def write_tables(dbdir: Path, tables) -> bool:
@@ -68,6 +71,9 @@ def aliases(src: Path, dbdir: Path) -> int:
         m = ALIAS_DOM.match(raw.strip().lower())
         if m:
             data["@d=" + m.group(1)] = "1"
+        m = ALIAS_EMAIL.match(raw.strip().lower())
+        if m:
+            data["e=" + m.group(1)] = m.group(2)
     print("changed" if write_tables(dbdir, [("sip_alias", data)]) else "unchanged")
     return 0
 

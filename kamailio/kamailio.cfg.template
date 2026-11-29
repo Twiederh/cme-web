@@ -579,9 +579,15 @@ route[EXT_IDENT] {
 	$var(nk) = "n=" + $(var(id){uri.user}{s.tolower});
 	# Webex zeigt den Namen aus Remote-Party-ID, andere lesen P-Asserted-Identity: beide mit derselben Identität
 	$var(party) = "called";
-	# Adresse mit dem Gateway-Namen statt der gewählten Domain: Webex übernahm den Namen nicht, solange die
-	# Identität gleich der gewählten Adresse war („Testnummer“ kam mit einer anderen). Rückruf geht auch so.
-	$var(id) = "sip:" + $(var(id){uri.user}) + "@${EXT_NAME}";
+	# Adresse wie die E-Mail-Adresse im Tab Benutzer: <name>@<Domain> (Schlüssel e=<name>, sonst die
+	# Hauptdomain). Hinweis: Webex übernahm den Namen nicht, solange die Identität gleich der gewählten
+	# Adresse war (früher deshalb <name>@${EXT_NAME}).
+	$var(ek) = "e=" + $(var(id){uri.user}{s.tolower});
+	$var(dom) = "${PUBLIC_DOMAIN}";
+	if ($sht(alias=>$var(ek)) != $null) {
+		$var(dom) = $sht(alias=>$var(ek));
+	}
+	$var(id) = "sip:" + $(var(id){uri.user}{s.tolower}) + "@" + $var(dom);
 	xlog("L_INFO", "Identität an draußen ($rm $rs): $var(id) Name '$sht(alias=>$var(nk))'\n");
 	if ($sht(alias=>$var(nk)) != $null) {
 		$var(nm) = $sht(alias=>$var(nk));
@@ -688,6 +694,13 @@ route[FROM_EXT] {
 	remove_hf("Referred-By");
 	record_route();
 	xlog("L_INFO", "Anruf von draußen: $fu an $rU@$rd -> $var(num)\n");
+	# Die CME ersetzt die Domain des Anrufers durch ihre IP (die Apps sahen thomas@192.168.11.4). Deshalb die
+	# ganze Adresse in den Benutzerteil: thomas%40example.com@example.com, die Apps zeigen thomas@example.com.
+	# uac stellt den ursprünglichen From in Antworten und Anfragen Richtung Anrufer wieder her.
+	if (!($fU =~ "^\+?[0-9*#]+$") && !($fU =~ "%40")) {
+		uac_replace_from("sip:" + $fU + "%40" + $(fd{s.tolower}) + "@" + $fd);
+		xlog("L_INFO", "Absender für die CME: $fU%40$fd\n");
+	}
 	$ru = "sip:" + $var(num) + "@${CME_IP}:${CME_PORT}";
 	$du = "sip:${CME_IP}:${CME_PORT};transport=udp";
 	if ($var(pubsrc)) {

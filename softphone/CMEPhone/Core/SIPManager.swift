@@ -1118,6 +1118,9 @@ final class SIPManager: ObservableObject {
     /// damit die Wahl aus der Anrufliste wieder dorthin geht
     static func party(of uri: String) -> String {
         let u = user(of: uri)
+        // Anrufer von draußen: Kamailio legt die ganze Adresse in den Benutzerteil (thomas%40example.com@CME),
+        // weil die CME die Domain durch ihre IP ersetzt
+        if u.lowercased().contains("%40"), let d = u.removingPercentEncoding, d.contains("@") { return d.lowercased() }
         guard u.contains(where: { $0.isLetter }) else { return u }
         var s = uri
         if let r = s.range(of: "<") { s = String(s[r.upperBound...]) }

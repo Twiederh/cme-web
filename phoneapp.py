@@ -264,6 +264,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                     # Name für die Gegenstelle draußen: eingetragen oder aus der letzten Anmeldung (OIDC)
                     nm = alias_name(u.get("name") or (seen_users.get(key) or {}).get("name"))
                     lines.append(f"{local} {nums[0]} {nm}".rstrip())
+                    if d != dom:
+                        # Identität nach draußen wie die E-Mail-Adresse (Kamailio: e=<name>)
+                        lines.append(f"@e {local} {d}")
         try:
             _write(aliases_path, "\n".join(lines) + "\n", 0o644)
         except OSError as e:
