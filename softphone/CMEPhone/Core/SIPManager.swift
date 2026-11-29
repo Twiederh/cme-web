@@ -154,10 +154,11 @@ final class SIPManager: ObservableObject {
         started = true
         _ = cmesip_set_trace(true)
         VideoRenderer.shared.install()
-        #if os(iOS)
         // Feste Geräte-ID (+sip.instance): Kamailio ersetzt damit die vorige Anmeldung dieses Geräts, statt nach
-        // jedem Aufwachen (neue TCP-Verbindung, neuer Port) einen weiteren Contact zu speichern
-        _ = cmesip_set_instance(Self.instanceUUID)
+        // jedem Aufwachen (neue TCP-Verbindung, neuer Port) einen weiteren Contact zu speichern. Der Mac braucht sie
+        // für RFC 5626 (sipnat=outbound) über Kamailio.
+        _ = cmesip_set_instance(Self.sipInstanceUUID)
+        #if os(iOS)
         // Nach einem Start durch den VoIP-Push kommt das Token erst später – bis dahin das zuletzt bekannte
         if voipToken == nil { voipToken = UserDefaults.standard.string(forKey: Self.voipTokenKey) }
         startPushKit()
@@ -892,13 +893,6 @@ final class SIPManager: ObservableObject {
 
     private static let teamID = "83BLV56527"
     private static let voipTokenKey = "voipToken"
-    private static var instanceUUID: String {
-        let key = "sipInstanceUUID"
-        if let u = UserDefaults.standard.string(forKey: key) { return u }
-        let u = UUID().uuidString.lowercased()
-        UserDefaults.standard.set(u, forKey: key)
-        return u
-    }
 
     private var pushRegistry: PKPushRegistry?
     private let pushDelegate = VoIPPushDelegate()
@@ -1199,6 +1193,14 @@ final class SIPManager: ObservableObject {
 
     static func errText(_ err: Int32) -> String {
         String(cString: strerror(err)) + " (\(err))"
+    }
+
+    static var sipInstanceUUID: String {
+        let key = "sipInstanceUUID"
+        if let u = UserDefaults.standard.string(forKey: key) { return u }
+        let u = UUID().uuidString.lowercased()
+        UserDefaults.standard.set(u, forKey: key)
+        return u
     }
 
     func log(_ line: String) {
