@@ -24,7 +24,7 @@ final class ScreenShare: NSObject, ObservableObject, SCContentSharingPickerObser
         super.init()
         let p = SCContentSharingPicker.shared
         var cfg = SCContentSharingPickerConfiguration()
-        cfg.allowedPickerModes = [.singleApplication, .singleDisplay]
+        cfg.allowedPickerModes = [.singleDisplay]
         cfg.excludedBundleIDs = [Bundle.main.bundleIdentifier ?? ""]
         p.defaultConfiguration = cfg
         p.maximumStreamCount = 1
@@ -52,8 +52,7 @@ final class ScreenShare: NSObject, ObservableObject, SCContentSharingPickerObser
     func start(callId id: String) {
         pendingCall = id
         let menu = NSMenu()
-        for (title, mode) in [("Fenster …", SCShareableContentStyle.window), ("App …", .application),
-                              ("Bildschirm …", .display)] {
+        for (title, mode) in [("Fenster …", SCShareableContentStyle.window), ("Bildschirm …", .display)] {
             let item = NSMenuItem(title: title, action: #selector(pick(_:)), keyEquivalent: "")
             item.target = self
             item.tag = mode.rawValue
@@ -76,6 +75,11 @@ final class ScreenShare: NSObject, ObservableObject, SCContentSharingPickerObser
                 guard let self else { return }
                 self.pendingCall = id
                 self.apply(SCContentFilter(desktopIndependentWindow: w))
+                // geteiltes Fenster nach vorn: seine App aktivieren (ein bestimmtes Fenster einer fremden App
+                // heben ginge nur mit der Freigabe „Bedienungshilfen“)
+                if let pid = w.owningApplication?.processID {
+                    NSRunningApplication(processIdentifier: pid)?.activate()
+                }
             }, onCancel: { [weak self] in
                 SIPManager.shared.log("Fensterauswahl geschlossen")
                 if self?.callId == nil { self?.pendingCall = nil }
