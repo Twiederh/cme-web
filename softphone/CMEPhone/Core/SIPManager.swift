@@ -596,8 +596,10 @@ final class SIPManager: ObservableObject {
     func placeCall(to number: String, video: Bool) -> String? {
         let target = number.contains("@") ? number : "sip:\(number)@\(settings.sipHost)"
         let uri = target.hasPrefix("sip") ? target : "sip:\(target)"
-        // Videoanruf nur auf Wunsch: ein m=video im Angebot an reine Audio-Gegenstellen (Trunk) vermeiden
-        return dial(viaKamailio(uri), from: nil, replaces: nil, remote: uri, name: "", video: video && settings.videoEnabled)
+        // Videoanruf nur auf Wunsch: ein m=video im Angebot an reine Audio-Gegenstellen (Trunk) vermeiden. Adressen
+        // (name@domain, z. B. Webex) immer mit Video anbieten: ohne Video-Stream ließe es sich später nicht zuschalten.
+        let offerVideo = video || number.contains("@")
+        return dial(viaKamailio(uri), from: nil, replaces: nil, remote: uri, name: "", video: offerVideo && settings.videoEnabled)
     }
 
     /// Nicht auf dem Hauptthread warten: Beim Annehmen startet baresip Ton und ggf. Kamera, und AVFoundation
