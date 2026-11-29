@@ -91,7 +91,7 @@ private struct AccountTab: View {
             }
             DisclosureGroup("Ohne cme-web / manuell", isExpanded: $manual) {
                 TextField("CME-Adresse", text: $settings.cmeHost)
-                Toggle("Über Push-Gateway (Flexisip) statt direkt an CME", isOn: $settings.useGateway)
+                Toggle("Über Kamailio (Gateway) statt direkt an CME", isOn: $settings.useGateway)
                 if settings.useGateway {
                     TextField("Gateway", text: $settings.gatewayHost)
                     Stepper("Port \(String(settings.gatewayPort))", value: $settings.gatewayPort, in: 1...65535)

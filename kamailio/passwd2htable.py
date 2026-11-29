@@ -12,7 +12,8 @@ Exit 0 = geschrieben (oder unverändert), 1 = Eingabe fehlt/ungültig (alte Tabe
 
 Mit --aliases <datei> <db_text-verzeichnis>: Adressen für Anrufe von draußen (cme-web, phoneapp.write_sip_aliases)
     version:1
-    <name> <rufnummer> [Anzeigename]   Anzeigename zusätzlich unter "n=<name>" (P-Asserted-Identity nach draußen)
+    <name> <rufnummer> [Anzeigename]   Anzeigename zusätzlich unter "n=<name>" (P-Asserted-Identity nach draußen),
+                              Rückrichtung "r=<rufnummer>" -> <name> (Absender bei Anrufen der Apps nach draußen)
     @d <domain>               weitere Domain (Schlüssel "@d=<domain>"): name@<domain> wie name@SIP_PUBLIC_DOMAIN
     @e <name> <domain>        Domain der E-Mail-Adresse, falls nicht SIP_PUBLIC_DOMAIN (Schlüssel "e=<name>"):
                               Identität nach draußen <name>@<domain>
@@ -66,6 +67,8 @@ def aliases(src: Path, dbdir: Path) -> int:
         m = ALIAS.match(raw.strip())
         if m:
             data[m.group(1).lower()] = m.group(2)
+            # Rückrichtung für Anrufe der Apps nach draußen: Rufnummer -> Name (erster Eintrag gilt)
+            data.setdefault("r=" + m.group(2), m.group(1).lower())
             if m.group(3) and m.group(3).strip():
                 data["n=" + m.group(1).lower()] = m.group(3).strip()
         m = ALIAS_DOM.match(raw.strip().lower())

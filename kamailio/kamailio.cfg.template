@@ -148,6 +148,11 @@ modparam("htable", "htable", "ban=>size=8;autoexpire=600;")
 modparam("htable", "htable", "alias=>size=6;dbtable=sip_alias;")
 # Gespräche aus dem Internet: Call-ID -> 1 (RTP) bzw. 2 (SRTP beim Anrufer), für re-INVITEs der CME
 modparam("htable", "htable", "ext=>size=8;autoexpire=43200;")
+# Anrufer draußen, deren Adresse für die CME zu lang ist (sie kürzt den Benutzerteil auf 32 Zeichen):
+# Kürzel bzw. name%40domain -> sip:name@domain. Kamailio setzt ihn für die Apps wieder ein (FROM_CME).
+modparam("htable", "htable", "xc=>size=8;autoexpire=86400;")
+# Anrufe der Apps nach draußen (URI): Call-ID -> Adresse der App (Folgeanfragen: von der App oder von draußen?)
+modparam("htable", "htable", "xo=>size=8;autoexpire=43200;")
 #!endif
 
 ####### Routing ##########
@@ -212,7 +217,8 @@ route[WITHINDLG] {
 	if (!has_totag()) return;
 #!ifdef WITH_EXT
 	# SDP vom Anrufer draußen: vor loose_route (msg_apply_changes verträgt keine Route-Änderungen davor)
-	if ($var(extsock) && $sht(ext=>$ci) == 1 && has_body("application/sdp")) {
+	if ($var(extsock) && ($sht(ext=>$ci) == 1 || ($sht(ext=>$ci) == 3 && $si != $sht(xo=>$ci)))
+	    && has_body("application/sdp")) {
 		route(EXT_SDP);
 	}
 #!endif
@@ -242,14 +248,24 @@ route[WITHINDLG] {
 		# Socket, über den der Anruf kam - der Proxy des Anrufers will auf dem Rückweg evtl. UDP)
 		# Anrufer draußen -> CME/Asterisk: topos baut die Route neu, loose_route behielte den Socket von draußen
 		# (protocol/port mismatch, ACK und BYE kämen nicht an). Ziel CME: ${CME_EXT_PORT}, sonst Konferenz ${CONF_PORT}.
-		if ($var(extsock) && $sht(ext=>$ci) != $null) {
+		if ($sht(ext=>$ci) == 3) {
+			# Anruf einer App nach draußen: draußen über TLS, zur App über ihren Transport (TLS oder TCP 5062)
+			$var(np) = $(nh(P){s.tolower});
+			if ($var(np) == "tcp") {
+				force_send_socket(tcp:${HOST_IP}:${APP_PORT});
+			} else if ($var(np) == "udp") {
+				force_send_socket(udp:${HOST_IP}:${APP_PORT});
+			} else {
+				force_send_socket(tls:${HOST_IP}:${EXT_TLS_PORT});
+			}
+		} else if ($var(extsock) && $sht(ext=>$ci) != $null) {
 			if ($nh(d) == "${CME_IP}") {
 				force_send_socket(udp:${HOST_IP}:${CME_EXT_PORT});
 			} else {
 				force_send_socket(udp:${HOST_IP}:${CONF_PORT});
 			}
 		}
-		if (!$var(extsock) && $sht(ext=>$ci) != $null) {
+		if (!$var(extsock) && $sht(ext=>$ci) != $null && $sht(ext=>$ci) != 3) {
 			route(EXT_IDENT);
 			$var(np) = $(nh(P){s.tolower});
 			if ($var(np) == "udp") {
@@ -266,6 +282,7 @@ route[WITHINDLG] {
 			sht_rm("srtp", "$ci");
 #!ifdef WITH_EXT
 			sht_rm("ext", "$ci");
+			sht_rm("xo", "$ci");
 #!endif
 		} else if (is_method("ACK") && has_body("application/sdp")) {
 			route(FIX_PT);
@@ -293,6 +310,15 @@ route[MEDIA_OFFER] {
 #!ifdef WITH_EXT
 	if (!$var(extsock) && $sht(ext=>$ci) == 2) {
 		rtpengine_manage("RTP/SAVP replace-origin replace-session-connection ICE=remove");
+		return;
+	}
+	# Anruf einer App nach draußen: von der App -> RTP nach draußen, von draußen -> SRTP zur App
+	if ($sht(ext=>$ci) == 3) {
+		if ($si == $sht(xo=>$ci)) {
+			rtpengine_manage("RTP/AVP rtcp-mux-demux replace-origin replace-session-connection ICE=remove");
+		} else {
+			rtpengine_manage("${APP_MEDIA} replace-origin replace-session-connection ICE=remove");
+		}
 		return;
 	}
 #!endif
@@ -380,6 +406,14 @@ route[FROM_CME] {
 		sl_reply_error();
 		exit;
 	}
+#!ifdef WITH_EXT
+	# Anrufer draußen (Kürzel bzw. name%40domain aus FROM_EXT): echte Adresse für die Apps
+	if ($sht(xc=>$(fU{s.tolower})) != $null) {
+		$var(xa) = $sht(xc=>$(fU{s.tolower}));
+		uac_replace_from("$var(xa)");
+		xlog("L_INFO", "Anrufer für die Apps: $var(xa)\n");
+	}
+#!endif
 	# Push an alle Geräte der Nummer, Anruf für deren Neuanmeldung vormerken
 	route(PUSH);
 	ts_store("sip:$rU@${SIP_DOMAIN}");
@@ -513,6 +547,16 @@ route[FROM_APP] {
 	if (is_method("INVITE|SUBSCRIBE|REFER")) {
 		record_route();
 	}
+#!ifdef WITH_EXT
+	# Wahl einer Adresse in einer fremden Domain (name@example.com): direkt nach draußen, nicht zur CME
+	if (is_method("INVITE") && has_body("application/sdp")) {
+		$var(dk) = "@d=" + $(rd{s.tolower});
+		if (!($rd =~ "^[0-9.]+$") && $(rd{s.tolower}) != "${SIP_DOMAIN}" && $(rd{s.tolower}) != "${PUBLIC_DOMAIN}"
+		    && $(rd{s.tolower}) != "${EXT_NAME}" && $sht(alias=>$var(dk)) == $null) {
+			route(TO_EXT_OUT);
+		}
+	}
+#!endif
 	if (is_method("INVITE") && has_body("application/sdp")) {
 		if (search_body("a=crypto:")) {
 			$sht(srtp=>$ci) = 1;
@@ -565,6 +609,53 @@ route[AST_CONTACT] {
 #!ifdef WITH_EXT
 # Gegenüber draußen keine interne Adresse der CME zeigen (Remote-Party-ID/P-Asserted-Identity mit 192.168.11.4 ist
 # nicht rückrufbar): stattdessen die gewählte Adresse (To der Antwort bzw. From der Anfrage im Gespräch).
+# App wählt name@example.com: über TLS nach draußen (DNS: _sips._tcp der Domain). Absender wie die E-Mail-Adresse
+# im Tab Benutzer (sip-aliases: Rufnummer -> Name, Schlüssel r=<nummer>); ohne Eintrag kein Anruf nach draußen.
+# Medien: rtpengine zwischen App (SRTP) und draußen (RTP, a=crypto nehmen Gegenstellen wie Webex nicht immer an).
+route[TO_EXT_OUT] {
+	$var(rk) = "r=" + $fU;
+	if ($sht(alias=>$var(rk)) == $null) {
+		xlog("L_WARN", "Wahl nach draußen ($ru): keine Adresse für $fU im Tab Benutzer\n");
+		sl_send_reply("403", "Keine Adresse fuer draussen");
+		exit;
+	}
+	$var(lo) = $sht(alias=>$var(rk));
+	$var(ek) = "e=" + $var(lo);
+	$var(dom) = "${PUBLIC_DOMAIN}";
+	if ($sht(alias=>$var(ek)) != $null) {
+		$var(dom) = $sht(alias=>$var(ek));
+	}
+	$var(id) = "sip:" + $var(lo) + "@" + $var(dom);
+	uac_replace_from("$var(id)");
+	remove_hf("P-Asserted-Identity");
+	remove_hf("Remote-Party-ID");
+	remove_hf("P-Preferred-Identity");
+	$var(nk) = "n=" + $var(lo);
+	if ($sht(alias=>$var(nk)) != $null) {
+		$var(nm) = $sht(alias=>$var(nk));
+		append_hf("P-Asserted-Identity: \"$var(nm)\" <$var(id)>\r\n");
+		append_hf("Remote-Party-ID: \"$var(nm)\" <$var(id)>;party=calling;screen=yes;privacy=off\r\n");
+	} else {
+		append_hf("P-Asserted-Identity: <$var(id)>\r\n");
+		append_hf("Remote-Party-ID: <$var(id)>;party=calling;screen=yes;privacy=off\r\n");
+	}
+	$sht(ext=>$ci) = 3;
+	$sht(xo=>$ci) = $si;
+	$ru = "sip:" + $rU + "@" + $(rd{s.tolower}) + ";transport=tls";
+	$du = $null;
+	if ($var(pubsrc)) {
+		$var(rtpdir) = " direction=ext direction=ext";
+	} else {
+		$var(rtpdir) = " direction=int direction=ext";
+	}
+	rtpengine_manage("RTP/AVP rtcp-mux-demux replace-origin replace-session-connection ICE=remove$var(rtpdir)");
+	xlog("L_INFO", "Wahl nach draußen: $fU als $var(id) an $ru\n");
+	force_send_socket(tls:${HOST_IP}:${EXT_TLS_PORT});
+	t_on_reply("MANAGE");
+	t_on_failure("FROM_APP");
+	route(RELAY);
+}
+
 route[EXT_IDENT] {
 	# Nur Anrufe von draußen (ext gesetzt): die CME ist immer die angerufene Seite. Webex übernimmt den Namen für
 	# die Anrufliste aus dem re-INVITE/UPDATE nach dem Annehmen. Die CME schickt dort bei Alias-Anrufen keine
@@ -695,11 +786,18 @@ route[FROM_EXT] {
 	record_route();
 	xlog("L_INFO", "Anruf von draußen: $fu an $rU@$rd -> $var(num)\n");
 	# Die CME ersetzt die Domain des Anrufers durch ihre IP (die Apps sahen thomas@192.168.11.4). Deshalb die
-	# ganze Adresse in den Benutzerteil: thomas%40example.com@example.com, die Apps zeigen thomas@example.com.
-	# uac stellt den ursprünglichen From in Antworten und Anfragen Richtung Anrufer wieder her.
-	if (!($fU =~ "^\+?[0-9*#]+$") && !($fU =~ "%40")) {
-		uac_replace_from("sip:" + $fU + "%40" + $(fd{s.tolower}) + "@" + $fd);
-		xlog("L_INFO", "Absender für die CME: $fU%40$fd\n");
+	# ganze Adresse in den Benutzerteil: thomas%40example.com. Die CME kürzt ihn aber auf 32 Zeichen, längere
+	# Adressen bekommen ein Kürzel (x + 10 Zeichen md5). Für Apps über Kamailio setzt FROM_CME die echte Adresse
+	# wieder ein, der Mac an der CME zeigt name@domain (kurz) bzw. das Kürzel. uac stellt den ursprünglichen
+	# From in Antworten und Anfragen Richtung Anrufer wieder her.
+	if (!($fU =~ "^\+?[0-9*#]+$")) {
+		$var(xu) = $(fU{s.tolower}) + "%40" + $(fd{s.tolower});
+		if ($(var(xu){s.len}) > 32) {
+			$var(xu) = "x" + $(fu{s.tolower}{s.md5}{s.substr,0,10});
+		}
+		$sht(xc=>$var(xu)) = "sip:" + $(fU{s.tolower}) + "@" + $(fd{s.tolower});
+		uac_replace_from("sip:" + $var(xu) + "@" + $fd);
+		xlog("L_INFO", "Absender für die CME: $var(xu)\n");
 	}
 	$ru = "sip:" + $var(num) + "@${CME_IP}:${CME_PORT}";
 	$du = "sip:${CME_IP}:${CME_PORT};transport=udp";
