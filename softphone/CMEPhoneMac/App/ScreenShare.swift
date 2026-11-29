@@ -63,6 +63,29 @@ final class ScreenShare: NSObject, ObservableObject, SCContentSharingPickerObser
         menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
 
+    /// Bildschirm ohne Auswahldialog teilen: den, auf dem die Maus steht. Die eigenen Fenster (Leiste, Toast,
+    /// Video) bleiben draußen, die Gegenseite sieht sie nicht.
+    private func shareDisplay(callId id: String) {
+        Task { @MainActor in
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                let mouse = NSEvent.mouseLocation
+                let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+                let did = (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+                guard let display = content.displays.first(where: { $0.displayID == did }) ?? content.displays.first else {
+                    SIPManager.shared.log("Bildschirmfreigabe: kein Bildschirm gefunden")
+                    return
+                }
+                let own = content.applications.filter { $0.bundleIdentifier == Bundle.main.bundleIdentifier }
+                self.pendingCall = id
+                self.apply(SCContentFilter(display: display, excludingApplications: own, exceptingWindows: []))
+            } catch {
+                SIPManager.shared.log("Bildschirmfreigabe: \(error.localizedDescription)")
+                WindowPicker.shared.permissionAlert()
+            }
+        }
+    }
+
     /// Gespräch, für das das Menü offen war (pendingCall kann bis zur Auswahl schon zurückgesetzt sein)
     private var menuCall: String?
 
@@ -84,6 +107,10 @@ final class ScreenShare: NSObject, ObservableObject, SCContentSharingPickerObser
                 SIPManager.shared.log("Fensterauswahl geschlossen")
                 if self?.callId == nil { self?.pendingCall = nil }
             })
+            return
+        }
+        if style == .display {
+            shareDisplay(callId: id)
             return
         }
         let p = SCContentSharingPicker.shared

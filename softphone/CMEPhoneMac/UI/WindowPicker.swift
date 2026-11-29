@@ -100,6 +100,13 @@ final class WindowPicker: NSObject, NSWindowDelegate {
     }
 
     private func noPermission() {
+        permissionAlert()
+        let cb = onCancel
+        onPick = nil; onCancel = nil
+        cb?()
+    }
+
+    func permissionAlert() {
         let a = NSAlert()
         a.messageText = "Bildschirmaufnahme nicht freigegeben"
         a.informativeText = "Zum Teilen einzelner Fenster braucht CME Phone die Freigabe „Bildschirm- und Systemaudioaufnahme“ "
@@ -111,9 +118,6 @@ final class WindowPicker: NSObject, NSWindowDelegate {
            let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
         }
-        let cb = onCancel
-        onPick = nil; onCancel = nil
-        cb?()
     }
 }
 
