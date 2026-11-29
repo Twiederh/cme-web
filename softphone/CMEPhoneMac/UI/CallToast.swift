@@ -77,7 +77,12 @@ final class ToastController: ObservableObject {
                         held: [SIPManager.HeldLineCall] = []) {
         var t: Toast?
         // Softphone: eingehend vor laufend vor ausgehend (beendete Anrufe nicht mehr zeigen)
-        let live = calls.filter { ![.End, .Error, .Released].contains($0.state) }
+        // Beim Bildschirmteilen gehen weitere Anrufe an die Voicemail (ShareBarController) – nicht anzeigen
+        let shared = ScreenShare.shared.callId
+        let live = calls.filter { c in
+            ![.End, .Error, .Released].contains(c.state)
+                && !(shared != nil && c.id != shared && c.isIncoming && ShareBarController.ringing.contains(c.state))
+        }
         let pick = live.first { $0.isIncoming && Self.isRinging($0.state) } ?? live.first { !Self.isRinging($0.state) } ?? live.first
         if status.state == .idle { deskCaller = nil }
         if mode == .deskPhone, let c = pick, c.isIncoming, Self.isRinging(c.state) {
