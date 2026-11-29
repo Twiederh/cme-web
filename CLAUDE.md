@@ -155,7 +155,7 @@ python3 tests/test_acme.py      # braucht flask und cryptography (z. B. im cme-w
 - `startRunning`/`stopRunning` der Kamera laufen auf einer eigenen Queue (`cam_session_queue`). Synchron hielten sie das 200 OK beim Annehmen und das BYE beim Auflegen jeweils ~5 s auf.
 - `videnc_format nv12`: baresip wandelte sonst NV12 → YUV420P in einen Puffer, den es nur einmal in der Größe des ersten Bildes anlegt. Nach dem Drehen erschien ein grüner Streifen.
 - baresip-Patch: `video_destructor` stoppt zuerst die Kamera (sonst Zugriff auf freigegebene Sperren), `call_dialog_ltag/rtag` für `cmesip_call_tags`.
-- Die Video-Layer können nur in einer Ansicht hängen. Im Vollbild zeigt die Gesprächskarte einen Platzhalter, sonst holen sich beide den Layer bei jedem Neuzeichnen gegenseitig (Bild fror ein, App wurde beendet).
+- Die Video-Layer können nur in einer Ansicht hängen. Im Vollbild zeigt die Gesprächskarte einen Platzhalter, sonst holen sich beide den Layer bei jedem Neuzeichnen gegenseitig (Bild fror ein, App wurde beendet). Seit Build 390 besitzt immer die zuletzt erzeugte `VideoLayerHostView` den Layer und gibt ihn beim Abbau an die vorige zurück (sonst hing die App beim Verkleinern aus dem Vollbild).
 
 **Swift-Stolperstein:** linphonesw hat eine eigene Klasse `Range`, die das Swift-`Range` überdeckt. Deshalb im Code `Swift.Range` schreiben.
 
@@ -169,7 +169,7 @@ python3 tests/test_acme.py      # braucht flask und cryptography (z. B. im cme-w
 - [x] Mac-App auf baresip (27.11., Build 311): ein- und ausgehend, Halten, Übernehmen, Voicemail per 302 getestet. Noch ohne Video und lokale Aufnahme.
 - [x] iOS-App auf baresip (27.11., Build 316): Push, ein- und ausgehend, SRTP, Halten, Übernehmen, lokale Aufnahme getestet.
 - [x] TLS in den Apps (27.11., Build 324): OpenSSL in libre/baresip, iOS über TLS 5061. Im Anruftest der C-Schicht geprüft, auf dem iPhone noch nicht.
-- [ ] Video (27.11., Build 324): H.264 (packetization-mode=1) und H.265 über VideoToolbox in `cmesip/cmevideo.m`, Kamera `cmecam`, Anzeige `cmedisp` → `VideoRenderer.swift`. Anruftest App↔App geht in beide Richtungen. Offen: Test auf Geräten, mit 8845/CME (Pools brauchen evtl. `video`), Video erst im Gespräch zuschalten (geht nur, wenn beim Wählen Video an war), CallKit meldet eingehend `hasVideo` false.
+- [ ] Video (27.11., Build 324): H.264 (packetization-mode=1) und H.265 über VideoToolbox in `cmesip/cmevideo.m`, Kamera `cmecam`, Anzeige `cmedisp` → `VideoRenderer.swift`. Anruftest App↔App geht in beide Richtungen. Offen: Test auf Geräten, mit 8845/CME (Pools brauchen evtl. `video`), Video erst im Gespräch zuschalten (geht nur, wenn beim Wählen Video an war), Eingehend meldet CallKit seit Build 391 Video (Kamailio `video=1` im Push bei `m=video` im Angebot der CME), iOS holt die App dann nach dem Annehmen auf dem Sperrbildschirm nach vorn (getestet 29.11.).
 - [ ] Zugang von außen: eingerichtet am 27.11. (Portweiterleitungen, SRV `_sips._tcp`, auf der CME trusted 192.168.1.110, `voice class uri KAMAILIOEXT`, dial-peer 5066). OPTIONS über TCP und TLS an die öffentliche IP gibt 200, das Zertifikat ist von Let's Encrypt. Ein Anruf aus dem Internet ist noch nicht getestet. App-Store-Frage ist mit baresip (BSD) entschärft.
 - [x] sipgate-Dial-Peers 1/2 mit `media-class 8999` (27.11.), der cme-recorder sieht jetzt auch sipgate-Gespräche.
 - [x] `flexisip/` und das Flexisip-Image entfernt (27.11.). Der Dateiname `flexisip-passwd` bleibt (cme-web schreibt, Kamailio liest).
