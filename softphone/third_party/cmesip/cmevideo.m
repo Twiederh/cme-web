@@ -399,6 +399,29 @@ struct scr_st {
 	volatile bool stop;
 };
 
+static struct scr_st *active_scr;   /* laufende Aufnahme (für neue Auswahl im Systemdialog) */
+
+/* Neue Auswahl während des Teilens: laufende Aufnahme umstellen statt neu aufbauen */
+int cmesip_screen_update(void *filter)
+{
+	SCContentFilter *f = (__bridge SCContentFilter *)filter;
+	SCStream *s = nil;
+	@synchronized ([NSObject class]) {
+		if (f) screen_filter = f;
+		if (active_scr && active_scr->stream && !active_scr->stop)
+			s = (__bridge SCStream *)active_scr->stream;
+	}
+	if (!s || !f)
+		return ENOENT;
+	[s updateContentFilter:f completionHandler:^(NSError *e) {
+		if (e)
+			warning("cmevideo: Auswahl ändern: %s\n", e.localizedDescription.UTF8String);
+		else
+			info("cmevideo: Auswahl geändert\n");
+	}];
+	return 0;
+}
+
 @interface CmeScreenOutput : NSObject <SCStreamOutput, SCStreamDelegate>
 @property (nonatomic, assign) struct scr_st *st;
 @end
@@ -440,6 +463,10 @@ struct scr_st {
 {
 	(void)stream;
 	warning("cmevideo: Bildschirmfreigabe beendet: %s\n", error.localizedDescription.UTF8String);
+	/* z. B. über das Freigabe-Symbol in der Menüleiste beendet: App schaltet auf die Kamera zurück */
+	dispatch_async(dispatch_get_main_queue(), ^{
+		[[NSNotificationCenter defaultCenter] postNotificationName:@"CMEScreenStopped" object:nil];
+	});
 }
 @end
 
@@ -448,6 +475,9 @@ static void scr_destructor(void *arg)
 {
 	struct scr_st *st = arg;
 	st->stop = true;
+	@synchronized ([NSObject class]) {
+		if (active_scr == st) active_scr = NULL;
+	}
 	if (st->stream) {
 		SCStream *s = CFBridgingRelease(st->stream);
 		dispatch_semaphore_t done = dispatch_semaphore_create(0);
@@ -513,6 +543,9 @@ static int scr_alloc(struct vidsrc_st **stp, const struct vidsrc *vs, struct vid
 		st->stream = (void *)CFBridgingRetain(s);
 		st->output = (void *)CFBridgingRetain(o);
 		st->queue = (void *)CFBridgingRetain(q);
+		@synchronized ([NSObject class]) {
+			active_scr = st;
+		}
 		[s startCaptureWithCompletionHandler:^(NSError *err) {
 			if (err)
 				warning("cmevideo: Bildschirm starten: %s\n", err.localizedDescription.UTF8String);
@@ -524,6 +557,7 @@ static int scr_alloc(struct vidsrc_st **stp, const struct vidsrc *vs, struct vid
 }
 #else
 void cmesip_screen_filter(void *filter) { (void)filter; }
+int cmesip_screen_update(void *filter) { (void)filter; return ENOTSUP; }
 #endif
 
 

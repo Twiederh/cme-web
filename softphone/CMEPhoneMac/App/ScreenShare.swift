@@ -28,6 +28,15 @@ final class ScreenShare: NSObject, ObservableObject, SCContentSharingPickerObser
         p.defaultConfiguration = cfg
         p.maximumStreamCount = 1
         p.add(self)
+        // Aufnahme von außen beendet (Freigabe-Symbol in der Menüleiste, Fenster geschlossen …): zurück zur Kamera
+        NotificationCenter.default.addObserver(forName: Notification.Name("CMEScreenStopped"), object: nil,
+                                               queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.callId != nil else { return }
+                SIPManager.shared.log("Bildschirmfreigabe vom System beendet")
+                self.stop()
+            }
+        }
         // Gespräch weg: Freigabe aufräumen
         callsSub = SIPManager.shared.$calls.sink { [weak self] calls in
             guard let self, let id = self.callId, !calls.contains(where: { $0.id == id }) else { return }
@@ -63,7 +72,16 @@ final class ScreenShare: NSObject, ObservableObject, SCContentSharingPickerObser
     }
 
     private func apply(_ filter: SCContentFilter) {
-        guard let id = pendingCall ?? callId else { return }
+        guard let id = pendingCall ?? callId else {
+            SIPManager.shared.log("Bildschirmfreigabe: Auswahl ohne Gespräch verworfen")
+            return
+        }
+        // Läuft schon: nur die Auswahl der laufenden Aufnahme ändern (z. B. Fenster statt Bildschirm)
+        if callId == id, cmesip_screen_update(Unmanaged.passUnretained(filter).toOpaque()) == 0 {
+            SIPManager.shared.log("Bildschirmfreigabe geändert: \(Self.describe(filter))")
+            pendingCall = nil
+            return
+        }
         cmesip_screen_filter(Unmanaged.passUnretained(filter).toOpaque())
         let err = cmesip_set_screen(id, true)
         if err == 0 {
@@ -96,6 +114,7 @@ final class ScreenShare: NSObject, ObservableObject, SCContentSharingPickerObser
 
     nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker, didCancelFor stream: SCStream?) {
         Task { @MainActor in
+            SIPManager.shared.log("Bildschirmfreigabe: Auswahl abgebrochen")
             self.pendingCall = nil
             if self.callId == nil { SCContentSharingPicker.shared.isActive = false }
         }

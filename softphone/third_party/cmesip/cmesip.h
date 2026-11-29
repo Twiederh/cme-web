@@ -129,6 +129,8 @@ bool cmesip_call_video(const char *call_id);
 /* macOS: Auswahl für die Bildschirmfreigabe (SCContentFilter aus SCContentSharingPicker, als
  * Unmanaged-Zeiger; cmesip hält ihn selbst fest). NULL = keine. */
 void cmesip_screen_filter(void *filter);
+/* Neue Auswahl während des Teilens: laufende Aufnahme umstellen (0) bzw. ENOENT, wenn keine läuft */
+int  cmesip_screen_update(void *filter);
 /* Im Gespräch Bildschirm (on, Auswahl vorher mit cmesip_screen_filter) statt Kamera senden bzw. zurück zur
  * Kamera. Braucht ein Gespräch mit Video (ENOTSUP sonst). */
 int  cmesip_set_screen(const char *call_id, bool on);

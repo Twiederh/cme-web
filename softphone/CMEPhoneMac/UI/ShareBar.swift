@@ -113,6 +113,7 @@ final class ShareBarController: ObservableObject {
         let bar = sharing && layout == .bar
         ToastController.shared.suppressActive = bar
         VideoWindowController.shared.shareChanged(sharing: sharing, corner: layout == .corner)
+        if bar != (panel?.isVisible == true) { SIPManager.shared.log(bar ? "Teilen: Leiste oben" : "Teilen: Leiste aus") }
         if bar { present() } else { panel?.orderOut(nil); panel?.contentView = nil }
     }
 
