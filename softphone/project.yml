@@ -54,7 +54,7 @@ targets:
       path: CMEPhone/Resources/Info.plist
       properties:
         CFBundleDisplayName: CME Phone
-        CFBundleShortVersionString: "0.1.0"
+        CFBundleShortVersionString: "0.99"
         # Build-Nummer: für jeden TestFlight-Upload erhöhen (CURRENT_PROJECT_VERSION, z.B. per build.command)
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         CMEBuildInfo: "$(CME_BUILD_INFO)"
@@ -103,7 +103,7 @@ targets:
       path: LocalPushProvider/Info.plist
       properties:
         CFBundleDisplayName: CME Phone Local Push
-        CFBundleShortVersionString: "0.1.0"
+        CFBundleShortVersionString: "0.99"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"   # muss zur App passen
         NSExtension:
           NSExtensionPointIdentifier: com.apple.networkextension.app-push

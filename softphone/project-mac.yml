@@ -57,7 +57,7 @@ targets:
       path: CMEPhoneMac/Resources/Info.plist
       properties:
         CFBundleDisplayName: CME Phone
-        CFBundleShortVersionString: "0.2.0"
+        CFBundleShortVersionString: "0.99"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         CMEBuildInfo: "$(CME_BUILD_INFO)"
         LSApplicationCategoryType: public.app-category.business
