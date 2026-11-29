@@ -233,11 +233,6 @@ route[WITHINDLG] {
 		$var(toast) = 1;
 	}
 #!endif
-#!ifdef WITH_EXT
-	if ($sht(ext=>$ci) == 3) {
-		xlog("L_INFO", "Folgeanfrage nach draußen: $rm $ru von $si:$sp ($pr) From $fu To $tu Route $hdr(Route)\n");
-	}
-#!endif
 	if ($var(toast) == 1 || loose_route()) {
 		# Konferenz: CME und Jigasi sehen Kamailio immer auf ${CONF_PORT} (Dial-Peer der CME prüft den Port)
 		if ($Rp == ${CONF_PORT}) {
@@ -503,11 +498,6 @@ failure_route[TO_APP] {
 
 onreply_route[MANAGE] {
 	route(AST_CONTACT);
-#!ifdef WITH_EXT
-	if ($sht(ext=>$ci) == 3) {
-		xlog("L_INFO", "Antwort nach draußen: $rs $rr auf $rm von $si:$sp\n");
-	}
-#!endif
 #!ifdef WITH_EXT
 	if ($si == "${CME_IP}" && $sht(ext=>$ci) != $null) {
 		route(EXT_IDENT);
