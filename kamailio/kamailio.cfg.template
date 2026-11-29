@@ -584,6 +584,19 @@ route[FROM_APP] {
 		record_route();
 	}
 #!ifdef WITH_EXT
+	# Übernehmen (INVITE mit Replaces) eines Gesprächs mit einer Adresse draußen, das über die CME läuft: die App
+	# kennt als Gegenüber name@domain (FROM_CME), die CME aber nur das Kürzel *9… (FROM_EXT). Ziel also das Kürzel
+	# bei der CME, sonst ginge es als neuer Anruf nach draußen. Gespräche einer App direkt nach draußen ($sht(ext) 3)
+	# bleiben beim Weg nach draußen (Replaces an die Gegenstelle).
+	if (is_method("INVITE") && is_present_hf("Replaces") && !($rU =~ "^\+?[0-9*#]+$")) {
+		$var(rci) = $(hdr(Replaces){s.select,0,;}{s.trim});
+		if ($sht(ext=>$var(rci)) != 3) {
+			$var(xa) = $(rU{s.tolower}) + "@" + $(rd{s.tolower});
+			$var(xd) = $(var(xa){s.md5}{re.subst,/[^0-9]//g}) + "00000000";
+			$ru = "sip:*9" + $(var(xd){s.substr,0,8}) + "@${CME_IP}";
+			xlog("L_INFO", "Übernehmen: $var(xa) über die CME als $rU\n");
+		}
+	}
 	# Wahl einer Adresse in einer fremden Domain (name@example.com): direkt nach draußen, nicht zur CME
 	if (is_method("INVITE") && has_body("application/sdp")) {
 		$var(dk) = "@d=" + $(rd{s.tolower});
