@@ -66,9 +66,37 @@ final class VideoRenderer: @unchecked Sendable {
 final class VideoLayerHostView: PlatformView {
     private let videoLayer: CALayer
 
+    /// Ansichten je Layer, die jüngste besitzt ihn. Beim Verkleinern aus dem Vollbild leben Karte und Vollbild kurz
+    /// gleichzeitig: holten sich beide den Layer bei jedem Layout zurück (das Umhängen löst beim anderen wieder
+    /// ein Layout aus), lief der Hauptthread im Kreis und die App hing.
+    private final class Weak { weak var v: VideoLayerHostView?; init(_ v: VideoLayerHostView) { self.v = v } }
+    @MainActor private static var hosts: [ObjectIdentifier: [Weak]] = [:]
+    private var isOwner: Bool {
+        MainActor.assumeIsolated {
+            Self.hosts[ObjectIdentifier(videoLayer)]?.last(where: { $0.v != nil })?.v === self
+        }
+    }
+
+    /// Ansicht wird abgebaut: Layer an die vorige noch lebende Ansicht zurückgeben
+    func release() {
+        MainActor.assumeIsolated {
+            let key = ObjectIdentifier(videoLayer)
+            var list = Self.hosts[key] ?? []
+            list.removeAll { $0.v == nil || $0.v === self }
+            Self.hosts[key] = list
+            list.last?.v?.fit()
+        }
+    }
+
     init(layer: CALayer) {
         videoLayer = layer
         super.init(frame: .zero)
+        MainActor.assumeIsolated {
+            let key = ObjectIdentifier(layer)
+            var list = (Self.hosts[key] ?? []).filter { $0.v != nil }
+            list.append(Weak(self))
+            Self.hosts[key] = list
+        }
         #if os(iOS)
         backgroundColor = .black
         self.layer.addSublayer(layer)
@@ -82,6 +110,7 @@ final class VideoLayerHostView: PlatformView {
     required init?(coder: NSCoder) { nil }
 
     private func fit() {
+        guard isOwner else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if videoLayer.superlayer !== hostLayer { hostLayer?.addSublayer(videoLayer) }
@@ -116,5 +145,6 @@ struct VideoLayerView: UIViewRepresentable {
         VideoLayerHostView(layer: remote ? VideoRenderer.shared.remoteLayer : VideoRenderer.shared.previewLayer)
     }
     func updateUIView(_ v: VideoLayerHostView, context: Context) { v.reattach() }
+    static func dismantleUIView(_ v: VideoLayerHostView, coordinator: ()) { v.release() }
 }
 #endif
