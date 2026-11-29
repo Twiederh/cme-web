@@ -455,8 +455,12 @@ final class SIPManager: ObservableObject {
         log("Übernehme gehaltenes Gespräch \(h.remoteURI)")
         // Über das Gateway: From mit der CME-IP, sonst ordnet CME das Gespräch keinem Pool der Shared Line zu
         let from = !settings.jabberMode && !settings.cmeIP.isEmpty ? "sip:\(settings.extensionNumber)@\(settings.cmeIP)" : nil
+        // Gegenüber mit Adresse (name@domain, z. B. Webex): Video wieder anbieten wie beim Wählen (placeCall), sonst
+        // geht das Bild beim Übernehmen verloren. Rufnummern (Trunk) nur mit Ton.
+        let user = h.remoteURI.replacingOccurrences(of: "sip:", with: "").components(separatedBy: "@").first ?? ""
+        let isAddress = !user.isEmpty && user.range(of: "^\\+?[0-9*#]+$", options: .regularExpression) == nil
         return dial(h.remoteURI, from: from, replaces: "\(h.callId);to-tag=\(h.localTag);from-tag=\(h.remoteTag)",
-                    remote: h.remoteURI, name: h.remoteName)
+                    remote: h.remoteURI, name: h.remoteName, video: isAddress && settings.videoEnabled)
     }
 
     // MARK: - Abos (dialog der eigenen Leitung, presence des Tischtelefons)

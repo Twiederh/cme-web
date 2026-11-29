@@ -96,7 +96,11 @@ final class CallKitProvider: NSObject {
         let uuid = UUID()
         pendingTakeover[uuid] = h
         let number = h.remoteURI.replacingOccurrences(of: "sip:", with: "").components(separatedBy: "@").first ?? h.remoteURI
-        let action = CXStartCallAction(call: uuid, handle: CXHandle(type: .phoneNumber, value: number))
+        // Adresse (name@domain): als E-Mail-Handle und mit Video wie beim Wählen (SIPManager.takeOver bietet es an)
+        let isAddress = number.range(of: "^\\+?[0-9*#]+$", options: .regularExpression) == nil
+        let action = CXStartCallAction(call: uuid, handle: CXHandle(type: isAddress ? .emailAddress : .phoneNumber,
+                                                                   value: isAddress ? h.remoteURI.replacingOccurrences(of: "sip:", with: "") : number))
+        action.isVideo = isAddress && PhoneSettings.shared.videoEnabled
         controller.request(CXTransaction(action: action)) { [weak self] error in
             if let error {
                 Task { @MainActor in
