@@ -148,9 +148,13 @@ modparam("htable", "htable", "ban=>size=8;autoexpire=600;")
 modparam("htable", "htable", "alias=>size=6;dbtable=sip_alias;")
 # Gespräche aus dem Internet: Call-ID -> 1 (RTP) bzw. 2 (SRTP beim Anrufer), für re-INVITEs der CME
 modparam("htable", "htable", "ext=>size=8;autoexpire=43200;")
-# Anrufer draußen, deren Adresse für die CME zu lang ist (sie kürzt den Benutzerteil auf 32 Zeichen):
-# Kürzel bzw. name%40domain -> sip:name@domain. Kamailio setzt ihn für die Apps wieder ein (FROM_CME).
-modparam("htable", "htable", "xc=>size=8;autoexpire=86400;")
+# Anrufer draußen mit Adresse (name@domain): die CME kann keine URIs, sie bekommt als Absender ein Kürzel
+# *9 + 8 Ziffern (aus md5 der Adresse). Kürzel -> name@domain, "l" + Kürzel -> angerufener Name (für den
+# Rückruf). FROM_CME setzt die Adresse für die Apps wieder ein, 8845/Gigaset rufen das Kürzel zurück (Dial-Peer
+# 5067 der CME: *9........ an ${HOST_IP}:${CME_EXT_PORT}, route CME_TO_EXT). Dauerhaft: jede neue Zuordnung
+# steht als "XN:"-Zeile im Protokoll, entrypoint.sh hängt sie an $DATA/callbacks an und baut daraus beim Start
+# die Tabelle ext_callback (90 Tage).
+modparam("htable", "htable", "xn=>size=10;dbtable=ext_callback;")
 # Anrufe der Apps nach draußen (URI): Call-ID -> Adresse der App (Folgeanfragen: von der App oder von draußen?)
 modparam("htable", "htable", "xo=>size=8;autoexpire=43200;")
 #!endif
@@ -248,10 +252,18 @@ route[WITHINDLG] {
 		# Socket, über den der Anruf kam - der Proxy des Anrufers will auf dem Rückweg evtl. UDP)
 		# Anrufer draußen -> CME/Asterisk: topos baut die Route neu, loose_route behielte den Socket von draußen
 		# (protocol/port mismatch, ACK und BYE kämen nicht an). Ziel CME: ${CME_EXT_PORT}, sonst Konferenz ${CONF_PORT}.
+		if ($sht(ext=>$ci) == 3 && $si == "${CME_IP}") {
+			# Rückruf über die CME: keine interne Identität (192.168.11.4) nach draußen
+			remove_hf("P-Asserted-Identity");
+			remove_hf("Remote-Party-ID");
+		}
 		if ($sht(ext=>$ci) == 3) {
 			# Anruf einer App nach draußen: draußen über TLS, zur App über ihren Transport (TLS oder TCP 5062)
 			$var(np) = $(nh(P){s.tolower});
-			if ($var(np) == "tcp") {
+			if ($nh(d) == "${CME_IP}") {
+				# Rückruf eines Telefons an der CME (CME_TO_EXT)
+				force_send_socket(udp:${HOST_IP}:${CME_EXT_PORT});
+			} else if ($var(np) == "tcp") {
 				force_send_socket(tcp:${HOST_IP}:${APP_PORT});
 			} else if ($var(np) == "udp") {
 				force_send_socket(udp:${HOST_IP}:${APP_PORT});
@@ -314,7 +326,7 @@ route[MEDIA_OFFER] {
 	}
 	# Anruf einer App nach draußen: von der App -> RTP nach draußen, von draußen -> SRTP zur App
 	if ($sht(ext=>$ci) == 3) {
-		if ($si == $sht(xo=>$ci)) {
+		if ($si == $sht(xo=>$ci) || $sht(xo=>$ci) == "${CME_IP}") {
 			rtpengine_manage("RTP/AVP rtcp-mux-demux replace-origin replace-session-connection ICE=remove");
 		} else {
 			rtpengine_manage("${APP_MEDIA} replace-origin replace-session-connection ICE=remove");
@@ -400,6 +412,12 @@ route[FROM_CME] {
 		}
 		exit;
 	}
+#!ifdef WITH_EXT
+	# Rückruf von 8845/Gigaset an ein Kürzel (*9 + 8 Ziffern, Dial-Peer 5067): nach draußen
+	if ($Rp == ${CME_EXT_PORT}) {
+		route(CME_TO_EXT);
+	}
+#!endif
 	record_route();
 	$ru = "sip:" + $rU + "@${SIP_DOMAIN}";
 	if (!t_newtran()) {
@@ -407,9 +425,9 @@ route[FROM_CME] {
 		exit;
 	}
 #!ifdef WITH_EXT
-	# Anrufer draußen (Kürzel bzw. name%40domain aus FROM_EXT): echte Adresse für die Apps
-	if ($sht(xc=>$(fU{s.tolower})) != $null) {
-		$var(xa) = $sht(xc=>$(fU{s.tolower}));
+	# Anrufer draußen (Kürzel aus FROM_EXT): echte Adresse für die Apps
+	if ($fU =~ "^\*9[0-9]{8}$" && $sht(xn=>$fU) != $null) {
+		$var(xa) = "sip:" + $sht(xn=>$fU);
 		uac_replace_from("$var(xa)");
 		xlog("L_INFO", "Anrufer für die Apps: $var(xa)\n");
 	}
@@ -499,7 +517,10 @@ failure_route[TO_APP] {
 onreply_route[MANAGE] {
 	route(AST_CONTACT);
 #!ifdef WITH_EXT
-	if ($si == "${CME_IP}" && $sht(ext=>$ci) != $null) {
+	if ($si == "${CME_IP}" && $sht(ext=>$ci) == 3) {
+		remove_hf("P-Asserted-Identity");
+		remove_hf("Remote-Party-ID");
+	} else if ($si == "${CME_IP}" && $sht(ext=>$ci) != $null) {
 		route(EXT_IDENT);
 	}
 #!endif
@@ -620,6 +641,65 @@ route[TO_EXT_OUT] {
 		exit;
 	}
 	$var(lo) = $sht(alias=>$var(rk));
+	route(EXT_OUT_ID);
+	$sht(ext=>$ci) = 3;
+	$sht(xo=>$ci) = $si;
+	$ru = "sip:" + $rU + "@" + $(rd{s.tolower}) + ";transport=tls";
+	$du = $null;
+	if ($var(pubsrc)) {
+		$var(rtpdir) = " direction=ext direction=ext";
+	} else {
+		$var(rtpdir) = " direction=int direction=ext";
+	}
+	rtpengine_manage("RTP/AVP rtcp-mux-demux replace-origin replace-session-connection ICE=remove$var(rtpdir)");
+	xlog("L_INFO", "Wahl nach draußen: $fU als $var(id) an $ru\n");
+	force_send_socket(tls:${HOST_IP}:${EXT_TLS_PORT});
+	t_on_reply("MANAGE");
+	t_on_failure("FROM_APP");
+	route(RELAY);
+}
+
+# Rückruf eines Telefons an der CME (8845, Gigaset) an ein Kürzel *9xxxxxxxx: an die gespeicherte Adresse über TLS.
+# Absender: der Name, den der Anrufer damals gewählt hatte ("l" + Kürzel), sonst der Name zur Rufnummer.
+route[CME_TO_EXT] {
+	if (!is_method("INVITE") || !has_body("application/sdp")) {
+		sl_send_reply("488", "Not Acceptable Here");
+		exit;
+	}
+	$var(tk) = $(rU{s.unescape.user});
+	if (!($var(tk) =~ "^\*9[0-9]{8}$") || $sht(xn=>$var(tk)) == $null) {
+		xlog("L_WARN", "Rückruf: unbekanntes Kürzel $rU von $fU\n");
+		sl_send_reply("404", "Unbekanntes Kuerzel");
+		exit;
+	}
+	$var(to) = $sht(xn=>$var(tk));
+	$var(lk) = "l" + $var(tk);
+	$var(rk) = "r=" + $fU;
+	if ($sht(xn=>$var(lk)) != $null) {
+		$var(lo) = $sht(xn=>$var(lk));
+	} else if ($sht(alias=>$var(rk)) != $null) {
+		$var(lo) = $sht(alias=>$var(rk));
+	} else {
+		xlog("L_WARN", "Rückruf an $var(to): keine Adresse für $fU im Tab Benutzer\n");
+		sl_send_reply("403", "Keine Adresse fuer draussen");
+		exit;
+	}
+	record_route();
+	route(EXT_OUT_ID);
+	$sht(ext=>$ci) = 3;
+	$sht(xo=>$ci) = $si;
+	$ru = "sip:" + $var(to) + ";transport=tls";
+	$du = $null;
+	rtpengine_manage("RTP/AVP rtcp-mux-demux replace-origin replace-session-connection ICE=remove direction=int direction=ext");
+	xlog("L_INFO", "Rückruf: $fU an $var(tk) als $var(id) an $ru\n");
+	force_send_socket(tls:${HOST_IP}:${EXT_TLS_PORT});
+	t_on_reply("MANAGE");
+	t_on_failure("FROM_APP");
+	route(RELAY);
+}
+
+# Absender nach draußen aus dem Namen $var(lo): <name>@<Domain der E-Mail-Adresse> mit Anzeigename -> $var(id)
+route[EXT_OUT_ID] {
 	$var(ek) = "e=" + $var(lo);
 	$var(dom) = "${PUBLIC_DOMAIN}";
 	if ($sht(alias=>$var(ek)) != $null) {
@@ -639,21 +719,6 @@ route[TO_EXT_OUT] {
 		append_hf("P-Asserted-Identity: <$var(id)>\r\n");
 		append_hf("Remote-Party-ID: <$var(id)>;party=calling;screen=yes;privacy=off\r\n");
 	}
-	$sht(ext=>$ci) = 3;
-	$sht(xo=>$ci) = $si;
-	$ru = "sip:" + $rU + "@" + $(rd{s.tolower}) + ";transport=tls";
-	$du = $null;
-	if ($var(pubsrc)) {
-		$var(rtpdir) = " direction=ext direction=ext";
-	} else {
-		$var(rtpdir) = " direction=int direction=ext";
-	}
-	rtpengine_manage("RTP/AVP rtcp-mux-demux replace-origin replace-session-connection ICE=remove$var(rtpdir)");
-	xlog("L_INFO", "Wahl nach draußen: $fU als $var(id) an $ru\n");
-	force_send_socket(tls:${HOST_IP}:${EXT_TLS_PORT});
-	t_on_reply("MANAGE");
-	t_on_failure("FROM_APP");
-	route(RELAY);
 }
 
 route[EXT_IDENT] {
@@ -785,19 +850,23 @@ route[FROM_EXT] {
 	remove_hf("Referred-By");
 	record_route();
 	xlog("L_INFO", "Anruf von draußen: $fu an $rU@$rd -> $var(num)\n");
-	# Die CME ersetzt die Domain des Anrufers durch ihre IP (die Apps sahen thomas@192.168.11.4). Deshalb die
-	# ganze Adresse in den Benutzerteil: thomas%40example.com. Die CME kürzt ihn aber auf 32 Zeichen, längere
-	# Adressen bekommen ein Kürzel (x + 10 Zeichen md5). Für Apps über Kamailio setzt FROM_CME die echte Adresse
-	# wieder ein, der Mac an der CME zeigt name@domain (kurz) bzw. das Kürzel. uac stellt den ursprünglichen
-	# From in Antworten und Anfragen Richtung Anrufer wieder her.
+	# Die CME kann keine URIs (sie ersetzt die Domain des Anrufers durch ihre IP und kürzt den Benutzerteil auf
+	# 32 Zeichen). Deshalb bekommt sie als Absender ein Kürzel *9 + 8 Ziffern (immer dasselbe je Adresse). Für die
+	# Apps setzt FROM_CME die echte Adresse wieder ein, 8845/Gigaset können das Kürzel zurückrufen (CME_TO_EXT).
+	# uac stellt den ursprünglichen From in Antworten und Anfragen Richtung Anrufer wieder her.
 	if (!($fU =~ "^\+?[0-9*#]+$")) {
-		$var(xu) = $(fU{s.tolower}) + "%40" + $(fd{s.tolower});
-		if ($(var(xu){s.len}) > 32) {
-			$var(xu) = "x" + $(fu{s.tolower}{s.md5}{s.substr,0,10});
+		$var(xa) = $(fU{s.tolower}) + "@" + $(fd{s.tolower});
+		$var(xd) = $(var(xa){s.md5}{re.subst,/[^0-9]//g}) + "00000000";
+		$var(xu) = "*9" + $(var(xd){s.substr,0,8});
+		$var(lk) = "l" + $var(xu);
+		$var(ln) = $(rU{s.tolower});
+		if ($sht(xn=>$var(xu)) != $var(xa) || $sht(xn=>$var(lk)) != $var(ln)) {
+			$sht(xn=>$var(xu)) = $var(xa);
+			$sht(xn=>$var(lk)) = $var(ln);
+			xlog("L_NOTICE", "XN: $var(xu) $var(xa) $var(ln) $Ts\n");
 		}
-		$sht(xc=>$var(xu)) = "sip:" + $(fU{s.tolower}) + "@" + $(fd{s.tolower});
 		uac_replace_from("sip:" + $var(xu) + "@" + $fd);
-		xlog("L_INFO", "Absender für die CME: $var(xu)\n");
+		xlog("L_INFO", "Absender für die CME: $var(xu) ($var(xa))\n");
 	}
 	$ru = "sip:" + $var(num) + "@${CME_IP}:${CME_PORT}";
 	$du = "sip:${CME_IP}:${CME_PORT};transport=udp";

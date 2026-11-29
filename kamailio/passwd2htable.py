@@ -26,6 +26,13 @@ Mit --conf <datei> <db_text-verzeichnis>: Konferenzräume in Jitsi (cme-web, jit
     8888 raum@conference.jitsi.example.de      Rufnummer an der CME -> Raum
     =team team@conference.jitsi.example.de     Name von draußen (<name>@SIP_PUBLIC_DOMAIN) -> Raum
 in die Tabelle conf_room (htable "conf").
+
+Mit --callbacks <datei> <db_text-verzeichnis>: Rückruf-Kürzel für Anrufer draußen (Kamailio schreibt je neue
+Zuordnung eine Zeile "... XN: *912345678 name@domain <angerufener name> <unix-zeit>" ins Protokoll,
+entrypoint.sh hängt sie an <datei> an). Beim Start: Tabelle ext_callback (htable "xn") aus den Einträgen der
+letzten 90 Tage (letzter gilt), <datei> wird auf diese Einträge gekürzt.
+    *912345678   -> name@domain
+    l*912345678  -> angerufener Name (Absender beim Rückruf)
 """
 import re
 import sys
@@ -100,7 +107,43 @@ def conf(src: Path, dbdir: Path) -> int:
     return 0
 
 
+CALLBACK = re.compile(r"XN: (\*9[0-9]{8}) ([a-z0-9._+%!~-]{1,64}@[a-z0-9.-]{1,200}) ([a-z0-9._+-]{1,64}) ([0-9]{9,11})\s*$")
+CALLBACK_DAYS = 90
+
+
+def callbacks(src: Path, dbdir: Path, now=None) -> int:
+    import time
+    now = time.time() if now is None else now
+    try:
+        lines = src.read_text(errors="replace").splitlines()
+    except OSError:
+        lines = []
+    entries = {}
+    for raw in lines:
+        m = CALLBACK.search(raw)
+        if m and now - int(m.group(4)) < CALLBACK_DAYS * 86400:
+            entries.pop(m.group(1), None)
+            entries[m.group(1)] = m.groups()
+    data = {}
+    for tok, addr, name, _ in entries.values():
+        data[tok] = addr
+        data["l" + tok] = name
+    write_tables(dbdir, [("ext_callback", data)])
+    body = "".join(f"XN: {' '.join(e)}\n" for e in entries.values())
+    try:
+        if src.exists() and src.read_text(errors="replace") != body:
+            tmp = src.with_suffix(".tmp")
+            tmp.write_text(body)
+            tmp.replace(src)
+    except OSError:
+        pass
+    print(len(entries))
+    return 0
+
+
 def main() -> int:
+    if sys.argv[1] == "--callbacks":
+        return callbacks(Path(sys.argv[2]), Path(sys.argv[3]))
     if sys.argv[1] == "--conf":
         return conf(Path(sys.argv[2]), Path(sys.argv[3]))
     if sys.argv[1] == "--aliases":

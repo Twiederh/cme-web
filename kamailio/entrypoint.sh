@@ -67,6 +67,10 @@ fi
 
 python3 /usr/local/bin/passwd2htable.py --aliases "$ALIASES" "$DBDIR" >/dev/null || true
 python3 /usr/local/bin/passwd2htable.py --conf "$CONFERENCES" "$DBDIR" >/dev/null || true
+# Rückruf-Kürzel für Anrufer draußen (htable xn): "XN:"-Zeilen aus dem Protokoll (siehe unten), 90 Tage
+CALLBACKS="$DATA/callbacks"
+python3 /usr/local/bin/passwd2htable.py --callbacks "$CALLBACKS" "$DBDIR" >/dev/null || \
+  { [ -f "$DBDIR/ext_callback" ] || printf 'key_name(str) key_type(int) value_type(int) key_value(str) expires(int)\n' > "$DBDIR/ext_callback"; }
 
 # Zertifikat: eigene Dateien in TLS_CERT_DIR (cert.pem, key.pem; Standard: von cme-web per Let's Encrypt im Volume
 # softphone-data) oder aus der acme.json von Traefik
@@ -189,11 +193,13 @@ F2BJ
   fi
 fi
 
-# Ausgabe von Kamailio: unverändert ins Log des Containers, Zeilen "F2B:" zusätzlich in $F2BLOG für fail2ban
+# Ausgabe von Kamailio: unverändert ins Log des Containers, Zeilen "F2B:" zusätzlich in $F2BLOG für fail2ban,
+# Zeilen "XN:" (neue Rückruf-Kürzel) in $CALLBACKS
 LOGPIPE=/run/kamailio/log.pipe
 rm -f "$LOGPIPE"
 mkfifo "$LOGPIPE"
-awk -W interactive -v f="$F2BLOG" -v on="$F2B_ON" '{ print; fflush() } on == 1 && / F2B: / { print >> f; fflush(f) }' < "$LOGPIPE" &
+awk -W interactive -v f="$F2BLOG" -v on="$F2B_ON" -v cb="$CALLBACKS" \
+  '{ print; fflush() } on == 1 && / F2B: / { print >> f; fflush(f) } / XN: / { print >> cb; fflush(cb) }' < "$LOGPIPE" &
 kamailio -DD -E -f /run/kamailio/kamailio.cfg > "$LOGPIPE" 2>&1 &
 KPID=$!
 stop() {
