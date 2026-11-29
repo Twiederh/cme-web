@@ -303,6 +303,12 @@ final class SIPManager: ObservableObject {
         #else
         aor += ";regint=\(settings.jabberMode ? Self.jabberExpires : 600)"
         #endif
+        #if os(macOS)
+        // Mac über Kamailio (TCP): RFC 5626 – baresip hält die Verbindung mit Keepalives offen und meldet sich nach
+        // einem Abbruch sofort neu an. Sonst zeigte die Anmeldung auf eine geschlossene Verbindung, Kamailio
+        // erreichte den Mac nicht (eingehende Anrufe klingelten dort nicht).
+        if viaGateway { aor += ";sipnat=outbound" }
+        #endif
         aor += ";answermode=manual;ptime=20"
         let codecs = codecList
         if !codecs.isEmpty { aor += ";audio_codecs=\(codecs)" }
