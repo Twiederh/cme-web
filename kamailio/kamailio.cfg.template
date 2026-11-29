@@ -376,6 +376,12 @@ route[REGISTER] {
 	}
 	consume_credentials();
 	fix_nated_register();
+	# RFC 5626 (Mac, baresip sipnat=outbound, reg-id im Contact): libre überwacht die Verbindung (CRLF-Ping,
+	# Kamailio antwortet per tcp_crlf_ping) nur mit "Require: outbound" in der Antwort. Ohne das merkte der Mac
+	# nicht, wenn die Verbindung abbrach (z. B. Neustart von Kamailio), und war bis zum Auffrischen nicht erreichbar.
+	if ($ct =~ ";reg-id=" && is_present_hf("Supported") && $hdr(Supported) =~ "outbound") {
+		append_to_reply("Require: outbound\r\nFlow-Timer: 30\r\n");
+	}
 	if (!save("location")) {
 		sl_reply_error();
 		exit;
