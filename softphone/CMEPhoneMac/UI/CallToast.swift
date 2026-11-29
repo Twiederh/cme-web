@@ -44,6 +44,8 @@ final class ToastController: ObservableObject {
     @Published var dismissed = Set<String>()
 
     private var panel: NSPanel?
+    /// Lage des Toasts (für das Videofenster beim Bildschirmteilen)
+    var panelFrame: NSRect? { panel?.isVisible == true ? panel?.frame : nil }
     private var cancellables = Set<AnyCancellable>()
     private var lookupFor = ""
     /// Anrufer des letzten Shared-Line-Anrufs – presence meldet nur frei/belegt, nicht wer anruft
@@ -315,6 +317,8 @@ struct CallToastView: View {
                         .fill(.ultraThinMaterial)
                         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color(white: 0.28).opacity(0.72)))
                         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.12)))
+                        // am Hintergrund (neben Bild, Text und Knöpfen) ziehen verschiebt den Toast
+                        .overlay(WindowDragArea())
                 )
                 .environment(\.colorScheme, .dark)
                 .overlay(alignment: .topLeading) {
@@ -445,6 +449,16 @@ struct CallToastView: View {
 }
 
 /// Natives Videobild (liblinphone zeichnet in die NSView): Gegenstelle oder eigene Kamera
+/// Fläche, an der man das Fenster verschieben kann (SwiftUI-Inhalt im NSHostingView ist sonst nicht ziehbar)
+struct WindowDragArea: NSViewRepresentable {
+    final class DragView: NSView {
+        override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+        override var mouseDownCanMoveWindow: Bool { true }
+    }
+    func makeNSView(context: Context) -> NSView { DragView() }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
 struct NativeVideoView: NSViewRepresentable {
     enum Role { case remote, preview }
     let role: Role

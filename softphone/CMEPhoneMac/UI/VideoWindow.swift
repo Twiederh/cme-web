@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 
 /// Videobild eines Softphone-Gesprächs in einem eigenen Fenster: frei verschiebbar (am Bild ziehen), Größe an den
 /// Rändern änderbar (Seitenverhältnis 16:9), schwebt über anderen Fenstern. Position und Größe merkt sich macOS
@@ -10,6 +11,36 @@ final class VideoWindowController: NSObject, NSWindowDelegate {
 
     private var panel: NSPanel?
     private var callId: String?
+    /// Lage vor dem Bildschirmteilen (danach dorthin zurück)
+    private var frameBeforeShare: NSRect?
+    private var shareSub: AnyCancellable?
+
+    private override init() {
+        super.init()
+        // Bildschirm teilen: Fenster klein nach rechts unten (über den Toast), damit der eigene Bildschirm frei ist
+        shareSub = ScreenShare.shared.$callId.removeDuplicates().sink { [weak self] id in
+            MainActor.assumeIsolated { self?.sharing(id != nil) }
+        }
+    }
+
+    private func sharing(_ on: Bool) {
+        guard let panel, panel.isVisible, let screen = panel.screen ?? NSScreen.main else {
+            if !on { frameBeforeShare = nil }
+            return
+        }
+        if on {
+            if frameBeforeShare == nil { frameBeforeShare = panel.frame }
+            let f = screen.visibleFrame
+            let w: CGFloat = 320, h = w * 9 / 16
+            let toast = ToastController.shared.panelFrame
+            let x = (toast?.maxX ?? f.maxX - 16) - w
+            let y = (toast.map { $0.maxY + 8 } ?? f.minY + 16)
+            panel.setFrame(NSRect(x: x, y: min(y, f.maxY - h), width: w, height: h), display: true, animate: true)
+        } else if let old = frameBeforeShare {
+            frameBeforeShare = nil
+            panel.setFrame(old, display: true, animate: true)
+        }
+    }
 
     /// Zeigt das Fenster für dieses Gespräch (bzw. lässt es offen)
     func show(callId: String) {
@@ -45,6 +76,8 @@ final class VideoWindowController: NSObject, NSWindowDelegate {
     /// Gespräch ohne Video bzw. beendet
     func hide() {
         callId = nil
+        // Lage von vor dem Teilen fürs nächste Gespräch merken (Autosave)
+        if let old = frameBeforeShare { panel?.setFrame(old, display: false); frameBeforeShare = nil }
         panel?.orderOut(nil)
         panel?.contentView = nil
     }
