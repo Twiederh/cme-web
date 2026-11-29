@@ -161,7 +161,7 @@ python3 tests/test_acme.py      # braucht flask und cryptography (z. B. im cme-w
 
 ## Offene Punkte
 
-- [ ] iOS nach Push (28.11., Build 382): Beim Aufwachen waren die Sockets der App tot, die Anmeldung scheiterte mit „Broken pipe“, das INVITE kam nie an, „Annehmen“ ging ins Leere. Build 384 verwirft beim Wiederholen die Verbindungen und protokolliert das Ergebnis von `cmesip_network_changed`. Offen: warum schon der erste Versuch direkt nach dem Push die alte Verbindung nutzte. Pushes über `apns.dev` (Xcode-Build) kamen teils ~8 s verspätet, mit TestFlight vergleichen.
+- [x] iOS nach Push (29.11., Build 387): Nach dem Ruhezustand waren baresips eigene DNS-UDP-Sockets tot (`recv(): Socket is not connected`). War der DNS-Cache für das Gateway abgelaufen, scheiterte jede Anmeldung nach dem Push mit „Broken pipe“, das INVITE kam nie an, Annehmen per Wischen ging ins Leere. Abhilfe: `dns_getaddrinfo yes` (Resolver des Systems). Pushes über `apns.dev` (Xcode-Build) kamen teils ~8 s verspätet, mit TestFlight vergleichen.
 - [ ] Kamailio hält veraltete Contacts derselben Geräte (iPad Builds 359/361/375, andere `+sip.instance` nach Neuinstallation) mit toten TLS-Verbindungen. Harmlos, nur `tcp_send failed` im Protokoll.
 - [ ] Webex: Rückruf an `thomas@sip-gw.wiederhol.de` testen; entscheiden, ob Name (zwei Einträge) oder `w-dsl.net` ohne Namen.
 
