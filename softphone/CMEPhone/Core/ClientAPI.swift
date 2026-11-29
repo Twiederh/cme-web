@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Schnittstelle zu cme-web (phoneapp.py, /client/v1/...).
 /// Anmeldung mit dem App-Schlüssel aus cme-web (Tab Softphone).
@@ -92,8 +93,40 @@ enum ClientAPI {
         return req
     }
 
+    /// Unterwegs ohne VPN ist die interne cme-web-Adresse nicht erreichbar (öffentlich zeigt der Name woanders hin:
+    /// „TLS error“). Dann über den Gateway-Namen: Traefik gibt dort nur /client/v1/ frei. Der zuletzt erfolgreiche
+    /// Weg wird zuerst versucht.
+    private static let viaGateway = OSAllocatedUnfairLock(initialState: false)
+    private static let fallbackErrors: Set<URLError.Code> = [
+        .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+        .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .cannotFindHost, .cannotConnectToHost,
+        .timedOut, .dnsLookupFailed, .networkConnectionLost, .appTransportSecurityRequiresSecureConnection]
+
+    private static func gatewayURL(_ url: URL?) -> URL? {
+        let gw = PhoneSettings.shared.gatewayHost.trimmingCharacters(in: .whitespaces)
+        guard let url, !gw.isEmpty, var c = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              c.host?.lowercased() != gw.lowercased() else { return nil }
+        c.scheme = "https"; c.host = gw; c.port = nil
+        return c.url
+    }
+
+    private static func send(_ req: URLRequest, on s: URLSession = session) async throws -> (Data, URLResponse) {
+        let alt = gatewayURL(req.url)
+        var first = req, second = req
+        if let alt {
+            if viaGateway.withLock({ $0 }) { first.url = alt } else { second.url = alt }
+        }
+        do {
+            return try await s.data(for: first)
+        } catch let e as URLError where alt != nil && fallbackErrors.contains(e.code) {
+            let r = try await s.data(for: second)
+            viaGateway.withLock { $0 = second.url == alt }
+            return r
+        }
+    }
+
     private static func load<T: Decodable>(_ req: URLRequest, as: T.Type) async throws -> T {
-        let (data, resp) = try await session.data(for: req)
+        let (data, resp) = try await send(req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard code == 200 else {
             let msg = (try? JSONDecoder().decode(ErrorResponse.self, from: data))?.error ?? ""
@@ -132,7 +165,7 @@ enum ClientAPI {
     /// Neue Ereignisse seit `since` (0: nur den aktuellen Stand holen); wartet serverseitig bis zu `wait` s.
     static func events(ext: String, since: Int, wait: Int = 25) async throws -> EventsResponse {
         let req = try request("/client/v1/events", query: ["ext": ext, "since": String(since), "wait": String(wait)])
-        let (data, resp) = try await pollSession.data(for: req)
+        let (data, resp) = try await send(req, on: pollSession)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard code == 200 else { throw APIError.http(code, "") }
         do { return try JSONDecoder().decode(EventsResponse.self, from: data) } catch { throw APIError.invalid }
@@ -226,7 +259,7 @@ enum ClientAPI {
     private static func raw(_ req: URLRequest) async throws -> Data {
         var r = req
         r.timeoutInterval = 60
-        let (data, resp) = try await session.data(for: r)
+        let (data, resp) = try await send(r)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard code == 200 else {
             let msg = (try? JSONDecoder().decode(ErrorResponse.self, from: data))?.error ?? ""

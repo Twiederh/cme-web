@@ -108,6 +108,17 @@ services:
       - "traefik.http.routers.cme-web-sipgw.tls=true"
       - "traefik.http.routers.cme-web-sipgw.tls.certresolver=${TRAEFIK_CERTRESOLVER:-letsencrypt}"
       - "traefik.http.routers.cme-web-sipgw.middlewares=cme-web-lan,cme-web-headers"
+      # Schnittstelle der Apps von unterwegs (ohne VPN): nur /client/v1/ unter dem Gateway-Namen, ohne LAN-Sperre.
+      # Jeder Endpunkt dort verlangt das App-Token (phoneapp.client_guard); Weboberfläche bleibt intern.
+      - "traefik.http.routers.cme-web-app.rule=Host(`${SIP_GW_NAME:-sip-gw.invalid}`) && PathPrefix(`/client/v1/`)"
+      - "traefik.http.routers.cme-web-app.priority=100"
+      - "traefik.http.routers.cme-web-app.entrypoints=${TRAEFIK_ENTRYPOINT_HTTPS:-websecure}"
+      - "traefik.http.routers.cme-web-app.tls=true"
+      - "traefik.http.routers.cme-web-app.tls.certresolver=${TRAEFIK_CERTRESOLVER:-letsencrypt}"
+      - "traefik.http.routers.cme-web-app.middlewares=cme-web-ratelimit,cme-web-headers"
+      - "traefik.http.routers.cme-web-app.service=cme-web"
+      - "traefik.http.middlewares.cme-web-ratelimit.ratelimit.average=10"
+      - "traefik.http.middlewares.cme-web-ratelimit.ratelimit.burst=40"
       # Ziel im Container
       - "traefik.http.services.cme-web.loadbalancer.server.port=8080"
 
