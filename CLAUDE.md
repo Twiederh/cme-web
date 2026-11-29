@@ -174,6 +174,7 @@ python3 tests/test_acme.py      # braucht flask und cryptography (z. B. im cme-w
 
 - [x] iOS nach Push (29.11., Build 387): Nach dem Ruhezustand waren baresips eigene DNS-UDP-Sockets tot (`recv(): Socket is not connected`). War der DNS-Cache für das Gateway abgelaufen, scheiterte jede Anmeldung nach dem Push mit „Broken pipe“, das INVITE kam nie an, Annehmen per Wischen ging ins Leere. Abhilfe: `dns_getaddrinfo yes` (Resolver des Systems). Pushes über `apns.dev` (Xcode-Build) kamen teils ~8 s verspätet, mit TestFlight vergleichen.
 - [ ] Kamailio hält veraltete Contacts derselben Geräte (iPad Builds 359/361/375, andere `+sip.instance` nach Neuinstallation) mit toten TLS-Verbindungen. Harmlos, nur `tcp_send failed` im Protokoll.
+- [ ] Übernehmen eines Webex-Gesprächs (Adresse) Mac → iPhone (29.11.): geht ab Build 422 (Kamailio leitet INVITE mit Replaces an eine Adresse über das *9-Kürzel zur CME). Die CME antwortet mit `m=video 0` aus dem gehaltenen Gespräch; Build 424 fordert Video 1,5 s nach dem Aufbau selbst nach. Noch testen. iPad und Vision Pro laufen noch mit Build 397.
 - [ ] Webex: Rückruf an `thomas@sip-gw.wiederhol.de` testen; entscheiden, ob Name (zwei Einträge) oder `w-dsl.net` ohne Namen.
 
 - [x] Kamailio + rtpengine statt Flexisip (27.11.): Anmeldung, Push, ein- und ausgehend, SRTP zu iOS, Halten und Übernehmen iPhone ↔ Mac ↔ 8845 getestet.
