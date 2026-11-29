@@ -459,9 +459,17 @@ final class SIPManager: ObservableObject {
         // geht das Bild beim Übernehmen verloren. Rufnummern (Trunk) nur mit Ton.
         let user = h.remoteURI.replacingOccurrences(of: "sip:", with: "").components(separatedBy: "@").first ?? ""
         let isAddress = !user.isEmpty && user.range(of: "^\\+?[0-9*#]+$", options: .regularExpression) == nil
-        return dial(h.remoteURI, from: from, replaces: "\(h.callId);to-tag=\(h.localTag);from-tag=\(h.remoteTag)",
-                    remote: h.remoteURI, name: h.remoteName, video: isAddress && settings.videoEnabled)
+        let video = isAddress && settings.videoEnabled
+        let id = dial(h.remoteURI, from: from, replaces: "\(h.callId);to-tag=\(h.localTag);from-tag=\(h.remoteTag)",
+                      remote: h.remoteURI, name: h.remoteName, video: video)
+        // Die CME beantwortet das Übernehmen sofort mit dem Stand des gehaltenen Gesprächs (m=video 0), ohne
+        // Video mit der Gegenstelle neu auszuhandeln. Nach dem Aufbau deshalb einmal selbst nachfragen (re-INVITE).
+        if video, let id { videoAfterTakeover.insert(id) }
+        return id
     }
+
+    /// Übernommene Gespräche mit Adresse, bei denen Video nach dem Aufbau nachgeholt wird
+    private var videoAfterTakeover = Set<String>()
 
     // MARK: - Abos (dialog der eigenen Leitung, presence des Tischtelefons)
 
@@ -1069,6 +1077,14 @@ final class SIPManager: ObservableObject {
             if entry?.incoming == false { callKit.reportOutgoingConnected(callId: id) }
             if micMuted { _ = cmesip_mute(id, true) }
             startDurationTimer()
+            if videoAfterTakeover.remove(id) != nil {
+                // Kurz warten, bis die CME ihr re-INVITE zur Gegenstelle abgeschlossen hat
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                    guard let self, self.call(withId: id) != nil, !cmesip_call_video(id) else { return }
+                    self.log("Übernommen ohne Video – Video nachfordern")
+                    self.setVideo(callId: id, enabled: true)
+                }
+            }
         case CMESIP_CALL_HOLD:
             entry?.heldRemote = true; newState = .PausedByRemote
         case CMESIP_CALL_RESUME:
@@ -1078,6 +1094,7 @@ final class SIPManager: ObservableObject {
         case CMESIP_CALL_DTMF:
             newState = nil
         case CMESIP_CALL_CLOSED:
+            videoAfterTakeover.remove(id)
             newState = .End
         default:
             newState = nil
