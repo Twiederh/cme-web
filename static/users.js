@@ -29,13 +29,18 @@
       ${D.users.map(u => `<tr><td>${esc(u.name || u.key)}<br><span class="muted mono" style="font-size:12px">${esc(u.key)}</span></td>
         <td>${u.admin ? badge("ok", "Administrator") : badge("neutral", "Benutzer")}</td>
         <td>${fmt(u.ts)}${u.provider ? ` <span class="muted">${esc(u.provider)}</span>` : ""}</td>
-        <td class="mono">${u.numbers.length ? u.numbers.map(esc).join("<br>") : '<span class="muted">keine</span>'}</td>
-        <td><div class="actions"><button class="small" data-uedit="${esc(u.key)}">${open === u.key ? "Schließen" : "Rufnummern"}</button>
+        <td class="mono">${u.numbers.length ? u.numbers.map(esc).join("<br>") : '<span class="muted">keine</span>'}${u.sip_domain
+          ? `<br><span class="muted" style="font-size:12px">Absender @${esc(u.sip_domain)}</span>` : ""}</td>
+        <td><div class="actions"><button class="small" data-uedit="${esc(u.key)}">${open === u.key ? "Schließen" : "Bearbeiten"}</button>
           ${u.key !== D.me ? `<button class="small danger" data-udel="${esc(u.key)}">Entfernen</button>` : ""}</div></td></tr>
         ${open === u.key ? `<tr><td colspan="5"><form data-uform="${esc(u.key)}">
           <div style="display:flex;flex-wrap:wrap;gap:4px 18px;margin:4px 0 10px">${D.numbers.map(n => `<label class="check" style="margin:0">
             <input type="checkbox" name="n" value="${esc(n.number)}" ${u.numbers.includes(n.number) ? "checked" : ""}> ${esc(numLabel(n))}</label>`).join("")
             || '<span class="muted">Keine Rufnummern am Router gefunden.</span>'}</div>
+          ${D.domains && D.domains.length ? `<div class="row"><div><label>Absender bei Anrufen nach draußen (SIP-Adresse)</label>
+            <select name="sd"><option value="">wie die E-Mail-Adresse (${esc(u.key.split("@")[0])}@${esc(u.key.split("@").pop())})</option>
+            ${D.domains.map(d => `<option value="${esc(d)}" ${u.sip_domain === d ? "selected" : ""}>${esc(u.key.split("@")[0])}@${esc(d)}</option>`).join("")}
+            </select></div><div></div></div>` : ""}
           <div class="actions"><button class="primary small" type="submit">Speichern</button></div>
           <div class="msg"></div></form></td></tr>` : ""}`).join("")
         || `<tr><td colspan="5" class="empty">Noch niemand angemeldet.</td></tr>`}</tbody></table>
@@ -74,7 +79,8 @@
     if (f.dataset.uform) {
       const key = f.dataset.uform;
       const numbers = [...f.querySelectorAll("input[name=n]:checked")].map(i => i.value);
-      const j = await api(`/api/users/${encodeURIComponent(key)}`, { method: "PUT", body: JSON.stringify({ numbers }) });
+      const sip_domain = f.sd ? f.sd.value : "";
+      const j = await api(`/api/users/${encodeURIComponent(key)}`, { method: "PUT", body: JSON.stringify({ numbers, sip_domain }) });
       if (!j.ok) { showMsg(f.querySelector(".msg"), false, j.error || "Fehler"); return; }
       open = null;
       await load();

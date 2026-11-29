@@ -63,6 +63,10 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         f = auth.get("whoami")
         return f() if f else {"admin": True, "key": "", "name": ""}
 
+    def sip_domains() -> list[str]:
+        f = app.config.get("SIP_DOMAINS")
+        return f() if f else []
+
     def my_numbers(u: dict) -> list[str]:
         return list(load()["users"].get(u.get("key", ""), {}).get("numbers", []))
 
@@ -271,8 +275,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             dns = []
         faxes = [{"number": x["number"], "name": x.get("name", ""), "kind": "fax"} for x in (f["numbers"]() if f else [])]
         keys = sorted(set(d["users"]) | set(d["seen"]))
-        users = [{"key": k, "numbers": d["users"].get(k, {}).get("numbers", []), **d["seen"].get(k, {})} for k in keys]
-        return jsonify(ok=True, users=users, numbers=dns + faxes, me=(me() or {}).get("key", ""))
+        users = [{"key": k, "numbers": d["users"].get(k, {}).get("numbers", []),
+                  "sip_domain": d["users"].get(k, {}).get("sip_domain", ""), **d["seen"].get(k, {})} for k in keys]
+        return jsonify(ok=True, users=users, numbers=dns + faxes, me=(me() or {}).get("key", ""), domains=sip_domains())
 
     @app.put("/api/users/<path:key>")
     def users_put(key):
@@ -287,10 +292,17 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                 raise PortalError(f"Ungültige Rufnummer: {n}")
             if n not in nums:
                 nums.append(n)
+        # Absender-Domain für Anrufe nach draußen (leer = wie die E-Mail-Adresse), siehe phoneapp.write_sip_aliases
+        sd = str(b.get("sip_domain") or "").strip().lower()
+        if sd and sd not in sip_domains():
+            raise PortalError(f"Unbekannte SIP-Domain: {sd}")
         with lock:
             d = load()
-            if nums:
-                d["users"][key] = {"numbers": nums}
+            old = d["users"].get(key, {})
+            if nums or sd:
+                d["users"][key] = {**old, "numbers": nums, "sip_domain": sd}
+                if not sd:
+                    d["users"][key].pop("sip_domain")
             else:
                 d["users"].pop(key, None)
             save(d)

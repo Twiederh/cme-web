@@ -813,10 +813,6 @@ route[EXT_CHECK] {
 
 # Neue Anfragen von draußen: Anrufe an <name>@${PUBLIC_DOMAIN} zur CME; über TLS auch die Apps (FROM_APP)
 route[FROM_OUTSIDE] {
-	# Fehlersuche: ganze Anfrage von draußen (SRTP-Schlüssel maskiert)
-	if (is_method("INVITE")) {
-		xlog("L_INFO", "DEBUG INVITE von draußen ($si über $pr):\n$(mb{re.subst,#inline:[A-Za-z0-9+/=]+#inline:***#g})\n");
-	}
 	if (is_method("OPTIONS") && ($rU == $null || $rU == "")) {
 		sl_send_reply("200", "OK");
 		exit;

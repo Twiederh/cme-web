@@ -185,6 +185,19 @@ open(_db + "/al", "w").write(al[0])
 p2h.aliases(__import__("pathlib").Path(_db + "/al"), __import__("pathlib").Path(_db))
 tab = open(_db + "/sip_alias").read()
 check("anna.b:0:0:+4961874191283:0" in tab and "n=anna.b:0:0:Anna Bär B.:0" in tab, f"htable mit Namen {tab}")
+# Absender-Domain je Benutzer wählbar (nur bekannte Domains)
+r = c.put("/api/users/anna.b@example.de", json={"numbers": ["+4961874191283"], "sip_domain": "fremd.de"}, headers=HX).get_json()
+check(not r["ok"], "unbekannte Absender-Domain abgelehnt")
+c.post("/api/phoneapp/settings", json={"sip_domains": "andere.de"}, headers=HX)
+c.put("/api/users/anna.b@example.de", json={"numbers": ["+4961874191283"], "sip_domain": "andere.de"}, headers=HX)
+al = [open(p + "/sip-aliases").read() for p in (d + "/push", P) if os.path.exists(p + "/sip-aliases")]
+check("@e anna.b andere.de\n" in al[0], f"Absender-Domain gewählt {al}")
+u = [x for x in c.get("/api/users", headers=HX).get_json()["users"] if x["key"] == "anna.b@example.de"][0]
+check(u["sip_domain"] == "andere.de", "Absender-Domain in /api/users")
+c.put("/api/users/anna.b@example.de", json={"numbers": ["+4961874191283"], "sip_domain": ""}, headers=HX)
+al = [open(p + "/sip-aliases").read() for p in (d + "/push", P) if os.path.exists(p + "/sip-aliases")]
+check("@e " not in al[0], "wie E-Mail-Adresse -> kein @e")
+c.post("/api/phoneapp/settings", json={"sip_domains": ""}, headers=HX)
 c.delete("/api/users/anna.b@example.de", headers=HX)
 al = [open(p + "/sip-aliases").read() for p in (d + "/push", P) if os.path.exists(p + "/sip-aliases")]
 check(al[0] == "version:1\n", "Benutzer gelöscht -> Adresse weg")

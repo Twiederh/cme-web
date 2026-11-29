@@ -264,15 +264,18 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                     # Name für die Gegenstelle draußen: eingetragen oder aus der letzten Anmeldung (OIDC)
                     nm = alias_name(u.get("name") or (seen_users.get(key) or {}).get("name"))
                     lines.append(f"{local} {nums[0]} {nm}".rstrip())
-                    if d != dom:
-                        # Identität nach draußen wie die E-Mail-Adresse (Kamailio: e=<name>)
-                        lines.append(f"@e {local} {d}")
+                    # Identität nach draußen: gewählte Absender-Domain (Tab Benutzer), sonst wie die E-Mail-Adresse
+                    # (Kamailio: e=<name>). Beispiel: Webex führt name@<Hauptdomain> schon als eigenen Alias.
+                    out = u.get("sip_domain") if u.get("sip_domain") in doms else d
+                    if out != dom:
+                        lines.append(f"@e {local} {out}")
         try:
             _write(aliases_path, "\n".join(lines) + "\n", 0o644)
         except OSError as e:
             print(f"Softphone: {aliases_path} nicht beschreibbar ({e})", flush=True)
 
     app.config["SIP_ALIASES"] = write_sip_aliases
+    app.config["SIP_DOMAINS"] = sip_domains
 
     def mobile_account(name: str) -> dict:
         """{"number", "password"} des Mobilgeraets (Gross-/Kleinschreibung egal) oder {}"""
