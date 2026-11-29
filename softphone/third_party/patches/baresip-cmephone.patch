@@ -21,10 +21,26 @@ index e1d5ed2..291d3d8 100644
  		       const struct pl *value);
  int  ua_rm_custom_hdr(struct ua *ua, struct pl *name);
 diff --git a/src/call.c b/src/call.c
-index 9c14665..4b648d5 100644
+index 9c14665..a571b38 100644
 --- a/src/call.c
 +++ b/src/call.c
-@@ -1461,6 +1461,36 @@ bool call_has_video(const struct call *call)
+@@ -36,6 +36,7 @@ struct call {
+ 	struct call *xcall;       /**< Cross ref Transfer call              */
+ 	struct list streaml;      /**< List of mediastreams (struct stream) */
+ 	struct audio *audio;      /**< Audio stream                         */
++	struct picup_state *picup; /**< CME: INFO picture_fast_update      */
+ 	struct video *video;      /**< Video stream                         */
+ 	enum call_state state;    /**< Call state                           */
+ 	int32_t adelay;           /**< Auto answer delay in ms              */
+@@ -349,6 +350,7 @@ static void call_destructor(void *arg)
+ 	tmr_cancel(&call->tmr_reinv);
+ 
+ 	mem_deref(call->sess);
++	mem_deref(call->picup);
+ 	mem_deref(call->id);
+ 	mem_deref(call->local_uri);
+ 	mem_deref(call->local_name);
+@@ -1461,6 +1463,36 @@ bool call_has_video(const struct call *call)
   *
   * @return 0 if success, otherwise errorcode
   */
@@ -61,6 +77,96 @@ index 9c14665..4b648d5 100644
  int call_hold(struct call *call, bool hold)
  {
  	struct le *le;
+@@ -2134,6 +2166,77 @@ static void sipsess_send_info_handler(int err, const struct sip_msg *msg,
+ }
+ 
+ 
++/* eigenes Objekt statt des Anrufs: die Antwort kann nach dessen Ende kommen */
++struct picup_state {
++	uint64_t last;
++	bool pending;
++	bool off;
++};
++
++
++static void picup_info_resp_handler(int err, const struct sip_msg *msg,
++				    void *arg)
++{
++	struct picup_state *ps = arg;
++
++	ps->pending = false;
++
++	/* Gegenstelle kennt picture_fast_update nicht: nicht mehr fragen */
++	if (err || (msg && msg->scode >= 300)) {
++		ps->off = true;
++		info("call: picture_fast_update per INFO abgelehnt "
++		     "(%m, %u)\n", err, msg ? msg->scode : 0);
++	}
++	mem_deref(ps);
++}
++
++
++/* CME Phone: Schlüsselbild per SIP-INFO anfordern, höchstens 1x pro s */
++void call_send_picup(struct call *call)
++{
++	static const char xml[] =
++		"<?xml version=\"1.0\" encoding=\"utf-8\" ?>"
++		"<media_control><vc_primitive><to_encoder>"
++		"<picture_fast_update/>"
++		"</to_encoder></vc_primitive></media_control>";
++	struct picup_state *ps;
++	struct mbuf *body;
++	uint64_t now = tmr_jiffies();
++	int err;
++
++	if (!call || call->state != CALL_STATE_ESTABLISHED)
++		return;
++	if (!call->picup) {
++		call->picup = mem_zalloc(sizeof(*call->picup), NULL);
++		if (!call->picup)
++			return;
++	}
++	ps = call->picup;
++	if (ps->off || ps->pending)
++		return;
++	if (ps->last && now - ps->last < 1000)
++		return;
++
++	body = mbuf_alloc(sizeof(xml));
++	if (!body)
++		return;
++	mbuf_write_str(body, xml);
++	mbuf_set_pos(body, 0);
++
++	err = sipsess_info(call->sess, "application/media_control+xml",
++			   body, picup_info_resp_handler, mem_ref(ps));
++	mem_deref(body);
++	if (err) {
++		mem_deref(ps);
++		warning("call: picture_fast_update INFO: %m\n", err);
++		return;
++	}
++	ps->pending = true;
++	ps->last = now;
++	info("call: Schlüsselbild per INFO angefordert\n");
++}
++
++
+ static void sipsess_info_handler(struct sip *sip, const struct sip_msg *msg,
+ 				 void *arg)
+ {
+diff --git a/src/core.h b/src/core.h
+index c22060e..ee61271 100644
+--- a/src/core.h
++++ b/src/core.h
+@@ -178,6 +178,7 @@ int  call_accept(struct call *call, struct sipsess_sock *sess_sock,
+ 		 const struct sip_msg *msg);
+ int  call_sdp_get(const struct call *call, struct mbuf **descp, bool offer);
+ int  call_info(struct re_printf *pf, const struct call *call);
++void call_send_picup(struct call *call);
+ int  call_reset_transp(struct call *call, const struct sa *laddr);
+ void call_set_xrtpstat(struct call *call);
+ void call_set_custom_hdrs(struct call *call, const struct list *hdrs);
 diff --git a/src/ua.c b/src/ua.c
 index 4d8441c..da6dc8a 100644
 --- a/src/ua.c
@@ -105,7 +211,7 @@ index 4d8441c..da6dc8a 100644
   * Start registration of a User-Agent
   *
 diff --git a/src/video.c b/src/video.c
-index 545ce50..8ddc707 100644
+index 545ce50..e5e6c7f 100644
 --- a/src/video.c
 +++ b/src/video.c
 @@ -281,6 +281,11 @@ static void video_destructor(void *arg)
@@ -120,3 +226,15 @@ index 545ce50..8ddc707 100644
  	/* transmit */
  	if (re_atomic_rlx(&vtx->run)) {
  		re_atomic_rlx_set(&vtx->run, false);
+@@ -698,6 +703,11 @@ static void request_picture_update(struct vrx *vrx)
+ 	/* send RTCP FIR to peer */
+ 	send_fir(v->strm, v->nack_pli);
+ 
++	/* CME Phone: Webex/Cisco beachten RTCP-PLI/FIR nicht, sie erwarten
++	 * SIP-INFO picture_fast_update (v->arg ist der Anruf) */
++	if (v->arg)
++		call_send_picup(v->arg);
++
+ 	++vrx->n_picup;
+ }
+ 
