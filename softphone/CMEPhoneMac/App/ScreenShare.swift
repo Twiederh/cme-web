@@ -59,16 +59,23 @@ final class ScreenShare: NSObject, ObservableObject, SCContentSharingPickerObser
             item.tag = mode.rawValue
             menu.addItem(item)
         }
+        menuCall = id
         NSApp.activate(ignoringOtherApps: true)
-        if !menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil) { pendingCall = nil }
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
 
+    /// Gespräch, für das das Menü offen war (pendingCall kann bis zur Auswahl schon zurückgesetzt sein)
+    private var menuCall: String?
+
     @objc private func pick(_ item: NSMenuItem) {
-        guard let style = SCShareableContentStyle(rawValue: item.tag) else { return }
+        guard let style = SCShareableContentStyle(rawValue: item.tag), let id = menuCall else { return }
+        pendingCall = id
         if style == .window {
             // eigene Übersicht: Klick teilt sofort
             WindowPicker.shared.present(onPick: { [weak self] w in
-                self?.apply(SCContentFilter(desktopIndependentWindow: w))
+                guard let self else { return }
+                self.pendingCall = id
+                self.apply(SCContentFilter(desktopIndependentWindow: w))
             }, onCancel: { [weak self] in
                 SIPManager.shared.log("Fensterauswahl geschlossen")
                 if self?.callId == nil { self?.pendingCall = nil }
