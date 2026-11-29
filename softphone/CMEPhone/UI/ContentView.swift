@@ -212,8 +212,8 @@ struct ContentView: View {
 
     private func callCard(_ call: SIPManager.CallInfo) -> some View {
         let ph = phase(call)
-        return VStack(spacing: 16) {
-            VStack(spacing: 4) {
+        return VStack(spacing: ph == .active && call.hasVideo ? 10 : 16) {
+            VStack(spacing: ph == .active && call.hasVideo ? 2 : 4) {
                 Text(call.displayName.isEmpty ? call.remote : call.displayName)
                     .font(.title2.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.6)
                 if !call.displayName.isEmpty { Text(call.remote).font(.callout).foregroundStyle(.secondary) }
@@ -226,22 +226,24 @@ struct ContentView: View {
                 // Die Video-Layer können nur in EINER Ansicht hängen: solange das Vollbild offen ist, hier nur ein
                 // Platzhalter – sonst holten sich Karte und Vollbild die Layer bei jedem Neuzeichnen gegenseitig weg
                 // (Bild fror ein, Hauptthread hing).
+                // Höhe nach dem sichtbaren Bereich (nicht fest 3:4): sonst passten Karte und Knöpfe auf dem iPhone
+                // nicht auf den Bildschirm. Das Bild der Gegenseite wird im Feld eingepasst (Querformat von Webex).
                 ZStack(alignment: .bottomTrailing) {
                     if videoFullCall == call.id {
                         RoundedRectangle(cornerRadius: 14).fill(.black)
-                            .aspectRatio(3 / 4, contentMode: .fit)
                     } else {
                         VideoLayerView(remote: true)
-                            .aspectRatio(3 / 4, contentMode: .fit)
+                            .background(.black)
                             .clipShape(RoundedRectangle(cornerRadius: 14))
                         VideoLayerView(remote: false)
-                            .frame(width: 84, height: 112)
+                            .frame(width: 66, height: 88)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.4)))
                             .padding(8)
                     }
                 }
-                .frame(maxHeight: 420)
+                .frame(maxWidth: .infinity)
+                .containerRelativeFrame(.vertical) { h, _ in min(h * 0.36, 420) }
                 .contentShape(Rectangle())
                 .onTapGesture { videoFullCall = call.id }
                 .overlay(alignment: .topLeading) {
@@ -277,6 +279,7 @@ struct ContentView: View {
                     CallKitProvider.shared.requestEnd(callId: call.id)
                 }
             case .active:
+                let small = call.hasVideo    // mit Video kleinere Knöpfe, damit alles auf das iPhone passt
                 if showDTMF {
                     Text(dtmf.isEmpty ? " " : dtmf).font(.title2.monospacedDigit()).lineLimit(1).truncationMode(.head)
                     DialKeypad(shape: .circle, keySize: CGSize(width: 70, height: 70), spacing: 14) { key in
@@ -286,32 +289,39 @@ struct ContentView: View {
                         CallKitProvider.shared.requestDTMF(callId: call.id, digits: key)
                     }
                 }
-                HStack(spacing: 22) {
+                HStack(spacing: small ? 14 : 22) {
                     RoundButton(symbol: sip.micMuted ? "mic.slash.fill" : "mic.slash", color: sip.micMuted ? .orange : .gray,
-                                label: "Stumm", enabled: true) {
+                                label: "Stumm", enabled: true, size: small ? 50 : 64) {
                         CallKitProvider.shared.requestMute(callId: call.id, muted: !sip.micMuted)
                     }
                     RoundButton(symbol: "circle.grid.3x3.fill", color: showDTMF ? .blue : .gray,
-                                label: showDTMF ? "Ausblenden" : "Tastatur", enabled: true) { showDTMF.toggle() }
+                                label: showDTMF ? "Ausblenden" : "Tastatur", enabled: true, size: small ? 50 : 64) { showDTMF.toggle() }
                     RoundButton(symbol: sip.speakerOn ? "speaker.wave.3.fill" : "speaker.wave.2",
-                                color: sip.speakerOn ? .blue : .gray, label: "Lautsprecher", enabled: true) {
+                                color: sip.speakerOn ? .blue : .gray, label: "Lautsprecher", enabled: true,
+                                size: small ? 50 : 64) {
                         sip.toggleSpeaker()
                     }
+                    if small {
+                        RoundButton(symbol: "video.slash.fill", color: .gray, label: "Video aus", enabled: true, size: 50) {
+                            sip.setVideo(callId: call.id, enabled: false)
+                        }
+                    }
                 }
-                HStack(spacing: 22) {
+                HStack(spacing: small ? 14 : 22) {
                     RoundButton(symbol: rec.isOn ? "stop.fill" : "record.circle",
                                 color: rec.isOn ? .red : .gray, label: rec.isOn ? "Aufnahme läuft" : "Aufnehmen",
-                                enabled: rec.available && !rec.busy) { rec.toggle() }
+                                enabled: rec.available && !rec.busy, size: small ? 50 : 64) { rec.toggle() }
                     RoundButton(symbol: call.isPaused ? "play.fill" : "pause.fill",
                                 color: call.isPaused ? .orange : .gray,
-                                label: call.isPaused ? "Fortsetzen" : "Halten", enabled: true) {
+                                label: call.isPaused ? "Fortsetzen" : "Halten", enabled: true, size: small ? 50 : 64) {
                         CallKitProvider.shared.requestHold(callId: call.id, held: !call.isPaused)
                     }
-                    RoundButton(symbol: "phone.down.fill", color: .red, label: "Auflegen", enabled: true) {
+                    RoundButton(symbol: "phone.down.fill", color: .red, label: "Auflegen", enabled: true,
+                                size: small ? 50 : 64) {
                         CallKitProvider.shared.requestEnd(callId: call.id)
                     }
                 }
-                if settings.videoEnabled {
+                if settings.videoEnabled && !small {
                     Button { sip.setVideo(callId: call.id, enabled: !call.hasVideo) } label: {
                         Label(call.hasVideo ? "Video aus" : "Video einschalten",
                               systemImage: call.hasVideo ? "video.slash.fill" : "video.fill")
@@ -321,7 +331,7 @@ struct ContentView: View {
                 if !rec.available, !rec.help.isEmpty { Text(rec.help).font(.caption).foregroundStyle(.secondary) }
             }
         }
-        .padding(18)
+        .padding(ph == .active && call.hasVideo ? 12 : 18)
         .frame(maxWidth: .infinity)
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 22))
         .overlay(alignment: .topTrailing) {
@@ -446,12 +456,13 @@ private struct VideoFullScreen: View {
 
 private struct RoundButton: View {
     let symbol: String, color: Color, label: String, enabled: Bool
+    var size: CGFloat = 64
     let action: () -> Void
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 6) {
-                Image(systemName: symbol).font(.title2).foregroundStyle(.white)
-                    .frame(width: 64, height: 64).background(color, in: Circle())
+            VStack(spacing: size < 60 ? 4 : 6) {
+                Image(systemName: symbol).font(size < 60 ? .title3 : .title2).foregroundStyle(.white)
+                    .frame(width: size, height: size).background(color, in: Circle())
                 Text(label).font(.caption).foregroundStyle(.secondary)
             }
         }
