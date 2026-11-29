@@ -44,6 +44,10 @@ final class ToastController: ObservableObject {
     @Published var dismissed = Set<String>()
 
     private var panel: NSPanel?
+    /// Bildschirmteilen mit Leiste oben: Toast des laufenden Gesprächs ausblenden (die Leiste übernimmt)
+    var suppressActive = false {
+        didSet { if oldValue != suppressActive, toast != nil { presentPanel() } }
+    }
     /// Lage des Toasts (für das Videofenster beim Bildschirmteilen)
     var panelFrame: NSRect? { panel?.isVisible == true ? panel?.frame : nil }
     private var cancellables = Set<AnyCancellable>()
@@ -56,6 +60,7 @@ final class ToastController: ObservableObject {
     private var settings: PhoneSettings { .shared }
 
     func setup() {
+        _ = ShareBarController.shared
         Publishers.CombineLatest4(sip.$calls, desk.$status, settings.$macMode, desk.$pendingDial)
             .combineLatest(sip.$heldOnLine)
             .receive(on: RunLoop.main)
@@ -189,6 +194,7 @@ final class ToastController: ObservableObject {
             panel = p
         }
         guard let panel, let screen = NSScreen.main else { return }
+        if suppressActive, toast?.phase == .active { panel.orderOut(nil); return }
         let height = Self.toastHeight
         if !panel.isVisible {
             let f = screen.visibleFrame
@@ -412,7 +418,13 @@ struct CallToastView: View {
                 RoundKey(symbol: "phone.arrow.down.left.fill", color: .green,
                          help: "Übernehmen – das Gespräch wird auf diesem Mac fortgesetzt") { model.answer() }
             case .active:
-                if settings.videoEnabled, case .softphone(let id) = t.source {
+                if case .softphone(let id) = t.source, screen.isSharing(id) {
+                    // Teilen mit Fenster rechts unten: zurück zur Leiste oben
+                    RoundKey(symbol: "menubar.rectangle", color: Color(white: 0.5),
+                             help: "Stattdessen Leiste oben (Videobild ausklappbar)") {
+                        ShareBarController.shared.layout = .bar
+                    }
+                } else if settings.videoEnabled, case .softphone(let id) = t.source {
                     RoundKey(symbol: t.video ? "video.slash.fill" : "video.fill", color: Color(white: 0.5),
                              help: t.video ? "Video aus" : "Video einschalten") {
                         SIPManager.shared.setVideo(callId: id, enabled: !t.video)
@@ -524,15 +536,16 @@ struct RoundKey: View {
     let color: Color
     let help: String
     var enabled = true
+    var size: CGFloat = 42
     let action: () -> Void
     @State private var hover = false
 
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 18, weight: .semibold))
+                .font(.system(size: size * 0.43, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 42, height: 42)
+                .frame(width: size, height: size)
                 .background(Circle().fill(color.opacity(hover ? 1 : 0.92)))
         }
         .buttonStyle(.plain)

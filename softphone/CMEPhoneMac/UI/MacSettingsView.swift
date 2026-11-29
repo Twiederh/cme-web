@@ -152,6 +152,7 @@ private struct GeneralTab: View {
 private struct MediaTab: View {
     @EnvironmentObject private var settings: PhoneSettings
     @EnvironmentObject private var sip: SIPManager
+    @ObservedObject private var shareBar = ShareBarController.shared
     @State private var devices: [(id: String, name: String, record: Bool, play: Bool)] = []
     @State private var cameras: [String] = []
 
@@ -177,9 +178,14 @@ private struct MediaTab: View {
                     ForEach(cameras, id: \.self) { Text(Self.cameraName($0)).tag($0) }
                 }
                 .disabled(!settings.videoEnabled)
+                Picker("Beim Bildschirmteilen", selection: $shareBar.layout) {
+                    ForEach(ShareLayout.allCases) { Text($0.title).tag($0) }
+                }
+                .disabled(!settings.videoEnabled)
             } header: { Text("Video") } footer: {
                 Text("Das Bild erscheint in einem eigenen Fenster: verschieben am Bild, Größe an den Rändern ändern. "
-                     + "Position und Größe bleiben für das nächste Gespräch gespeichert.")
+                     + "Position und Größe bleiben für das nächste Gespräch gespeichert. Beim Bildschirmteilen zeigt "
+                     + "die Leiste oben die Knöpfe und auf Wunsch das Videobild; umschaltbar auch in Leiste und Toast.")
             }
             Section("Audio-Codecs (ziehen = Priorität)") {
                 List {

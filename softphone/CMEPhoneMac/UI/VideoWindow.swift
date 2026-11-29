@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import Combine
 
 /// Videobild eines Softphone-Gesprächs in einem eigenen Fenster: frei verschiebbar (am Bild ziehen), Größe an den
 /// Rändern änderbar (Seitenverhältnis 16:9), schwebt über anderen Fenstern. Position und Größe merkt sich macOS
@@ -13,14 +12,23 @@ final class VideoWindowController: NSObject, NSWindowDelegate {
     private var callId: String?
     /// Lage vor dem Bildschirmteilen (danach dorthin zurück)
     private var frameBeforeShare: NSRect?
-    private var shareSub: AnyCancellable?
 
-    private override init() {
-        super.init()
-        // Bildschirm teilen: Fenster klein nach rechts unten (über den Toast), damit der eigene Bildschirm frei ist
-        shareSub = ScreenShare.shared.$callId.removeDuplicates().sink { [weak self] id in
-            MainActor.assumeIsolated { self?.sharing(id != nil) }
+    /// Bildschirmteilen mit Leiste oben: Bild nur in der Leiste, Fenster weg
+    private var suppressed = false
+
+    /// Vom ShareBarController: Teilen an/aus und in welcher Anordnung
+    func shareChanged(sharing on: Bool, corner: Bool) {
+        if on && !corner {
+            suppressed = true
+            panel?.orderOut(nil)
+            panel?.contentView = nil
+            return
         }
+        if suppressed {
+            suppressed = false
+            if let callId { show(callId: callId) }
+        }
+        sharing(on && corner)
     }
 
     private func sharing(_ on: Bool) {
@@ -45,6 +53,7 @@ final class VideoWindowController: NSObject, NSWindowDelegate {
     /// Zeigt das Fenster für dieses Gespräch (bzw. lässt es offen)
     func show(callId: String) {
         self.callId = callId
+        if suppressed { return }
         if panel == nil {
             let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 640, height: 360),
                             styleMask: [.titled, .closable, .resizable, .fullSizeContentView, .nonactivatingPanel],
@@ -76,6 +85,7 @@ final class VideoWindowController: NSObject, NSWindowDelegate {
     /// Gespräch ohne Video bzw. beendet
     func hide() {
         callId = nil
+        suppressed = false
         // Lage von vor dem Teilen fürs nächste Gespräch merken (Autosave)
         if let old = frameBeforeShare { panel?.setFrame(old, display: false); frameBeforeShare = nil }
         panel?.orderOut(nil)
