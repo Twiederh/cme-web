@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import ScreenCaptureKit
+import AppKit
 import CMESIP
 
 /// Bildschirm teilen im Gespräch: Statt der Kamera geht der ausgewählte Bildschirm, eine App oder ein Fenster
@@ -47,11 +48,28 @@ final class ScreenShare: NSObject, ObservableObject, SCContentSharingPickerObser
     func isSharing(_ id: String) -> Bool { callId == id }
 
     /// Auswahldialog zeigen; die Freigabe startet, sobald etwas ausgewählt ist
+    /// Menü an der Maus: Bildschirm, App oder Fenster – dann der Systemdialog genau für diese Art
     func start(callId id: String) {
         pendingCall = id
+        let menu = NSMenu()
+        for (title, mode) in [("Bildschirm …", SCShareableContentStyle.display), ("App …", .application),
+                              ("Fenster …", .window)] {
+            let item = NSMenuItem(title: title, action: #selector(pick(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = mode.rawValue
+            menu.addItem(item)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        if !menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil) { pendingCall = nil }
+    }
+
+    @objc private func pick(_ item: NSMenuItem) {
+        guard let style = SCShareableContentStyle(rawValue: item.tag) else { return }
         let p = SCContentSharingPicker.shared
         p.isActive = true
-        p.present()
+        // Menüleisten-App: ohne Aktivierung wertet macOS den Klick auf ein Fenster als Abbruch
+        NSApp.activate(ignoringOtherApps: true)
+        p.present(using: style)
     }
 
     func stop() {
@@ -86,7 +104,7 @@ final class ScreenShare: NSObject, ObservableObject, SCContentSharingPickerObser
         let err = cmesip_set_screen(id, true)
         if err == 0 {
             callId = id
-            SIPManager.shared.log("Bildschirmfreigabe: \(Self.describe(filter))")
+            SIPManager.shared.log("Bildschirmfreigabe: \(Self.describe(filter)) \(Int(filter.contentRect.width))x\(Int(filter.contentRect.height))")
         } else {
             cmesip_screen_filter(nil)
             SIPManager.shared.log(err == ENOTSUP ? "Bildschirm teilen geht nur in einem Gespräch mit Video"
@@ -109,7 +127,11 @@ final class ScreenShare: NSObject, ObservableObject, SCContentSharingPickerObser
     nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter,
                                           for stream: SCStream?) {
         let box = FilterBox(filter: filter)
-        Task { @MainActor in self.apply(box.filter) }
+        let hasStream = stream != nil
+        Task { @MainActor in
+            SIPManager.shared.log("Bildschirmfreigabe: Auswahl \(Self.describe(box.filter))\(hasStream ? " (laufende Aufnahme)" : "")")
+            self.apply(box.filter)
+        }
     }
 
     nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker, didCancelFor stream: SCStream?) {
