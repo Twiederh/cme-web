@@ -128,7 +128,7 @@
 
       <h3>Verbindung ${conn}</h3>
       <form id="f-jt-conn"><div class="row" style="grid-template-columns: 2fr 1fr 80px">
-        <div><label>Jitsi-Server (SSH)</label><input name="host" value="${esc(s.host)}" placeholder="192.168.2.111" class="mono"></div>
+        <div><label>Jitsi-Server (SSH)</label><input name="host" value="${esc(s.host)}" placeholder="jitsi.example.de" class="mono"></div>
         <div><label>SSH-Benutzer (sudo ohne Passwort)</label><input name="user" value="${esc(s.user)}" class="mono"></div>
         <div><label>Port</label><input name="port" value="${esc(s.port)}" class="mono"></div></div>
         <button type="submit">Speichern und verbinden</button><div class="msg" id="m-jt-conn"></div></form>

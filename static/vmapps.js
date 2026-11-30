@@ -63,7 +63,7 @@
           <div class="row">
             <div><label>PDF *</label><input name="file" type="file" accept="application/pdf,.pdf" required></div>
             <div><label>Kopfzeile <span class="muted">(oben auf jeder Seite)</span></label>
-              <input name="header" maxlength="50" placeholder="z. B. Thomas Wiederhold"></div>
+              <input name="header" maxlength="50" placeholder="z. B. Firma Muster"></div>
           </div>
           <div class="hint">Die Zielnummer so eingeben, wie man sie am Telefon wählt. Asterisk ruft über den Router an
             (G.711, Absender wie gewählt) – am Provider-Dial-Peer muss Fax durchgereicht werden

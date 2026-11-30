@@ -626,7 +626,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         return jsonify(ok=True, enabled=settings()["enabled"], host=host, port=port, running=a is not None,
                        error=missing or info["error"], last=int(info["last"]),
                        subs=a.status() if a else [], candidates=info["candidates"],
-                       mobile=a.reg_status() if a else [], apps=a.app_status() if a else [], flexisip=flexisip)
+                       mobile=a.reg_status() if a else [], apps=a.app_status() if a else [], gateway=flexisip)
 
     @app.post("/api/sharedline")
     def sharedline_set():

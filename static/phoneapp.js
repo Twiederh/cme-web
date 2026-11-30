@@ -21,7 +21,7 @@
   async function load() {
     const [j, d, mob, sl] = await Promise.all([api("/api/phoneapp"), api("/api/phoneapp/devices"), api("/api/phoneapp/mobiles"),
       api("/api/sharedline").catch(() => ({}))]);
-    // Anmeldung der Mobilgeräte bei Flexisip (cme-web prüft das Passwort): Name (klein) -> Status
+    // Anmeldung der Mobilgeräte am Gateway (cme-web prüft das Passwort): Name (klein) -> Status
     const appReg = Object.fromEntries(((sl && sl.apps) || []).map(a => [a.name.toLowerCase(), a]));
     const cmeState = (x) => x.state === "REGISTERED"
       ? badge("ok", "an CME angemeldet") + (x.ip ? ` <span class="mono muted">${esc(x.ip)}</span>` : "")
@@ -43,7 +43,7 @@
     const lp = r.last_push && r.last_push.time
       ? `${esc(r.last_push.from || "?")} – ${esc(r.last_push.via || "…")} (${ago(r.last_push.time)})` : '<span class="muted">noch keiner</span>';
     b.innerHTML = `
-      <div class="hint">Die App meldet sich über das Push-Gateway (Flexisip) an CME an. Schläft die App, weckt sie der push-relay:
+      <div class="hint">Die App meldet sich über das SIP-Gateway (Kamailio) an CME an. Schläft die App, weckt sie der push-relay:
         im Heim-WLAN direkt über Local Push, unterwegs über Apple (APNs). Am Router wird jede App als Telefon vom Typ
         <b>CME Phone</b> angelegt (Gerätename <span class="mono">${esc(j.prefix)}&lt;Nebenstelle&gt;</span>, Tab Telefone).</div>
 
@@ -119,8 +119,8 @@ telephony-service
       <h3>Push-Gateway und Local Push</h3>
       <form id="f-pa-set">
         <div class="row">
-          <div><label>Gateway (DNS-Name oder IP von docker01)</label><input name="gateway_host" value="${esc(j.gateway_host)}" placeholder="sip-gw.example.de"></div>
-          <div><label>SIP-Port (Flexisip, TCP/UDP)</label><input name="gateway_port" type="number" value="${esc(j.gateway_port)}"></div>
+          <div><label>Gateway (DNS-Name oder IP des Docker-Hosts)</label><input name="gateway_host" value="${esc(j.gateway_host)}" placeholder="sip-gw.example.de"></div>
+          <div><label>SIP-Port (Gateway, TCP)</label><input name="gateway_port" type="number" value="${esc(j.gateway_port)}"></div>
         </div>
         <div class="row">
           <div><label>Local-Push-Port (TCP)</label><input name="localpush_port" type="number" value="${esc(j.localpush_port)}"></div>

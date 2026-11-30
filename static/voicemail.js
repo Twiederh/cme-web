@@ -34,7 +34,7 @@
     if (!V.enabled) {
       $("#c-vm").textContent = "";
       body.innerHTML = `<div class="body"><div class="hint">Die Voicemail ist noch nicht eingerichtet. Im Portainer-Stack
-        die Variablen <span class="mono">VM_HOST_IP</span> (IP des Docker-Hosts, z. B. docker01) und
+        die Variablen <span class="mono">VM_HOST_IP</span> (IP des Docker-Hosts) und
         <span class="mono">VM_AMI_SECRET</span> (beliebiges Passwort) setzen und neu deployen. Der Container
         <b>cme-voicemail</b> braucht auf dem Host UDP 5060 und 10000–10049.</div></div>`;
       return;
