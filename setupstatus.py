@@ -1,0 +1,516 @@
+"""
+setupstatus.py - Tab "Einrichtung": Statusseite mit Einrichtungs-Assistent
+
+Prüft die Schritte, die eine neue Umgebung braucht (Umgebungsvariablen, Zertifikat, DNS, Router, Proxy,
+Anmeldung, APNs, CME), und zeigt je Schritt: ok / Hinweis / fehlt / von Hand / aus.
+Wo cme-web an der CME schreiben darf, gibt es "Einrichten": erst eine Vorschau der Befehle, dann auf Knopfdruck
+an den Router (ohne Speichern; das geht wie sonst über "Konfiguration speichern").
+
+Selbst eingerichtet werden nur Teile, die sonst kein Tab anlegt:
+  - Docker-Host in der Trusted-Liste (voice service voip)
+  - Codec-Klasse 3 (G.722 + G.711) für Apps, Kamailio und Asterisk
+  - Anrufe aus dem Internet: voice class uri KAMAILIOEXT + Dial-Peer "incoming uri via" (VM_HOST_IP:CME_EXT_PORT)
+  - Rückruf an Adressen: Dial-Peer *9........ -> VM_HOST_IP:CME_EXT_PORT
+Voicemail, Aufzeichnung (media-class an den Trunks) und Jitsi richten ihre Tabs ein; hier steht nur der Zustand.
+
+Die Prüflogik (evaluate, fix_lines) ist ohne Flask testbar (tests/test_setupstatus.py).
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+import re
+import threading
+import time
+from pathlib import Path
+
+CODEC_TAG = "3"
+CODEC_LINES = ["voice class codec 3", " codec preference 1 g722-64", " codec preference 2 g711alaw",
+               " codec preference 3 g711ulaw"]
+EXT_URI = "KAMAILIOEXT"
+EXT_DESC = "Anrufe aus dem Internet (Kamailio)"
+CB_DESC = "Rueckruf an URI ueber Kamailio (*9 + 8 Ziffern)"
+CB_PATTERN = "*9........"
+
+# Zustände (Reihenfolge = Schwere)
+OK, INFO, OFF, MANUAL, WARN, BAD = "ok", "info", "off", "manual", "warn", "bad"
+
+
+# ---------------------------------------------------------------- running-config
+
+def sections(cfg: str) -> list[tuple[str, list[str]]]:
+    """Abschnitte der running-config: [(Kopfzeile, [Unterzeilen ohne Einrückung, auch verschachtelte])]"""
+    out: list[tuple[str, list[str]]] = []
+    for line in (cfg or "").splitlines():
+        if not line.strip() or line.startswith("!"):
+            continue
+        if not line.startswith(" "):
+            out.append((line.strip(), []))
+        elif out:
+            out[-1][1].append(" ".join(line.split()))
+    return out
+
+
+def dial_peers(cfg: str) -> dict[str, list[str]]:
+    res = {}
+    for head, lines in sections(cfg):
+        m = re.match(r"dial-peer voice (\d+) voip$", head)
+        if m:
+            res[m.group(1)] = lines
+    return res
+
+
+def uri_classes(cfg: str) -> dict[str, list[str]]:
+    res = {}
+    for head, lines in sections(cfg):
+        m = re.match(r"voice class uri (\S+) sip$", head)
+        if m:
+            res[m.group(1)] = lines
+    return res
+
+
+def block(cfg: str, head: str) -> list[str] | None:
+    for h, lines in sections(cfg):
+        if h == head:
+            return lines
+    return None
+
+
+def value(lines: list[str], key: str) -> str:
+    for l in lines:
+        if l.startswith(key + " "):
+            return l[len(key) + 1:].strip()
+    return ""
+
+
+def uri_matches(lines: list[str], hostport: str) -> bool:
+    """Passt eine URI-Klasse auf <ip>:<port>? (pattern = Regex wie bei der CME, host ipv4:<ip>)"""
+    for l in lines:
+        if l.startswith("pattern "):
+            try:
+                if re.search(l[8:].strip(), hostport):
+                    return True
+            except re.error:
+                continue
+    return False
+
+
+def cme_pattern(ip: str, port: int) -> str:
+    return ip.replace(".", r"\.") + f":{port}"
+
+
+def free_tag(used: set[str], start: int, stop: int = 9999) -> str:
+    for t in range(start, stop):
+        if str(t) not in used:
+            return str(t)
+    raise ValueError("kein freier Dial-Peer")
+
+
+def free_name(used: set[str], base: str) -> str:
+    if base not in used:
+        return base
+    i = 2
+    while f"{base}{i}" in used:
+        i += 1
+    return f"{base}{i}"
+
+
+def trusted(cfg: str, ip: str) -> bool:
+    lines = block(cfg, "voice service voip") or []
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    for l in lines:
+        m = re.match(r"ipv4 (\S+)(?: (\S+))?$", l)
+        if not m:
+            continue
+        try:
+            net = ipaddress.ip_network(f"{m.group(1)}/{m.group(2) or '255.255.255.255'}", strict=False)
+        except ValueError:
+            continue
+        if addr in net:
+            return True
+    return False
+
+
+def target_of(lines: list[str]) -> str:
+    return value(lines, "session target").removeprefix("ipv4:")
+
+
+def is_trunk(lines: list[str], host: str, uris: dict[str, list[str]]) -> bool:
+    """Dial-Peer zum bzw. vom Anbieter (nicht zu den eigenen Diensten auf dem Docker-Host)"""
+    tgt = value(lines, "session target")
+    if host and host in tgt:
+        return False
+    inc = value(lines, "incoming uri via") or value(lines, "incoming uri to")
+    if inc and host and any(l.startswith("pattern ") and cme_pattern(host, 0)[:-2] in l for l in uris.get(inc, [])):
+        return False          # kommt von Asterisk, Kamailio oder Jigasi
+    return bool(value(lines, "voice-class sip tenant") or tgt.startswith(("dns:", "sip-server")) or (inc and not tgt))
+
+
+# ---------------------------------------------------------------- Prüfungen
+
+def env_check(env: dict) -> dict:
+    groups = [
+        ("CME", ["CME_HOST", "CME_USER", "CME_PASSWORD"]),
+        ("Docker-Host und Dienste", ["VM_HOST_IP", "VM_AMI_SECRET", "SIP_DOMAIN"]),
+    ]
+    missing = [k for _, keys in groups for k in keys if not env.get(k, "").strip()]
+    if not (env.get("OIDC_PROVIDERS", "").strip() or env.get("CME_WEB_PASS", "").strip()):
+        missing.append("OIDC_PROVIDERS oder CME_WEB_USER/CME_WEB_PASS")
+    ext = [k for k in ("SIP_GW_NAME", "SIP_PUBLIC_DOMAIN", "CME_PUBLIC_URL") if not env.get(k, "").strip()]
+    if missing:
+        return {"state": BAD, "detail": "Es fehlen: " + ", ".join(missing)}
+    if env.get("OIDC_PROVIDERS", "").strip() and not env.get("CME_SECRET_KEY", "").strip():
+        return {"state": WARN, "detail": "CME_SECRET_KEY fehlt: Nach jedem Neustart müssen sich alle neu anmelden."}
+    if ext:
+        return {"state": INFO, "detail": "Grundausstattung vollständig. Für den Zugang von außen leer: " + ", ".join(ext)}
+    return {"state": OK, "detail": "Alle nötigen Werte gesetzt."}
+
+
+def ext_on(env: dict) -> bool:
+    return bool(env.get("SIP_GW_NAME", "").strip() and env.get("SIP_PUBLIC_DOMAIN", "").strip())
+
+
+def ports(env: dict) -> dict[str, int]:
+    def p(k, d):
+        try:
+            return int(env.get(k, "") or d)
+        except ValueError:
+            return d
+    return {"ext": p("CME_EXT_PORT", 5066), "conf": p("CONF_PORT", 5068), "tcp": p("EXT_SIP_PORT", 5060),
+            "tls": p("EXT_TLS_PORT", 5061), "udp": p("EXT_UDP_PORT", 5067), "vm": 5060}
+
+
+def cme_rows(cfg: str, env: dict, pilot: str = "8000") -> list[dict]:
+    host = env.get("VM_HOST_IP", "").strip()
+    pt = ports(env)
+    peers, uris = dial_peers(cfg), uri_classes(cfg)
+    rows = []
+
+    # Trusted-Liste
+    r = {"id": "cme-trusted", "area": "CME", "title": "Docker-Host in der Trusted-Liste (voice service voip)"}
+    if not host:
+        r.update(state=BAD, detail="VM_HOST_IP fehlt.")
+    elif trusted(cfg, host):
+        r.update(state=OK, detail=f"{host} ist eingetragen.")
+    else:
+        r.update(state=BAD, fix=True, detail=f"{host} fehlt: Die CME lehnt Anrufe von Kamailio und Asterisk ab.")
+    rows.append(r)
+
+    # Codec-Klasse 3
+    r = {"id": "cme-codec", "area": "CME", "title": "Codec-Klasse 3 (G.722 + G.711) für Apps und Dienste"}
+    cl = block(cfg, f"voice class codec {CODEC_TAG}")
+    if cl is None:
+        r.update(state=BAD, fix=True, detail="Fehlt. Ohne sie bekommen die Apps G.729 angeboten (488).")
+    elif any("g722" in l for l in cl) and any("g711" in l for l in cl):
+        r.update(state=OK, detail=", ".join(l.split()[-1] for l in cl if l.startswith("codec preference")))
+    else:
+        r.update(state=WARN, detail="Vorhanden, aber ohne G.722 oder G.711: " + "; ".join(cl))
+    rows.append(r)
+
+    # Voicemail (Tab Voicemail)
+    r = {"id": "cme-voicemail", "area": "CME", "title": f"Voicemail: Dial-Peer {pilot} zu Asterisk und zurück", "tab": "voicemail"}
+    to_vm = [t for t, l in peers.items() if value(l, "destination-pattern") == pilot and host and target_of(l) == f"{host}:{pt['vm']}"]
+    from_ast = [t for t, l in peers.items() if (u := value(l, "incoming uri via")) and uri_matches(uris.get(u, []), f"{host}:{pt['vm']}")]
+    if not host:
+        r.update(state=BAD, detail="VM_HOST_IP fehlt.")
+    elif to_vm and from_ast:
+        r.update(state=OK, detail=f"Dial-Peer {', '.join(to_vm)} hin, {', '.join(from_ast)} zurück.")
+    else:
+        miss = ([] if to_vm else [f"Dial-Peer {pilot} → {host}:{pt['vm']}"]) + ([] if from_ast else ["Dial-Peer für Anrufe von Asterisk"])
+        r.update(state=WARN, detail="Fehlt: " + ", ".join(miss) + ". Einrichten im Tab Voicemail.")
+    rows.append(r)
+
+    # Aufzeichnung (Tab Aufzeichnung): media-class an den Trunk-Dial-Peers
+    r = {"id": "cme-trunks", "area": "CME", "title": "Trunk-Dial-Peers mit media-class (Aufzeichnung)", "tab": "recording"}
+    trunks = {t: l for t, l in peers.items() if is_trunk(l, host, uris)}
+    with_mc = [t for t, l in trunks.items() if value(l, "media-class")]
+    without = [t for t in trunks if t not in with_mc]
+    if not trunks:
+        r.update(state=INFO, detail="Keine Trunk-Dial-Peers gefunden.")
+    elif not with_mc:
+        r.update(state=OFF, detail="Aufzeichnung aus (kein Trunk mit media-class). Einschalten im Tab Aufzeichnung.")
+    elif without:
+        r.update(state=INFO, detail=f"Mit media-class: {', '.join(with_mc)}; ohne: {', '.join(without)} "
+                                    "(z. B. Webex – nur nötig, wenn diese aufgezeichnet werden sollen).")
+    else:
+        r.update(state=OK, detail=f"Alle Trunks ({', '.join(with_mc)}) mit media-class.")
+    rows.append(r)
+
+    # Anrufe aus dem Internet
+    r = {"id": "cme-ext", "area": "CME", "title": f"Anrufe aus dem Internet: URI-Klasse und Dial-Peer (Kamailio :{pt['ext']})"}
+    hp = f"{host}:{pt['ext']}"
+    ext_uris = [n for n, l in uris.items() if host and uri_matches(l, hp)]
+    ext_peers = [t for t, l in peers.items() if value(l, "incoming uri via") in ext_uris]
+    if not ext_on(env):
+        r.update(state=OFF, detail="Zugang von außen ist aus (SIP_GW_NAME / SIP_PUBLIC_DOMAIN leer).")
+    elif not host:
+        r.update(state=BAD, detail="VM_HOST_IP fehlt.")
+    elif ext_peers:
+        r.update(state=OK, detail=f"Dial-Peer {', '.join(ext_peers)} (incoming uri via {value(peers[ext_peers[0]], 'incoming uri via')}).")
+    else:
+        r.update(state=BAD, fix=True, detail=f"Fehlt: Anrufe von {hp} landen sonst auf einem falschen Dial-Peer.")
+    rows.append(r)
+
+    # Rückruf an Adressen
+    r = {"id": "cme-callback", "area": "CME", "title": f"Rückruf an Adressen: Dial-Peer {CB_PATTERN} → Kamailio"}
+    cb = [t for t, l in peers.items() if value(l, "destination-pattern") == CB_PATTERN]
+    cb_ok = [t for t in cb if target_of(peers[t]) == hp]
+    if not ext_on(env):
+        r.update(state=OFF, detail="Zugang von außen ist aus.")
+    elif cb_ok:
+        r.update(state=OK, detail=f"Dial-Peer {', '.join(cb_ok)} → {hp}.")
+    elif cb:
+        r.update(state=WARN, detail=f"Dial-Peer {', '.join(cb)} zeigt auf {target_of(peers[cb[0]]) or '–'}, erwartet {hp}.")
+    else:
+        r.update(state=BAD, fix=True, detail="Fehlt: Rückrufe vom Tischtelefon an Webex-/SIP-Adressen gehen ins Leere.")
+    rows.append(r)
+
+    # Jitsi (Tab Jitsi)
+    r = {"id": "cme-jitsi", "area": "CME", "title": f"Jitsi: Anrufe von Jigasi (Kamailio :{pt['conf']})", "tab": "jitsi"}
+    hpc = f"{host}:{pt['conf']}"
+    j_uris = [n for n, l in uris.items() if host and uri_matches(l, hpc)]
+    j_in = [t for t, l in peers.items() if value(l, "incoming uri via") in j_uris]
+    rooms = [t for t, l in peers.items() if host and target_of(l) == hpc]
+    if not j_in and not rooms:
+        r.update(state=OFF, detail="Keine Jitsi-Räume eingerichtet.")
+    elif j_in:
+        r.update(state=OK, detail=f"Dial-Peer {', '.join(j_in)} von Jigasi, {len(rooms)} Raum/Räume.")
+    else:
+        r.update(state=WARN, detail="Räume vorhanden, aber kein Dial-Peer für Anrufe von Jigasi. Im Tab Jitsi neu speichern.")
+    rows.append(r)
+    return rows
+
+
+def fix_lines(row_id: str, cfg: str, env: dict) -> list[str]:
+    """Befehle für "Einrichten" (Konfigurationsmodus, Einrückung = Untermodus)"""
+    host = env.get("VM_HOST_IP", "").strip()
+    if not host:
+        raise ValueError("VM_HOST_IP fehlt.")
+    pt = ports(env)
+    peers, uris = dial_peers(cfg), uri_classes(cfg)
+    need_codec = block(cfg, f"voice class codec {CODEC_TAG}") is None
+    if row_id == "cme-trusted":
+        return ["voice service voip", " ip address trusted list", f"  ipv4 {host}"]
+    if row_id == "cme-codec":
+        if not need_codec:
+            raise ValueError("Codec-Klasse 3 gibt es schon; sie wird nicht überschrieben.")
+        return list(CODEC_LINES)
+    if row_id == "cme-ext":
+        hp = f"{host}:{pt['ext']}"
+        lines = list(CODEC_LINES) if need_codec else []
+        name = next((n for n, l in uris.items() if uri_matches(l, hp)), None)
+        if not name:
+            name = free_name(set(uris), EXT_URI)
+            lines += [f"voice class uri {name} sip", f" pattern {cme_pattern(host, pt['ext'])}"]
+        tag = free_tag(set(peers), pt["ext"])
+        return lines + [f"dial-peer voice {tag} voip", f" description {EXT_DESC}", " session protocol sipv2",
+                        " session transport udp", f" incoming uri via {name}", f" voice-class codec {CODEC_TAG}",
+                        " dtmf-relay rtp-nte", " no vad"]
+    if row_id == "cme-callback":
+        if any(value(l, "destination-pattern") == CB_PATTERN for l in peers.values()):
+            raise ValueError(f"Es gibt schon einen Dial-Peer mit {CB_PATTERN}; bitte im Tab Dial-Peers anpassen.")
+        lines = list(CODEC_LINES) if need_codec else []
+        tag = free_tag(set(peers), pt["ext"] + 1)
+        return lines + [f"dial-peer voice {tag} voip", f" description {CB_DESC}", f" destination-pattern {CB_PATTERN}",
+                        " session protocol sipv2", f" session target ipv4:{host}:{pt['ext']}", " session transport udp",
+                        f" voice-class codec {CODEC_TAG}", " dtmf-relay rtp-nte", " no vad"]
+    raise ValueError(f"Für „{row_id}“ gibt es kein Einrichten.")
+
+
+def manual_rows(env: dict) -> list[dict]:
+    """Schritte außerhalb von cme-web: nur Anleitung"""
+    gw = env.get("SIP_GW_NAME", "").strip() or "sip-gw.example.de"
+    host = env.get("VM_HOST_IP", "").strip() or "<VM_HOST_IP>"
+    pt = ports(env)
+    rtp = env.get("APP_RTP_PORTS", "").strip() or "40000-40199"
+    on = ext_on(env)
+    rows = [
+        {"id": "router", "area": "Router", "title": "Portweiterleitungen", "state": MANUAL if on else OFF,
+         "detail": "Zugang von außen ist aus." if not on else
+         f"An {host}: TCP {pt['tcp']}, TCP {pt['tls']}, UDP 5060 → {pt['udp']}, UDP {rtp}, TCP 443 → Reverse Proxy.",
+         "hint": "Die Prüfung von außen geht nur aus einem fremden Netz (z. B. Mobilfunk): "
+                 f"OPTIONS an {gw}:{pt['tls']} per TLS muss 200 liefern."},
+        {"id": "proxy", "area": "Reverse Proxy", "title": "Nur /client/v1/ nach außen", "state": MANUAL if on else OFF,
+         "detail": "Zugang von außen ist aus." if not on else
+         f"Proxy Host {gw} → https zum Traefik dieses Stacks. Traefik-Regel und Ratenbegrenzung sind im Stack.",
+         "hint": "Advanced: if ($uri !~ ^/client/v1/) { return 403; }  proxy_ssl_server_name on; "
+                 f"proxy_ssl_name {gw};  ($uri statt $request_uri, sonst kommt /client/v1/../../api durch)"},
+        {"id": "vpn", "area": "VPN", "title": "WireGuard für die Weboberfläche von unterwegs", "state": MANUAL,
+         "detail": "Außerhalb des Stacks. Für die Apps nicht nötig: Klingeln unterwegs läuft über APNs und das Gateway."},
+    ]
+    return rows
+
+
+def oidc_row(env: dict) -> dict:
+    provs = [p.strip() for p in env.get("OIDC_PROVIDERS", "").split(",") if p.strip()]
+    base = env.get("CME_PUBLIC_URL", "").strip().rstrip("/")
+    r = {"id": "oidc", "area": "Anmeldung", "title": "OIDC-Client im Identity Provider"}
+    if provs:
+        uris = [f"{base or '<CME_PUBLIC_URL>'}/auth/callback/{p}" for p in provs]
+        r.update(state=MANUAL if base else WARN,
+                 detail=("Redirect-URIs im Identity Provider eintragen: " if base else "CME_PUBLIC_URL fehlt. Redirect-URIs: ")
+                 + ", ".join(uris))
+    elif env.get("CME_WEB_PASS", "").strip():
+        r.update(state=INFO, detail="Anmeldung mit Benutzer und Passwort (CME_WEB_USER/CME_WEB_PASS), kein OIDC.")
+    else:
+        r.update(state=BAD, detail="Weder OIDC noch Passwort: Die Seite ist ohne Anmeldung erreichbar.")
+    return r
+
+
+def cert_row(env: dict, info: dict | None) -> dict:
+    r = {"id": "cert", "area": "Zertifikat", "title": "Zertifikat für das SIP-Gateway", "tab": "softphone"}
+    gw = env.get("SIP_GW_NAME", "").strip().lower()
+    if not ext_on(env):
+        r.update(state=OFF, detail="Zugang von außen ist aus.")
+    elif not info:
+        r.update(state=BAD, detail="Kein Zertifikat in /data/push/tls. Ohne Zertifikat startet Kamailio ohne TLS. "
+                                   "Im Tab Softphone beantragen.")
+    elif gw and gw not in [n.lower() for n in info.get("names", [])]:
+        r.update(state=BAD, detail=f"Zertifikat lautet auf {', '.join(info.get('names', []))}, nicht auf {gw}.")
+    elif info["days"] < 0:
+        r.update(state=BAD, detail=f"Abgelaufen ({info.get('issuer', '')}).")
+    elif info["days"] < 21:
+        r.update(state=WARN, detail=f"Läuft in {info['days']} Tagen ab, die Verlängerung hat offenbar nicht geklappt.")
+    else:
+        r.update(state=OK, detail=f"{info.get('issuer', '')}, gültig noch {info['days']} Tage.")
+    return r
+
+
+def dns_row(env: dict, res: dict | None, err: str = "") -> dict:
+    r = {"id": "dns", "area": "DNS", "title": "SRV-Einträge der SIP-Domains, A-Eintrag des Gateways", "tab": "softphone"}
+    if not ext_on(env):
+        r.update(state=OFF, detail="Zugang von außen ist aus.")
+    elif err:
+        r.update(state=WARN, detail=f"Prüfung fehlgeschlagen: {err}")
+    elif res is None:
+        r.update(state=INFO, detail="Noch nicht geprüft.")
+    elif res.get("all_ok"):
+        r.update(state=OK, detail=f"{len(res['domains'])} Domain(s) passen, {res['gateway']} → {', '.join(res.get('gateway_ips', []))}.")
+    else:
+        bad = ([res.get("gateway_msg", "")] if not res.get("gateway_ok") else []) + \
+              [f"{e['name']}: {e.get('msg', '')}" for d in res["domains"] for e in d["entries"] if not e["ok"]]
+        r.update(state=BAD, detail="; ".join(b for b in bad if b))
+    return r
+
+
+def apns_row(configured: bool, team: str) -> dict:
+    r = {"id": "apns", "area": "Apple", "title": "APNs-Schlüssel (Push für iOS)", "tab": "softphone"}
+    if configured:
+        r.update(state=OK, detail="Schlüssel ist hochgeladen.")
+    else:
+        r.update(state=BAD, detail="Fehlt: iPhones klingeln nur, solange die App läuft. Schlüssel (.p8) aus dem "
+                                   "Apple-Entwicklerkonto im Tab Softphone hochladen" + ("" if team else ", APNS_TEAM_ID setzen") + ".")
+    return r
+
+
+def evaluate(env: dict, cfg: str | None, cfg_err: str = "", cert: dict | None = None, dns: dict | None = None,
+             dns_err: str = "", apns: bool = False, pilot: str = "8000", passwd: bool | None = None) -> list[dict]:
+    rows = [{"id": "env", "area": "Stack", "title": "Umgebungsvariablen", **env_check(env)}]
+    rows.append({"id": "cme", "area": "CME", "title": "Verbindung zur CME (SSH)",
+                 **({"state": BAD, "detail": cfg_err} if cfg_err or cfg is None else
+                    {"state": OK, "detail": f"{env.get('CME_HOST', '')}: running-config gelesen."})})
+    rows.append(cert_row(env, cert))
+    rows.append(dns_row(env, dns, dns_err))
+    rows += manual_rows(env)
+    rows.append(oidc_row(env))
+    rows.append(apns_row(apns, env.get("APNS_TEAM_ID", "").strip()))
+    if passwd is not None:
+        rows.append({"id": "kamailio", "area": "Kamailio", "title": "Konten der Apps für Kamailio", "tab": "softphone",
+                     "state": OK if passwd else INFO,
+                     "detail": "Passwortdatei geschrieben." if passwd else "Noch kein Mobilgerät angelegt (Tab Softphone)."})
+    if cfg is not None and not cfg_err:
+        rows += cme_rows(cfg, env, pilot)
+    return rows
+
+
+# ---------------------------------------------------------------- Flask
+
+def register(app, router, apply, demo: bool, cfgdir: Path) -> None:
+    from flask import jsonify, request, send_from_directory
+
+    base = Path(__file__).resolve().parent
+    data = Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push"))
+    dns_cache: dict = {"ts": 0.0, "res": None, "err": ""}
+    dns_lock = threading.Lock()
+
+    class SetupError(ValueError):
+        pass
+
+    @app.errorhandler(SetupError)
+    def on_err(e):
+        return jsonify(ok=False, error=str(e)), 400
+
+    def env() -> dict:
+        return dict(os.environ)
+
+    def running() -> tuple[str | None, str]:
+        try:
+            out = router.show("show running-config")
+            if not out.strip():
+                return None, "Leere Antwort der CME."
+            return out, ""
+        except Exception as e:  # noqa: BLE001
+            return None, f"{type(e).__name__}: {e}"
+
+    def cert() -> dict | None:
+        try:
+            import acme
+            return acme.cert_info((data / "tls" / "cert.pem").read_bytes())
+        except Exception:  # noqa: BLE001
+            return None
+
+    def dns(force: bool) -> tuple[dict | None, str]:
+        e = env()
+        if not ext_on(e) or demo:
+            return None, ""
+        with dns_lock:
+            if force or time.time() - dns_cache["ts"] > 600:
+                import dnscheck
+                doms_fn = app.config.get("SIP_DOMAINS")
+                doms = doms_fn() if doms_fn else [e["SIP_PUBLIC_DOMAIN"].strip().lower()]
+                pt = {"tcp": int(e.get("EXT_SIP_PUBLIC_PORT", "5060") or 5060),
+                      "udp": int(e.get("EXT_UDP_PUBLIC_PORT", "5060") or 5060),
+                      "tls": int(e.get("EXT_TLS_PUBLIC_PORT", "5061") or 5061)}
+                try:
+                    dns_cache.update(res=dnscheck.check(doms, e["SIP_GW_NAME"].strip(), pt,
+                                                        e.get("DNS_CHECK_SERVER", "1.1.1.1").strip()), err="")
+                except Exception as ex:  # noqa: BLE001
+                    dns_cache.update(res=None, err=f"{type(ex).__name__}: {ex}")
+                dns_cache["ts"] = time.time()
+            return dns_cache["res"], dns_cache["err"]
+
+    def pilot() -> str:
+        vm = app.config.get("VOICEMAIL") or {}
+        try:
+            return str(vm["settings"]().get("pilot") or "8000")
+        except Exception:  # noqa: BLE001
+            return "8000"
+
+    @app.get("/static/setup.js")
+    def setup_js():
+        return send_from_directory(base / "static", "setup.js", mimetype="text/javascript", max_age=0)
+
+    @app.get("/api/setup")
+    def setup_status():
+        cfg, err = running()
+        res, derr = dns(request.args.get("dns") == "1")
+        rows = evaluate(env(), cfg, err, cert(), res, derr, (data / "apns" / "AuthKey.p8").exists(), pilot(),
+                        (data / "flexisip-passwd").exists())
+        return jsonify(ok=True, rows=rows, ts=time.time())
+
+    @app.post("/api/setup/fix/<row_id>")
+    def setup_fix(row_id):
+        cfg, err = running()
+        if err:
+            raise SetupError(err)
+        try:
+            lines = fix_lines(row_id, cfg, env())
+        except ValueError as e:
+            raise SetupError(str(e)) from None
+        if (request.get_json(silent=True) or {}).get("apply"):
+            return jsonify(apply(lines))
+        return jsonify(ok=True, config=lines)

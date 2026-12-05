@@ -63,6 +63,11 @@ services:
       # Konferenzen in Jitsi (Tab Jitsi): Port von Kamailio für CME und Jigasi
       CONF_PORT: ${CONF_PORT:-5068}
       EXT_TLS_PORT: ${EXT_TLS_PORT:-5061}
+      # Tab Einrichtung: Soll-Werte für Router-Ports und die Dial-Peers zu Kamailio (wie bei Kamailio/rtpengine)
+      EXT_SIP_PORT: ${EXT_SIP_PORT:-5060}
+      EXT_UDP_PORT: ${EXT_UDP_PORT:-5067}
+      CME_EXT_PORT: ${CME_EXT_PORT:-5066}
+      APP_RTP_PORTS: ${APP_RTP_PORTS:-40000-40199}
       SIP_GW_PORT: ${SIP_GW_PORT:-5062}
       # Kamailio: Ziel des Pools MOB<Nummer> bei CME (sharedline.py)
       B2BUA_PORT: ${B2BUA_PORT:-5064}

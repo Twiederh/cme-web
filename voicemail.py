@@ -732,3 +732,7 @@ def register(app, router, apply, demo: bool) -> None:
     # Shared Line fuer Geraete ohne eigenes Abo (z. B. Gigaset): stellvertretende dialog-Abos
     import sharedline
     sharedline.register(app, router, demo, cfgdir)
+
+    # Tab Einrichtung: Statusseite mit Einrichtungs-Assistent (nach phoneapp/acme, nutzt deren app.config)
+    import setupstatus
+    setupstatus.register(app, router, apply, demo, cfgdir)

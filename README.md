@@ -487,6 +487,20 @@ Internet: <name>@SIP_PUBLIC_DOMAIN --> Kamailio --> Jigasi (wenn der Raum einen 
   `/etc/letsencrypt/renewal-hooks/deploy/prosody-cme-web.sh` an und führt es aus (kopiert das Zertifikat für `<domain>` und
   `auth.<domain>`, startet Prosody, Jicofo, Videobridge und Jigasi neu).
 
+### Einrichtung (Tab Einrichtung)
+
+Statusseite für eine neue Umgebung: Umgebungsvariablen, Verbindung zur CME, Zertifikat und DNS des Gateways,
+Router-Ports, Reverse Proxy, VPN, OIDC (Redirect-URIs), APNs-Schlüssel und die Teile der CME-Konfiguration, die
+Kamailio und Asterisk brauchen. Jede Zeile zeigt „ok“, „prüfen“, „fehlt“, „von Hand“ oder „aus“.
+
+- **Einrichten** gibt es für: Docker-Host in der Trusted-Liste, Codec-Klasse 3 (G.722 + G.711), Anrufe aus dem Internet
+  (`voice class uri KAMAILIOEXT` + Dial-Peer `incoming uri via`, `VM_HOST_IP:CME_EXT_PORT`) und Rückruf an Adressen
+  (Dial-Peer `*9........` → Kamailio). Erst kommt eine Vorschau der Befehle, übernommen wird auf Knopfdruck, gespeichert
+  wie sonst über „Konfiguration speichern“. Vorhandenes wird nicht überschrieben (freie Tags, eigene Namen).
+- Voicemail, Aufzeichnung (`media-class` an den Trunks) und Jitsi richten ihre eigenen Tabs ein; die Statusseite zeigt nur
+  den Zustand und führt dorthin.
+- Router, Reverse Proxy, VPN und den OIDC-Client gibt es nur als Anleitung.
+
 ## Abfragen für den Status
 
 - `show sip-ua register status` – Registrierung beim Provider

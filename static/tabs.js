@@ -46,7 +46,8 @@
                            ["queue-card", "/static/queues.js"], ["vvm-card", "/static/vvm.js"],
                            ["phonebook-card", "/static/phonebook.js"], ["users-card", "/static/users.js"],
                            ["phoneapp-card", "/static/phoneapp.js"], ["sharedline-card", "/static/sharedline.js"],
-                           ["jitsi-card", "/static/jitsi.js"], ["acme-card", "/static/acme.js"]]) {
+                           ["jitsi-card", "/static/jitsi.js"], ["acme-card", "/static/acme.js"],
+                           ["setup-card", "/static/setup.js"]]) {
     if (document.getElementById(id)) continue;
     const c = document.createElement("section");
     c.className = "card";
@@ -96,6 +97,7 @@
     { id: "user", label: "Hintergründe & Klingeltöne", parts: [top("#walls")] },
     { id: "users", label: "Benutzer", parts: [top("#users-card")] },
     { id: "backup", label: "Sicherung", parts: [top("#backup-card")] },
+    { id: "setup", label: "Einrichtung", parts: [top("#setup-card")] },
   ];
 
   const nav = document.createElement("nav");

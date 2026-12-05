@@ -1,0 +1,155 @@
+"""Test der Statusseite (setupstatus.py) ohne Router und Netz. Start: python3 tests/test_setupstatus.py"""
+import os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import setupstatus as S
+
+
+def check(cond, msg):
+    print("✓" if cond else "✗", msg)
+    assert cond, msg
+
+
+HOST = "10.0.0.5"
+ENV = {"CME_HOST": "10.0.0.4", "CME_USER": "u", "CME_PASSWORD": "p", "VM_HOST_IP": HOST, "VM_AMI_SECRET": "s",
+       "SIP_DOMAIN": "cme.local", "CME_WEB_PASS": "x", "SIP_GW_NAME": "gw.example.de", "SIP_PUBLIC_DOMAIN": "example.de",
+       "CME_PUBLIC_URL": "https://cme.example.de"}
+
+FULL = r"""
+voice service voip
+ ip address trusted list
+  ipv4 217.10.64.0 255.255.240.0
+  ipv4 10.0.0.0 255.255.255.0
+ allow-connections sip to sip
+voice class codec 3
+ codec preference 1 g722-64
+ codec preference 2 g711alaw
+voice class uri sipgate sip
+ host dns:sipgate.de
+voice class uri 8999 sip
+ pattern 10\.0\.0\.5:5060
+voice class uri KAMAILIOEXT sip
+ pattern 10\.0\.0\.5:5066
+voice class uri JITSI sip
+ pattern 10\.0\.0\.5:5068
+dial-peer voice 1 voip
+ session target dns:sipconnect.sipgate.de
+ voice-class sip tenant 1
+ media-class 8999
+dial-peer voice 2 voip
+ incoming uri via sipgate
+ media-class 8999
+dial-peer voice 100 voip
+ session target sip-server
+ voice-class sip tenant 100
+dial-peer voice 8000 voip
+ destination-pattern 8000
+ session target ipv4:10.0.0.5:5060
+dial-peer voice 8191 voip
+ incoming uri via 8999
+dial-peer voice 5066 voip
+ incoming uri via KAMAILIOEXT
+ voice-class codec 3
+dial-peer voice 5067 voip
+ destination-pattern *9........
+ session target ipv4:10.0.0.5:5066
+dial-peer voice 8890 voip
+ incoming uri via JITSI
+dial-peer voice 8801 voip
+ destination-pattern 8888
+ session target ipv4:10.0.0.5:5068
+"""
+
+by = lambda rows: {r["id"]: r for r in rows}
+
+# Alles eingerichtet
+r = by(S.evaluate(ENV, FULL, apns=True, cert={"names": ["gw.example.de"], "days": 60, "issuer": "LE"},
+                  dns={"all_ok": True, "domains": [{}], "gateway": "gw.example.de", "gateway_ips": ["1.2.3.4"]}))
+for k in ("env", "cme", "cert", "dns", "apns", "cme-trusted", "cme-codec", "cme-voicemail", "cme-ext", "cme-callback", "cme-jitsi"):
+    check(r[k]["state"] == "ok", f"{k} ok ({r[k]['detail']})")
+check(r["cme-trusted"]["detail"].startswith(HOST), "Trusted über das Netz 10.0.0.0/24 erkannt")
+check(r["cme-trunks"]["state"] == "info" and "ohne: 100" in r["cme-trunks"]["detail"]
+      and "8191" not in r["cme-trunks"]["detail"], "Trunks: Webex ohne media-class, Asterisk-Dial-Peer kein Trunk")
+check(not any(x.get("fix") for x in r.values()), "nichts einzurichten")
+check(r["router"]["state"] == "manual" and "UDP 5060 → 5067" in r["router"]["detail"], "Router: Anleitung mit Ports")
+
+# Leere CME
+EMPTY = "voice service voip\n allow-connections sip to sip\ndial-peer voice 1 voip\n session target dns:x\n"
+r = by(S.evaluate(ENV, EMPTY))
+for k in ("cme-trusted", "cme-codec", "cme-ext", "cme-callback"):
+    check(r[k]["state"] == "bad" and r[k].get("fix"), f"{k} fehlt, Einrichten angeboten")
+check(r["cme-voicemail"]["state"] == "warn" and r["cme-voicemail"]["tab"] == "voicemail", "Voicemail: Verweis auf den Tab")
+check(r["cme-jitsi"]["state"] == "off" and r["cme-trunks"]["state"] == "off", "Jitsi und Aufzeichnung aus")
+check(r["cert"]["state"] == "bad" and r["apns"]["state"] == "bad", "Zertifikat und APNs fehlen")
+
+ext = S.fix_lines("cme-ext", EMPTY, ENV)
+check(ext[:4] == S.CODEC_LINES, "Codec-Klasse 3 wird mit angelegt, wenn sie fehlt")
+check("voice class uri KAMAILIOEXT sip" in ext and r" pattern 10\.0\.0\.5:5066" in ext
+      and "dial-peer voice 5066 voip" in ext and " incoming uri via KAMAILIOEXT" in ext, "Anrufe von draußen")
+cb = S.fix_lines("cme-callback", FULL.replace("*9........", "12345"), ENV)
+check(cb[0] == "dial-peer voice 5068 voip" and " session target ipv4:10.0.0.5:5066" in cb
+      and " destination-pattern *9........" in cb, "Rückruf: nächster freier Tag, Ziel Kamailio")
+check(S.fix_lines("cme-trusted", EMPTY, ENV) == ["voice service voip", " ip address trusted list", f"  ipv4 {HOST}"],
+      "Trusted-Liste")
+
+# Anderer Name belegt, andere IP: eigene URI-Klasse
+other = FULL.replace(HOST.replace(".", r"\."), r"10\.9\.9\.9")
+lines = S.fix_lines("cme-ext", other, ENV)
+check("voice class uri KAMAILIOEXT2 sip" in lines and "dial-peer voice 5068 voip" in lines
+      and not any(l.startswith("voice class codec") for l in lines), "KAMAILIOEXT belegt -> KAMAILIOEXT2, freier Tag")
+
+# Rückruf-Dial-Peer mit falschem Ziel: Hinweis, nicht überschreiben
+wrong = FULL.replace("session target ipv4:10.0.0.5:5066", "session target ipv4:10.0.0.7:5066")
+check(by(S.evaluate(ENV, wrong))["cme-callback"]["state"] == "warn", "Rückruf mit falschem Ziel -> prüfen")
+try:
+    S.fix_lines("cme-callback", wrong, ENV)
+    check(False, "Rückruf doppelt")
+except ValueError:
+    check(True, "kein zweiter *9-Dial-Peer")
+try:
+    S.fix_lines("cme-codec", FULL, ENV)
+    check(False, "Codec überschrieben")
+except ValueError:
+    check(True, "vorhandene Codec-Klasse 3 bleibt")
+
+# Ohne Zugang von außen
+noext = {k: v for k, v in ENV.items() if k not in ("SIP_GW_NAME", "SIP_PUBLIC_DOMAIN")}
+r = by(S.evaluate(noext, EMPTY))
+check(all(r[k]["state"] == "off" for k in ("cme-ext", "cme-callback", "cert", "dns", "router", "proxy")), "von außen: alles aus")
+check(r["env"]["state"] == "info", "Umgebung: Hinweis auf leere Werte für draußen")
+
+# Umgebung und Anmeldung
+check(S.env_check({})["state"] == "bad", "leere Umgebung")
+check(S.env_check({**ENV, "OIDC_PROVIDERS": "pocketid"})["state"] == "warn", "OIDC ohne CME_SECRET_KEY")
+o = S.oidc_row({**ENV, "OIDC_PROVIDERS": "pocketid, authentik"})
+check(o["state"] == "manual" and "https://cme.example.de/auth/callback/authentik" in o["detail"], "Redirect-URIs")
+check(S.oidc_row({})["state"] == "bad", "ohne Anmeldung")
+
+# Zertifikat
+check(S.cert_row(ENV, {"names": ["other.de"], "days": 80})["state"] == "bad", "Zertifikat auf falschen Namen")
+check(S.cert_row(ENV, {"names": ["gw.example.de"], "days": 10})["state"] == "warn", "Zertifikat läuft bald ab")
+
+# Verbindung zur CME fehlgeschlagen: keine CME-Zeilen
+r = by(S.evaluate(ENV, None, "TimeoutError: x"))
+check(r["cme"]["state"] == "bad" and "cme-ext" not in r, "ohne running-config keine CME-Prüfung")
+
+# Web-Teil (nur mit Flask, z. B. im Container cme-web)
+try:
+    import flask  # noqa: F401
+except ImportError:
+    print("Flask fehlt – Web-Teil übersprungen")
+    flask = None
+if flask:
+    import tempfile
+    d = tempfile.mkdtemp()
+    os.environ.update(VM_CONFIG_DIR=d + "/cfg", PHONEAPP_DATA_DIR=d + "/push", VM_REC_DIR=d + "/rec", **ENV)
+    import cme_web
+    c = cme_web.create_app(cme_web.DemoRouter()).test_client()
+    j = c.get("/api/setup").get_json()
+    check(j["ok"] and {"env", "cme", "router", "oidc"} <= {x["id"] for x in j["rows"]}, "GET /api/setup")
+    check(c.get("/static/setup.js").status_code == 200, "setup.js wird ausgeliefert")
+    fixable = [x["id"] for x in j["rows"] if x.get("fix")]
+    print("  Demo-CME, einzurichten:", fixable)
+    j = c.post("/api/setup/fix/cme-trusted", json={}).get_json()
+    check(j["ok"] and j["config"][-1] == f"  ipv4 {HOST}", "Vorschau ohne Übernehmen")
+    check(c.post("/api/setup/fix/gibtsnicht", json={}).status_code == 400, "unbekannter Schritt -> 400")
+print("alles ok")
