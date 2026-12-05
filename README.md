@@ -497,6 +497,9 @@ Kamailio und Asterisk brauchen. Jede Zeile zeigt „ok“, „prüfen“, „feh
   (`voice class uri KAMAILIOEXT` + Dial-Peer `incoming uri via`, `VM_HOST_IP:CME_EXT_PORT`) und Rückruf an Adressen
   (Dial-Peer `*9........` → Kamailio). Erst kommt eine Vorschau der Befehle, übernommen wird auf Knopfdruck, gespeichert
   wie sonst über „Konfiguration speichern“. Vorhandenes wird nicht überschrieben (freie Tags, eigene Namen).
+- **DNS:** Fehlen SRV-Einträge (`_sip._tcp`, `_sip._udp`, `_sips._tcp`) einer SIP-Domain ganz, legt „Einrichten“ sie beim
+  DNS-Anbieter an. Anbieter und Zugangsdaten kommen aus „Zertifikat für das SIP-Gateway“ (Tab Softphone), wie für lego.
+  Selbst anlegen kann cme-web bisher nur bei All-Inkl (KAS-API); falsche Einträge ändert es nicht.
 - Voicemail, Aufzeichnung (`media-class` an den Trunks) und Jitsi richten ihre eigenen Tabs ein; die Statusseite zeigt nur
   den Zustand und führt dorthin.
 - Router, Reverse Proxy, VPN und den OIDC-Client gibt es nur als Anleitung.

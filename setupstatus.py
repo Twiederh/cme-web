@@ -19,6 +19,7 @@ Die Prüflogik (evaluate, fix_lines) ist ohne Flask testbar (tests/test_setupsta
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import re
 import threading
@@ -381,7 +382,8 @@ def cert_row(env: dict, info: dict | None) -> dict:
     return r
 
 
-def dns_row(env: dict, res: dict | None, err: str = "") -> dict:
+def dns_row(env: dict, res: dict | None, err: str = "", provider: tuple[bool, str] = (False, "")) -> dict:
+    """provider: (cme-web kann beim Anbieter anlegen, Name bzw. Grund)"""
     r = {"id": "dns", "area": "DNS", "title": "SRV-Einträge der SIP-Domains, A-Eintrag des Gateways", "tab": "softphone"}
     if not ext_on(env):
         r.update(state=OFF, detail="Zugang von außen ist aus.")
@@ -395,6 +397,12 @@ def dns_row(env: dict, res: dict | None, err: str = "") -> dict:
         bad = ([res.get("gateway_msg", "")] if not res.get("gateway_ok") else []) + \
               [f"{e['name']}: {e.get('msg', '')}" for d in res["domains"] for e in d["entries"] if not e["ok"]]
         r.update(state=BAD, detail="; ".join(b for b in bad if b))
+        import dnsprovider
+        if dnsprovider.missing(res):
+            if provider[0]:
+                r.update(fix=True, detail=r["detail"] + f". Fehlende Einträge kann cme-web bei {provider[1]} anlegen.")
+            elif provider[1]:
+                r["hint"] = provider[1]
     return r
 
 
@@ -409,13 +417,14 @@ def apns_row(configured: bool, team: str) -> dict:
 
 
 def evaluate(env: dict, cfg: str | None, cfg_err: str = "", cert: dict | None = None, dns: dict | None = None,
-             dns_err: str = "", apns: bool = False, pilot: str = "8000", passwd: bool | None = None) -> list[dict]:
+             dns_err: str = "", apns: bool = False, pilot: str = "8000", passwd: bool | None = None,
+             dns_provider: tuple[bool, str] = (False, "")) -> list[dict]:
     rows = [{"id": "env", "area": "Stack", "title": "Umgebungsvariablen", **env_check(env)}]
     rows.append({"id": "cme", "area": "CME", "title": "Verbindung zur CME (SSH)",
                  **({"state": BAD, "detail": cfg_err} if cfg_err or cfg is None else
                     {"state": OK, "detail": f"{env.get('CME_HOST', '')}: running-config gelesen."})})
     rows.append(cert_row(env, cert))
-    rows.append(dns_row(env, dns, dns_err))
+    rows.append(dns_row(env, dns, dns_err, dns_provider))
     rows += manual_rows(env)
     rows.append(oidc_row(env))
     rows.append(apns_row(apns, env.get("APNS_TEAM_ID", "").strip()))
@@ -498,6 +507,12 @@ def register(app, router, apply, demo: bool, cfgdir: Path) -> None:
                 dns_cache["ts"] = time.time()
             return dns_cache["res"], dns_cache["err"]
 
+    def acme_settings() -> dict:
+        try:
+            return json.loads((cfgdir / "cme-acme.json").read_text())
+        except (OSError, ValueError):
+            return {}
+
     def pilot() -> str:
         vm = app.config.get("VOICEMAIL") or {}
         try:
@@ -513,12 +528,37 @@ def register(app, router, apply, demo: bool, cfgdir: Path) -> None:
     def setup_status():
         cfg, err = running()
         res, derr = dns(request.args.get("dns") == "1")
+        import dnsprovider
         rows = evaluate(env(), cfg, err, cert(), res, derr, (data / "apns" / "AuthKey.p8").exists(), pilot(),
-                        (data / "flexisip-passwd").exists())
+                        (data / "flexisip-passwd").exists(), dnsprovider.ready(acme_settings()))
         return jsonify(ok=True, rows=rows, ts=time.time())
+
+    def dns_fix(do: bool):
+        import dnsprovider
+        res, derr = dns(True)
+        if derr or res is None:
+            raise SetupError(derr or "DNS-Prüfung nicht möglich (Zugang von außen aus?).")
+        recs = dnsprovider.missing(res)
+        if not recs:
+            raise SetupError("Es fehlt kein Eintrag (falsche Einträge bitte beim Anbieter selbst ändern).")
+        ok, name = dnsprovider.ready(acme_settings())
+        if not ok:
+            raise SetupError(name)
+        lines = [r["text"] for r in recs]
+        if not do:
+            return jsonify(ok=True, config=lines, target=f"Einträge bei {name}")
+        try:
+            log = dnsprovider.create(acme_settings(), recs)
+        except dnsprovider.DnsProviderError as e:
+            raise SetupError(str(e)) from None
+        dns_cache["ts"] = 0.0
+        return jsonify(ok=True, config=lines, output="\n".join(log)
+                       + "\nDer öffentliche DNS zeigt neue Einträge oft erst nach einigen Minuten.")
 
     @app.post("/api/setup/fix/<row_id>")
     def setup_fix(row_id):
+        if row_id == "dns":
+            return dns_fix(bool((request.get_json(silent=True) or {}).get("apply")))
         cfg, err = running()
         if err:
             raise SetupError(err)
@@ -528,4 +568,4 @@ def register(app, router, apply, demo: bool, cfgdir: Path) -> None:
             raise SetupError(str(e)) from None
         if (request.get_json(silent=True) or {}).get("apply"):
             return jsonify(apply(lines))
-        return jsonify(ok=True, config=lines)
+        return jsonify(ok=True, config=lines, target="Befehle für die CME")

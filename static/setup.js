@@ -40,7 +40,7 @@
           const act = r.fix ? `<button class="small primary" data-fix="${esc(r.id)}">Einrichten</button>`
                     : r.tab ? `<button class="small" data-tab-go="${esc(r.tab)}">Tab ${esc(TABS[r.tab] || r.tab)}</button>` : "";
           const pv = preview?.id === r.id ? `<tr><td></td><td colspan="4">
-              <div class="muted" style="margin:4px 0">Befehle für die CME:</div>
+              <div class="muted" style="margin:4px 0">${esc(preview.target || "Befehle für die CME")}:</div>
               <pre class="mono" style="font-size:12px;margin:0 0 8px;white-space:pre">${esc(preview.config.join("\n"))}</pre>
               <div class="actions"><button class="primary small" data-apply="${esc(r.id)}">Am Router übernehmen</button>
                 <button class="small" data-act="close">Abbrechen</button></div>
@@ -72,7 +72,7 @@
     if (b.dataset.fix) {
       const j = await api(`/api/setup/fix/${encodeURIComponent(b.dataset.fix)}`, { method: "POST", body: "{}" });
       if (!j.ok) { alert(j.error); return; }
-      preview = { id: b.dataset.fix, config: j.config };
+      preview = { id: b.dataset.fix, config: j.config, target: j.target };
       return render();
     }
     if (b.dataset.apply) {
@@ -81,6 +81,7 @@
                           { method: "POST", body: JSON.stringify({ apply: true }) });
       if (!j.ok) { showMsg(document.getElementById("m-setup"), false, j.error || "Fehler"); b.disabled = false; return; }
       preview = null;
+      if (j.output && b.dataset.apply === "dns") alert(j.output);
       if (typeof window.load === "function") window.load(true);   // Speichern-Knopf zeigt "ungespeichert"
       await load(false);
     }

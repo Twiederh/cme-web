@@ -18,7 +18,7 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 | Kamailio | `kamailio/` (Template `kamailio.cfg.template` → `/run/kamailio/kamailio.cfg`) | Registrar und Proxy für die Apps (TCP 5062), Push über push-relay, Weg zur CME über UDP 5064 (Contact des MOB-Pools) |
 | rtpengine | `rtpengine/` | Medien-Anker: SRTP (SDES) zu den iOS-Geräten, RTP zur CME, Ports 40000–40199 |
 | push-relay | `push-relay/relay.py` | APNs-Versand; läuft mit Host-Netz auf 127.0.0.1:8092 |
-| Statusseite | `setupstatus.py`, `static/setup.js` (Tab Einrichtung) | Prüft alle Einrichtungsschritte; „Einrichten“ mit Vorschau für Trusted-Liste, Codec-Klasse 3, Dial-Peers zu Kamailio (Konzept „Einrichtung und Anlagen-Unabhängigkeit“, Phase 1) |
+| Statusseite | `setupstatus.py`, `static/setup.js`, `dnsprovider.py` (Tab Einrichtung) | Prüft alle Einrichtungsschritte; „Einrichten“ mit Vorschau für Trusted-Liste, Codec-Klasse 3, Dial-Peers zu Kamailio, fehlende SRV-Einträge bei All-Inkl (KAS, Zugangsdaten aus `cme-acme.json`; SRV-Format record_aux = Priorität noch nicht gegen das echte KAS geprüft) (Konzept „Einrichtung und Anlagen-Unabhängigkeit“, Phase 1) |
 | Jitsi (Jigasi) | `jitsi.py`, `static/jitsi.js` (Tab Jitsi) | Jigasi auf 192.168.2.111 per SSH einrichten, Räume (Nummer → Raum) für Kamailio und CME-Dial-Peers |
 | asterisk, recorder, whisper | jeweilige Ordner | Voicemail/Aufnahme/Transkription |
 | Softphone | `softphone/` (`CMEPhone` = iOS, `CMEPhoneMac` = Menüleisten-App, `Shared`) | baresip über `third_party/` (CMESIP.xcframework, C-Schicht `cmesip`), gemeinsamer `CMEPhone/Core/SIPManager.swift`; iOS mit CallKit und eigenem PushKit |
@@ -142,6 +142,7 @@ python3 tests/test_jitsi.py
 python3 tests/test_dnscheck.py
 python3 tests/test_callbacks.py
 python3 tests/test_setupstatus.py   # Web-Teil nur mit flask
+python3 tests/test_dnsprovider.py
 python3 tests/test_acme.py      # braucht flask und cryptography (z. B. im cme-web-Container)
 ```
 
