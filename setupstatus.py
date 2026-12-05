@@ -367,8 +367,8 @@ def cert_row(env: dict, info: dict | None) -> dict:
     if not ext_on(env):
         r.update(state=OFF, detail="Zugang von außen ist aus.")
     elif not info:
-        r.update(state=BAD, detail="Kein Zertifikat in /data/push/tls. Ohne Zertifikat startet Kamailio ohne TLS. "
-                                   "Im Tab Softphone beantragen.")
+        r.update(state=BAD, detail="Kamailio liefert kein Zertifikat aus, und in /data/push/tls liegt keins. "
+                                   "Ohne Zertifikat startet Kamailio ohne TLS. Im Tab Softphone beantragen.")
     elif gw and gw not in [n.lower() for n in info.get("names", [])]:
         r.update(state=BAD, detail=f"Zertifikat lautet auf {', '.join(info.get('names', []))}, nicht auf {gw}.")
     elif info["days"] < 0:
@@ -376,7 +376,8 @@ def cert_row(env: dict, info: dict | None) -> dict:
     elif info["days"] < 21:
         r.update(state=WARN, detail=f"Läuft in {info['days']} Tagen ab, die Verlängerung hat offenbar nicht geklappt.")
     else:
-        r.update(state=OK, detail=f"{info.get('issuer', '')}, gültig noch {info['days']} Tage.")
+        src = {"Kamailio": " (von Kamailio ausgeliefert)", "Datei": " (Datei, Kamailio nicht erreichbar)"}.get(info.get("source", ""), "")
+        r.update(state=OK, detail=f"{info.get('issuer', '')}, gültig noch {info['days']} Tage{src}.")
     return r
 
 
@@ -457,9 +458,23 @@ def register(app, router, apply, demo: bool, cfgdir: Path) -> None:
             return None, f"{type(e).__name__}: {e}"
 
     def cert() -> dict | None:
+        """Zertifikat, das Kamailio an TLS ausliefert (eigenes aus /data/push/tls oder Traefiks acme.json);
+        geht das nicht, das aus /data/push/tls"""
+        import acme
+        import socket
+        import ssl
+        e = env()
+        if ext_on(e) and not demo:
+            try:
+                ctx = ssl.create_default_context()
+                ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+                with socket.create_connection((e.get("VM_HOST_IP", "").strip(), ports(e)["tls"]), timeout=3) as s, \
+                        ctx.wrap_socket(s, server_hostname=e["SIP_GW_NAME"].strip()) as t:
+                    return {**acme.cert_info(ssl.DER_cert_to_PEM_cert(t.getpeercert(True)).encode()), "source": "Kamailio"}
+            except Exception:  # noqa: BLE001
+                pass
         try:
-            import acme
-            return acme.cert_info((data / "tls" / "cert.pem").read_bytes())
+            return {**acme.cert_info((data / "tls" / "cert.pem").read_bytes()), "source": "Datei"}
         except Exception:  # noqa: BLE001
             return None
 
