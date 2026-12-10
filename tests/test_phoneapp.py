@@ -107,6 +107,7 @@ for p in (d + "/push", tempfile.gettempdir() + "/cme-web-demo-push"):
 def outjobs():
     return [json.load(open(f)) for p in (d + "/push", tempfile.gettempdir() + "/cme-web-demo-push")
             for f in sorted(glob.glob(p + "/outbox/*.json"))]
+ev_last = c.get("/client/v1/events?ext=4961874191283&since=0", headers=H).get_json()["last"]
 r = c.post("/client/v1/held", json={"device": "MOBIphone", "held": "1", "callId": "AF49@192.168.11.4",
            "localTag": "c1a0", "remoteTag": "1609", "remoteURI": "sip:thomas@192.168.11.4", "remoteName": "Thomas"},
            headers=H)
@@ -119,6 +120,15 @@ r = c.post("/client/v1/held", json={"device": "MOBIphone", "held": "0", "callId"
 j = outjobs()
 check(r.get_json().get("sent") == 1 and j[-1]["payload"] == {"aps": {"content-available": 1}, "heldEnd": {"callId": "AF49@192.168.11.4"}}
       and j[-1]["type"] == "background", "App setzt fort: stiller Push zum Entfernen")
+# Apps ohne APNs (Windows): dieselben Meldungen über den Long-Poll /client/v1/events
+ev = c.get(f"/client/v1/events?ext=4961874191283&since={ev_last}&wait=0", headers=H).get_json()["events"]
+check([e["type"] for e in ev] == ["held", "heldEnd"]
+      and {k: ev[0][k] for k in ("callId", "localTag", "remoteTag", "remoteURI", "remoteName", "holder")}
+      == {"callId": "AF49@192.168.11.4", "localTag": "c1a0", "remoteTag": "1609",
+          "remoteURI": "sip:thomas@192.168.11.4", "remoteName": "Thomas", "holder": "MOBIphone"}
+      and ev[1]["callId"] == "AF49@192.168.11.4", "Long-Poll: held und heldEnd für die Windows-App")
+check(c.get("/client/v1/events?ext=4961874191200&since=%d&wait=0" % ev_last, headers=H).get_json()["events"] == [],
+      "Long-Poll: andere Nebenstelle sieht nichts")
 check(c.post("/client/v1/held", json={"device": "MOBIphone", "held": "1", "callId": "x"}, headers=H).status_code == 400,
       "ohne Tags -> 400")
 check(c.post("/client/v1/held", json={"device": "SIPMacMini", "held": "1", "callId": "x"}, headers=H).get_json()["sent"] == 0,
