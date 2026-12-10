@@ -1,0 +1,630 @@
+// sip.cpp – siehe sip.h
+#include "sip.h"
+#include "app.h"
+#include "http.h"
+#include "json.h"
+#include "settings.h"
+#include "cmesip.h"
+#include <mmsystem.h>
+#include <algorithm>
+#include <atomic>
+#include <thread>
+
+Sip g_sip;
+
+namespace {
+
+std::atomic<bool> g_pollRunning{ false };
+std::atomic<int> g_pollGeneration{ 0 };
+
+// Läuft im baresip-Thread: nur kopieren und an den Hauptthread geben
+void Callback(int ev, const char *callId, const char *peer, const char *text, void *)
+{
+	if (ev == CMESIP_LOG) {
+		std::string t = text ? text : "";
+		while (!t.empty() && (t.back() == '\n' || t.back() == '\r'))
+			t.pop_back();
+		Log(t);
+		return;
+	}
+	if (ev == CMESIP_TRACE) {
+		Log(std::string("SIP ") + (peer ? peer : "") + "\n" + (text ? text : ""));
+		return;
+	}
+	auto *e = new SipEvent{ ev, callId ? callId : "", peer ? peer : "", text ? text : "" };
+	if (!g_app.hwnd || !PostMessageW(g_app.hwnd, WM_APP_SIP, 0, (LPARAM)e))
+		delete e;
+}
+
+std::string BaresipConfig(const Settings &s)
+{
+	std::string out = s.audioOutputId.empty() ? "default" : s.audioOutputId;
+	std::string in = s.audioInputId.empty() ? "default" : s.audioInputId;
+	std::string ca = U(g_app.exeDir) + "\\cacert.pem";
+	std::string cfg =
+		// Port egal (Anmeldung über das Gateway per TCP/TLS mit RFC 5626); dns_getaddrinfo: Resolver des Systems
+		"sip_listen 0.0.0.0:0\n"
+		"sip_transports tcp,tls\n"   // kein UDP: spart je lokaler Adresse einen Socket
+		// Nur IPv4: Gateway und CME sind IPv4. Windows hat oft Dutzende (temporaere) IPv6-Adressen, die nach
+		// Ruhezustand wegfallen; baresip bindet an jede einzeln, eine ungueltige laesst alle Transporte scheitern.
+		"net_af ipv4\n"
+		"dns_getaddrinfo yes\n"
+		"audio_player wasapi," + out + "\n"
+		"audio_source wasapi," + in + "\n"
+		"audio_alert wasapi," + out + "\n"
+		"rtp_ports 30000-30999\n"
+		"rtp_timeout 60\n"
+		"opus_bitrate 32000\n"
+		"opus_stereo no\n"
+		"opus_sprop_stereo no\n";
+	if (GetFileAttributesW(W(ca).c_str()) != INVALID_FILE_ATTRIBUTES)
+		cfg += "sip_cafile " + ca + "\nsip_verify_server yes\n";
+	else
+		cfg += "sip_verify_server no\n";
+	return cfg;
+}
+
+std::string UserPart(const std::string &uri)
+{
+	std::string u = uri;
+	if (u.rfind("sip:", 0) == 0) u = u.substr(4);
+	else if (u.rfind("sips:", 0) == 0) u = u.substr(5);
+	size_t at = u.find('@');
+	return at == std::string::npos ? u : u.substr(0, at);
+}
+
+} // namespace
+
+std::wstring ErrText(int err)
+{
+	char buf[128] = {};
+	strerror_s(buf, sizeof(buf), err);
+	return W(std::string(buf) + " (" + std::to_string(err) + ")");
+}
+
+Call *Sip::find(const std::string &id)
+{
+	for (auto &c : calls_)
+		if (c.id == id)
+			return &c;
+	return nullptr;
+}
+
+std::string Sip::StatusText() const
+{
+	std::string ext = g_settings.extensionNumber.empty() ? "" : " (" + g_settings.extensionNumber + ")";
+	switch (reg_) {
+	case RegState::Ok: return "Angemeldet" + ext;
+	case RegState::Progress: return "Anmeldung läuft" + ext;
+	case RegState::Failed: return "Anmeldung fehlgeschlagen: " + regText_;
+	default:
+		if (!g_settings.hasCmeWeb() || g_settings.extensionNumber.empty())
+			return "Nicht eingerichtet – Einstellungen öffnen";
+		return "Nicht angemeldet" + ext;
+	}
+}
+
+void Sip::Changed()
+{
+	TrayUpdate();
+	ToastUpdate();
+	DialpadOnCallsChanged();
+}
+
+void Sip::Start()
+{
+	if (started_)
+		return;
+	Settings s = SettingsCopy();
+	std::string software = "CME Phone/" CME_BUILD_NUMBER " (Windows)";
+	int err = cmesip_start(software.c_str(), BaresipConfig(s).c_str(), "g711,libg722,opus,srtp,wasapi", Callback, nullptr);
+	if (err) {
+		Log("baresip-Start fehlgeschlagen: " + U(ErrText(err)));
+		reg_ = RegState::Failed;
+		regText_ = "baresip startet nicht";
+		Changed();
+		return;
+	}
+	started_ = true;
+	cmesip_set_trace(true);
+	// Feste Geräte-ID (+sip.instance): Kamailio ersetzt damit die vorige Anmeldung dieses Geräts (RFC 5626)
+	cmesip_set_instance(s.sipInstance.c_str());
+	Log("CME Phone " + g_app.buildText + ", baresip gestartet");
+	StartEventPoll();
+	if (s.hasCmeWeb())
+		Provision(true);
+	else
+		ApplyAccount();
+}
+
+void Sip::Shutdown()
+{
+	g_pollRunning = false;
+	if (!started_)
+		return;
+	started_ = false;
+	Log("Beenden: abmelden …");
+	// Wächter: Beenden muss immer klappen. Hängt das Aufräumen (baresip-Thread, Audio), Prozess hart beenden.
+	static HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	std::thread([] {
+		if (WaitForSingleObject(done, 5000) == WAIT_TIMEOUT) {
+			Log("Beenden hängt – Prozess wird hart beendet");
+			TerminateProcess(GetCurrentProcess(), 1);
+		}
+	}).detach();
+	cmesip_unsubscribe(0);
+	Log("Beenden: Abos beendet");
+	if (accountActive_) {
+		cmesip_unregister();
+		// Abmeldung abschicken lassen (läuft im baresip-Thread)
+		Sleep(700);
+		Log("Beenden: abgemeldet");
+	}
+	cmesip_stop();
+	SetEvent(done);
+	Log("Beendet");
+}
+
+void Sip::Provision(bool thenApply)
+{
+	if (provisioning_)
+		return;
+	Settings s = SettingsCopy();
+	if (!s.hasCmeWeb() || s.extensionNumber.empty()) {
+		if (thenApply)
+			ApplyAccount();
+		return;
+	}
+	provisioning_ = true;
+	RunInBackground([thenApply] {
+		HttpResult r = ClientAPI::Info();
+		RunOnMain([r, thenApply] {
+			Sip &sip = g_sip;
+			sip.provisioning_ = false;
+			bool changed = false;
+			if (r.ok()) {
+				changed = g_settings.apply(r.json);
+				std::string st = "Von cme-web übernommen (" + NowText().substr(11, 5) + ")";
+				if (r.json["mobile_auth"]["password"].s().empty())
+					st = g_settings.deviceLabel.empty()
+						? "Gerätename fehlt – in cme-web (Tab Softphone → Mobilgeräte) anlegen und hier eintragen"
+						: g_settings.deviceLabel + " ist in cme-web nicht als Mobilgerät angelegt (Tab Softphone → Mobilgeräte)";
+				{
+					std::lock_guard<std::mutex> l(g_settingsLock);
+					g_settings.provisioningStatus = st;
+				}
+				Log("cme-web: Einstellungen übernommen, Gateway " + g_settings.gatewayHost + ":" +
+				    std::to_string(g_settings.gatewayPort) + " " + g_settings.transport);
+			} else {
+				std::lock_guard<std::mutex> l(g_settingsLock);
+				g_settings.provisioningStatus = r.error;
+				Log("cme-web: " + r.error);
+			}
+			if (thenApply || changed || !sip.accountActive_)
+				sip.ApplyAccount();
+			sip.Changed();
+		});
+	});
+}
+
+void Sip::ApplyAccount()
+{
+	if (!started_) {
+		Start();
+		return;
+	}
+	int generation = ++applyGeneration_;
+	bool wasRegistered = accountActive_ && (reg_ == RegState::Ok || reg_ == RegState::Progress);
+	reg_ = RegState::None;
+	if (accountActive_) {
+		cmesip_remove_account();
+		accountActive_ = false;
+	}
+	Changed();
+	if (wasRegistered) {
+		// erst die alte Anmeldung beenden lassen, dann neu anmelden
+		Log("Konto wird neu angemeldet – alte Anmeldung wird zuerst beendet");
+		RunInBackground([generation] {
+			Sleep(3000);
+			RunOnMain([generation] {
+				if (g_sip.applyGeneration_ == generation)
+					g_sip.AddAccount();
+			});
+		});
+	} else {
+		AddAccount();
+	}
+}
+
+void Sip::AddAccount()
+{
+	Settings s = SettingsCopy();
+	if (!s.isConfigured() || s.password.empty()) {
+		Log("Kein Konto konfiguriert (Nebenstelle, cme-web, Gerätename prüfen)");
+		Changed();
+		return;
+	}
+	std::string tp = s.transport == "tls" ? "tls" : "tcp";
+	std::string aor = "<sip:" + s.extensionNumber + "@" + s.cmeHost + ">";
+	if (!s.displayName.empty()) {
+		std::string dn = s.displayName;
+		dn.erase(std::remove(dn.begin(), dn.end(), '"'), dn.end());
+		aor = "\"" + dn + "\" " + aor;
+	}
+	std::string authId = s.authUser;
+	if (authId.empty()) {
+		authId = s.extensionNumber;
+		if (!authId.empty() && authId[0] == '+')
+			authId.erase(0, 1);
+	}
+	aor += ";auth_user=" + authId + ";auth_pass=" + s.password;
+	aor += ";outbound=\"sip:" + s.gatewayHost + ":" + std::to_string(s.gatewayPort) + ";transport=" + tp + "\"";
+	// RFC 5626: baresip hält die Verbindung mit Keepalives offen und meldet sich nach einem Abbruch sofort neu an
+	aor += ";regint=600;sipnat=outbound;answermode=manual;ptime=20";
+	std::string codecs = s.codecList();
+	if (!codecs.empty())
+		aor += ";audio_codecs=" + codecs;
+	aor += ";mediaenc=srtp";   // Kamailio/rtpengine verschlüsseln die Strecke zu den Apps (nicht verpflichtend)
+
+	// CME ordnet INVITEs dem Pool über den Gerätenamen im Contact zu (MOB<Nummer>)
+	std::string hdrParams = "+u.sip!devicename.ccm.cisco.com=\"" + s.mobilePoolName() +
+	                        "\";+u.sip!model.ccm.cisco.com=\"503\"";
+	reg_ = RegState::Progress;
+	regText_.clear();
+	int err = cmesip_set_account(aor.c_str(), "cme-srtp=1", hdrParams.c_str(), nullptr);
+	if (err) {
+		Log("Konto-Fehler: " + U(ErrText(err)));
+		reg_ = RegState::Failed;
+		regText_ = U(ErrText(err));
+		Changed();
+		return;
+	}
+	accountActive_ = true;
+	Log("Konto sip:" + s.extensionNumber + "@" + s.cmeHost + " über " + s.gatewayHost + ":" +
+	    std::to_string(s.gatewayPort) + " (" + tp + "), Codecs " + codecs);
+	Changed();
+}
+
+void Sip::NetworkChanged()
+{
+	if (!started_)
+		return;
+	Log("Netz geändert – Transporte neu");
+	RunInBackground([] { cmesip_network_changed(); });
+}
+
+void Sip::OnEvent(const SipEvent &e)
+{
+	Call *c = e.callId.empty() ? nullptr : find(e.callId);
+	switch (e.ev) {
+	case CMESIP_REGISTER_OK:
+		reg_ = RegState::Ok;
+		regText_ = e.text;
+		Log("Angemeldet: " + e.text);
+		break;
+	case CMESIP_REGISTER_FAIL:
+		reg_ = RegState::Failed;
+		regText_ = e.text;
+		Log("Anmeldung fehlgeschlagen: " + e.text);
+		break;
+	case CMESIP_UNREGISTERED:
+		if (reg_ == RegState::Ok)
+			reg_ = RegState::None;
+		break;
+	case CMESIP_CALL_INCOMING: {
+		if (!c) {
+			Call n;
+			n.id = e.callId;
+			n.remoteURI = e.peer;
+			n.name = e.text;
+			n.incoming = true;
+			n.state = CallState::Incoming;
+			n.created = time(nullptr);
+			calls_.push_back(n);
+		}
+		Log("Eingehender Anruf von " + e.peer + (e.text.empty() ? "" : " (" + e.text + ")"));
+		break;
+	}
+	case CMESIP_CALL_OUTGOING:
+		if (!c) {
+			Call n;
+			n.id = e.callId;
+			n.remoteURI = e.peer;
+			n.state = CallState::Outgoing;
+			n.created = time(nullptr);
+			calls_.push_back(n);
+		}
+		break;
+	case CMESIP_CALL_RINGING:
+		if (c) c->state = CallState::Ringing;
+		break;
+	case CMESIP_CALL_PROGRESS:
+		if (c) c->state = CallState::Early;
+		break;
+	case CMESIP_CALL_ESTABLISHED:
+		if (c) {
+			c->state = CallState::Established;
+			c->established = time(nullptr);
+			std::string id = c->id;
+			if (muted_)
+				RunInBackground([id] { cmesip_mute(id.c_str(), true); });
+			RunInBackground([id] {
+				char buf[256] = {};
+				if (cmesip_call_info(id.c_str(), buf, sizeof(buf)) == 0) {
+					std::string info = buf;
+					RunOnMain([id, info] {
+						if (Call *x = g_sip.find(id)) {
+							x->info = info;
+							Log("Gespräch " + x->remoteURI + ": " + info);
+							ToastUpdate();
+						}
+					});
+				}
+			});
+		}
+		break;
+	case CMESIP_CALL_CLOSED:
+		if (c) {
+			Log("Gespräch beendet: " + c->remoteURI + (e.text.empty() ? "" : " (" + e.text + ")"));
+			if (c->heldLocal)
+				ReportHeld(*c, false);
+			HistoryAdd(*c, c->incoming && !c->answered());
+			if (c->incoming && !c->answered())
+				TrayBalloon(L"Verpasster Anruf", W(c->name.empty() ? UserPart(c->remoteURI) : c->name + " (" + UserPart(c->remoteURI) + ")"));
+			std::string id = c->id;
+			calls_.erase(std::remove_if(calls_.begin(), calls_.end(), [&](const Call &x) { return x.id == id; }), calls_.end());
+		}
+		break;
+	case CMESIP_CALL_HOLD:
+		if (c) c->heldRemote = true;
+		break;
+	case CMESIP_CALL_RESUME:
+		if (c) c->heldRemote = false;
+		break;
+	case CMESIP_CALL_MENC:
+		Log("Verschlüsselung: " + e.text);
+		break;
+	default:
+		break;
+	}
+	Changed();
+}
+
+std::string Sip::PlaceCall(const std::string &number)
+{
+	std::string n = NormalizeNumber(number);
+	if (n.empty())
+		return "";
+	if (!started_ || !accountActive_) {
+		TrayBalloon(L"CME Phone", L"Nicht angemeldet – Anruf nicht möglich");
+		return "";
+	}
+	std::string target = n.find('@') != std::string::npos ? n : "sip:" + n + "@" + g_settings.cmeHost;
+	if (target.rfind("sip", 0) != 0)
+		target = "sip:" + target;
+	char buf[256] = {};
+	int err = cmesip_dial(target.c_str(), nullptr, nullptr, false, buf, sizeof(buf));
+	if (err) {
+		Log("Anruf fehlgeschlagen: " + U(ErrText(err)));
+		TrayBalloon(L"Anruf fehlgeschlagen", ErrText(err));
+		return "";
+	}
+	lastDialed = n;
+	std::string id = buf;
+	if (!find(id)) {
+		Call c;
+		c.id = id;
+		c.remoteURI = target;
+		c.state = CallState::Outgoing;
+		c.created = time(nullptr);
+		calls_.push_back(c);
+	}
+	if (muted_)
+		cmesip_mute(id.c_str(), true);
+	Log("Anruf an " + target);
+	Changed();
+	return id;
+}
+
+void Sip::Accept(const std::string &id)
+{
+	// Laufende Gespräche zuerst halten (Anklopfen)
+	for (auto &c : calls_)
+		if (c.id != id && c.answered() && !c.heldLocal)
+			SetHeld(c.id, true);
+	RunInBackground([id] {
+		int err = cmesip_answer(id.c_str());
+		if (err)
+			Log("Annehmen fehlgeschlagen: " + U(ErrText(err)));
+	});
+}
+
+void Sip::Hangup(const std::string &id)
+{
+	RunInBackground([id] { cmesip_hangup(id.c_str(), 0); });
+}
+
+// Abweisen. An die Voicemail: 302 auf die Voicemail-Nummer – CME leitet dann den GANZEN Anruf um (auch bei
+// weiteren klingelnden Geräten). Ohne Nummer 486 (call-forward busy), sonst 603.
+void Sip::Decline(const std::string &id, bool toVoicemail)
+{
+	std::string vm = g_settings.voicemailNumber.empty() ? "" : "sip:" + g_settings.voicemailNumber + "@" + g_settings.cmeHost;
+	RunInBackground([id, toVoicemail, vm] {
+		if (toVoicemail && !vm.empty()) {
+			int err = cmesip_redirect(id.c_str(), vm.c_str());
+			if (!err) {
+				Log("An Voicemail umgeleitet (" + vm + ")");
+				return;
+			}
+			Log("Umleiten an Voicemail fehlgeschlagen: " + U(ErrText(err)) + " – lehne mit besetzt ab");
+		}
+		cmesip_hangup(id.c_str(), toVoicemail ? 486 : 603);
+	});
+}
+
+// Halten / Fortsetzen wie ein Cisco-Telefon: re-INVITE mit "Call-Info: <urn:x-cisco-remotecc:hold|resume>" –
+// nur so sehen die anderen Geräte der Shared Line es.
+void Sip::SetHeld(const std::string &id, bool held)
+{
+	std::string hdr = std::string("Call-Info: <urn:x-cisco-remotecc:") + (held ? "hold" : "resume") + ">\r\n";
+	int err = cmesip_hold(id.c_str(), held, hdr.c_str());
+	if (err) {
+		Log("Halten: " + U(ErrText(err)));
+		return;
+	}
+	if (Call *c = find(id)) {
+		c->heldLocal = held;
+		ReportHeld(*c, held);
+	}
+	Log(held ? "Gespräch gehalten" : "Gespräch fortgesetzt");
+	Changed();
+}
+
+// Gehalten/fortgesetzt an cme-web melden: Für die CME sind alle Apps einer Nummer EIN Pool (MOB…), sie meldet das
+// Halten den anderen Apps nicht. cme-web schickt ihnen dann „Übernehmen“ (Replaces mit Call-ID und Tags).
+void Sip::ReportHeld(const Call &c, bool held)
+{
+	if (!g_settings.hasCmeWeb() || g_settings.deviceLabel.empty())
+		return;
+	std::string localTag, remoteTag;
+	if (held) {
+		char buf[256] = {};
+		int err = cmesip_call_tags(c.id.c_str(), buf, sizeof(buf));
+		if (err) {
+			Log("Halten melden: keine Dialog-Tags (" + U(ErrText(err)) + ")");
+			return;
+		}
+		std::string t = buf;
+		size_t sp = t.find(' ');
+		if (sp == std::string::npos)
+			return;
+		localTag = t.substr(0, sp);
+		remoteTag = t.substr(sp + 1);
+	}
+	std::string id = c.id, uri = c.remoteURI, name = c.name;
+	RunInBackground([held, id, localTag, remoteTag, uri, name] {
+		HttpResult r = ClientAPI::ReportHeld(held, id, localTag, remoteTag, uri, name);
+		if (!r.ok())
+			Log("Halten melden: " + r.error);
+	});
+}
+
+void Sip::SetMuted(bool muted)
+{
+	muted_ = muted;
+	for (auto &c : calls_) {
+		std::string id = c.id;
+		RunInBackground([id, muted] { cmesip_mute(id.c_str(), muted); });
+	}
+	Changed();
+}
+
+void Sip::SendDtmf(char key)
+{
+	for (auto &c : calls_)
+		if (c.answered() && !c.heldLocal) {
+			std::string id = c.id;
+			RunInBackground([id, key] { cmesip_send_dtmf(id.c_str(), key); });
+			return;
+		}
+}
+
+// Übernehmen wie ein Cisco-Telefon: INVITE an die Gegenstelle mit
+// "Replaces: <call-id>;to-tag=<Tag des haltenden Geräts>;from-tag=<Tag der CME>"; From mit der CME-IP, sonst
+// ordnet CME das Gespräch keinem Pool der Shared Line zu.
+void Sip::TakeOver(const HeldLineCall &h)
+{
+	DismissHeld(h.callId);
+	if (!started_ || !accountActive_)
+		return;
+	Log("Übernehme gehaltenes Gespräch " + h.remoteURI);
+	std::string from = g_settings.cmeIP.empty() ? "" : "sip:" + g_settings.extensionNumber + "@" + g_settings.cmeIP;
+	std::string rep = h.callId + ";to-tag=" + h.localTag + ";from-tag=" + h.remoteTag;
+	char buf[256] = {};
+	int err = cmesip_dial(h.remoteURI.c_str(), from.empty() ? nullptr : from.c_str(), rep.c_str(), false, buf, sizeof(buf));
+	if (err) {
+		Log("Übernehmen fehlgeschlagen: " + U(ErrText(err)));
+		return;
+	}
+	Call c;
+	c.id = buf;
+	c.remoteURI = h.remoteURI;
+	c.name = h.remoteName;
+	c.state = CallState::Outgoing;
+	c.created = time(nullptr);
+	if (!find(c.id))
+		calls_.push_back(c);
+	Changed();
+}
+
+void Sip::DismissHeld(const std::string &callId)
+{
+	held_.erase(std::remove_if(held_.begin(), held_.end(), [&](const HeldLineCall &x) { return x.callId == callId; }),
+	            held_.end());
+	Changed();
+}
+
+void Sip::SetAudioDevices(const std::string &input, const std::string &output)
+{
+	if (!started_)
+		return;
+	std::string in = input, out = output;
+	RunInBackground([in, out] { cmesip_set_audio_devices(in.c_str(), out.c_str()); });
+}
+
+// --- Ereignisse von cme-web (Long-Poll) ---
+
+void Sip::OnAppEvent(const Json &ev)
+{
+	std::string type = ev["type"].s();
+	if (type == "held") {
+		HeldLineCall h{ ev["callId"].s(), ev["localTag"].s(), ev["remoteTag"].s(), ev["remoteURI"].s(),
+		                ev["remoteName"].s(), ev["holder"].s() };
+		if (h.callId.empty() || h.remoteURI.empty() || find(h.callId))
+			return;   // eigenes Gespräch
+		if (!g_settings.deviceLabel.empty() && _stricmp(h.holder.c_str(), g_settings.deviceLabel.c_str()) == 0)
+			return;
+		held_.erase(std::remove_if(held_.begin(), held_.end(), [&](const HeldLineCall &x) { return x.callId == h.callId; }),
+		            held_.end());
+		held_.push_back(h);
+		Log("Gehalten auf " + h.holder + ": " + h.remoteURI);
+		PlaySoundW(L"SystemNotification", nullptr, SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
+		Changed();
+	} else if (type == "heldEnd") {
+		DismissHeld(ev["callId"].s());
+	} else if (type == "lobby") {
+		TrayBalloon(W("Lobby " + ev["room"].s()), W(ev["name"].s("Jemand") + " wartet"));
+	}
+}
+
+void Sip::StartEventPoll()
+{
+	int gen = ++g_pollGeneration;
+	g_pollRunning = true;
+	std::thread([gen] {
+		long long since = 0;
+		int failures = 0;
+		while (g_pollRunning && g_pollGeneration == gen) {
+			Settings s = SettingsCopy();
+			if (!s.hasCmeWeb() || s.extensionNumber.empty()) {
+				Sleep(5000);
+				continue;
+			}
+			HttpResult r = ClientAPI::Events(since, since > 0 ? 25 : 0);
+			if (!r.ok()) {
+				failures++;
+				Sleep((DWORD)std::min(60000, 2000 * failures));
+				continue;
+			}
+			failures = 0;
+			long long last = r.json["last"].i(since);
+			if (since > 0) {
+				for (const Json &e : r.json["events"].arr) {
+					Json copy = e;
+					RunOnMain([copy] { g_sip.OnAppEvent(copy); });
+				}
+			}
+			since = last;
+		}
+	}).detach();
+}

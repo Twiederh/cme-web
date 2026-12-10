@@ -4,13 +4,14 @@
  * Ein Thread führt libre/baresip (re_main). Befehle aus anderen Threads laufen über eine mqueue im
  * baresip-Thread (run()); der Aufrufer wartet auf das Ergebnis. Mit re_thread_enter() hielte der Aufrufer
  * die Ereignisschleife fest – das Starten des Tons beim Annehmen wartet aber auf genau diese Schleife.
+ *
+ * Reines C11 (keine Blocks), Threads über libre (thrd/mtx/cnd): gleicher Code für macOS, iOS und Windows.
  */
+#if defined(__APPLE__)
 #include <TargetConditionals.h>
-#include <pthread.h>
+#endif
 #include <stdlib.h>
-#include <semaphore.h>
 #include <string.h>
-#include <strings.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <errno.h>
@@ -19,14 +20,25 @@
 #include <baresip.h>
 #include "cmesip.h"
 
-/* cmevideo.m */
+#if defined(_WIN32)
+#define strncasecmp _strnicmp
+#define strdup _strdup
+#else
+#include <strings.h>
+#endif
+
+#ifndef TARGET_OS_IPHONE
+#define TARGET_OS_IPHONE 0
+#endif
+
+/* cmevideo.m (Apple) bzw. cmevideo_stub.c (Windows) */
 int  cmevideo_init(void);
 void cmevideo_close(void);
 
 static struct {
-	pthread_t thread;
-	pthread_mutex_t lock;     /* nur für Start/Stopp */
-	pthread_cond_t cond;
+	thrd_t thread;
+	mtx_t lock;     /* nur für Start/Stopp */
+	cnd_t cond;
 	bool ready;
 	bool running;
 	int start_err;
@@ -35,7 +47,15 @@ static struct {
 	void *arg;
 	struct ua *ua;
 	struct mqueue *mq;
-} g = { .lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER };
+} g;
+
+static once_flag g_once = ONCE_FLAG_INIT;
+
+static void g_init(void)
+{
+	(void)mtx_init(&g.lock, mtx_plain);
+	(void)cnd_init(&g.cond);
+}
 
 
 static struct list subl;
@@ -91,15 +111,15 @@ static void event_handler(enum bevent_ev ev, struct bevent *event, void *arg)
 		/* Eingehender Anruf: annehmen (klingeln), die App entscheidet dann über Annehmen/Ablehnen */
 		const struct sip_msg *msg = bevent_get_msg(event);
 		struct ua *ua = uag_find_msg(msg);
-		char cid[256];
+		char cidb[256];
 		int err;
 
 		/* Zweiter Zweig desselben Anrufs (z.B. Kamailio nach zwei Anmeldungen kurz nacheinander): als
 		 * "Merged Request" ablehnen (RFC 3261 8.2.2.2). Sonst gäbe es zwei Gespräche mit derselben Call-ID,
 		 * und das CANCEL des einen beendete in der App das angenommene. */
-		pl_strcpy(&msg->callid, cid, sizeof(cid));
-		if (uag_call_find(cid)) {
-			info("cmesip: zweites INVITE zu %s – 482\n", cid);
+		pl_strcpy(&msg->callid, cidb, sizeof(cidb));
+		if (uag_call_find(cidb)) {
+			info("cmesip: zweites INVITE zu %s – 482\n", cidb);
 			(void)sip_treply(NULL, uag_sip(), msg, 482, "Loop Detected");
 			bevent_stop(event);
 			break;
@@ -145,12 +165,15 @@ static void event_handler(enum bevent_ev ev, struct bevent *event, void *arg)
 /* Befehle an den baresip-Thread (weckt die Ereignisschleife auf) */
 enum { MQ_STOP = 1, MQ_CALL };
 
+typedef int (cmd_fn)(void *a);
+
 struct cmesip_cmd {
-	int (^blk)(void);
+	cmd_fn *fn;
+	void *a;
 	int err;
 	bool done;
-	pthread_mutex_t m;
-	pthread_cond_t c;
+	mtx_t m;
+	cnd_t c;
 };
 
 static void mqueue_handler(int id, void *data, void *arg)
@@ -161,12 +184,12 @@ static void mqueue_handler(int id, void *data, void *arg)
 	}
 	else if (id == MQ_CALL) {
 		struct cmesip_cmd *c = data;
-		int err = c->blk();
-		pthread_mutex_lock(&c->m);
+		int err = c->fn(c->a);
+		mtx_lock(&c->m);
 		c->err = err;
 		c->done = true;
-		pthread_cond_signal(&c->c);
-		pthread_mutex_unlock(&c->m);
+		cnd_signal(&c->c);
+		mtx_unlock(&c->m);
 	}
 }
 
@@ -389,9 +412,10 @@ static int load_modules(const char *list)
 		const char *e = strchr(p, ',');
 		size_t n = e ? (size_t)(e - p) : strlen(p);
 		if (n && n < sizeof(name)) {
+			int e2;
 			memcpy(name, p, n);
 			name[n] = '\0';
-			int e2 = module_load(".", name);
+			e2 = module_load(".", name);
 			if (e2) {
 				warning("cmesip: Modul %s: %m\n", name, e2);
 				err = e2;
@@ -403,7 +427,7 @@ static int load_modules(const char *list)
 }
 
 
-static void *thread_main(void *unused)
+static int thread_main(void *unused)
 {
 	int err;
 	(void)unused;
@@ -439,12 +463,12 @@ static void *thread_main(void *unused)
 	err = mqueue_alloc(&g.mq, mqueue_handler, NULL);
 
  out:
-	pthread_mutex_lock(&g.lock);
+	mtx_lock(&g.lock);
 	g.start_err = err;
 	g.ready = true;
 	g.running = !err;
-	pthread_cond_broadcast(&g.cond);
-	pthread_mutex_unlock(&g.lock);
+	cnd_broadcast(&g.cond);
+	mtx_unlock(&g.lock);
 
 	if (!err)
 		re_main(NULL);
@@ -464,10 +488,10 @@ static void *thread_main(void *unused)
 	log_unregister_handler(&lg);
 	libre_close();
 
-	pthread_mutex_lock(&g.lock);
+	mtx_lock(&g.lock);
 	g.running = false;
-	pthread_mutex_unlock(&g.lock);
-	return NULL;
+	mtx_unlock(&g.lock);
+	return 0;
 }
 
 
@@ -476,9 +500,10 @@ int cmesip_start(const char *software, const char *config, const char *modules,
 {
 	int err;
 
-	pthread_mutex_lock(&g.lock);
+	call_once(&g_once, g_init);
+	mtx_lock(&g.lock);
 	if (g.running) {
-		pthread_mutex_unlock(&g.lock);
+		mtx_unlock(&g.lock);
 		return EALREADY;
 	}
 	free(g.software); free(g.config); free(g.modules);
@@ -489,20 +514,19 @@ int cmesip_start(const char *software, const char *config, const char *modules,
 	g.arg = arg;
 	g.ready = false;
 	g.start_err = 0;
-	pthread_mutex_unlock(&g.lock);
+	mtx_unlock(&g.lock);
 
-	err = pthread_create(&g.thread, NULL, thread_main, NULL);
-	if (err)
-		return err;
+	if (thrd_create(&g.thread, thread_main, NULL) != thrd_success)
+		return ENOMEM;
 
-	pthread_mutex_lock(&g.lock);
+	mtx_lock(&g.lock);
 	while (!g.ready)
-		pthread_cond_wait(&g.cond, &g.lock);
+		cnd_wait(&g.cond, &g.lock);
 	err = g.start_err;
-	pthread_mutex_unlock(&g.lock);
+	mtx_unlock(&g.lock);
 
 	if (err)
-		pthread_join(g.thread, NULL);
+		thrd_join(g.thread, NULL);
 	return err;
 }
 
@@ -512,43 +536,47 @@ void cmesip_stop(void)
 	if (!cmesip_running())
 		return;
 	mqueue_push(g.mq, MQ_STOP, NULL);
-	pthread_join(g.thread, NULL);
+	thrd_join(g.thread, NULL);
 }
 
 
 bool cmesip_running(void)
 {
 	bool r;
-	pthread_mutex_lock(&g.lock);
+	call_once(&g_once, g_init);
+	mtx_lock(&g.lock);
 	r = g.running;
-	pthread_mutex_unlock(&g.lock);
+	mtx_unlock(&g.lock);
 	return r;
 }
 
 
-/* blk im baresip-Thread ausführen und auf das Ergebnis warten */
-static int run(int (^blk)(void))
+/* fn(a) im baresip-Thread ausführen und auf das Ergebnis warten */
+static int run(cmd_fn *fn, void *a)
 {
-	struct cmesip_cmd c = { .blk = blk };
+	struct cmesip_cmd c;
 	int err;
 
 	if (!cmesip_running())
 		return ESRCH;
-	if (pthread_equal(pthread_self(), g.thread))
-		return blk();
+	if (thrd_equal(thrd_current(), g.thread))
+		return fn(a);
 
-	pthread_mutex_init(&c.m, NULL);
-	pthread_cond_init(&c.c, NULL);
+	memset(&c, 0, sizeof(c));
+	c.fn = fn;
+	c.a = a;
+	mtx_init(&c.m, mtx_plain);
+	cnd_init(&c.c);
 	err = mqueue_push(g.mq, MQ_CALL, &c);
 	if (!err) {
-		pthread_mutex_lock(&c.m);
+		mtx_lock(&c.m);
 		while (!c.done)
-			pthread_cond_wait(&c.c, &c.m);
+			cnd_wait(&c.c, &c.m);
 		err = c.err;
-		pthread_mutex_unlock(&c.m);
+		mtx_unlock(&c.m);
 	}
-	pthread_cond_destroy(&c.c);
-	pthread_mutex_destroy(&c.m);
+	cnd_destroy(&c.c);
+	mtx_destroy(&c.m);
 	return err;
 }
 
@@ -559,73 +587,115 @@ static struct call *find_call(const char *call_id)
 }
 
 
+/* --- Konto --- */
+
+struct account_args { const char *aor, *uri_params, *hdr_params, *reg_hdr; };
+
+static int do_set_account(void *p)
+{
+	const struct account_args *a = p;
+	int err;
+	g.ua = mem_deref(g.ua);
+	err = sip_contact_set_params(a->uri_params, a->hdr_params);
+	if (!err)
+		err = ua_alloc(&g.ua, a->aor);
+	if (!err && a->reg_hdr && *a->reg_hdr) {
+		/* "Name: Wert" */
+		const char *c = strchr(a->reg_hdr, ':');
+		char name[64];
+		if (c && (size_t)(c - a->reg_hdr) < sizeof(name)) {
+			memcpy(name, a->reg_hdr, c - a->reg_hdr);
+			name[c - a->reg_hdr] = '\0';
+			c++;
+			while (*c == ' ')
+				c++;
+			err = ua_set_reg_hdr(g.ua, name, c);
+		}
+	}
+	if (!err && account_regint(ua_account(g.ua)) > 0)
+		err = ua_register(g.ua);
+	return err;
+}
+
 int cmesip_set_account(const char *aor, const char *uri_params, const char *hdr_params,
 		       const char *reg_hdr)
 {
-	return run(^int(void) {
-		int err;
-		g.ua = mem_deref(g.ua);
-		err = sip_contact_set_params(uri_params, hdr_params);
-		if (!err)
-			err = ua_alloc(&g.ua, aor);
-		if (!err && reg_hdr && *reg_hdr) {
-			/* "Name: Wert" */
-			const char *c = strchr(reg_hdr, ':');
-			char name[64];
-			if (c && (size_t)(c - reg_hdr) < sizeof(name)) {
-				memcpy(name, reg_hdr, c - reg_hdr);
-				name[c - reg_hdr] = '\0';
-				c++;
-				while (*c == ' ')
-					c++;
-				err = ua_set_reg_hdr(g.ua, name, c);
-			}
-		}
-		if (!err && account_regint(ua_account(g.ua)) > 0)
-			err = ua_register(g.ua);
-		return err;
-	});
+	struct account_args a = { aor, uri_params, hdr_params, reg_hdr };
+	return run(do_set_account, &a);
 }
 
+
+static int do_register(void *p)
+{
+	(void)p;
+	return g.ua ? ua_register(g.ua) : ENOENT;
+}
 
 int cmesip_register(void)
 {
-	return run(^int(void) {
-		return g.ua ? ua_register(g.ua) : ENOENT;
-	});
+	return run(do_register, NULL);
 }
 
+
+static int do_unregister(void *p)
+{
+	(void)p;
+	if (g.ua)
+		ua_unregister(g.ua);
+	return 0;
+}
 
 int cmesip_unregister(void)
 {
-	return run(^int(void) {
-		if (g.ua)
-			ua_unregister(g.ua);
-		return 0;
-	});
+	return run(do_unregister, NULL);
 }
 
+
+static int do_remove_account(void *p)
+{
+	(void)p;
+	if (g.ua) {
+		ua_unregister(g.ua);
+		g.ua = mem_deref(g.ua);
+	}
+	return 0;
+}
 
 void cmesip_remove_account(void)
 {
-	(void)run(^int(void) {
-		if (g.ua) {
-			ua_unregister(g.ua);
-			g.ua = mem_deref(g.ua);
-		}
-		return 0;
-	});
+	(void)run(do_remove_account, NULL);
 }
 
+
+static bool readd_laddr(const char *ifname, const struct sa *sa, void *arg)
+{
+	struct network *net = arg;
+
+	if (net_ifaddr_filter(net, ifname, sa))
+		(void)net_add_address_ifname(net, sa, ifname);
+	return false;
+}
+
+static int do_network_changed(void *p)
+{
+	struct network *net = baresip_network();
+	(void)p;
+	/* Lokale Adressen neu einlesen: baresip kennt sonst nur die vom Start. Nach Ruhezustand/Netzwechsel
+	   sind z. B. temporaere IPv6-Adressen weg, das Binden scheitert (Windows 10049), und ohne Transport
+	   scheitert jede Anmeldung mit „address not available“. */
+	net_flush_addresses(net);
+	(void)net_if_apply(readd_laddr, net);
+	net_dns_refresh(net);
+	return uag_reset_transp(true, true);
+}
 
 int cmesip_network_changed(void)
 {
-	return run(^int(void) {
-		net_dns_refresh(baresip_network());
-		return uag_reset_transp(true, true);
-	});
+	return run(do_network_changed, NULL);
 }
 
+
+/* --- Gespräche --- */
 
 /* Replaces-Wert für den URI-Header escapen */
 static int print_escaped(struct re_printf *pf, const char *s)
@@ -641,141 +711,204 @@ static int print_escaped(struct re_printf *pf, const char *s)
 }
 
 
+struct dial_args {
+	const char *uri, *from_uri, *replaces;
+	bool video;
+	char *cid_out;
+	size_t cid_size;
+};
+
+static int do_dial(void *p)
+{
+	const struct dial_args *a = p;
+	struct call *call = NULL;
+	char *target = NULL;
+	int err;
+
+	if (!g.ua)
+		return ENOENT;
+	if (a->replaces && *a->replaces)
+		err = re_sdprintf(&target, "<%s?Replaces=%H>", a->uri, print_escaped, a->replaces);
+	else
+		err = re_sdprintf(&target, "%s", a->uri);
+	if (!err)
+		err = ua_connect(g.ua, &call, a->from_uri, target, a->video ? VIDMODE_ON : VIDMODE_OFF);
+	if (!err && call && a->cid_out && a->cid_size)
+		str_ncpy(a->cid_out, call_id(call), a->cid_size);
+	mem_deref(target);
+	return err;
+}
+
 int cmesip_dial(const char *uri, const char *from_uri, const char *replaces, bool video,
 		char *cid_out, size_t cid_size)
 {
+	struct dial_args a = { uri, from_uri, replaces, video, cid_out, cid_size };
 	if (!uri)
 		return EINVAL;
-
-	return run(^int(void) {
-		struct call *call = NULL;
-		char *target = NULL;
-		int err;
-
-		if (!g.ua)
-			return ENOENT;
-		if (replaces && *replaces)
-			err = re_sdprintf(&target, "<%s?Replaces=%H>", uri, print_escaped, replaces);
-		else
-			err = re_sdprintf(&target, "%s", uri);
-		if (!err)
-			err = ua_connect(g.ua, &call, from_uri, target, video ? VIDMODE_ON : VIDMODE_OFF);
-		if (!err && call && cid_out && cid_size)
-			str_ncpy(cid_out, call_id(call), cid_size);
-		mem_deref(target);
-		return err;
-	});
+	return run(do_dial, &a);
 }
 
+
+static int do_answer(void *p)
+{
+	struct call *call = find_call(p);
+	/* mit Video nur, wenn die Gegenstelle es anbietet (sonst bliebe ein m=video im Angebot) */
+	return call ? ua_answer(call_get_ua(call), call, call_has_video(call) ? VIDMODE_ON : VIDMODE_OFF)
+		: ENOENT;
+}
 
 int cmesip_answer(const char *call_id)
 {
-	return run(^int(void) {
-		struct call *call = find_call(call_id);
-		/* mit Video nur, wenn die Gegenstelle es anbietet (sonst bliebe ein m=video im Angebot) */
-		return call ? ua_answer(call_get_ua(call), call, call_has_video(call) ? VIDMODE_ON : VIDMODE_OFF)
-			: ENOENT;
-	});
+	return run(do_answer, (void *)call_id);
 }
 
+
+struct hangup_args { const char *call_id; unsigned scode; };
+
+static int do_hangup(void *p)
+{
+	const struct hangup_args *a = p;
+	struct call *call = find_call(a->call_id);
+	if (!call)
+		return ENOENT;
+	ua_hangup(call_get_ua(call), call, (uint16_t)a->scode, NULL);
+	return 0;
+}
 
 int cmesip_hangup(const char *call_id, unsigned scode)
 {
-	return run(^int(void) {
-		struct call *call = find_call(call_id);
-		if (!call)
-			return ENOENT;
-		ua_hangup(call_get_ua(call), call, (uint16_t)scode, NULL);
-		return 0;
-	});
+	struct hangup_args a = { call_id, scode };
+	return run(do_hangup, &a);
 }
 
+
+struct hold_args { const char *call_id; bool hold; const char *hdrs; };
+
+static int do_hold(void *p)
+{
+	const struct hold_args *a = p;
+	struct call *call = find_call(a->call_id);
+	int err;
+	if (!call)
+		return ENOENT;
+	err = call_set_reinvite_hdrs(call, a->hdrs);
+	if (!err)
+		err = call_hold(call, a->hold);
+	(void)call_set_reinvite_hdrs(call, NULL);
+	return err;
+}
 
 int cmesip_hold(const char *call_id, bool hold, const char *hdrs)
 {
-	return run(^int(void) {
-		struct call *call = find_call(call_id);
-		int err;
-		if (!call)
-			return ENOENT;
-		err = call_set_reinvite_hdrs(call, hdrs);
-		if (!err)
-			err = call_hold(call, hold);
-		(void)call_set_reinvite_hdrs(call, NULL);
-		return err;
-	});
+	struct hold_args a = { call_id, hold, hdrs };
+	return run(do_hold, &a);
 }
 
+
+struct mute_args { const char *call_id; bool mute; };
+
+static int do_mute(void *p)
+{
+	const struct mute_args *a = p;
+	struct call *call = find_call(a->call_id);
+	if (!call)
+		return ENOENT;
+	audio_mute(call_audio(call), a->mute);
+	return 0;
+}
 
 int cmesip_mute(const char *call_id, bool mute)
 {
-	return run(^int(void) {
-		struct call *call = find_call(call_id);
-		if (!call)
-			return ENOENT;
-		audio_mute(call_audio(call), mute);
-		return 0;
-	});
+	struct mute_args a = { call_id, mute };
+	return run(do_mute, &a);
 }
 
+
+struct dtmf_args { const char *call_id; char key; };
+
+static int do_send_dtmf(void *p)
+{
+	const struct dtmf_args *a = p;
+	struct call *call = find_call(a->call_id);
+	int err = call ? call_send_digit(call, a->key) : ENOENT;
+	if (!err)
+		err = call_send_digit(call, KEYCODE_REL);
+	return err;
+}
 
 int cmesip_send_dtmf(const char *call_id, char key)
 {
-	return run(^int(void) {
-		struct call *call = find_call(call_id);
-		int err = call ? call_send_digit(call, key) : ENOENT;
-		if (!err)
-			err = call_send_digit(call, KEYCODE_REL);
-		return err;
-	});
+	struct dtmf_args a = { call_id, key };
+	return run(do_send_dtmf, &a);
 }
 
+
+struct buf_args { const char *call_id; char *buf; size_t size; };
+
+static int do_call_info(void *p)
+{
+	const struct buf_args *a = p;
+	struct call *call = find_call(a->call_id);
+	const struct aucodec *ac;
+	struct stream *s;
+	const struct vidcodec *vc;
+	if (!call)
+		return ENOENT;
+	ac = audio_codec(call_audio(call), true);
+	s = audio_strm(call_audio(call));
+	vc = call_video(call) ? video_codec(call_video(call), true) : NULL;
+	re_snprintf(a->buf, a->size, "codec=%s/%u menc=%s vcodec=%s",
+		    ac ? ac->name : "-", ac ? ac->srate : 0,
+		    s && stream_is_secure(s) ? "srtp" : "none", vc ? vc->name : "-");
+	return 0;
+}
 
 int cmesip_call_info(const char *call_id, char *buf, size_t size)
 {
+	struct buf_args a = { call_id, buf, size };
 	if (!buf || !size)
 		return EINVAL;
-	return run(^int(void) {
-		struct call *call = find_call(call_id);
-		if (!call)
-			return ENOENT;
-		const struct aucodec *ac = audio_codec(call_audio(call), true);
-		struct stream *s = audio_strm(call_audio(call));
-		const struct vidcodec *vc = call_video(call) ? video_codec(call_video(call), true) : NULL;
-		re_snprintf(buf, size, "codec=%s/%u menc=%s vcodec=%s",
-			    ac ? ac->name : "-", ac ? ac->srate : 0,
-			    s && stream_is_secure(s) ? "srtp" : "none", vc ? vc->name : "-");
-		return 0;
-	});
+	return run(do_call_info, &a);
 }
 
+
+static int do_call_tags(void *p)
+{
+	const struct buf_args *a = p;
+	struct call *call = find_call(a->call_id);
+	const char *l, *r;
+	if (!call)
+		return ENOENT;
+	l = call_dialog_ltag(call);
+	r = call_dialog_rtag(call);
+	if (!l || !r)
+		return ENOENT;
+	re_snprintf(a->buf, a->size, "%s %s", l, r);
+	return 0;
+}
 
 int cmesip_call_tags(const char *call_id, char *buf, size_t size)
 {
+	struct buf_args a = { call_id, buf, size };
 	if (!buf || !size)
 		return EINVAL;
-	return run(^int(void) {
-		struct call *call = find_call(call_id);
-		if (!call)
-			return ENOENT;
-		const char *l = call_dialog_ltag(call), *r = call_dialog_rtag(call);
-		if (!l || !r)
-			return ENOENT;
-		re_snprintf(buf, size, "%s %s", l, r);
-		return 0;
-	});
+	return run(do_call_tags, &a);
 }
 
 
+static int do_call_count(void *p)
+{
+	int *n = p;
+	struct le *le;
+	for (le = list_head(uag_list()); le; le = le->next)
+		*n += (int)list_count(ua_calls(le->data));
+	return 0;
+}
+
 int cmesip_call_count(void)
 {
-	__block int n = 0;
-	(void)run(^int(void) {
-		struct le *le;
-		for (le = list_head(uag_list()); le; le = le->next)
-			n += (int)list_count(ua_calls(le->data));
-		return 0;
-	});
+	int n = 0;
+	(void)run(do_call_count, &n);
 	return n;
 }
 
@@ -795,12 +928,15 @@ static void trace_handler(bool tx, enum sip_transp tp, const struct sa *src, con
 }
 
 
+static int do_set_trace(void *p)
+{
+	sip_set_trace_handler(uag_sip(), *(bool *)p ? trace_handler : NULL);
+	return 0;
+}
+
 int cmesip_set_trace(bool on)
 {
-	return run(^int(void) {
-		sip_set_trace_handler(uag_sip(), on ? trace_handler : NULL);
-		return 0;
-	});
+	return run(do_set_trace, &on);
 }
 
 
@@ -856,84 +992,111 @@ static void sub_close_handler(int err, const struct sip_msg *msg,
 	mem_deref(cs);
 }
 
+struct sub_args {
+	const char *uri, *event, *from_uri;
+	unsigned expires;
+	const char *hdrs;
+	int id;
+};
+
+static int do_subscribe(void *p)
+{
+	struct sub_args *a = p;
+	struct csub *cs;
+	const char *routev[1];
+	int e;
+
+	if (!g.ua)
+		return ENOENT;
+	cs = mem_zalloc(sizeof(*cs), csub_destructor);
+	if (!cs)
+		return ENOMEM;
+	cs->id = sub_next++;
+	re_snprintf(cs->idstr, sizeof(cs->idstr), "%d", cs->id);
+	str_ncpy(cs->event, a->event, sizeof(cs->event));
+	routev[0] = ua_outbound(g.ua);
+	e = sipevent_subscribe(&cs->sub, uag_sipevent_sock(), a->uri, NULL,
+			       a->from_uri ? a->from_uri : account_aor(ua_account(g.ua)),
+			       a->event, NULL, a->expires, ua_cuser(g.ua),
+			       routev, routev[0] ? 1 : 0,
+			       sub_auth_handler, NULL, true, NULL,
+			       sub_notify_handler, sub_close_handler, cs,
+			       "%s", a->hdrs ? a->hdrs : "");
+	if (e) {
+		mem_deref(cs);
+		return e;
+	}
+	list_append(&subl, &cs->le, cs);
+	a->id = cs->id;
+	return 0;
+}
+
 int cmesip_subscribe(const char *uri, const char *event, const char *from_uri, unsigned expires,
 		     const char *hdrs)
 {
+	struct sub_args a = { uri, event, from_uri, expires, hdrs, 0 };
+	int err;
 	if (!uri || !event)
 		return -EINVAL;
+	err = run(do_subscribe, &a);
+	return err ? -err : a.id;
+}
 
-	__block int id = 0;
-	int err = run(^int(void) {
-		struct csub *cs;
-		const char *routev[1];
-		int e;
-
-		if (!g.ua)
-			return ENOENT;
-		cs = mem_zalloc(sizeof(*cs), csub_destructor);
-		if (!cs)
-			return ENOMEM;
-		cs->id = sub_next++;
-		re_snprintf(cs->idstr, sizeof(cs->idstr), "%d", cs->id);
-		str_ncpy(cs->event, event, sizeof(cs->event));
-		routev[0] = ua_outbound(g.ua);
-		e = sipevent_subscribe(&cs->sub, uag_sipevent_sock(), uri, NULL,
-				       from_uri ? from_uri : account_aor(ua_account(g.ua)),
-				       event, NULL, expires, ua_cuser(g.ua),
-				       routev, routev[0] ? 1 : 0,
-				       sub_auth_handler, NULL, true, NULL,
-				       sub_notify_handler, sub_close_handler, cs,
-				       "%s", hdrs ? hdrs : "");
-		if (e) {
-			mem_deref(cs);
-			return e;
-		}
-		list_append(&subl, &cs->le, cs);
-		id = cs->id;
-		return 0;
-	});
-	return err ? -err : id;
+static int do_unsubscribe(void *p)
+{
+	int id = *(int *)p;
+	struct le *le = list_head(&subl);
+	while (le) {
+		struct csub *cs = le->data;
+		le = le->next;
+		if (id == 0 || cs->id == id)
+			mem_deref(cs);   /* beendet das Abo (SUBSCRIBE Expires: 0) */
+	}
+	return 0;
 }
 
 void cmesip_unsubscribe(int id)
 {
-	(void)run(^int(void) {
-		struct le *le = list_head(&subl);
-		while (le) {
-			struct csub *cs = le->data;
-			le = le->next;
-			if (id == 0 || cs->id == id)
-				mem_deref(cs);   /* beendet das Abo (SUBSCRIBE Expires: 0) */
-		}
-		return 0;
-	});
+	(void)run(do_unsubscribe, &id);
 }
 
 
 /* --- Umleiten, Weitergeben --- */
 
+struct uri_args { const char *call_id, *uri; };
+
+static int do_redirect(void *p)
+{
+	const struct uri_args *a = p;
+	struct call *call = find_call(a->call_id);
+	if (!call)
+		return ENOENT;
+	/* ua_hangupf: meldet CALL_CLOSED und gibt das Gespräch frei (call_hangupf allein tut das nicht) */
+	ua_hangupf(call_get_ua(call), call, 302, "Moved Temporarily", "Contact: <%s>\r\nContent-Length: 0\r\n\r\n", a->uri);
+	return 0;
+}
+
 int cmesip_redirect(const char *call_id, const char *uri)
 {
+	struct uri_args a = { call_id, uri };
 	if (!uri)
 		return EINVAL;
-	return run(^int(void) {
-		struct call *call = find_call(call_id);
-		if (!call)
-			return ENOENT;
-		/* ua_hangupf: meldet CALL_CLOSED und gibt das Gespräch frei (call_hangupf allein tut das nicht) */
-		ua_hangupf(call_get_ua(call), call, 302, "Moved Temporarily", "Contact: <%s>\r\nContent-Length: 0\r\n\r\n", uri);
-		return 0;
-	});
+	return run(do_redirect, &a);
+}
+
+static int do_transfer(void *p)
+{
+	const struct uri_args *a = p;
+	struct call *call = find_call(a->call_id);
+	return call ? call_transfer(call, a->uri) : ENOENT;
 }
 
 int cmesip_transfer(const char *call_id, const char *uri)
 {
+	struct uri_args a = { call_id, uri };
 	if (!uri)
 		return EINVAL;
-	return run(^int(void) {
-		struct call *call = find_call(call_id);
-		return call ? call_transfer(call, uri) : ENOENT;
-	});
+	return run(do_transfer, &a);
 }
 
 
@@ -953,94 +1116,116 @@ static void devlist_print(const struct list *l, char *buf, size_t size)
 	}
 }
 
+struct dev_args { bool input; char *buf; size_t size; };
+
+static int do_audio_devices(void *p)
+{
+	const struct dev_args *a = p;
+	struct config_audio *ca = &conf_config()->audio;
+	if (a->input) {
+		const struct ausrc *s = ausrc_find(baresip_ausrcl(), ca->src_mod);
+		if (!s)
+			return ENOENT;
+		devlist_print(&s->dev_list, a->buf, a->size);
+	}
+	else {
+		const struct auplay *pl = auplay_find(baresip_auplayl(), ca->play_mod);
+		if (!pl)
+			return ENOENT;
+		devlist_print(&pl->dev_list, a->buf, a->size);
+	}
+	return 0;
+}
+
 int cmesip_audio_devices(bool input, char *buf, size_t size)
 {
+	struct dev_args a = { input, buf, size };
 	if (!buf || !size)
 		return EINVAL;
-	return run(^int(void) {
-		struct config_audio *a = &conf_config()->audio;
-		if (input) {
-			const struct ausrc *s = ausrc_find(baresip_ausrcl(), a->src_mod);
-			if (!s)
-				return ENOENT;
-			devlist_print(&s->dev_list, buf, size);
+	return run(do_audio_devices, &a);
+}
+
+struct setdev_args { const char *input, *output; };
+
+static int do_set_audio_devices(void *p)
+{
+	const struct setdev_args *a = p;
+	struct config_audio *ca = &conf_config()->audio;
+	struct le *le;
+	if (a->input)
+		str_ncpy(ca->src_dev, *a->input ? a->input : "default", sizeof(ca->src_dev));
+	if (a->output) {
+		str_ncpy(ca->play_dev, *a->output ? a->output : "default", sizeof(ca->play_dev));
+		str_ncpy(ca->alert_dev, ca->play_dev, sizeof(ca->alert_dev));
+	}
+	/* laufende Gespräche umschalten */
+	for (le = list_head(uag_list()); le; le = le->next) {
+		struct le *lc;
+		for (lc = list_head(ua_calls(le->data)); lc; lc = lc->next) {
+			struct audio *au = call_audio(lc->data);
+			if (a->input)
+				(void)audio_set_source(au, ca->src_mod, ca->src_dev);
+			if (a->output)
+				(void)audio_set_player(au, ca->play_mod, ca->play_dev);
 		}
-		else {
-			const struct auplay *p = auplay_find(baresip_auplayl(), a->play_mod);
-			if (!p)
-				return ENOENT;
-			devlist_print(&p->dev_list, buf, size);
-		}
-		return 0;
-	});
+	}
+	return 0;
 }
 
 int cmesip_set_audio_devices(const char *input, const char *output)
 {
-	return run(^int(void) {
-		struct config_audio *a = &conf_config()->audio;
-		struct le *le;
-		if (input)
-			str_ncpy(a->src_dev, *input ? input : "default", sizeof(a->src_dev));
-		if (output) {
-			str_ncpy(a->play_dev, *output ? output : "default", sizeof(a->play_dev));
-			str_ncpy(a->alert_dev, a->play_dev, sizeof(a->alert_dev));
-		}
-		/* laufende Gespräche umschalten */
-		for (le = list_head(uag_list()); le; le = le->next) {
-			struct le *lc;
-			for (lc = list_head(ua_calls(le->data)); lc; lc = lc->next) {
-				struct audio *au = call_audio(lc->data);
-				if (input)
-					(void)audio_set_source(au, a->src_mod, a->src_dev);
-				if (output)
-					(void)audio_set_player(au, a->play_mod, a->play_dev);
-			}
-		}
-		return 0;
-	});
+	struct setdev_args a = { input, output };
+	return run(do_set_audio_devices, &a);
 }
 
 
 /* --- Geräte-ID, Audio-Sitzung --- */
 
+static int do_set_instance(void *p)
+{
+	const char *uuid = p;
+	struct config *cfg = conf_config();
+	str_ncpy(cfg->sip.uuid, uuid ? uuid : "", sizeof(cfg->sip.uuid));
+	return 0;
+}
+
 int cmesip_set_instance(const char *uuid)
 {
-	return run(^int(void) {
-		struct config *cfg = conf_config();
-		str_ncpy(cfg->sip.uuid, uuid ? uuid : "", sizeof(cfg->sip.uuid));
-		return 0;
-	});
+	return run(do_set_instance, (void *)uuid);
 }
 
 #if TARGET_OS_IPHONE
 /* modules/audiounit/sess.c: stoppt (true) bzw. startet (false) alle Audio-Units */
 void audiosess_interrupt(bool interrupted);
+
+static int do_audio_session(void *p)
+{
+	bool active = *(bool *)p;
+	struct le *le;
+	audiosess_interrupt(!active);
+	if (!active)
+		return 0;
+	/* Ton neu aufbauen: Startete er vor der Freigabe durch CallKit (Annehmen kommt vor didActivate),
+	 * lehnte iOS die Audio-Units ab ('!pri'), und audio_update brach ab – ohne Player, Mikrofon
+	 * und Empfang. */
+	for (le = list_head(uag_list()); le; le = le->next) {
+		struct le *lc;
+		for (lc = list_head(ua_calls(le->data)); lc; lc = lc->next) {
+			struct audio *au = call_audio(lc->data);
+			if (au && stream_sdpmedia(audio_strm(au))) {
+				int err = audio_update(au);
+				info("cmesip: Audio nach Aktivierung neu gestartet (%m)\n", err);
+			}
+		}
+	}
+	return 0;
+}
 #endif
 
 int cmesip_audio_session(bool active)
 {
 #if TARGET_OS_IPHONE
-	return run(^int(void) {
-		struct le *le;
-		audiosess_interrupt(!active);
-		if (!active)
-			return 0;
-		/* Ton neu aufbauen: Startete er vor der Freigabe durch CallKit (Annehmen kommt vor didActivate),
-		 * lehnte iOS die Audio-Units ab ('!pri'), und audio_update brach ab – ohne Player, Mikrofon
-		 * und Empfang. */
-		for (le = list_head(uag_list()); le; le = le->next) {
-			struct le *lc;
-			for (lc = list_head(ua_calls(le->data)); lc; lc = lc->next) {
-				struct audio *au = call_audio(lc->data);
-				if (au && stream_sdpmedia(audio_strm(au))) {
-					int err = audio_update(au);
-					info("cmesip: Audio nach Aktivierung neu gestartet (%m)\n", err);
-				}
-			}
-		}
-		return 0;
-	});
+	return run(do_audio_session, &active);
 #else
 	(void)active;
 	return 0;
@@ -1050,94 +1235,125 @@ int cmesip_audio_session(bool active)
 
 /* --- Lokale Aufnahme an/aus --- */
 
-int cmesip_record(const char *call_id, const char *path)
+struct rec_args { const char *call_id, *path; };
+
+static int do_record(void *p)
 {
-	return run(^int(void) {
-		struct call *call = find_call(call_id);
-		const struct audio *au;
-		struct le *le;
-		int err = ENOENT;
-		if (!call)
-			return ENOENT;
-		au = call_audio(call);
-		mtx_lock(recl_mtx);
-		for (le = list_head(&recl); le; le = le->next) {
-			struct rec_ctx *c = le->data;
-			if (c->au != au)
-				continue;
-			mtx_lock(c->mtx);
-			rec_close(c);
-			err = 0;
-			if (path && *path) {
-				c->f = fopen(path, "w+b");
-				if (!c->f) {
-					err = errno;
-				}
-				else {
-					c->bytes = 0;
-					c->rlen = c->rpos = 0;
-					wav_header(c->f, c->srate ? c->srate : 16000, 0);
-					info("cmesip: Aufnahme nach %s (%u Hz)\n", path, c->srate);
-				}
+	const struct rec_args *a = p;
+	struct call *call = find_call(a->call_id);
+	const struct audio *au;
+	struct le *le;
+	int err = ENOENT;
+	if (!call)
+		return ENOENT;
+	au = call_audio(call);
+	mtx_lock(recl_mtx);
+	for (le = list_head(&recl); le; le = le->next) {
+		struct rec_ctx *c = le->data;
+		if (c->au != au)
+			continue;
+		mtx_lock(c->mtx);
+		rec_close(c);
+		err = 0;
+		if (a->path && *a->path) {
+			c->f = fopen(a->path, "w+b");
+			if (!c->f) {
+				err = errno;
 			}
-			mtx_unlock(c->mtx);
-			break;
+			else {
+				c->bytes = 0;
+				c->rlen = c->rpos = 0;
+				wav_header(c->f, c->srate ? c->srate : 16000, 0);
+				info("cmesip: Aufnahme nach %s (%u Hz)\n", a->path, c->srate);
+			}
 		}
-		mtx_unlock(recl_mtx);
-		return err;
-	});
+		mtx_unlock(c->mtx);
+		break;
+	}
+	mtx_unlock(recl_mtx);
+	return err;
 }
 
+int cmesip_record(const char *call_id, const char *path)
+{
+	struct rec_args a = { call_id, path };
+	return run(do_record, &a);
+}
+
+
+/* --- Video (Geräte und Anzeige in cmevideo.m) --- */
+
+static int do_call_video(void *p)
+{
+	struct call *call = find_call(p);
+	return call && call_video(call) && call_has_video(call) ? 1 : 0;
+}
 
 bool cmesip_call_video(const char *call_id)
 {
-	return 1 == run(^int(void) {
-		struct call *call = find_call(call_id);
-		return call && call_video(call) && call_has_video(call) ? 1 : 0;
-	});
+	return 1 == run(do_call_video, (void *)call_id);
 }
 
+
+static int do_set_video_device(void *p)
+{
+	const char *dev = p;
+	struct config *cfg = conf_config();
+	str_ncpy(cfg->video.src_mod, "cmecam", sizeof(cfg->video.src_mod));
+	str_ncpy(cfg->video.src_dev, dev ? dev : "", sizeof(cfg->video.src_dev));
+	return 0;
+}
 
 int cmesip_set_video_device(const char *dev)
 {
-	return run(^int(void) {
-		struct config *cfg = conf_config();
-		str_ncpy(cfg->video.src_mod, "cmecam", sizeof(cfg->video.src_mod));
-		str_ncpy(cfg->video.src_dev, dev ? dev : "", sizeof(cfg->video.src_dev));
-		return 0;
-	});
+	return run(do_set_video_device, (void *)dev);
 }
 
+
+struct onoff_args { const char *call_id; bool on; };
+
+static int do_set_screen(void *p)
+{
+	const struct onoff_args *a = p;
+	struct call *call = find_call(a->call_id);
+	struct video *v;
+	const struct config *cfg;
+	int err;
+	if (!call)
+		return ENOENT;
+	v = call_video(call);
+	if (!v || !call_has_video(call))
+		return ENOTSUP;
+	cfg = conf_config();
+	err = a->on ? video_set_source(v, "cmescreen", "")
+		: video_set_source(v, "cmecam", cfg->video.src_dev);
+	/* Video war evtl. aus: nur dann neu verhandeln. Sonst ging bei jedem Umschalten ein re-INVITE raus,
+	 * das die CME (mit Webex) zeitweise nicht beantwortete – nach 5 s kam BYE. */
+	if (!err && a->on && sdp_media_ldir(stream_sdpmedia(video_strm(v))) != SDP_SENDRECV)
+		err = call_set_video_dir(call, SDP_SENDRECV);
+	return err;
+}
 
 int cmesip_set_screen(const char *call_id, bool on)
 {
-	return run(^int(void) {
-		struct call *call = find_call(call_id);
-		if (!call)
-			return ENOENT;
-		struct video *v = call_video(call);
-		if (!v || !call_has_video(call))
-			return ENOTSUP;
-		const struct config *cfg = conf_config();
-		int err = on ? video_set_source(v, "cmescreen", "")
-			: video_set_source(v, "cmecam", cfg->video.src_dev);
-		/* Video war evtl. aus: nur dann neu verhandeln. Sonst ging bei jedem Umschalten ein re-INVITE raus,
-		 * das die CME (mit Webex) zeitweise nicht beantwortete – nach 5 s kam BYE. */
-		if (!err && on && sdp_media_ldir(stream_sdpmedia(video_strm(v))) != SDP_SENDRECV)
-			err = call_set_video_dir(call, SDP_SENDRECV);
-		return err;
-	});
+	struct onoff_args a = { call_id, on };
+	return run(do_set_screen, &a);
 }
 
 
+static int do_set_video(void *p)
+{
+	const struct onoff_args *a = p;
+	struct call *call = find_call(a->call_id);
+	if (!call)
+		return ENOENT;
+	if (!call_video(call))
+		return ENOTSUP;   /* Gespräch ohne Video-Stream (als Audio-Anruf aufgebaut) */
+	return call_set_video_dir(call, a->on ? SDP_SENDRECV : SDP_INACTIVE);
+}
+
 int cmesip_set_video(const char *call_id, bool on)
 {
-	return run(^int(void) {
-		struct call *call = find_call(call_id);
-		if (!call)
-			return ENOENT;
-		if (!call_video(call))
-			return ENOTSUP;   /* Gespräch ohne Video-Stream (als Audio-Anruf aufgebaut) */
-		return call_set_video_dir(call, on ? SDP_SENDRECV : SDP_INACTIVE);
-	});
+	struct onoff_args a = { call_id, on };
+	return run(do_set_video, &a);
 }

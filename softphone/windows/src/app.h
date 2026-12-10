@@ -1,0 +1,60 @@
+// app.h – gemeinsame Deklarationen der Windows-App (CME Phone).
+// Alle UI-Objekte leben im Hauptthread. baresip (cmesip) und HTTP laufen in eigenen Threads und melden sich
+// per PostMessage an das unsichtbare Hauptfenster (g_app.hwnd).
+#pragma once
+#include <windows.h>
+#include <string>
+#include <vector>
+#include <functional>
+
+// Nachrichten an das Hauptfenster
+enum : UINT {
+	WM_APP_TRAY = WM_APP + 1,   // Infobereich-Symbol
+	WM_APP_SIP,                 // lParam: SipEvent* (Empfänger löscht)
+	WM_APP_TASK,                // lParam: std::function<void()>* (im Hauptthread ausführen, Empfänger löscht)
+	WM_APP_NETCHANGE,           // Netzwerkadresse geändert
+};
+
+// Text: intern UTF-8 (std::string), für Win32 nach UTF-16 umwandeln
+std::wstring W(const std::string &s);
+std::string U(const std::wstring &s);
+
+// Im Hauptthread ausführen (aus beliebigem Thread)
+void RunOnMain(std::function<void()> fn);
+// Hintergrundthread starten (losgelöst)
+void RunInBackground(std::function<void()> fn);
+
+// Protokoll (Datei + Fenster „Protokoll“), aus beliebigem Thread
+void Log(const std::string &line);
+
+struct App {
+	HINSTANCE inst = nullptr;
+	HWND hwnd = nullptr;          // unsichtbares Hauptfenster (Nachrichten, Infobereich)
+	HICON icon = nullptr;         // App-Symbol groß
+	HICON iconSmall = nullptr;
+	HFONT font = nullptr;         // Segoe UI für Fenster
+	HFONT fontBold = nullptr;
+	HFONT fontBig = nullptr;
+	std::wstring exeDir;
+	std::wstring dataDir;         // %APPDATA%\CME Phone
+	std::string buildText;        // "Build 512 (abc1234)"
+};
+extern App g_app;
+
+// Infobereich
+void TrayUpdate();
+void TrayBalloon(const std::wstring &title, const std::wstring &text);
+
+// Fenster
+void ShowDialpad(const std::string &number = "");
+void ShowHistory();
+void ShowSettings();
+void ShowLog();
+void ToastUpdate();            // Anruf-Fenster an den aktuellen Zustand anpassen
+void DialpadOnCallsChanged();
+
+// Hilfen
+std::string NormalizeNumber(const std::string &in);   // tel:-Link / Eingabe -> wählbare Nummer oder Adresse
+std::string NowText();                                // "2026-12-10 15:42:01"
+std::wstring ErrText(int err);
+void SetDialogFont(HWND parent);

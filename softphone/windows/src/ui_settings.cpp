@@ -1,0 +1,250 @@
+// ui_settings.cpp – Einstellungen: cme-web-Adresse, App-Schlüssel, Nebenstelle, Gerätename; Audio, Codecs.
+// Alles Weitere (Gateway, Domain, SIP-Zugang, Voicemail) kommt von cme-web.
+#include "app.h"
+#include "settings.h"
+#include "sip.h"
+#include <shellapi.h>
+
+struct AudioDevice {
+	std::string id, name;
+};
+std::vector<AudioDevice> ListAudioDevices(bool capture);
+
+namespace {
+
+HWND g_win = nullptr;
+enum {
+	ID_URL = 10, ID_TOKEN, ID_EXT, ID_DEVICE, ID_NAME, ID_MIC, ID_SPK, ID_G722, ID_PCMA, ID_PCMU, ID_OPUS, ID_AUTOSTART,
+	ID_STATUS, ID_DEFAULTAPP,
+};
+std::vector<AudioDevice> g_mics, g_spks;
+const wchar_t *kTokenKept = L"••••••••";
+
+int S(int v) { return MulDiv(v, (int)GetDpiForSystem(), 96); }
+
+std::string Text(int id)
+{
+	HWND h = GetDlgItem(g_win, id);
+	int n = GetWindowTextLengthW(h);
+	std::wstring w(n + 1, L'\0');
+	GetWindowTextW(h, w.data(), n + 1);
+	w.resize(n);
+	std::string s = U(w);
+	while (!s.empty() && isspace((unsigned char)s.back())) s.pop_back();
+	while (!s.empty() && isspace((unsigned char)s.front())) s.erase(s.begin());
+	return s;
+}
+
+bool Checked(int id) { return IsDlgButtonChecked(g_win, id) == BST_CHECKED; }
+
+void UpdateStatus()
+{
+	std::string st = g_sip.StatusText();
+	Settings s = SettingsCopy();
+	if (!s.provisioningStatus.empty())
+		st += "\r\n" + s.provisioningStatus;
+	if (!s.gatewayHost.empty())
+		st += "\r\nGateway: " + s.gatewayHost + ":" + std::to_string(s.gatewayPort) + " (" + s.transport + ")";
+	SetDlgItemTextW(g_win, ID_STATUS, W(st).c_str());
+}
+
+void FillCombo(int id, const std::vector<AudioDevice> &devs, const std::string &sel)
+{
+	HWND c = GetDlgItem(g_win, id);
+	SendMessageW(c, CB_RESETCONTENT, 0, 0);
+	SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)L"Windows-Standard");
+	int cur = 0;
+	for (size_t i = 0; i < devs.size(); i++) {
+		SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)W(devs[i].name).c_str());
+		if (devs[i].id == sel)
+			cur = (int)i + 1;
+	}
+	SendMessageW(c, CB_SETCURSEL, cur, 0);
+}
+
+std::string ComboId(int id, const std::vector<AudioDevice> &devs)
+{
+	int i = (int)SendDlgItemMessageW(g_win, id, CB_GETCURSEL, 0, 0);
+	return i > 0 && (size_t)i <= devs.size() ? devs[(size_t)i - 1].id : "";
+}
+
+void Load()
+{
+	Settings s = SettingsCopy();
+	SetDlgItemTextW(g_win, ID_URL, W(s.cmeWebURL).c_str());
+	SetDlgItemTextW(g_win, ID_TOKEN, s.appToken.empty() ? L"" : kTokenKept);
+	SetDlgItemTextW(g_win, ID_EXT, W(s.extensionNumber).c_str());
+	SetDlgItemTextW(g_win, ID_DEVICE, W(s.deviceLabel).c_str());
+	SetDlgItemTextW(g_win, ID_NAME, W(s.displayName).c_str());
+	CheckDlgButton(g_win, ID_G722, s.codecG722);
+	CheckDlgButton(g_win, ID_PCMA, s.codecPCMA);
+	CheckDlgButton(g_win, ID_PCMU, s.codecPCMU);
+	CheckDlgButton(g_win, ID_OPUS, s.codecOpus);
+	CheckDlgButton(g_win, ID_AUTOSTART, s.autostart);
+	g_mics = ListAudioDevices(true);
+	g_spks = ListAudioDevices(false);
+	FillCombo(ID_MIC, g_mics, s.audioInputId);
+	FillCombo(ID_SPK, g_spks, s.audioOutputId);
+	UpdateStatus();
+}
+
+bool SaveAndApply()
+{
+	std::string url = Text(ID_URL), ext = Text(ID_EXT), dev = Text(ID_DEVICE), token = Text(ID_TOKEN);
+	if (url.empty() || ext.empty() || dev.empty()) {
+		MessageBoxW(g_win, L"Bitte cme-web-Adresse, Nebenstelle und Gerätename eintragen.", L"CME Phone", MB_ICONINFORMATION);
+		return false;
+	}
+	std::string mic = ComboId(ID_MIC, g_mics), spk = ComboId(ID_SPK, g_spks);
+	bool audioChanged;
+	{
+		std::lock_guard<std::mutex> l(g_settingsLock);
+		Settings &s = g_settings;
+		audioChanged = mic != s.audioInputId || spk != s.audioOutputId;
+		s.cmeWebURL = url;
+		if (token != U(kTokenKept))
+			s.appToken = token;
+		s.extensionNumber = ext;
+		s.deviceLabel = dev;
+		s.displayName = Text(ID_NAME);
+		s.audioInputId = mic;
+		s.audioOutputId = spk;
+		s.codecG722 = Checked(ID_G722);
+		s.codecPCMA = Checked(ID_PCMA);
+		s.codecPCMU = Checked(ID_PCMU);
+		s.codecOpus = Checked(ID_OPUS);
+		s.autostart = Checked(ID_AUTOSTART);
+		s.provisioningStatus = "Wird von cme-web geholt …";
+		s.save();
+	}
+	ApplyAutostart(g_settings.autostart);
+	if (audioChanged)
+		g_sip.SetAudioDevices(mic.empty() ? "default" : mic, spk.empty() ? "default" : spk);
+	Log("Einstellungen gespeichert");
+	g_sip.Provision(true);
+	UpdateStatus();
+	return true;
+}
+
+LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+	switch (msg) {
+	case WM_COMMAND:
+		switch (LOWORD(wp)) {
+		case IDOK:
+			SaveAndApply();
+			return 0;
+		case IDCANCEL:
+			ShowWindow(h, SW_HIDE);
+			return 0;
+		case ID_DEFAULTAPP:
+			ShellExecuteW(nullptr, L"open", L"ms-settings:defaultapps?registeredAppUser=CME%20Phone", nullptr, nullptr, SW_SHOWNORMAL);
+			return 0;
+		}
+		break;
+	case WM_TIMER:
+		UpdateStatus();
+		return 0;
+	case WM_CTLCOLORSTATIC:
+		SetBkMode((HDC)wp, TRANSPARENT);
+		return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+	case WM_CLOSE:
+		ShowWindow(h, SW_HIDE);
+		return 0;
+	case WM_SHOWWINDOW:
+		if (wp) SetTimer(h, 1, 1000, nullptr);
+		else KillTimer(h, 1);
+		break;
+	}
+	return DefWindowProcW(h, msg, wp, lp);
+}
+
+HWND Label(const wchar_t *t, int x, int y, int w, int hgt = 0)
+{
+	return CreateWindowExW(0, L"STATIC", t, WS_CHILD | WS_VISIBLE, x, y + S(4), w, hgt ? hgt : S(20), g_win, nullptr,
+	                       g_app.inst, nullptr);
+}
+
+HWND Edit(int id, int x, int y, int w, DWORD extra = 0)
+{
+	return CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | extra, x, y,
+	                       w, S(26), g_win, (HMENU)(INT_PTR)id, g_app.inst, nullptr);
+}
+
+HWND Check(int id, const wchar_t *t, int x, int y, int w)
+{
+	return CreateWindowExW(0, L"BUTTON", t, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, x, y, w, S(24), g_win,
+	                       (HMENU)(INT_PTR)id, g_app.inst, nullptr);
+}
+
+void Create()
+{
+	WNDCLASSEXW wc{ sizeof(wc) };
+	wc.lpfnWndProc = Proc;
+	wc.hInstance = g_app.inst;
+	wc.lpszClassName = L"CMEPhoneSettings";
+	wc.hIcon = g_app.icon;
+	wc.hIconSm = g_app.iconSmall;
+	wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+	wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+	RegisterClassExW(&wc);
+
+	int pad = S(16), lw = S(150), fw = S(300), row = S(34);
+	int cw = pad + lw + fw + pad;
+	int ch = pad + 5 * row + S(10) + 2 * row + S(10) + S(28) + S(28) + S(10) + S(70) + S(14) + S(32) + pad;
+	DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+	RECT r = { 0, 0, cw, ch };
+	AdjustWindowRectExForDpi(&r, style, FALSE, WS_EX_CONTROLPARENT, GetDpiForSystem());
+	g_win = CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, L"CME Phone – Einstellungen", style, CW_USEDEFAULT,
+	                        CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, g_app.inst, nullptr);
+
+	int x2 = pad + lw, y = pad;
+	Label(L"cme-web-Adresse", pad, y, lw); Edit(ID_URL, x2, y, fw); y += row;
+	Label(L"App-Schlüssel", pad, y, lw); Edit(ID_TOKEN, x2, y, fw, ES_PASSWORD); y += row;
+	Label(L"Nebenstelle", pad, y, lw); Edit(ID_EXT, x2, y, S(120)); y += row;
+	Label(L"Gerätename", pad, y, lw); Edit(ID_DEVICE, x2, y, S(180));
+	Label(L"(cme-web → Softphone → Mobilgeräte)", x2 + S(186), y, fw - S(186)); y += row;
+	Label(L"Anzeigename", pad, y, lw); Edit(ID_NAME, x2, y, fw); y += row + S(10);
+
+	Label(L"Mikrofon", pad, y, lw);
+	CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, x2, y, fw, S(300),
+	                g_win, (HMENU)ID_MIC, g_app.inst, nullptr);
+	y += row;
+	Label(L"Lautsprecher", pad, y, lw);
+	CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, x2, y, fw, S(300),
+	                g_win, (HMENU)ID_SPK, g_app.inst, nullptr);
+	y += row + S(10);
+
+	Label(L"Codecs", pad, y, lw);
+	Check(ID_G722, L"G.722", x2, y, S(70));
+	Check(ID_PCMA, L"G.711 A", x2 + S(74), y, S(80));
+	Check(ID_PCMU, L"G.711 µ", x2 + S(158), y, S(80));
+	Check(ID_OPUS, L"Opus", x2 + S(242), y, S(60));
+	y += S(28);
+	Check(ID_AUTOSTART, L"Mit Windows starten", x2, y, fw);
+	y += S(28) + S(10);
+
+	CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, pad, y, cw - 2 * pad, S(70), g_win, (HMENU)ID_STATUS,
+	                g_app.inst, nullptr);
+	y += S(70) + S(14);
+
+	CreateWindowExW(0, L"BUTTON", L"Standard-App für Anrufe …", WS_CHILD | WS_VISIBLE | WS_TABSTOP, pad, y, S(200), S(32),
+	                g_win, (HMENU)ID_DEFAULTAPP, g_app.inst, nullptr);
+	CreateWindowExW(0, L"BUTTON", L"Abbrechen", WS_CHILD | WS_VISIBLE | WS_TABSTOP, cw - pad - S(240), y, S(100), S(32), g_win,
+	                (HMENU)IDCANCEL, g_app.inst, nullptr);
+	CreateWindowExW(0, L"BUTTON", L"Speichern", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, cw - pad - S(130), y,
+	                S(130), S(32), g_win, (HMENU)IDOK, g_app.inst, nullptr);
+	SetDialogFont(g_win);
+}
+
+} // namespace
+
+void ShowSettings()
+{
+	if (!g_win)
+		Create();
+	Load();
+	ShowWindow(g_win, SW_SHOWNORMAL);
+	SetForegroundWindow(g_win);
+	SetFocus(GetDlgItem(g_win, ID_URL));
+}

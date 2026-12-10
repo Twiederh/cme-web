@@ -1,0 +1,254 @@
+// settings.cpp – siehe settings.h
+#include "settings.h"
+#include "app.h"
+#include "json.h"
+#include <wincrypt.h>
+#include <rpc.h>
+#include <cctype>
+
+Settings g_settings;
+std::mutex g_settingsLock;
+
+Settings SettingsCopy()
+{
+	std::lock_guard<std::mutex> l(g_settingsLock);
+	return g_settings;
+}
+
+static const wchar_t *kKey = L"Software\\CME Phone";
+
+static std::string RegStr(HKEY k, const char *name, const std::string &def = "")
+{
+	std::wstring n = W(name);
+	DWORD type = 0, size = 0;
+	if (RegQueryValueExW(k, n.c_str(), nullptr, &type, nullptr, &size) != ERROR_SUCCESS || type != REG_SZ)
+		return def;
+	std::wstring v(size / sizeof(wchar_t), L'\0');
+	if (RegQueryValueExW(k, n.c_str(), nullptr, &type, (BYTE *)v.data(), &size) != ERROR_SUCCESS)
+		return def;
+	while (!v.empty() && v.back() == L'\0')
+		v.pop_back();
+	return U(v);
+}
+
+static long long RegNum(HKEY k, const char *name, long long def)
+{
+	std::string s = RegStr(k, name, "");
+	return s.empty() ? def : _atoi64(s.c_str());
+}
+
+static void RegSet(HKEY k, const char *name, const std::string &v)
+{
+	std::wstring w = W(v);
+	RegSetValueExW(k, W(name).c_str(), 0, REG_SZ, (const BYTE *)w.c_str(), (DWORD)((w.size() + 1) * sizeof(wchar_t)));
+}
+
+// Geheimnisse: DPAPI (nur dieser Windows-Benutzer kann sie lesen)
+static std::string RegSecret(HKEY k, const char *name)
+{
+	std::wstring n = W(name);
+	DWORD type = 0, size = 0;
+	if (RegQueryValueExW(k, n.c_str(), nullptr, &type, nullptr, &size) != ERROR_SUCCESS || type != REG_BINARY || !size)
+		return "";
+	std::vector<BYTE> buf(size);
+	if (RegQueryValueExW(k, n.c_str(), nullptr, &type, buf.data(), &size) != ERROR_SUCCESS)
+		return "";
+	DATA_BLOB in{ size, buf.data() }, out{};
+	if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+		return "";
+	std::string s((const char *)out.pbData, out.cbData);
+	SecureZeroMemory(out.pbData, out.cbData);
+	LocalFree(out.pbData);
+	return s;
+}
+
+static void RegSetSecret(HKEY k, const char *name, const std::string &v)
+{
+	if (v.empty()) {
+		RegDeleteValueW(k, W(name).c_str());
+		return;
+	}
+	DATA_BLOB in{ (DWORD)v.size(), (BYTE *)v.data() }, out{};
+	if (!CryptProtectData(&in, L"CME Phone", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+		return;
+	RegSetValueExW(k, W(name).c_str(), 0, REG_BINARY, out.pbData, out.cbData);
+	LocalFree(out.pbData);
+}
+
+static std::string NewUuid()
+{
+	UUID u;
+	RPC_CSTR s = nullptr;
+	if (UuidCreate(&u) != RPC_S_OK || UuidToStringA(&u, &s) != RPC_S_OK)
+		return "";
+	std::string r = (const char *)s;
+	RpcStringFreeA(&s);
+	return r;
+}
+
+void Settings::load()
+{
+	HKEY k;
+	if (RegCreateKeyExW(HKEY_CURRENT_USER, kKey, 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+		return;
+	cmeWebURL = RegStr(k, "cmeWebURL");
+	appToken = RegSecret(k, "appToken");
+	extensionNumber = RegStr(k, "extensionNumber");
+	deviceLabel = RegStr(k, "deviceLabel");
+	displayName = RegStr(k, "displayName");
+	audioInputId = RegStr(k, "audioInputId");
+	audioOutputId = RegStr(k, "audioOutputId");
+	codecG722 = RegNum(k, "codecG722", 1) != 0;
+	codecPCMA = RegNum(k, "codecPCMA", 1) != 0;
+	codecPCMU = RegNum(k, "codecPCMU", 1) != 0;
+	codecOpus = RegNum(k, "codecOpus", 1) != 0;
+	autostart = RegNum(k, "autostart", 1) != 0;
+	cmeHost = RegStr(k, "cmeHost");
+	cmeIP = RegStr(k, "cmeIP");
+	gatewayHost = RegStr(k, "gatewayHost");
+	gatewayPort = (int)RegNum(k, "gatewayPort", 5062);
+	transport = RegStr(k, "transport", "tcp");
+	authUser = RegStr(k, "authUser");
+	password = RegSecret(k, "password");
+	voicemailNumber = RegStr(k, "voicemailNumber");
+	publicDomain = RegStr(k, "publicDomain");
+	sipInstance = RegStr(k, "sipInstance");
+	eventsSince = RegNum(k, "eventsSince", 0);
+	RegCloseKey(k);
+	if (sipInstance.empty()) {
+		sipInstance = NewUuid();
+		save();
+	}
+}
+
+void Settings::save() const
+{
+	HKEY k;
+	if (RegCreateKeyExW(HKEY_CURRENT_USER, kKey, 0, nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+		return;
+	RegSet(k, "cmeWebURL", cmeWebURL);
+	RegSetSecret(k, "appToken", appToken);
+	RegSet(k, "extensionNumber", extensionNumber);
+	RegSet(k, "deviceLabel", deviceLabel);
+	RegSet(k, "displayName", displayName);
+	RegSet(k, "audioInputId", audioInputId);
+	RegSet(k, "audioOutputId", audioOutputId);
+	RegSet(k, "codecG722", codecG722 ? "1" : "0");
+	RegSet(k, "codecPCMA", codecPCMA ? "1" : "0");
+	RegSet(k, "codecPCMU", codecPCMU ? "1" : "0");
+	RegSet(k, "codecOpus", codecOpus ? "1" : "0");
+	RegSet(k, "autostart", autostart ? "1" : "0");
+	RegSet(k, "cmeHost", cmeHost);
+	RegSet(k, "cmeIP", cmeIP);
+	RegSet(k, "gatewayHost", gatewayHost);
+	RegSet(k, "gatewayPort", std::to_string(gatewayPort));
+	RegSet(k, "transport", transport);
+	RegSet(k, "authUser", authUser);
+	RegSetSecret(k, "password", password);
+	RegSet(k, "voicemailNumber", voicemailNumber);
+	RegSet(k, "publicDomain", publicDomain);
+	RegSet(k, "sipInstance", sipInstance);
+	RegSet(k, "eventsSince", std::to_string(eventsSince));
+	RegCloseKey(k);
+}
+
+std::string Settings::mobilePoolName() const
+{
+	std::string d;
+	for (char c : extensionNumber)
+		if (isdigit((unsigned char)c))
+			d += c;
+	return "MOB" + d;
+}
+
+std::string Settings::accountFingerprint() const
+{
+	return extensionNumber + "|" + displayName + "|" + cmeHost + "|" + password + "|" + authUser + "|" + gatewayHost +
+	       "|" + std::to_string(gatewayPort) + "|" + transport + "|" + codecList() + "|" + deviceLabel;
+}
+
+std::string Settings::codecList() const
+{
+	std::string r;
+	auto add = [&](bool on, const char *n) { if (on) { if (!r.empty()) r += ","; r += n; } };
+	add(codecG722, "G722/16000/1");
+	add(codecPCMA, "PCMA/8000/1");
+	add(codecPCMU, "PCMU/8000/1");
+	add(codecOpus, "opus/48000/1");   // baresip führt Opus (Mono) so; im SDP steht opus/48000/2
+	return r;
+}
+
+bool Settings::apply(const Json &info)
+{
+	std::lock_guard<std::mutex> l(g_settingsLock);
+	std::string before = accountFingerprint();
+	if (!info["cme_host"].s().empty())
+		cmeHost = info["cme_host"].s();
+	if (!info["cme_ip"].s().empty())
+		cmeIP = info["cme_ip"].s();
+	const Json &gw = info["gateway"];
+	if (!gw["host"].s().empty()) {
+		gatewayHost = gw["host"].s();
+		gatewayPort = (int)gw["port"].i(5062);
+		transport = gw["transport"].s("tcp");
+		if (gw.has("domain"))
+			publicDomain = gw["domain"].s();
+	}
+	voicemailNumber = info["voicemail"].s();
+	recordingAvailable = info["recording"]["available"].truthy();
+	// Über das Gateway (Kamailio): Zugang des Mobilgeräts (Pool MOB<Nummer>, eigener Anmeldename je Gerät)
+	const Json &mob = info["mobile_auth"];
+	const Json &a = !mob["password"].s().empty() ? mob : info["auth"];
+	if (!a["password"].s().empty()) {
+		password = a["password"].s();
+		authUser = a["username"].s();
+	}
+	save();
+	return before != accountFingerprint();
+}
+
+// --- Autostart, URL-Handler ---
+
+void ApplyAutostart(bool on)
+{
+	HKEY k;
+	if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_WRITE, &k) != ERROR_SUCCESS)
+		return;
+	if (on) {
+		wchar_t exe[MAX_PATH];
+		GetModuleFileNameW(nullptr, exe, MAX_PATH);
+		std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --autostart";
+		RegSetValueExW(k, L"CME Phone", 0, REG_SZ, (const BYTE *)cmd.c_str(), (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
+	} else {
+		RegDeleteValueW(k, L"CME Phone");
+	}
+	RegCloseKey(k);
+}
+
+static void SetRegValue(HKEY root, const std::wstring &path, const wchar_t *name, const std::wstring &value)
+{
+	HKEY k;
+	if (RegCreateKeyExW(root, path.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+		return;
+	RegSetValueExW(k, name, 0, REG_SZ, (const BYTE *)value.c_str(), (DWORD)((value.size() + 1) * sizeof(wchar_t)));
+	RegCloseKey(k);
+}
+
+// tel:, sip:, callto: – Windows zeigt CME Phone dann unter Einstellungen → Apps → Standard-Apps zur Auswahl an
+void RegisterUrlHandlers()
+{
+	wchar_t exe[MAX_PATH];
+	GetModuleFileNameW(nullptr, exe, MAX_PATH);
+	std::wstring cmd = L"\"" + std::wstring(exe) + L"\" \"%1\"";
+	std::wstring prog = L"Software\\Classes\\CMEPhone.URL";
+	SetRegValue(HKEY_CURRENT_USER, prog, nullptr, L"CME Phone");
+	SetRegValue(HKEY_CURRENT_USER, prog, L"URL Protocol", L"");
+	SetRegValue(HKEY_CURRENT_USER, prog + L"\\DefaultIcon", nullptr, std::wstring(exe) + L",0");
+	SetRegValue(HKEY_CURRENT_USER, prog + L"\\shell\\open\\command", nullptr, cmd);
+	std::wstring cap = L"Software\\CME Phone\\Capabilities";
+	SetRegValue(HKEY_CURRENT_USER, cap, L"ApplicationName", L"CME Phone");
+	SetRegValue(HKEY_CURRENT_USER, cap, L"ApplicationDescription", L"Softphone für Cisco CME");
+	for (const wchar_t *p : { L"tel", L"sip", L"callto" })
+		SetRegValue(HKEY_CURRENT_USER, cap + L"\\URLAssociations", p, L"CMEPhone.URL");
+	SetRegValue(HKEY_CURRENT_USER, L"Software\\RegisteredApplications", L"CME Phone", cap);
+}

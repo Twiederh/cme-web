@@ -1,0 +1,257 @@
+// http.cpp – siehe http.h
+#include "http.h"
+#include "app.h"
+#include "settings.h"
+#include <winhttp.h>
+#include <atomic>
+#include <cctype>
+#include <cstring>
+#include <mutex>
+
+std::string UrlEncode(const std::string &s)
+{
+	static const char *hex = "0123456789ABCDEF";
+	std::string o;
+	for (unsigned char c : s) {
+		if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')
+			o += (char)c;
+		else {
+			o += '%';
+			o += hex[c >> 4];
+			o += hex[c & 15];
+		}
+	}
+	return o;
+}
+
+namespace {
+
+// Unterwegs ohne VPN ist die interne cme-web-Adresse nicht erreichbar: dann über den Namen des SIP-Gateways
+// (dort gibt der Proxy nur /client/v1/ frei). Der zuletzt erfolgreiche Weg wird zuerst versucht.
+std::atomic<bool> g_viaGateway{ false };
+
+std::string BaseURL(const Settings &st)
+{
+	std::string b = st.cmeWebURL;
+	while (!b.empty() && (b.back() == '/' || b.back() == ' '))
+		b.pop_back();
+	while (!b.empty() && b.front() == ' ')
+		b.erase(b.begin());
+	if (!b.empty() && _strnicmp(b.c_str(), "http", 4) != 0)
+		b = "https://" + b;
+	return b;
+}
+
+struct Url {
+	bool https = true;
+	std::wstring host;
+	INTERNET_PORT port = 443;
+	std::wstring path;
+};
+
+bool Crack(const std::string &url, Url &u)
+{
+	std::wstring w = W(url);
+	URL_COMPONENTS c{};
+	c.dwStructSize = sizeof(c);
+	wchar_t host[256], path[2048], extra[2048];
+	c.lpszHostName = host; c.dwHostNameLength = 256;
+	c.lpszUrlPath = path; c.dwUrlPathLength = 2048;
+	c.lpszExtraInfo = extra; c.dwExtraInfoLength = 2048;
+	if (!WinHttpCrackUrl(w.c_str(), 0, 0, &c))
+		return false;
+	u.https = c.nScheme == INTERNET_SCHEME_HTTPS;
+	u.host.assign(host, c.dwHostNameLength);
+	u.port = c.nPort;
+	u.path.assign(path, c.dwUrlPathLength);
+	u.path.append(extra, c.dwExtraInfoLength);
+	return true;
+}
+
+bool IsFallbackError(DWORD e)
+{
+	switch (e) {
+	case ERROR_WINHTTP_SECURE_FAILURE:
+	case ERROR_WINHTTP_CANNOT_CONNECT:
+	case ERROR_WINHTTP_NAME_NOT_RESOLVED:
+	case ERROR_WINHTTP_TIMEOUT:
+	case ERROR_WINHTTP_CONNECTION_ERROR:
+	case ERROR_WINHTTP_SECURE_INVALID_CA:
+	case ERROR_WINHTTP_SECURE_CERT_CN_INVALID:
+	case ERROR_WINHTTP_SECURE_CERT_DATE_INVALID:
+		return true;
+	default:
+		return false;
+	}
+}
+
+std::string WinHttpErrText(DWORD e)
+{
+	switch (e) {
+	case ERROR_WINHTTP_NAME_NOT_RESOLVED: return "Name nicht gefunden";
+	case ERROR_WINHTTP_CANNOT_CONNECT: return "keine Verbindung";
+	case ERROR_WINHTTP_TIMEOUT: return "Zeitüberschreitung";
+	case ERROR_WINHTTP_SECURE_FAILURE:
+	case ERROR_WINHTTP_SECURE_INVALID_CA:
+	case ERROR_WINHTTP_SECURE_CERT_CN_INVALID:
+	case ERROR_WINHTTP_SECURE_CERT_DATE_INVALID: return "TLS-Fehler (Zertifikat)";
+	case ERROR_WINHTTP_CONNECTION_ERROR: return "Verbindung abgebrochen";
+	default: return "Fehler " + std::to_string(e);
+	}
+}
+
+HINTERNET Session()
+{
+	static HINTERNET s = nullptr;
+	static std::once_flag once;
+	std::call_once(once, [] {
+		std::wstring ua = W("CME Phone/" CME_BUILD_NUMBER " (Windows)");
+		s = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+		                WINHTTP_NO_PROXY_BYPASS, 0);
+	});
+	return s;
+}
+
+// Eine Anfrage; bei Verbindungsfehlern *winErr != 0
+HttpResult Send(const Settings &st, const std::string &url, const wchar_t *method, const std::string &body,
+                int timeoutMs, DWORD *winErr)
+{
+	HttpResult r;
+	*winErr = 0;
+	Url u;
+	if (!Crack(url, u)) {
+		r.error = "cme-web-Adresse ungültig";
+		return r;
+	}
+	HINTERNET ses = Session();
+	HINTERNET con = ses ? WinHttpConnect(ses, u.host.c_str(), u.port, 0) : nullptr;
+	HINTERNET req = con ? WinHttpOpenRequest(con, method, u.path.c_str(), nullptr, WINHTTP_NO_REFERER,
+	                                         WINHTTP_DEFAULT_ACCEPT_TYPES, u.https ? WINHTTP_FLAG_SECURE : 0)
+	                    : nullptr;
+	auto done = [&](DWORD e) {
+		*winErr = e;
+		r.error = "cme-web: " + WinHttpErrText(e);
+		if (req) WinHttpCloseHandle(req);
+		if (con) WinHttpCloseHandle(con);
+		return r;
+	};
+	if (!req)
+		return done(GetLastError());
+	WinHttpSetTimeouts(req, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+	std::wstring hdr = W("Authorization: Bearer " + st.appToken + "\r\nAccept: application/json\r\n");
+	if (!body.empty())
+		hdr += L"Content-Type: application/json\r\n";
+	if (!WinHttpSendRequest(req, hdr.c_str(), (DWORD)-1L, (LPVOID)(body.empty() ? nullptr : body.data()),
+	                        (DWORD)body.size(), (DWORD)body.size(), 0) ||
+	    !WinHttpReceiveResponse(req, nullptr))
+		return done(GetLastError());
+	DWORD status = 0, sz = sizeof(status);
+	WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
+	                    &status, &sz, WINHTTP_NO_HEADER_INDEX);
+	r.status = (int)status;
+	for (;;) {
+		DWORD avail = 0;
+		if (!WinHttpQueryDataAvailable(req, &avail) || !avail)
+			break;
+		std::string chunk(avail, '\0');
+		DWORD got = 0;
+		if (!WinHttpReadData(req, chunk.data(), avail, &got) || !got)
+			break;
+		r.body.append(chunk.data(), got);
+		if (r.body.size() > 4 * 1024 * 1024)
+			break;
+	}
+	WinHttpCloseHandle(req);
+	WinHttpCloseHandle(con);
+	Json::parse(r.body, r.json);
+	if (r.status == 401)
+		r.error = "App-Schlüssel falsch (cme-web → Softphone)";
+	else if (r.status != 200) {
+		std::string m = r.json["error"].s();
+		r.error = m.empty() ? "cme-web: HTTP " + std::to_string(r.status) : m;
+	}
+	return r;
+}
+
+// Adresse mit dem Gateway-Namen statt der cme-web-Adresse (leer, wenn es keinen gibt)
+std::string GatewayURL(const Settings &st, const std::string &url)
+{
+	std::string gw = st.gatewayHost;
+	if (gw.empty())
+		return "";
+	Url u;
+	if (!Crack(url, u) || _wcsicmp(u.host.c_str(), W(gw).c_str()) == 0)
+		return "";
+	return "https://" + gw + U(u.path);
+}
+
+HttpResult Request(const std::string &pathAndQuery, const wchar_t *method, const std::string &body, int timeoutMs)
+{
+	HttpResult r;
+	Settings st = SettingsCopy();
+	if (!st.hasCmeWeb()) {
+		r.error = "cme-web-Adresse oder App-Schlüssel fehlt";
+		return r;
+	}
+	std::string url = BaseURL(st) + pathAndQuery;
+	std::string alt = GatewayURL(st, url);
+	std::string first = url, second = alt;
+	if (!alt.empty() && g_viaGateway)
+		std::swap(first, second);
+	DWORD e = 0;
+	r = Send(st, first, method, body, timeoutMs, &e);
+	if (e && !second.empty() && IsFallbackError(e)) {
+		DWORD e2 = 0;
+		HttpResult r2 = Send(st, second, method, body, timeoutMs, &e2);
+		if (!e2) {
+			g_viaGateway = (second == alt);
+			return r2;
+		}
+	}
+	return r;
+}
+
+} // namespace
+
+namespace ClientAPI {
+
+HttpResult Get(const std::string &path, const std::vector<std::pair<std::string, std::string>> &query, int timeoutMs)
+{
+	std::string q;
+	for (auto &kv : query)
+		q += (q.empty() ? "?" : "&") + UrlEncode(kv.first) + "=" + UrlEncode(kv.second);
+	return Request(path + q, L"GET", "", timeoutMs);
+}
+
+HttpResult Post(const std::string &path, const std::string &jsonBody, int timeoutMs)
+{
+	return Request(path, L"POST", jsonBody, timeoutMs);
+}
+
+HttpResult Info()
+{
+	Settings st = SettingsCopy();
+	std::vector<std::pair<std::string, std::string>> q = { { "ext", st.extensionNumber } };
+	if (!st.deviceLabel.empty())
+		q.push_back({ "device", st.deviceLabel });
+	q.push_back({ "tls", "1" });   // TLS zum Gateway (Kamailio), auch von unterwegs ohne VPN
+	return Get("/client/v1/info", q);
+}
+
+HttpResult Events(long long since, int wait)
+{
+	return Get("/client/v1/events", { { "ext", SettingsCopy().extensionNumber }, { "since", std::to_string(since) },
+	                                  { "wait", std::to_string(wait) } },
+	           (wait + 15) * 1000);
+}
+
+HttpResult ReportHeld(bool held, const std::string &callId, const std::string &localTag, const std::string &remoteTag,
+                      const std::string &remoteURI, const std::string &remoteName)
+{
+	return Post("/client/v1/held",
+	            JsonObject({ { "device", SettingsCopy().deviceLabel }, { "held", held ? "1" : "0" }, { "callId", callId },
+	                         { "localTag", localTag }, { "remoteTag", remoteTag }, { "remoteURI", remoteURI },
+	                         { "remoteName", remoteName } }));
+}
+
+} // namespace ClientAPI

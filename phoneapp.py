@@ -935,6 +935,14 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     def notify_held(kind: str, number: str, d: dict, holder: str, exclude: str = "") -> int:
         """sharedline: auf einem anderen Gerät gehalten -> Mitteilung „Übernehmen“; fortgesetzt -> wieder entfernen.
         exclude: Mobilgerät, das selbst hält (/client/v1/held), bekommt keine Mitteilung."""
+        # Apps ohne APNs (Windows): dieselbe Meldung über den Long-Poll /client/v1/events. Das haltende Gerät
+        # erkennt sich selbst an "holder" bzw. an der eigenen Call-ID.
+        if kind == "held":
+            notify_event(number, {"type": "held", "callId": d.get("call_id", ""), "localTag": d.get("local_tag", ""),
+                                  "remoteTag": d.get("remote_tag", ""), "remoteURI": d.get("remote_uri", ""),
+                                  "remoteName": d.get("remote_name", ""), "holder": holder})
+        else:
+            notify_event(number, {"type": "heldEnd", "callId": d.get("call_id", "")})
         targets = [v["apns"] for k, v in mobiles().items()
                    if tail(v.get("number", "")) == tail(number) and v.get("apns", {}).get("token")
                    and k.lower() != exclude.lower()]
