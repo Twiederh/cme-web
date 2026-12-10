@@ -3,7 +3,7 @@
 # A ruft B mit SRTP (RTP/SAVP wie Kamailio zu iOS), hält mit Call-Info: remotecc, setzt fort, legt auf.
 set -eu
 cd "${0:A:h}"
-IP=$(ipconfig getifaddr en0)
+IP=$(ipconfig getifaddr $(route -n get default | awk '/interface:/ {print $2}'))   # LAN oder WLAN, nicht fest en0
 B=../build
 T=$(mktemp -d)
 sed "s|LAN_IP|$IP|g" test_call.c > $T/test_call.c
