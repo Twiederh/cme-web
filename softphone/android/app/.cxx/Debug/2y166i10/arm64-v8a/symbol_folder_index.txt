@@ -1,1 +1,0 @@
-/Users/thomas/Projekte/cme-web/softphone/android/app/build/intermediates/cxx/Debug/2y166i10/obj/arm64-v8a

@@ -1,3 +1,0 @@
-/Users/thomas/Projekte/cme-web/softphone/android/app/.cxx/Debug/2y166i10/arm64-v8a/CMakeFiles/cmesip_jni.dir
-/Users/thomas/Projekte/cme-web/softphone/android/app/.cxx/Debug/2y166i10/arm64-v8a/CMakeFiles/edit_cache.dir
-/Users/thomas/Projekte/cme-web/softphone/android/app/.cxx/Debug/2y166i10/arm64-v8a/CMakeFiles/rebuild_cache.dir
