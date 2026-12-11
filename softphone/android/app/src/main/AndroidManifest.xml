@@ -27,7 +27,16 @@
 
         <activity
             android:name=".SettingsActivity"
-            android:exported="false" />
+            android:exported="true"
+            android:launchMode="singleTop">
+            <!-- Einrichtungs-Link aus dem QR-Code von cme-web -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="cmephone" android:host="setup" />
+            </intent-filter>
+        </activity>
 
         <service
             android:name=".CmeMessagingService"

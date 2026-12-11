@@ -697,6 +697,32 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         print(f"Softphone: {key} von {old} auf {number} umgestellt (Pool {group})", flush=True)
         return jsonify(ok=True, name=key, number=number, pool=group)
 
+    def onboarding_link(name: str, number: str) -> str:
+        """Einrichtungs-Link fuer den QR-Code: cme-web-Adresse, App-Schluessel, Nummer, Geraetename."""
+        from urllib.parse import urlencode
+        q = urlencode({"url": cme_url(), "key": ensure()["token"], "ext": number, "device": name})
+        return "cmephone://setup?" + q
+
+    @app.get("/api/phoneapp/mobiles/<name>/onboarding")
+    def admin_mobile_onboarding(name):
+        """QR-Code (SVG) mit dem Einrichtungs-Link: die App scannt ihn und ist eingerichtet.
+        Enthaelt den App-Schluessel – nur auf Anfrage erzeugt, nicht gespeichert."""
+        m = mobiles()
+        key = next((k for k in m if k.lower() == name.lower()), None)
+        if key is None:
+            raise AppError("Unbekanntes Gerät.")
+        link = onboarding_link(key, m[key].get("number", ""))
+        svg = ""
+        try:
+            import io as _io
+            import segno
+            buf = _io.BytesIO()
+            segno.make(link, error="m").save(buf, kind="svg", scale=5, border=2, xmldecl=False, svgns=True)
+            svg = buf.getvalue().decode()
+        except ImportError:
+            pass
+        return jsonify(ok=True, name=key, number=m[key].get("number", ""), link=link, svg=svg)
+
     @app.post("/api/phoneapp/mobiles/<name>/password")
     def admin_mobile_password(name):
         with lock:

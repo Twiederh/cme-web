@@ -50,6 +50,8 @@ android {
 dependencies {
     implementation(platform("com.google.firebase:firebase-bom:35.2.0"))
     implementation("com.google.firebase:firebase-messaging")
+    // QR-Code der Einrichtung (cme-web): Scanner der Play-Dienste, braucht keine Kamera-Berechtigung
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
 }

@@ -194,6 +194,19 @@ check(lines[0] == "version:1" and f"+4961874191283@cme.local md5:{ha1} ; MOBIpho
 check(pw not in pf[0], "kein Passwort im Klartext")
 from phoneapp import tail
 HX0 = {}
+# Onboarding: QR-Code/Link mit cme-web-Adresse, App-Schlüssel, Nummer und Gerätename
+from urllib.parse import urlparse, parse_qs
+ob = c.get("/api/phoneapp/mobiles/mobiphone/onboarding").get_json()
+q = parse_qs(urlparse(ob["link"]).query)
+check(ob["ok"] and ob["link"].startswith("cmephone://setup?") and q["key"] == [c.get("/api/phoneapp").get_json()["token"]]
+      and q["ext"] == ["+4961874191283"] and q["device"] == ["MOBIphone"] and q["url"][0].startswith("http"),
+      "Einrichtungs-Link mit Schlüssel, Nummer und Gerätename")
+try:
+    import segno  # noqa: F401
+    check(ob["svg"].startswith("<svg"), "QR-Code als SVG")
+except ImportError:
+    print("Hinweis: segno fehlt, QR-Code nicht geprüft")
+check(c.get("/api/phoneapp/mobiles/Fremd/onboarding").status_code == 400, "unbekanntes Gerät -> 400")
 # Nummer eines Mobilgeräts ändern: Passwort bleibt, Passwortdatei mit neuer Nummer, App übernimmt mit follow=1
 nums = c.get("/api/phoneapp/devices").get_json().get("numbers", [])
 other = next((n for n in nums if tail(n["number"]) != tail("+4961874191283")), None)
