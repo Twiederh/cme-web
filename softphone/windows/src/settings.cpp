@@ -103,6 +103,8 @@ void Settings::load()
 	codecPCMU = RegNum(k, "codecPCMU", 1) != 0;
 	codecOpus = RegNum(k, "codecOpus", 1) != 0;
 	autostart = RegNum(k, "autostart", 1) != 0;
+	videoEnabled = RegNum(k, "videoEnabled", 1) != 0;
+	videoDeviceId = RegStr(k, "videoDeviceId");
 	cmeHost = RegStr(k, "cmeHost");
 	cmeIP = RegStr(k, "cmeIP");
 	gatewayHost = RegStr(k, "gatewayHost");
@@ -138,6 +140,8 @@ void Settings::save() const
 	RegSet(k, "codecPCMU", codecPCMU ? "1" : "0");
 	RegSet(k, "codecOpus", codecOpus ? "1" : "0");
 	RegSet(k, "autostart", autostart ? "1" : "0");
+	RegSet(k, "videoEnabled", videoEnabled ? "1" : "0");
+	RegSet(k, "videoDeviceId", videoDeviceId);
 	RegSet(k, "cmeHost", cmeHost);
 	RegSet(k, "cmeIP", cmeIP);
 	RegSet(k, "gatewayHost", gatewayHost);

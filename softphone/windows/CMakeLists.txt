@@ -31,6 +31,16 @@ if(NOT MODULE_OBJS)
   message(FATAL_ERROR "Keine baresip-Module unter ${CME_DEPS}/baresip/modules – build.ps1 -Deps")
 endif()
 
+# Video: Kamera und H.264 über Media Foundation (cmevideo_win.cpp). Mit -DCME_VIDEO=OFF die Fassung ohne Video.
+option(CME_VIDEO "Video über Media Foundation" ON)
+if(CME_VIDEO)
+  set(CME_VIDEO_SRC ${TP}/cmesip/cmevideo_win.cpp)
+  set(CME_VIDEO_LIBS mfplat mfreadwrite mf mfuuid wmcodecdspuuid)
+else()
+  set(CME_VIDEO_SRC ${TP}/cmesip/cmevideo_stub.c)
+  set(CME_VIDEO_LIBS)
+endif()
+
 add_executable(CMEPhone WIN32
   src/main.cpp
   src/app.cpp
@@ -44,13 +54,14 @@ add_executable(CMEPhone WIN32
   src/ui_settings.cpp
   src/ui_log.cpp
   src/audio_devices.cpp
+  src/ui_video.cpp
   res/app.rc
   ${TP}/cmesip/cmesip.c
-  ${TP}/cmesip/cmevideo_stub.c
+  ${CME_VIDEO_SRC}
   ${MODULE_OBJS}
 )
 
-set_source_files_properties(${TP}/cmesip/cmesip.c ${TP}/cmesip/cmevideo_stub.c PROPERTIES
+set_source_files_properties(${TP}/cmesip/cmesip.c ${CME_VIDEO_SRC} PROPERTIES
   COMPILE_DEFINITIONS "${RE_DEFINITIONS}")
 target_include_directories(CMEPhone PRIVATE
   src
@@ -72,7 +83,7 @@ target_link_libraries(CMEPhone PRIVATE
   ${BARESIP_LIB} ${RE_LIB} ${OPUS_LIB} ${G722_LIB}
   OpenSSL::SSL OpenSSL::Crypto
   qwave iphlpapi wsock32 ws2_32 dbghelp winmm gdi32 crypt32 strmiids ole32 oleaut32
-  winhttp comctl32 shell32 shlwapi uxtheme dwmapi advapi32 user32 rpcrt4 avrt ksuser)
+  winhttp comctl32 shell32 shlwapi uxtheme dwmapi advapi32 user32 rpcrt4 avrt ksuser ${CME_VIDEO_LIBS})
 
 # Wurzelzertifikate für TLS zum SIP-Gateway (dieselbe Liste wie iOS/Mac)
 add_custom_command(TARGET CMEPhone POST_BUILD

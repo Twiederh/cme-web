@@ -749,17 +749,28 @@ int cmesip_dial(const char *uri, const char *from_uri, const char *replaces, boo
 }
 
 
+struct answer_args { const char *call_id; bool video; };
+
 static int do_answer(void *p)
 {
-	struct call *call = find_call(p);
+	const struct answer_args *a = p;
+	struct call *call = find_call(a->call_id);
 	/* mit Video nur, wenn die Gegenstelle es anbietet (sonst bliebe ein m=video im Angebot) */
-	return call ? ua_answer(call_get_ua(call), call, call_has_video(call) ? VIDMODE_ON : VIDMODE_OFF)
+	return call ? ua_answer(call_get_ua(call), call,
+				a->video && call_has_video(call) ? VIDMODE_ON : VIDMODE_OFF)
 		: ENOENT;
 }
 
 int cmesip_answer(const char *call_id)
 {
-	return run(do_answer, (void *)call_id);
+	struct answer_args a = { call_id, true };
+	return run(do_answer, &a);
+}
+
+int cmesip_answer_video(const char *call_id, bool video)
+{
+	struct answer_args a = { call_id, video };
+	return run(do_answer, &a);
 }
 
 

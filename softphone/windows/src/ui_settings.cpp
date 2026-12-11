@@ -3,6 +3,7 @@
 #include "app.h"
 #include "settings.h"
 #include "sip.h"
+#include "cmesip.h"
 #include <shellapi.h>
 
 struct AudioDevice {
@@ -15,9 +16,31 @@ namespace {
 HWND g_win = nullptr;
 enum {
 	ID_URL = 10, ID_TOKEN, ID_EXT, ID_DEVICE, ID_NAME, ID_MIC, ID_SPK, ID_G722, ID_PCMA, ID_PCMU, ID_OPUS, ID_AUTOSTART,
-	ID_STATUS, ID_DEFAULTAPP,
+	ID_STATUS, ID_DEFAULTAPP, ID_VIDEO, ID_CAM,
 };
-std::vector<AudioDevice> g_mics, g_spks;
+std::vector<AudioDevice> g_mics, g_spks, g_cams;
+
+// Kameras aus cmesip ("link<TAB>Name\n" je Zeile)
+std::vector<AudioDevice> ListCameras()
+{
+	std::vector<AudioDevice> out;
+	std::string buf(8192, '\0');
+	if (cmesip_video_devices(buf.data(), buf.size()) != 0)
+		return out;
+	buf.resize(strlen(buf.c_str()));
+	size_t pos = 0;
+	while (pos < buf.size()) {
+		size_t nl = buf.find('\n', pos);
+		std::string line = buf.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+		size_t tab = line.find('\t');
+		if (tab != std::string::npos)
+			out.push_back({ line.substr(0, tab), line.substr(tab + 1) });
+		if (nl == std::string::npos)
+			break;
+		pos = nl + 1;
+	}
+	return out;
+}
 const wchar_t *kTokenKept = L"••••••••";
 
 int S(int v) { return MulDiv(v, (int)GetDpiForSystem(), 96); }
@@ -48,11 +71,11 @@ void UpdateStatus()
 	SetDlgItemTextW(g_win, ID_STATUS, W(st).c_str());
 }
 
-void FillCombo(int id, const std::vector<AudioDevice> &devs, const std::string &sel)
+void FillCombo(int id, const std::vector<AudioDevice> &devs, const std::string &sel, const wchar_t *first = L"Windows-Standard")
 {
 	HWND c = GetDlgItem(g_win, id);
 	SendMessageW(c, CB_RESETCONTENT, 0, 0);
-	SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)L"Windows-Standard");
+	SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)first);
 	int cur = 0;
 	for (size_t i = 0; i < devs.size(); i++) {
 		SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)W(devs[i].name).c_str());
@@ -85,6 +108,10 @@ void Load()
 	g_spks = ListAudioDevices(false);
 	FillCombo(ID_MIC, g_mics, s.audioInputId);
 	FillCombo(ID_SPK, g_spks, s.audioOutputId);
+	CheckDlgButton(g_win, ID_VIDEO, s.videoEnabled);
+	g_cams = ListCameras();
+	FillCombo(ID_CAM, g_cams, s.videoDeviceId, g_cams.empty() ? L"Keine Kamera gefunden" : L"Erste Kamera");
+	EnableWindow(GetDlgItem(g_win, ID_CAM), s.videoEnabled);
 	UpdateStatus();
 }
 
@@ -95,12 +122,15 @@ bool SaveAndApply()
 		MessageBoxW(g_win, L"Bitte cme-web-Adresse, Nebenstelle und Gerätename eintragen.", L"CME Phone", MB_ICONINFORMATION);
 		return false;
 	}
-	std::string mic = ComboId(ID_MIC, g_mics), spk = ComboId(ID_SPK, g_spks);
-	bool audioChanged;
+	std::string mic = ComboId(ID_MIC, g_mics), spk = ComboId(ID_SPK, g_spks), cam = ComboId(ID_CAM, g_cams);
+	bool audioChanged, camChanged;
 	{
 		std::lock_guard<std::mutex> l(g_settingsLock);
 		Settings &s = g_settings;
 		audioChanged = mic != s.audioInputId || spk != s.audioOutputId;
+		camChanged = cam != s.videoDeviceId;
+		s.videoEnabled = Checked(ID_VIDEO);
+		s.videoDeviceId = cam;
 		s.cmeWebURL = url;
 		if (token != U(kTokenKept))
 			s.appToken = token;
@@ -120,6 +150,8 @@ bool SaveAndApply()
 	ApplyAutostart(g_settings.autostart);
 	if (audioChanged)
 		g_sip.SetAudioDevices(mic.empty() ? "default" : mic, spk.empty() ? "default" : spk);
+	if (camChanged)
+		g_sip.SetVideoDevice(cam);
 	Log("Einstellungen gespeichert");
 	g_sip.Provision(true);
 	UpdateStatus();
@@ -136,6 +168,9 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 			return 0;
 		case IDCANCEL:
 			ShowWindow(h, SW_HIDE);
+			return 0;
+		case ID_VIDEO:
+			EnableWindow(GetDlgItem(h, ID_CAM), Checked(ID_VIDEO));
 			return 0;
 		case ID_DEFAULTAPP:
 			ShellExecuteW(nullptr, L"open", L"ms-settings:defaultapps?registeredAppUser=CME%20Phone", nullptr, nullptr, SW_SHOWNORMAL);
@@ -191,7 +226,7 @@ void Create()
 
 	int pad = S(16), lw = S(150), fw = S(300), row = S(34);
 	int cw = pad + lw + fw + pad;
-	int ch = pad + 5 * row + S(10) + 2 * row + S(10) + S(28) + S(28) + S(10) + S(70) + S(14) + S(32) + pad;
+	int ch = pad + 5 * row + S(10) + 3 * row + S(10) + S(28) + S(28) + S(10) + S(70) + S(14) + S(32) + pad;
 	DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 	RECT r = { 0, 0, cw, ch };
 	AdjustWindowRectExForDpi(&r, style, FALSE, WS_EX_CONTROLPARENT, GetDpiForSystem());
@@ -213,6 +248,11 @@ void Create()
 	Label(L"Lautsprecher", pad, y, lw);
 	CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, x2, y, fw, S(300),
 	                g_win, (HMENU)ID_SPK, g_app.inst, nullptr);
+	y += row;
+	Label(L"Video", pad, y, lw);
+	Check(ID_VIDEO, L"Video", x2, y, S(70));
+	CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, x2 + S(74), y,
+	                fw - S(74), S(300), g_win, (HMENU)ID_CAM, g_app.inst, nullptr);
 	y += row + S(10);
 
 	Label(L"Codecs", pad, y, lw);

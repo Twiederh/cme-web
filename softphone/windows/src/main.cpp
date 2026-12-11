@@ -1,7 +1,8 @@
 // main.cpp – Start von CME Phone für Windows: eine Instanz, Infobereich, baresip.
-//   CMEPhone.exe                 starten (bzw. Wähltastatur der laufenden Instanz zeigen)
+//   CMEPhone.exe                 starten (bzw. Fenster der laufenden Instanz zeigen, z. B. Klick auf den
+//                                angehefteten Taskleisten-Knopf)
 //   CMEPhone.exe tel:+49...      wählen (tel:, sip:, callto:)
-//   CMEPhone.exe --autostart     beim Anmelden an Windows (ohne Fenster)
+//   CMEPhone.exe --autostart     beim Anmelden an Windows (Fenster nur minimiert in der Taskleiste)
 #include "app.h"
 #include "settings.h"
 #include "sip.h"
@@ -84,6 +85,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
 		return 1;
 	}
 	g_sip.Start();
+	// Hauptfenster „Anrufe“ mit Knopf in der Taskleiste (anheften: Rechtsklick → An Taskleiste anheften)
+	ShowDialpadAtStart(!arg.empty());
 	if (!g_settings.hasCmeWeb() || g_settings.extensionNumber.empty() || g_settings.deviceLabel.empty())
 		ShowSettings();
 	else if (!arg.empty() && arg != L"--autostart")

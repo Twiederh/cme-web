@@ -55,6 +55,14 @@ std::string BaresipConfig(const Settings &s)
 		"rtp_ports 30000-30999\n"
 		"rtp_timeout 60\n"
 		"opus_bitrate 32000\n"
+		// Video (cmevideo_win.cpp): Kamera über Media Foundation, H.264 über die Windows-Codecs. NV12 ohne
+		// Umwandlung durch baresip (am Mac legte die Umwandlung einen Puffer nur in der Größe des ersten Bildes an).
+		"video_source cmecam," + s.videoDeviceId + "\n"
+		"video_display cmedisp,app\n"
+		"video_size 1280x720\n"
+		"video_fps 30\n"
+		"videnc_format nv12\n"
+		"video_bitrate 1500000\n"
 		"opus_stereo no\n"
 		"opus_sprop_stereo no\n";
 	if (GetFileAttributesW(W(ca).c_str()) != INVALID_FILE_ATTRIBUTES)
@@ -109,6 +117,23 @@ void Sip::Changed()
 	TrayUpdate();
 	ToastUpdate();
 	DialpadOnCallsChanged();
+	VideoOnCallsChanged();
+}
+
+// Läuft das Gespräch (noch) mit Video? Fragt baresip im Hintergrund und aktualisiert die Fenster.
+void Sip::RefreshVideo(const std::string &id)
+{
+	RunInBackground([id] {
+		bool v = cmesip_call_video(id.c_str());
+		RunOnMain([id, v] {
+			if (Call *x = g_sip.find(id)) {
+				if (x->video != v)
+					Log(std::string("Video ") + (v ? "an" : "aus") + ": " + x->remoteURI);
+				x->video = v;
+				g_sip.Changed();
+			}
+		});
+	});
 }
 
 void Sip::Start()
@@ -127,6 +152,7 @@ void Sip::Start()
 	}
 	started_ = true;
 	cmesip_set_trace(true);
+	cmesip_set_video_handler(VideoOnFrame, nullptr);
 	// Feste Geräte-ID (+sip.instance): Kamailio ersetzt damit die vorige Anmeldung dieses Geräts (RFC 5626)
 	cmesip_set_instance(s.sipInstance.c_str());
 	Log("CME Phone " + g_app.buildText + ", baresip gestartet");
@@ -348,6 +374,16 @@ void Sip::OnEvent(const SipEvent &e)
 			std::string id = c->id;
 			if (muted_)
 				RunInBackground([id] { cmesip_mute(id.c_str(), true); });
+			RefreshVideo(id);
+			if (c->videoAfterSetup) {
+				// Die CME beantwortet das Übernehmen mit dem Stand des gehaltenen Gesprächs (m=video 0), ohne Video
+				// mit der Gegenstelle neu auszuhandeln. Deshalb nach dem Aufbau einmal selbst nachfordern (wie am Mac).
+				c->videoAfterSetup = false;
+				RunInBackground([id] {
+					Sleep(1500);
+					RunOnMain([id] { if (g_sip.find(id)) g_sip.SetVideo(id, true); });
+				});
+			}
 			RunInBackground([id] {
 				char buf[256] = {};
 				if (cmesip_call_info(id.c_str(), buf, sizeof(buf)) == 0) {
@@ -390,7 +426,7 @@ void Sip::OnEvent(const SipEvent &e)
 	Changed();
 }
 
-std::string Sip::PlaceCall(const std::string &number)
+std::string Sip::PlaceCall(const std::string &number, bool video)
 {
 	std::string n = NormalizeNumber(number);
 	if (n.empty())
@@ -402,8 +438,11 @@ std::string Sip::PlaceCall(const std::string &number)
 	std::string target = n.find('@') != std::string::npos ? n : "sip:" + n + "@" + g_settings.cmeHost;
 	if (target.rfind("sip", 0) != 0)
 		target = "sip:" + target;
+	// Video nur auf Wunsch: ein m=video im Angebot an reine Audio-Gegenstellen (Trunk) vermeiden. Adressen
+	// (Webex u. a.) bekommen es immer angeboten, sonst lässt es sich dort nicht zuschalten (wie am Mac).
+	bool offerVideo = g_settings.videoEnabled && (video || n.find('@') != std::string::npos);
 	char buf[256] = {};
-	int err = cmesip_dial(target.c_str(), nullptr, nullptr, false, buf, sizeof(buf));
+	int err = cmesip_dial(target.c_str(), nullptr, nullptr, offerVideo, buf, sizeof(buf));
 	if (err) {
 		Log("Anruf fehlgeschlagen: " + U(ErrText(err)));
 		TrayBalloon(L"Anruf fehlgeschlagen", ErrText(err));
@@ -421,7 +460,7 @@ std::string Sip::PlaceCall(const std::string &number)
 	}
 	if (muted_)
 		cmesip_mute(id.c_str(), true);
-	Log("Anruf an " + target);
+	Log(std::string(offerVideo ? "Videoanruf an " : "Anruf an ") + target);
 	Changed();
 	return id;
 }
@@ -432,8 +471,9 @@ void Sip::Accept(const std::string &id)
 	for (auto &c : calls_)
 		if (c.id != id && c.answered() && !c.heldLocal)
 			SetHeld(c.id, true);
-	RunInBackground([id] {
-		int err = cmesip_answer(id.c_str());
+	bool video = g_settings.videoEnabled;
+	RunInBackground([id, video] {
+		int err = cmesip_answer_video(id.c_str(), video);
 		if (err)
 			Log("Annehmen fehlgeschlagen: " + U(ErrText(err)));
 	});
@@ -540,8 +580,13 @@ void Sip::TakeOver(const HeldLineCall &h)
 	Log("Übernehme gehaltenes Gespräch " + h.remoteURI);
 	std::string from = g_settings.cmeIP.empty() ? "" : "sip:" + g_settings.extensionNumber + "@" + g_settings.cmeIP;
 	std::string rep = h.callId + ";to-tag=" + h.localTag + ";from-tag=" + h.remoteTag;
+	// Gegenüber mit Adresse (name@domain, z. B. Webex): Video wieder anbieten, sonst geht das Bild beim Übernehmen
+	// verloren. Rufnummern (Trunk) nur mit Ton.
+	std::string user = UserPart(h.remoteURI);
+	bool isAddress = !user.empty() && user.find_first_not_of("+0123456789*#") != std::string::npos;
+	bool video = isAddress && g_settings.videoEnabled;
 	char buf[256] = {};
-	int err = cmesip_dial(h.remoteURI.c_str(), from.empty() ? nullptr : from.c_str(), rep.c_str(), false, buf, sizeof(buf));
+	int err = cmesip_dial(h.remoteURI.c_str(), from.empty() ? nullptr : from.c_str(), rep.c_str(), video, buf, sizeof(buf));
 	if (err) {
 		Log("Übernehmen fehlgeschlagen: " + U(ErrText(err)));
 		return;
@@ -552,6 +597,7 @@ void Sip::TakeOver(const HeldLineCall &h)
 	c.name = h.remoteName;
 	c.state = CallState::Outgoing;
 	c.created = time(nullptr);
+	c.videoAfterSetup = video;
 	if (!find(c.id))
 		calls_.push_back(c);
 	Changed();
@@ -562,6 +608,27 @@ void Sip::DismissHeld(const std::string &callId)
 	held_.erase(std::remove_if(held_.begin(), held_.end(), [&](const HeldLineCall &x) { return x.callId == callId; }),
 	            held_.end());
 	Changed();
+}
+
+void Sip::SetVideo(const std::string &id, bool on)
+{
+	if (!started_)
+		return;
+	RunInBackground([id, on] {
+		int err = cmesip_set_video(id.c_str(), on);
+		if (err)
+			Log(std::string("Video ") + (on ? "an" : "aus") + " fehlgeschlagen: " + U(ErrText(err)));
+		// Die Antwort der Gegenstelle kommt erst mit dem re-INVITE; danach den Stand neu holen
+		Sleep(1500);
+		RunOnMain([id] { g_sip.RefreshVideo(id); });
+	});
+}
+
+void Sip::SetVideoDevice(const std::string &dev)
+{
+	if (!started_)
+		return;
+	RunInBackground([dev] { cmesip_set_video_device(dev.c_str()); });
 }
 
 void Sip::SetAudioDevices(const std::string &input, const std::string &output)

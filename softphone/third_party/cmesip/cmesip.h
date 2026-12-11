@@ -67,6 +67,8 @@ int  cmesip_network_changed(void);
 int  cmesip_dial(const char *uri, const char *from_uri, const char *replaces, bool video,
 		 char *call_id, size_t call_id_size);
 int  cmesip_answer(const char *call_id);
+/* Annehmen; video=false lehnt ein angebotenes Video ab (m=video 0) */
+int  cmesip_answer_video(const char *call_id, bool video);
 int  cmesip_hangup(const char *call_id, unsigned scode);
 /* Halten/Fortsetzen; hdrs: zusätzliche Header für das re-INVITE inkl. CRLF (z.B. Call-Info) oder NULL */
 int  cmesip_hold(const char *call_id, bool hold, const char *hdrs);
@@ -117,6 +119,15 @@ int  cmesip_record(const char *call_id, const char *path);
  * Der Handler bekommt jedes Bild als CVPixelBufferRef (nur während des Aufrufs gültig – CFRetain zum Behalten);
  * remote = Bild der Gegenstelle, sonst Vorschau der eigenen Kamera. Aufruf aus beliebigen Threads. */
 typedef void (cmesip_video_h)(bool remote, void *pixel_buffer, void *arg);
+#ifdef _WIN32
+/* Windows (cmevideo_win.cpp): pixel_buffer zeigt auf struct cmesip_frame (NV12), nur während des Aufrufs
+ * gültig – zum Behalten kopieren. Aufruf aus dem Kamera- bzw. baresip-Thread. */
+struct cmesip_frame {
+	unsigned width, height;
+	const unsigned char *y, *uv;   /* Helligkeit; Farbe U/V abwechselnd, halbe Höhe */
+	unsigned y_stride, uv_stride;
+};
+#endif
 void cmesip_set_video_handler(cmesip_video_h *h, void *arg);
 /* Kameras: Zeilen "uniqueID<TAB>Name\n" */
 int  cmesip_video_devices(char *buf, size_t size);

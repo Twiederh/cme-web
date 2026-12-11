@@ -1,7 +1,7 @@
 // ui_toast.cpp – Anruf-Fenster unten rechts (wie CallToast.swift auf dem Mac)
 //   eingehend:     Voicemail · Ablehnen · Annehmen
 //   ausgehend:     Auflegen
-//   im Gespräch:   Stumm · Halten · Tasten · Auflegen
+//   im Gespräch:   Stumm · Halten · Tasten · (Video) · Auflegen
 //   gehalten auf einem anderen Gerät derselben Nummer: Schließen · Übernehmen
 #include "app.h"
 #include "settings.h"
@@ -22,7 +22,7 @@ struct Button {
 	RECT rc;
 };
 
-enum { B_VOICEMAIL = 1, B_DECLINE, B_ACCEPT, B_HANGUP, B_MUTE, B_HOLD, B_KEYS, B_CLOSE, B_TAKEOVER };
+enum { B_VOICEMAIL = 1, B_DECLINE, B_ACCEPT, B_HANGUP, B_MUTE, B_HOLD, B_KEYS, B_CLOSE, B_TAKEOVER, B_VIDEO };
 
 HWND g_toast = nullptr;
 Phase g_phase = Phase::None;
@@ -169,6 +169,7 @@ void Paint(HWND h)
 			sub = n2 + Duration(c->established ? c->established : c->created);
 			std::wstring codec = CodecText(c->info);
 			if (!codec.empty()) sub += L" · " + codec;
+			if (c->video) sub += L" · Video";
 			if (c->heldLocal) sub += L" · Gehalten";
 			else if (c->heldRemote) sub += L" · Gegenstelle hält";
 			if (g_sip.muted()) sub += L" · Stumm";
@@ -242,6 +243,7 @@ void Click(int id)
 			g_sip.SetHeld(cid, !c->heldLocal);
 		break;
 	case B_KEYS: ShowDialpad(); break;
+	case B_VIDEO: ShowVideo(); break;
 	case B_CLOSE: g_sip.DismissHeld(cid); break;
 	case B_TAKEOVER:
 		for (auto &h : g_sip.heldOnLine())
@@ -368,6 +370,8 @@ void ToastUpdate()
 		g_buttons.push_back({ B_MUTE, g_sip.muted() ? L"Ton an" : L"Stumm", g_sip.muted() ? kOrange : kGray, {} });
 		g_buttons.push_back({ B_HOLD, c && c->heldLocal ? L"Fortsetzen" : L"Halten", c && c->heldLocal ? kOrange : kGray, {} });
 		g_buttons.push_back({ B_KEYS, L"Tasten", kGray, {} });
+		if (c && c->video)
+			g_buttons.push_back({ B_VIDEO, L"Video", kGray, {} });
 		g_buttons.push_back({ B_HANGUP, L"Auflegen", kRed, {} });
 		break;
 	case Phase::Held:

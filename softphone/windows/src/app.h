@@ -47,11 +47,15 @@ void TrayBalloon(const std::wstring &title, const std::wstring &text);
 
 // Fenster
 void ShowDialpad(const std::string &number = "");
+void ShowDialpadAtStart(bool minimized);   // Hauptfenster mit Taskleisten-Knopf
 void ShowHistory();
 void ShowSettings();
 void ShowLog();
 void ToastUpdate();            // Anruf-Fenster an den aktuellen Zustand anpassen
 void DialpadOnCallsChanged();
+void ShowVideo();                 // Videofenster des laufenden Gesprächs (ui_video.cpp)
+void VideoOnCallsChanged();
+void VideoOnFrame(bool remote, void *pixelBuffer, void *arg);   // cmesip_video_h, beliebiger Thread
 
 // Hilfen
 std::string NormalizeNumber(const std::string &in);   // tel:-Link / Eingabe -> wählbare Nummer oder Adresse

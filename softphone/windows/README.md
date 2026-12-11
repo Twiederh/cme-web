@@ -1,19 +1,35 @@
 # CME Phone für Windows
 
 Win32-App (C++20, MSVC) auf derselben SIP-Schicht wie iPhone und Mac: baresip/libre mit der C-Schicht
-`../third_party/cmesip`. Sie verhält sich wie die Mac-App über Kamailio: Symbol im Infobereich und Anruf-Fenster unten rechts.
+`../third_party/cmesip`. Sie verhält sich wie die Mac-App über Kamailio: Hauptfenster „Anrufe“ mit Knopf in der Taskleiste, Symbol im
+Infobereich und Anruf-Fenster unten rechts.
 
 | | |
 |---|---|
 | Anmeldung | über das Gateway (Kamailio), Pool `MOB<Nummer>`, eigener Gerätename aus cme-web, TLS wenn cme-web es anbietet, sonst TCP; RFC 5626 (`sipnat=outbound`) und feste `+sip.instance` |
 | Audio | WASAPI (baresip-Modul `wasapi`), G.722, G.711 A/µ, Opus; SRTP (SDES) zum Gateway |
+| Video | H.264 (Constrained Baseline, packetization-mode=1) über die Codecs von Windows (Media Foundation), Kamera über Media Foundation (`cmevideo_win.cpp`). **Videoanruf** über die Auswahl am Knopf „Anruf“; Adressen (name@domain, z. B. Webex) bekommen Video immer angeboten. Videofenster mit eigenem Bild, Vollbild (Doppelklick/F11), Video an/aus. Einstellungen: Video an/aus, Kamera. Kein H.265 (der HEVC-Dekodierer ist unter Windows eine Store-Erweiterung). |
 | Eingehend | Anruf-Fenster mit **Voicemail** (302 an die Voicemail-Nummer), **Ablehnen** (603), **Annehmen**, Klingelton `Ring01.wav` |
-| Im Gespräch | **Stumm**, **Halten** (re-INVITE mit `Call-Info: <urn:x-cisco-remotecc:hold>`, meldet `/client/v1/held`), **Tasten** (DTMF), **Auflegen** |
+| Im Gespräch | **Stumm**, **Halten** (re-INVITE mit `Call-Info: <urn:x-cisco-remotecc:hold>`, meldet `/client/v1/held`), **Tasten** (DTMF), **Video** (bei Videogesprächen), **Auflegen** |
 | Übernehmen | Hält ein anderes Gerät derselben Nummer, kommt die Meldung über den Long-Poll `/client/v1/events` (`type: held`), Knopf **Übernehmen** (INVITE mit Replaces) |
-| Wählen | Wähltastatur (Strg+D oder Klick aufs Symbol), Anrufliste, `tel:`/`sip:`/`callto:`-Links |
+| Wählen | Hauptfenster „Anrufe“ (Strg+D, Klick aufs Symbol oder den Taskleisten-Knopf): Nummer oder Adresse, Tasten mit Buchstaben, langes Drücken von 0 oder * gibt „+“, leer + Anruf = Wahlwiederholung, **Voicemail** (wählt die Voicemail-Nummer); Reiter Anrufliste; `tel:`/`sip:`/`callto:`-Links |
 | Sonstiges | Autostart, Neuanmeldung nach Netzwechsel und Ruhezustand, Protokoll (inkl. SIP) in `%APPDATA%\CME Phone\cmephone.log` |
 
-Noch nicht: Video, Bildschirmfreigabe, Tischtelefon-Steuerung, lokale Aufnahme, Voicemail abhören.
+Noch nicht: Bildschirmfreigabe, Tischtelefon-Steuerung, lokale Aufnahme, Voicemail abhören, Kontakte (Namen zu
+Nummern), Lobby-Mitteilungen von Jitsi.
+
+## Taskleiste
+
+Das Hauptfenster „Anrufe“ hat einen eigenen Knopf in der Taskleiste. Schließen (X oder Esc) minimiert es nur, der
+Knopf bleibt. Beim Autostart liegt es minimiert dort. Beendet wird die App über das Menü des Symbols im
+Infobereich.
+
+Dauerhaft anheften geht unter Windows nur von Hand, Apps dürfen sich nicht selbst anheften:
+* **Taskleiste:** Rechtsklick auf den Knopf → **An Taskleiste anheften**. Ein Klick auf den angehefteten Knopf
+  startet die App bzw. holt das Fenster der laufenden nach vorn.
+* **Symbol im Infobereich immer sichtbar:** Windows 11 → Einstellungen → Personalisierung → Taskleiste →
+  **Andere Symbole der Taskleiste** → CME Phone einschalten (Windows 10: „Symbole für die Anzeige auf der Taskleiste
+  auswählen“). Alternativ das Symbol aus dem Überlaufbereich (˄) in die Leiste ziehen.
 
 ## Bauen
 
@@ -33,6 +49,8 @@ powershell -ExecutionPolicy Bypass -File softphone\windows\build.ps1
 * Beim ersten Mal holt das Skript die Quellen (feste Versionen aus `third_party/fetch.sh`, mit `patches/`) nach
   `third_party/src/`, baut OpenSSL über vcpkg (`third_party/src/vcpkg`, dauert einige Minuten) und danach
   libg722, Opus, libre und baresip (statisch, `/MT`) nach `softphone/windows/build/deps`.
+* Video ist eingeschaltet (`CME_VIDEO=ON` in `CMakeLists.txt`). Klappt es beim Bauen nicht, lässt sich die
+  Fassung ohne Video mit `-DCME_VIDEO=OFF` bauen (nimmt `cmevideo_stub.c`).
 * `-Deps` baut die Abhängigkeiten neu (z. B. nach Änderungen an `patches/`; das passiert auch automatisch, wenn
   `patches/` oder `fetch.sh` neuer sind), `-Debug` die App als Debug-Build.
 * Ergebnis: `softphone\windows\build\app\CMEPhone.exe` plus `cacert.pem` (Wurzelzertifikate für TLS). Beide
@@ -55,6 +73,12 @@ dort mit DPAPI verschlüsselt, also nur für diesen Windows-Benutzer lesbar.
 Windows fragt beim ersten Start, ob CME Phone im Netzwerk kommunizieren darf. Für **private Netzwerke** zulassen.
 RTP läuft über UDP 30000–30999, die Anmeldung als ausgehende TCP/TLS-Verbindung zum Gateway.
 
+## Kamera
+
+Windows lässt Desktop-Apps nur an die Kamera, wenn Einstellungen → Datenschutz und Sicherheit → Kamera →
+**Desktop-Apps den Zugriff auf die Kamera erlauben** eingeschaltet ist. Sonst meldet das Protokoll
+„Kamera … öffnen“ mit einem Fehler, und die Gegenstelle sieht kein Bild (Ton und Bild der Gegenstelle gehen trotzdem).
+
 ## Aufbau
 
 ```
@@ -65,6 +89,9 @@ src/app.cpp          Hauptfenster (unsichtbar), Infobereich, Protokoll, Netz-/Ru
 src/sip.cpp          Konto, Anrufe, Halten/Übernehmen, Long-Poll /client/v1/events (wie SIPManager.swift)
 src/http.cpp         /client/v1/... über WinHTTP, Ausweichen auf den Gateway-Namen (wie ClientAPI.swift)
 src/settings.cpp     Registry, DPAPI, Autostart, URL-Handler
-src/ui_*.cpp         Anruf-Fenster, Wähltastatur, Anrufliste, Einstellungen, Protokoll
-../third_party/cmesip/cmevideo_stub.c   Video-Funktionen ohne Video (Windows)
+src/ui_dialpad.cpp   Hauptfenster „Anrufe“ (Wähltastatur, Taskleisten-Knopf)
+src/ui_video.cpp     Videofenster (Bild der Gegenstelle, eigenes Bild, Vollbild)
+src/ui_*.cpp         Anruf-Fenster, Anrufliste, Einstellungen, Protokoll
+../third_party/cmesip/cmevideo_win.cpp  Video: Kamera, H.264-Kodierer/-Dekodierer (Media Foundation), Anzeige
+../third_party/cmesip/cmevideo_stub.c   Video-Funktionen ohne Video (CME_VIDEO=OFF)
 ```

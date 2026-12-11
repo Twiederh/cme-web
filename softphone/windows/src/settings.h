@@ -18,6 +18,8 @@ struct Settings {
 	std::string audioOutputId;
 	bool codecG722 = true, codecPCMA = true, codecPCMU = true, codecOpus = true;
 	bool autostart = true;
+	bool videoEnabled = true;      // Videoanrufe (Kamera, H.264); aus = nur Ton, auch bei Angeboten mit Video
+	std::string videoDeviceId;     // Kamera (symbolischer Link aus cmesip_video_devices), leer = erste
 
 	// von cme-web
 	std::string cmeHost;           // SIP-Domain (Request-URIs)
