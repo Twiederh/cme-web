@@ -464,7 +464,10 @@ route[FROM_CME] {
 }
 
 branch_route[TO_APP] {
-	if ($rp == ${WAIT_PORT}) {
+	# Warte-Zweig (sip:wait@…:WAIT_PORT) nie an ein Gerät schicken: $rp ist der Port des
+	# eingehenden Requests, nicht des Zweigs. Ohne diese Prüfung bekam die App einen zweiten
+	# INVITE mit wait-Request-URI, lehnte ihn mit 404 ab und der Anruf brach ab.
+	if ($rp == ${WAIT_PORT} || $ru =~ "^sip:wait@") {
 		return;
 	}
 	xlog("L_INFO", "Zweig $T_branch_idx an $ru über $du\n");
