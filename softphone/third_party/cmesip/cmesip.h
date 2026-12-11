@@ -111,10 +111,6 @@ int  cmesip_audio_session(bool active);
  * Endet auch mit dem Gespräch. */
 int  cmesip_record(const char *call_id, const char *path);
 
-#ifdef __cplusplus
-}
-#endif
-
 /* Video (cmevideo.m): Kamera "cmecam", Anzeige "cmedisp", H.264/H.265 über VideoToolbox.
  * Der Handler bekommt jedes Bild als CVPixelBufferRef (nur während des Aufrufs gültig – CFRetain zum Behalten);
  * remote = Bild der Gegenstelle, sonst Vorschau der eigenen Kamera. Aufruf aus beliebigen Threads. */
@@ -145,5 +141,9 @@ int  cmesip_screen_update(void *filter);
 /* Im Gespräch Bildschirm (on, Auswahl vorher mit cmesip_screen_filter) statt Kamera senden bzw. zurück zur
  * Kamera. Braucht ein Gespräch mit Video (ENOTSUP sonst). */
 int  cmesip_set_screen(const char *call_id, bool on);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif
