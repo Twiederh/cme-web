@@ -703,25 +703,90 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         q = urlencode({"url": cme_url(), "key": ensure()["token"], "ext": number, "device": name})
         return "cmephone://setup?" + q
 
-    @app.get("/api/phoneapp/mobiles/<name>/onboarding")
+    def users_for_number(number: str) -> list[str]:
+        """E-Mail-Adressen der Benutzer (Tab Benutzer), denen die Rufnummer zugeordnet ist."""
+        try:
+            users = json.loads((cfgdir / "cme-users.json").read_text()).get("users", {})
+        except (OSError, ValueError):
+            return []
+        return sorted(k for k, u in users.items()
+                      if "@" in k and any(tail(n) == tail(number) for n in u.get("numbers", [])))
+
+    def send_onboarding_mail(to: list[str], name: str, number: str, link: str, png: bytes) -> None:
+        """Mail mit QR-Code (eingebettetes PNG) und Link über den SMTP-Zugang des Stacks (VM_SMTP_*)."""
+        import smtplib
+        from email.message import EmailMessage
+        from html import escape
+        host = os.environ.get("VM_SMTP_HOST", "").strip()
+        user = os.environ.get("VM_SMTP_USER", "").strip()
+        sender = os.environ.get("VM_SMTP_FROM", "").strip() or user
+        if not host or not user:
+            raise AppError("E-Mail-Versand ist nicht eingerichtet (VM_SMTP_HOST, VM_SMTP_USER).")
+        msg = EmailMessage()
+        msg["From"], msg["To"], msg["Subject"] = sender, ", ".join(to), f"CME Phone einrichten: {name}"
+        msg.set_content(
+            f"CME Phone für {name} ({number}) einrichten:\n\n"
+            "1. App CME Phone öffnen, Einstellungen → „QR-Code scannen“ und den Code aus dieser Mail scannen.\n"
+            "   Liest du die Mail auf dem Gerät selbst (Android), stattdessen diesen Link antippen:\n"
+            f"   {link}\n"
+            "2. „Speichern und anmelden“ tippen.\n\n"
+            "Der Code enthält den Zugang zur App. Mail bitte nicht weiterleiten und nach der Einrichtung löschen.\n")
+        msg.add_alternative(
+            f"<p>CME Phone für <b>{escape(name)}</b> ({escape(number)}) einrichten:</p>"
+            "<ol><li>App CME Phone öffnen, <b>Einstellungen → QR-Code scannen</b> und diesen Code scannen:<br>"
+            '<img src="cid:qr" alt="QR-Code" width="240" height="240"></li>'
+            f'<li>Liest du die Mail auf dem Gerät selbst (Android): <a href="{escape(link)}">hier antippen</a>.</li>'
+            "<li><b>Speichern und anmelden</b> tippen.</li></ol>"
+            "<p>Der Code enthält den Zugang zur App. Mail bitte nicht weiterleiten und nach der Einrichtung löschen.</p>",
+            subtype="html")
+        msg.get_payload()[1].add_related(png, maintype="image", subtype="png", cid="<qr>", filename="cmephone-qr.png")
+        port = int(os.environ.get("VM_SMTP_PORT", "587") or 587)
+        with (smtplib.SMTP_SSL(host, port, timeout=20) if port == 465 else smtplib.SMTP(host, port, timeout=20)) as smtp:
+            if port != 465:
+                smtp.starttls()
+            smtp.login(user, os.environ.get("VM_SMTP_PASSWORD", ""))
+            smtp.send_message(msg)
+
+    @app.post("/api/phoneapp/mobiles/<name>/onboarding")
     def admin_mobile_onboarding(name):
-        """QR-Code (SVG) mit dem Einrichtungs-Link: die App scannt ihn und ist eingerichtet.
-        Enthaelt den App-Schluessel – nur auf Anfrage erzeugt, nicht gespeichert."""
+        """QR-Code (SVG) mit dem Einrichtungs-Link: die App scannt ihn und ist eingerichtet. Geht zusätzlich per Mail
+        an die Benutzer der Rufnummer. Enthaelt den App-Schluessel – nur auf Anfrage erzeugt, nicht gespeichert."""
         m = mobiles()
         key = next((k for k in m if k.lower() == name.lower()), None)
         if key is None:
             raise AppError("Unbekanntes Gerät.")
-        link = onboarding_link(key, m[key].get("number", ""))
-        svg = ""
+        number = m[key].get("number", "")
+        link = onboarding_link(key, number)
+        svg, png = "", b""
         try:
             import io as _io
             import segno
+            qr = segno.make(link, error="m")
             buf = _io.BytesIO()
-            segno.make(link, error="m").save(buf, kind="svg", scale=5, border=2, xmldecl=False, svgns=True)
+            qr.save(buf, kind="svg", scale=5, border=2, xmldecl=False, svgns=True)
             svg = buf.getvalue().decode()
+            buf = _io.BytesIO()
+            qr.save(buf, kind="png", scale=6, border=2)
+            png = buf.getvalue()
         except ImportError:
             pass
-        return jsonify(ok=True, name=key, number=m[key].get("number", ""), link=link, svg=svg)
+        to = users_for_number(number)
+        mail = {"to": to, "sent": False, "error": ""}
+        if not to:
+            mail["error"] = f"Kein Benutzer mit der Rufnummer {number} (Tab Benutzer)."
+        elif not png:
+            mail["error"] = "QR-Code nicht verfügbar (Paket segno fehlt)."
+        else:
+            sender = app.config.get("PHONEAPP_ONBOARDING_MAIL") or send_onboarding_mail
+            try:
+                sender(to, key, number, link, png)
+                mail["sent"] = True
+                print(f"Softphone: Einrichtungs-QR-Code für {key} per Mail an {len(to)} Benutzer", flush=True)
+            except AppError as e:
+                mail["error"] = str(e)
+            except Exception as e:  # noqa: BLE001
+                mail["error"] = f"Mail nicht verschickt: {e}"
+        return jsonify(ok=True, name=key, number=number, link=link, svg=svg, mail=mail)
 
     @app.post("/api/phoneapp/mobiles/<name>/password")
     def admin_mobile_password(name):

@@ -245,7 +245,10 @@ telephony-service
       return load();
     }
     if (act === "mob-qr") {
-      const r = await api(`/api/phoneapp/mobiles/${encodeURIComponent(b.dataset.name)}/onboarding`);
+      b.disabled = true;
+      const r = await api(`/api/phoneapp/mobiles/${encodeURIComponent(b.dataset.name)}/onboarding`,
+        { method: "POST", body: "{}" });
+      b.disabled = false;
       if (!r.ok) { alert(r.error || "Fehler"); return; }
       showOnboarding(r);
       return;
@@ -334,6 +337,8 @@ function showOnboarding(r) {
       <div style="background:#fff;display:inline-block;padding:8px;margin:12px 0">${r.svg ||
         '<div class="muted">QR-Code nicht verfügbar (Paket segno fehlt) – Link unten verwenden.</div>'}</div>
       <div class="hint">Der Code enthält den App-Schlüssel. Nicht weitergeben oder abfotografieren lassen.</div>
+      <div class="hint">${r.mail && r.mail.sent ? `Per E-Mail verschickt an ${esc2(r.mail.to.join(", "))}.`
+        : `Keine E-Mail: ${esc2((r.mail && r.mail.error) || "unbekannt")}`}</div>
       <div><button class="small" id="pa-onb-copy">Link kopieren</button>
         <button class="small" id="pa-onb-close">Schließen</button></div></div>`;
   document.body.appendChild(box);

@@ -196,7 +196,9 @@ from phoneapp import tail
 HX0 = {}
 # Onboarding: QR-Code/Link mit cme-web-Adresse, App-Schlüssel, Nummer und Gerätename
 from urllib.parse import urlparse, parse_qs
-ob = c.get("/api/phoneapp/mobiles/mobiphone/onboarding").get_json()
+sent_mails = []
+app.config["PHONEAPP_ONBOARDING_MAIL"] = lambda to, name, number, link, png: sent_mails.append((to, name, link))
+ob = c.post("/api/phoneapp/mobiles/mobiphone/onboarding", json={}).get_json()
 q = parse_qs(urlparse(ob["link"]).query)
 check(ob["ok"] and ob["link"].startswith("cmephone://setup?") and q["key"] == [c.get("/api/phoneapp").get_json()["token"]]
       and q["ext"] == ["+4961874191283"] and q["device"] == ["MOBIphone"] and q["url"][0].startswith("http"),
@@ -206,7 +208,20 @@ try:
     check(ob["svg"].startswith("<svg"), "QR-Code als SVG")
 except ImportError:
     print("Hinweis: segno fehlt, QR-Code nicht geprüft")
-check(c.get("/api/phoneapp/mobiles/Fremd/onboarding").status_code == 400, "unbekanntes Gerät -> 400")
+check(c.post("/api/phoneapp/mobiles/Fremd/onboarding", json={}).status_code == 400, "unbekanntes Gerät -> 400")
+# Mail an die Benutzer der Rufnummer (Anna hat +4961874191283, Carl nicht)
+check(c.put("/api/users/Anna.B@Example.de", json={"numbers": ["+4961874191283"]}, headers={"X-CME-Request": "1"}).get_json()["ok"]
+      and c.put("/api/users/carl@anders.de", json={"numbers": ["+4961874191284"]}, headers={"X-CME-Request": "1"}).get_json()["ok"],
+      "Benutzer für die Mail angelegt")
+sent_mails.clear()
+ob = c.post("/api/phoneapp/mobiles/mobiphone/onboarding", json={}).get_json()
+try:
+    import segno  # noqa: F401
+    check(ob["mail"]["sent"] and len(sent_mails) == 1 and [a.lower() for a in sent_mails[0][0]] == ["anna.b@example.de"]
+          and sent_mails[0][2] == ob["link"], f"QR-Code per Mail an den Benutzer der Nummer {ob['mail']}")
+except ImportError:
+    check(not ob["mail"]["sent"] and "segno" in ob["mail"]["error"], "ohne segno keine Mail")
+del app.config["PHONEAPP_ONBOARDING_MAIL"]
 # Nummer eines Mobilgeräts ändern: Passwort bleibt, Passwortdatei mit neuer Nummer, App übernimmt mit follow=1
 nums = c.get("/api/phoneapp/devices").get_json().get("numbers", [])
 other = next((n for n in nums if tail(n["number"]) != tail("+4961874191283")), None)
