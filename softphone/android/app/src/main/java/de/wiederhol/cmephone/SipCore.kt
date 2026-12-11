@@ -1,0 +1,313 @@
+package de.wiederhol.cmephone
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.AudioManager
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import androidx.core.content.ContextCompat
+import de.wiederhol.cmephone.sip.CmeSipNative
+import java.io.File
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+/**
+ * SIP-Kern der App: startet baresip über cmesip (JNI), hält Konto und Gespräche und verteilt die Ereignisse
+ * auf dem Hauptthread. Aufrufe, die im baresip-Thread blockieren könnten, laufen auf [bg].
+ */
+object SipCore {
+
+    class Call(val id: String, val peer: String, val incoming: Boolean) {
+        var state: String = if (incoming) "Eingehend" else "Wählt"
+        var established = false
+        var held = false
+        var muted = false
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private val bg: ExecutorService = Executors.newSingleThreadExecutor()
+    private lateinit var appContext: Context
+
+    @Volatile
+    private var started = false
+    private var accountActive = false
+
+    /** Gesprächsliste, Anzeige und Protokoll: nur auf dem Hauptthread verändern. */
+    val calls = LinkedHashMap<String, Call>()
+    val log = ArrayDeque<String>()
+    var regText = "Nicht angemeldet"
+        private set
+    var regOk = false
+        private set
+
+    /** Wird auf dem Hauptthread aufgerufen, wenn sich etwas geändert hat. */
+    var onChange: (() -> Unit)? = null
+
+    private val listener = CmeSipNative.Listener { ev, callId, peer, text ->
+        main.post { onEvent(ev, callId, peer, text) }
+    }
+
+    fun init(ctx: Context) {
+        appContext = ctx.applicationContext
+    }
+
+    /** Startet baresip (falls nötig), holt die Einstellungen von cme-web und meldet das Konto an. */
+    fun startAsync() {
+        bg.execute {
+            startIfNeeded()
+            provisionOrApply()
+        }
+    }
+
+    private fun startIfNeeded() {
+        if (started) return
+        val cacert = copyCaCert()
+        val err = CmeSipNative.nativeStart(
+            "CME Phone (Android)", config(cacert),
+            "g711,libg722,opus,srtp,opensles", listener
+        )
+        if (err != 0) {
+            post("baresip startet nicht (Fehler $err)")
+            return
+        }
+        started = true
+        CmeSipNative.nativeSetTrace(true)
+        CmeSipNative.nativeSetInstance(Settings(appContext).sipInstance)
+        post("baresip gestartet")
+    }
+
+    private fun copyCaCert(): String? = try {
+        val file = File(appContext.filesDir, "cacert.pem")
+        appContext.assets.open("cacert.pem").use { input ->
+            file.outputStream().use { input.copyTo(it) }
+        }
+        file.absolutePath
+    } catch (e: Exception) {
+        post("Wurzelzertifikate fehlen: ${e.message}")
+        null
+    }
+
+    private fun config(cacert: String?): String {
+        val sb = StringBuilder()
+        sb.append("sip_listen 0.0.0.0:0\n")
+        sb.append("sip_transports tcp,tls\n")   // kein UDP, wie bei den anderen Apps
+        sb.append("net_af ipv4\n")              // Gateway und CME sind IPv4
+        sb.append("dns_getaddrinfo yes\n")
+        sb.append("audio_player opensles,default\n")
+        sb.append("audio_source opensles,default\n")
+        sb.append("audio_alert opensles,default\n")
+        sb.append("rtp_ports 30000-30999\n")
+        sb.append("rtp_timeout 60\n")
+        sb.append("opus_bitrate 32000\n")
+        sb.append("opus_stereo no\n")
+        sb.append("opus_sprop_stereo no\n")
+        if (cacert != null) {
+            sb.append("sip_cafile $cacert\n")
+            sb.append("sip_verify_server yes\n")
+        } else {
+            sb.append("sip_verify_server no\n")
+        }
+        return sb.toString()
+    }
+
+    private fun provisionOrApply() {
+        val s = Settings(appContext)
+        if (s.hasCmeWeb && s.extension.isNotBlank()) {
+            val r = CmeWebApi.info(s)
+            if (r.ok && r.json != null) {
+                applyInfo(s, r.json)
+                s.provisioningStatus = if (s.password.isEmpty())
+                    "Gerät in cme-web nicht als Mobilgerät angelegt (Tab Softphone → Mobilgeräte)"
+                else "Von cme-web übernommen"
+                post("cme-web: Einstellungen übernommen, Gateway ${s.gatewayHost}:${s.gatewayPort} ${s.transport}")
+            } else {
+                s.provisioningStatus = r.error
+                post(r.error)
+            }
+        }
+        applyAccount()
+    }
+
+    private fun applyInfo(s: Settings, info: org.json.JSONObject) {
+        info.optString("cme_host").takeIf { it.isNotEmpty() }?.let { s.cmeHost = it }
+        info.optJSONObject("gateway")?.let { gw ->
+            gw.optString("host").takeIf { it.isNotEmpty() }?.let {
+                s.gatewayHost = it
+                s.gatewayPort = gw.optInt("port", 5062)
+                s.transport = gw.optString("transport", "tcp")
+            }
+        }
+        s.voicemail = info.optString("voicemail")
+        // Mobilgerät hat Vorrang, sonst das allgemeine Konto
+        val mob = info.optJSONObject("mobile_auth")
+        val a = if (mob != null && mob.optString("password").isNotEmpty()) mob else info.optJSONObject("auth")
+        if (a != null && a.optString("password").isNotEmpty()) {
+            s.password = a.optString("password")
+            s.authUser = a.optString("username")
+        }
+    }
+
+    /** Konto setzen (ersetzt ein vorhandenes). Läuft auf bg. */
+    private fun applyAccount() {
+        val s = Settings(appContext)
+        if (!started) return
+        if (!s.isConfigured) {
+            post("Kein Konto konfiguriert (Nebenstelle, cme-web, Gerätename prüfen)")
+            return
+        }
+        if (accountActive) {
+            CmeSipNative.nativeRemoveAccount()
+            accountActive = false
+        }
+        val tp = if (s.transport == "tls") "tls" else "tcp"
+        val authId = s.authUser.ifEmpty { s.extension.removePrefix("+") }
+        val aor = "<sip:${s.extension}@${s.cmeHost}>;auth_user=$authId;auth_pass=${s.password}" +
+            ";outbound=\"sip:${s.gatewayHost}:${s.gatewayPort};transport=$tp\"" +
+            ";regint=600;sipnat=outbound;answermode=manual;ptime=20" +
+            ";audio_codecs=${s.codecList};mediaenc=srtp"
+        // CME ordnet Anrufe dem Pool über den Gerätenamen im Contact zu (MOB<Nummer>)
+        val hdr = "+u.sip!devicename.ccm.cisco.com=\"${s.mobilePoolName}\";+u.sip!model.ccm.cisco.com=\"503\""
+        val err = CmeSipNative.nativeSetAccount(aor, "cme-srtp=1", hdr, null)
+        if (err != 0) {
+            post("Konto-Fehler $err")
+            return
+        }
+        accountActive = true
+        post("Konto ${s.extension}@${s.cmeHost} über ${s.gatewayHost}:${s.gatewayPort} ($tp)")
+        main.post { regText = "Anmeldung läuft (${s.extension})"; notifyChange() }
+    }
+
+    // ---------- Anrufe (aus der Oberfläche, auf bg) ----------
+
+    fun hasMicPermission(ctx: Context): Boolean =
+        ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    fun dial(number: String) {
+        val n = number.filter { it.isLetterOrDigit() || it == '+' || it == '*' || it == '#' || it == '@' || it == '.' || it == ':' }
+        if (n.isEmpty()) return
+        if (!hasMicPermission(appContext)) {
+            post("Mikrofon-Berechtigung fehlt – in den Android-Einstellungen erlauben")
+            return
+        }
+        if (!regOk) {
+            post("Nicht angemeldet – Anruf nicht möglich")
+            return
+        }
+        val cme = Settings(appContext).cmeHost
+        val target = if (n.contains('@')) n else "sip:$n@$cme"
+        val uri = if (target.startsWith("sip")) target else "sip:$target"
+        bg.execute {
+            val id = CmeSipNative.nativeDial(uri, null, null, false)
+            main.post {
+                if (id == null) {
+                    post("Anruf fehlgeschlagen")
+                } else {
+                    calls[id] = Call(id, n, false)
+                    setAudioMode(true)
+                    notifyChange()
+                }
+            }
+        }
+    }
+
+    fun answer(id: String) {
+        if (!hasMicPermission(appContext)) {
+            post("Mikrofon-Berechtigung fehlt – Annehmen nicht möglich")
+            return
+        }
+        bg.execute { CmeSipNative.nativeAnswer(id) }
+        calls[id]?.state = "Verbinde"
+        setAudioMode(true)
+        notifyChange()
+    }
+
+    /** Auflegen (scode 0) oder Ablehnen eines eingehenden Anrufs (603). */
+    fun hangup(id: String, scode: Int = 0) {
+        bg.execute { CmeSipNative.nativeHangup(id, scode) }
+    }
+
+    fun hold(id: String, held: Boolean) {
+        val hdr = "Call-Info: <urn:x-cisco-remotecc:" + (if (held) "hold" else "resume") + ">\r\n"
+        bg.execute {
+            val err = CmeSipNative.nativeHold(id, held, hdr)
+            if (err != 0) main.post { post("Halten: Fehler $err") }
+        }
+        calls[id]?.held = held
+        notifyChange()
+    }
+
+    fun mute(id: String, muted: Boolean) {
+        bg.execute { CmeSipNative.nativeMute(id, muted) }
+        calls[id]?.muted = muted
+        notifyChange()
+    }
+
+    fun dtmf(id: String, key: Char) {
+        bg.execute { CmeSipNative.nativeSendDtmf(id, key) }
+    }
+
+    // ---------- Ereignisse (Hauptthread) ----------
+
+    private fun onEvent(ev: Int, callId: String?, peer: String?, text: String?) {
+        when (ev) {
+            CmeSipNative.REGISTER_OK -> {
+                regOk = true
+                regText = "Angemeldet (${Settings(appContext).extension})"
+                post("Angemeldet: ${text.orEmpty()}")
+            }
+            CmeSipNative.REGISTER_FAIL -> {
+                regOk = false
+                regText = "Anmeldung fehlgeschlagen: ${text.orEmpty()}"
+                post("Anmeldung fehlgeschlagen: ${text.orEmpty()}")
+            }
+            CmeSipNative.UNREGISTERED -> {
+                regOk = false
+                regText = "Nicht angemeldet"
+            }
+            CmeSipNative.CALL_INCOMING -> {
+                val id = callId ?: return
+                calls.getOrPut(id) { Call(id, peer.orEmpty(), true) }
+                setAudioMode(true)
+                post("Eingehender Anruf von ${peer.orEmpty()}")
+            }
+            CmeSipNative.CALL_OUTGOING -> calls[callId ?: return]?.state = "Wählt"
+            CmeSipNative.CALL_RINGING -> calls[callId ?: return]?.state = "Klingelt"
+            CmeSipNative.CALL_PROGRESS -> calls[callId ?: return]?.state = "Frühe Medien"
+            CmeSipNative.CALL_ESTABLISHED -> calls[callId ?: return]?.apply {
+                state = "Verbunden"
+                established = true
+            }
+            CmeSipNative.CALL_CLOSED -> {
+                val c = calls.remove(callId ?: return)
+                post("Gespräch beendet${c?.let { " (${it.peer})" }.orEmpty()}: ${text.orEmpty()}")
+                if (calls.isEmpty()) setAudioMode(false)
+            }
+            CmeSipNative.CALL_HOLD -> calls[callId ?: return]?.state = "Gehalten (Gegenstelle)"
+            CmeSipNative.CALL_RESUME -> calls[callId ?: return]?.state = "Verbunden"
+            CmeSipNative.LOG -> post(text.orEmpty().trimEnd())
+            else -> Unit
+        }
+        notifyChange()
+    }
+
+    private fun setAudioMode(inCall: Boolean) {
+        val am = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        am.mode = if (inCall) AudioManager.MODE_IN_COMMUNICATION else AudioManager.MODE_NORMAL
+    }
+
+    private fun notifyChange() {
+        onChange?.invoke()
+    }
+
+    /** Protokoll (auch aus dem Hintergrund aufrufbar). */
+    fun post(line: String) {
+        Log.i("CMEPhone", line)
+        main.post {
+            log.addLast(line)
+            while (log.size > 200) log.removeFirst()
+            notifyChange()
+        }
+    }
+}

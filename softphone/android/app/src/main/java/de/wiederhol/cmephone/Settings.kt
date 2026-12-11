@@ -1,0 +1,80 @@
+package de.wiederhol.cmephone
+
+import android.content.Context
+import java.util.UUID
+
+/**
+ * Einstellungen der App (SharedPreferences). Wie die Windows-App: nur cme-web-Adresse, App-Schlüssel,
+ * Nebenstelle und Gerätename sind Handeingabe; Gateway, Konto und Passwort holt die App von cme-web.
+ *
+ * Hinweis: Passwort und App-Schlüssel liegen im Klartext in den Preferences (nur für diese App lesbar).
+ * Unter Windows sind sie mit DPAPI verschlüsselt; für Android ist das noch offen.
+ */
+class Settings(ctx: Context) {
+    private val prefs = ctx.getSharedPreferences("cmephone", Context.MODE_PRIVATE)
+
+    private fun str(key: String): String = prefs.getString(key, "") ?: ""
+    private fun put(key: String, value: String) = prefs.edit().putString(key, value).apply()
+
+    // Handeingabe
+    var cmeWebUrl: String
+        get() = str("cmeWebUrl")
+        set(v) = put("cmeWebUrl", v.trim())
+    var appToken: String
+        get() = str("appToken")
+        set(v) = put("appToken", v.trim())
+    var extension: String
+        get() = str("extension")
+        set(v) = put("extension", v.trim())
+    var deviceLabel: String
+        get() = str("deviceLabel")
+        set(v) = put("deviceLabel", v.trim())
+
+    // von cme-web (client/v1/info)
+    var cmeHost: String
+        get() = str("cmeHost")
+        set(v) = put("cmeHost", v)
+    var gatewayHost: String
+        get() = str("gatewayHost")
+        set(v) = put("gatewayHost", v)
+    var gatewayPort: Int
+        get() = prefs.getInt("gatewayPort", 5062)
+        set(v) = prefs.edit().putInt("gatewayPort", v).apply()
+    var transport: String
+        get() = str("transport").ifEmpty { "tcp" }
+        set(v) = put("transport", v)
+    var authUser: String
+        get() = str("authUser")
+        set(v) = put("authUser", v)
+    var password: String
+        get() = str("password")
+        set(v) = put("password", v)
+    var voicemail: String
+        get() = str("voicemail")
+        set(v) = put("voicemail", v)
+    var provisioningStatus: String
+        get() = str("provisioningStatus")
+        set(v) = put("provisioningStatus", v)
+
+    /** Feste Geräte-ID (+sip.instance), damit Kamailio die vorige Anmeldung dieses Geräts ersetzt. */
+    val sipInstance: String
+        get() {
+            val existing = str("sipInstance")
+            if (existing.isNotEmpty()) return existing
+            val fresh = UUID.randomUUID().toString()
+            put("sipInstance", fresh)
+            return fresh
+        }
+
+    val hasCmeWeb: Boolean get() = cmeWebUrl.isNotBlank() && appToken.isNotBlank()
+
+    val isConfigured: Boolean
+        get() = extension.isNotBlank() && password.isNotBlank() && cmeHost.isNotBlank() && gatewayHost.isNotBlank()
+
+    /** Name des Pools bei der CME: MOB + Ziffern der Nebenstelle (wie bei iPhone und Windows). */
+    val mobilePoolName: String
+        get() = "MOB" + extension.filter { it.isDigit() }
+
+    /** Codecs in der Reihenfolge, wie die anderen Apps sie anbieten. */
+    val codecList: String = "G722/16000/1,PCMA/8000/1,PCMU/8000/1,opus/48000/1"
+}
