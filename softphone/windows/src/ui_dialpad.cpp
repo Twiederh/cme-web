@@ -25,7 +25,8 @@ const wchar_t *kLetters[12] = { L"", L"ABC", L"DEF", L"GHI", L"JKL", L"MNO", L"P
 
 // Farben (hell)
 const COLORREF kBg = RGB(250, 250, 250), kText = RGB(36, 36, 36), kSub = RGB(97, 97, 97);
-const COLORREF kAccent = RGB(91, 95, 199), kAccentHover = RGB(79, 82, 178), kKeyHover = RGB(237, 237, 242),
+// Akzent = Blau aus der Mitte des App-Symbols (Verlauf 81,142,242 → 24,168,176), etwas dunkler für weiße Schrift
+const COLORREF kAccent = RGB(40, 132, 220), kAccentHover = RGB(28, 110, 192), kAccentLine = RGB(125, 178, 236), kKeyHover = RGB(237, 237, 242),
                kKeyDown = RGB(224, 224, 232), kDisabled = RGB(224, 224, 224), kDisabledText = RGB(166, 166, 166),
                kRed = RGB(196, 49, 75), kRedHover = RGB(170, 38, 62), kLine = RGB(209, 209, 209);
 
@@ -264,7 +265,7 @@ void Paint(HWND h)
 		Text(dc, label, { x0 + gw, cr->top, cr->right, cr->bottom }, g_fButton, fg, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
 		if (st != CallBtn::Hangup) {
 			RECT sep = { mr->left, mr->top + Scale(8), mr->left + 1, mr->bottom - Scale(8) };
-			Fill(dc, sep, enabled ? RGB(140, 143, 214) : kDisabledText);
+			Fill(dc, sep, enabled ? kAccentLine : kDisabledText);
 			Text(dc, L"\xE70D", *mr, g_fIcon, fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);   // ChevronDown
 		}
 		// Eigene Nummer und Status
