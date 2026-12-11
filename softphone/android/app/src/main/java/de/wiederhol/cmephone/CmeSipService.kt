@@ -35,6 +35,14 @@ class CmeSipService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         SipCore.init(applicationContext)
+        // FCM-Token holen (ändert sich selten); danach ist das Konto mit Push-Parametern angemeldet
+        com.google.firebase.messaging.FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
+            val s = Settings(applicationContext)
+            if (s.fcmToken != token) {
+                s.fcmToken = token
+                SipCore.startAsync()
+            }
+        }
         SipCore.startAsync()
         return START_STICKY
     }

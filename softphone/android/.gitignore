@@ -6,3 +6,4 @@ local.properties
 *.iml
 app/src/main/jniLibs/
 .cxx/
+app/google-services.json

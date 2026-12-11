@@ -52,6 +52,11 @@ class Settings(ctx: Context) {
     var voicemail: String
         get() = str("voicemail")
         set(v) = put("voicemail", v)
+    /** FCM-Token dieses Geräts; wird als Contact-Parameter an Kamailio gemeldet (pn-prid). */
+    var fcmToken: String
+        get() = str("fcmToken")
+        set(v) = put("fcmToken", v)
+
     var provisioningStatus: String
         get() = str("provisioningStatus")
         set(v) = put("provisioningStatus", v)

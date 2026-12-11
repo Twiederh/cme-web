@@ -69,6 +69,31 @@ class MainActivity : AppCompatActivity() {
 
         requestNeededPermissions()
         ContextCompat.startForegroundService(this, Intent(this, CmeSipService::class.java))
+        handleCallIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleCallIntent(intent)
+    }
+
+    /** Aus der Anrufbenachrichtigung: über dem Sperrbildschirm zeigen, bei "Annehmen" gleich annehmen. */
+    private fun handleCallIntent(i: Intent?) {
+        if (i == null) return
+        val answer = i.action == CallNotification.ACTION_ANSWER
+        if (answer || i.getBooleanExtra(CallNotification.EXTRA_INCOMING, false)) {
+            if (Build.VERSION.SDK_INT >= 27) {
+                setShowWhenLocked(true)
+                setTurnScreenOn(true)
+            }
+        }
+        if (answer) {
+            val id = i.getStringExtra(CallNotification.EXTRA_CALL) ?: return
+            CallNotification.cancel(this, id)
+            SipCore.answer(id)
+            i.action = null   // bei Drehen/Neuaufbau nicht erneut annehmen
+        }
     }
 
     private fun match() = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -99,6 +124,21 @@ class MainActivity : AppCompatActivity() {
         statusView.text = SipCore.regText + prov
 
         callsBox.removeAllViews()
+        // Android 14+: Vollbild-Anrufe auf dem Sperrbildschirm muss der Nutzer erlauben
+        if (!CallNotification.canFullScreen(this)) {
+            callsBox.addView(TextView(this).apply {
+                text = "Anrufe bei gesperrtem Gerät werden nur klein angezeigt. Bitte Vollbild-Benachrichtigungen erlauben."
+            })
+            callsBox.addView(Button(this).apply {
+                text = "Vollbild erlauben"
+                setOnClickListener {
+                    startActivity(
+                        Intent(android.provider.Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT)
+                            .setData(android.net.Uri.parse("package:$packageName"))
+                    )
+                }
+            }, match())
+        }
         for (c in SipCore.calls.values) {
             callsBox.addView(TextView(this).apply {
                 text = "${c.peer} – ${c.state}" + (if (c.muted) " · stumm" else "") + (if (c.held) " · gehalten" else "")

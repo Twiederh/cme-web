@@ -26,13 +26,22 @@ object SipCore {
         var muted = false
     }
 
+    /** Firebase-Projekt (keine Geheimnis-Angabe, steht in google-services.json). */
+    const val FCM_PROJECT = "softphone-3f8d8"
+
     private val main = Handler(Looper.getMainLooper())
     private val bg: ExecutorService = Executors.newSingleThreadExecutor()
     private lateinit var appContext: Context
 
     @Volatile
     private var started = false
+    @Volatile
     private var accountActive = false
+    /** Parameter des aktiven Kontos; gleich = nicht neu anlegen (das beendet laufende Gespräche). */
+    private var accountKey: String? = null
+    /** Kontoänderung während eines Gesprächs: nach dem letzten Gespräch nachholen. */
+    @Volatile
+    private var applyPending = false
 
     /** Gesprächsliste, Anzeige und Protokoll: nur auf dem Hauptthread verändern. */
     val calls = LinkedHashMap<String, Call>()
@@ -58,6 +67,21 @@ object SipCore {
         bg.execute {
             startIfNeeded()
             provisionOrApply()
+        }
+    }
+
+    /**
+     * Anruf-Push: nur die Anmeldung auffrischen, damit Kamailio das INVITE zustellt.
+     * Kein Abruf bei cme-web und kein neues Konto, sonst bricht ein schon klingelnder Anruf ab.
+     */
+    fun wake() {
+        bg.execute {
+            startIfNeeded()
+            if (accountActive) {
+                CmeSipNative.nativeRegister()
+            } else {
+                provisionOrApply()
+            }
         }
     }
 
@@ -157,10 +181,6 @@ object SipCore {
             post("Kein Konto konfiguriert (Nebenstelle, cme-web, Gerätename prüfen)")
             return
         }
-        if (accountActive) {
-            CmeSipNative.nativeRemoveAccount()
-            accountActive = false
-        }
         val tp = if (s.transport == "tls") "tls" else "tcp"
         val authId = s.authUser.ifEmpty { s.extension.removePrefix("+") }
         val aor = "<sip:${s.extension}@${s.cmeHost}>;auth_user=$authId;auth_pass=${s.password}" +
@@ -169,12 +189,35 @@ object SipCore {
             ";audio_codecs=${s.codecList};mediaenc=srtp"
         // CME ordnet Anrufe dem Pool über den Gerätenamen im Contact zu (MOB<Nummer>)
         val hdr = "+u.sip!devicename.ccm.cisco.com=\"${s.mobilePoolName}\";+u.sip!model.ccm.cisco.com=\"503\""
-        val err = CmeSipNative.nativeSetAccount(aor, "cme-srtp=1", hdr, null)
+        // Push für eingehende Anrufe bei gesperrtem Gerät: Kamailio ruft den Relay mit diesen Parametern auf
+        var uriParams = "cme-srtp=1"
+        if (s.fcmToken.isNotEmpty()) {
+            uriParams += ";pn-provider=fcm;pn-prid=${s.fcmToken};pn-param=$FCM_PROJECT"
+        }
+        val key = "$aor|$uriParams|$hdr"
+        if (accountActive && key == accountKey) {
+            // Nichts geändert: Konto behalten, nur die Anmeldung auffrischen
+            CmeSipNative.nativeRegister()
+            return
+        }
+        if (accountActive) {
+            if (CmeSipNative.nativeCallCount() > 0) {
+                // Konto entfernen würde das Gespräch beenden (486): nach dem Gespräch nachholen
+                applyPending = true
+                post("Kontoänderung folgt nach dem Gespräch")
+                return
+            }
+            CmeSipNative.nativeRemoveAccount()
+            accountActive = false
+            accountKey = null
+        }
+        val err = CmeSipNative.nativeSetAccount(aor, uriParams, hdr, null)
         if (err != 0) {
             post("Konto-Fehler $err")
             return
         }
         accountActive = true
+        accountKey = key
         post("Konto ${s.extension}@${s.cmeHost} über ${s.gatewayHost}:${s.gatewayPort} ($tp)")
         main.post { regText = "Anmeldung läuft (${s.extension})"; notifyChange() }
     }
@@ -269,24 +312,38 @@ object SipCore {
             CmeSipNative.CALL_INCOMING -> {
                 val id = callId ?: return
                 calls.getOrPut(id) { Call(id, peer.orEmpty(), true) }
-                setAudioMode(true)
+                // Audiomodus "Gespräch" erst beim Annehmen (answer), sonst klingelt der Ton nicht
+                CallNotification.showIncoming(appContext, id, peer.orEmpty())
                 post("Eingehender Anruf von ${peer.orEmpty()}")
             }
             CmeSipNative.CALL_OUTGOING -> calls[callId ?: return]?.state = "Wählt"
             CmeSipNative.CALL_RINGING -> calls[callId ?: return]?.state = "Klingelt"
             CmeSipNative.CALL_PROGRESS -> calls[callId ?: return]?.state = "Frühe Medien"
-            CmeSipNative.CALL_ESTABLISHED -> calls[callId ?: return]?.apply {
-                state = "Verbunden"
-                established = true
+            CmeSipNative.CALL_ESTABLISHED -> {
+                val id = callId ?: return
+                CallNotification.cancel(appContext, id)
+                calls[id]?.apply {
+                    state = "Verbunden"
+                    established = true
+                }
             }
             CmeSipNative.CALL_CLOSED -> {
-                val c = calls.remove(callId ?: return)
+                CallNotification.cancel(appContext, callId ?: return)
+                val c = calls.remove(callId)
                 post("Gespräch beendet${c?.let { " (${it.peer})" }.orEmpty()}: ${text.orEmpty()}")
-                if (calls.isEmpty()) setAudioMode(false)
+                if (calls.isEmpty()) {
+                    setAudioMode(false)
+                    if (applyPending) {
+                        applyPending = false
+                        bg.execute { applyAccount() }
+                    }
+                }
             }
             CmeSipNative.CALL_HOLD -> calls[callId ?: return]?.state = "Gehalten (Gegenstelle)"
             CmeSipNative.CALL_RESUME -> calls[callId ?: return]?.state = "Verbunden"
             CmeSipNative.LOG -> post(text.orEmpty().trimEnd())
+            // SIP-Nachrichten (Trace) nur ins Logcat, nicht in den Bildschirm-Log
+            CmeSipNative.TRACE -> android.util.Log.i("CMESIP-TRACE", "${peer.orEmpty()}\n${text.orEmpty().take(3000)}")
             else -> Unit
         }
         notifyChange()
