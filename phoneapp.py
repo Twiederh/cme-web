@@ -105,6 +105,31 @@ def _write(path: Path, text: str, mode: int = 0o600) -> None:
     tmp.replace(path)
 
 
+RE_FCM_PROJECT = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
+
+
+def validate_fcm_key(raw: bytes) -> dict:
+    """Prüft die Dienstkonto-JSON aus Firebase (Projekteinstellungen → Dienstkonten → Privaten Schlüssel erzeugen).
+    Gibt Projekt-ID und Dienstkonto zurück, ohne den privaten Schlüssel zu zeigen."""
+    try:
+        d = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise AppError("Die Datei ist kein gültiges JSON.") from None
+    if not isinstance(d, dict) or d.get("type") != "service_account":
+        raise AppError("Das ist kein Dienstkonto-Schlüssel (type muss service_account sein). "
+                       "Firebase → Projekteinstellungen → Dienstkonten → Neuen privaten Schlüssel generieren.")
+    pk = str(d.get("private_key", ""))
+    if "BEGIN PRIVATE KEY" not in pk:
+        raise AppError("Im Schlüssel fehlt der private Schlüssel (private_key).")
+    email = str(d.get("client_email", ""))
+    if not email.endswith(".gserviceaccount.com"):
+        raise AppError("client_email fehlt oder ist kein Dienstkonto (.gserviceaccount.com).")
+    project = str(d.get("project_id", ""))
+    if not RE_FCM_PROJECT.match(project):
+        raise AppError("project_id fehlt oder ist ungültig.")
+    return {"project_id": project, "client_email": email}
+
+
 def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     data = Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push"))
     if demo:
@@ -116,6 +141,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     creds_path = cfgdir / "cme-phoneapp-creds.json"
     apns_dir = data / "apns"
     key_path, meta_path = apns_dir / "AuthKey.p8", apns_dir / "apns.json"
+    # Android: Dienstkonto-Schlüssel für FCM (der push-relay liest ihn aus demselben Volume)
+    fcm_dir = data / "fcm"
+    fcm_path, fcm_meta_path = fcm_dir / "firebase-sa.json", fcm_dir / "fcm.json"
     secret_path = data / "localpush-secret"
     lock = threading.Lock()
     team_default = os.environ.get("APNS_TEAM_ID", "").strip().upper()
@@ -341,6 +369,14 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         m["configured"] = key_path.exists() and bool(m.get("key_id"))
         return m
 
+    def fcm_meta() -> dict:
+        try:
+            m = json.loads(fcm_meta_path.read_text())
+        except (OSError, ValueError):
+            m = {}
+        m["configured"] = fcm_path.exists() and bool(m.get("project_id"))
+        return m
+
     def cme_url() -> str:
         return os.environ.get("CME_PUBLIC_URL", "").strip().rstrip("/") or request.host_url.rstrip("/")
 
@@ -379,7 +415,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     def admin_status():
         s = ensure()
         m = apns_meta()
-        return jsonify(ok=True, relay=relay_status(), apns={
+        fm = fcm_meta()
+        return jsonify(ok=True, relay=relay_status(), fcm=fm, apns={
             "configured": m["configured"], "key_id": m.get("key_id", ""), "team_id": m.get("team_id", "") or team_default,
             "env": m.get("env", "auto"), "uploaded": m.get("uploaded", "")},
             token=s["token"], secret=lp_secret(), url=cme_url(), bundle_id=bundle_id,
@@ -419,6 +456,29 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     def admin_apns_delete():
         with lock:
             for p in (key_path, meta_path):
+                try:
+                    p.unlink()
+                except FileNotFoundError:
+                    pass
+        return jsonify(ok=True)
+
+    @app.post("/api/phoneapp/fcm")
+    def admin_fcm():
+        """multipart: keyfile – Dienstkonto-JSON aus Firebase (Android-Push)"""
+        f = request.files.get("keyfile")
+        if not (f and f.filename):
+            raise AppError("Bitte die JSON-Datei des Dienstkontos auswählen.")
+        raw = f.read(65536)
+        info = validate_fcm_key(raw)
+        with lock:
+            _write(fcm_path, raw.decode("utf-8"), 0o600)
+            _write(fcm_meta_path, json.dumps({**info, "uploaded": time.strftime("%Y-%m-%d %H:%M:%S")}), 0o600)
+        return jsonify(ok=True, project_id=info["project_id"])
+
+    @app.delete("/api/phoneapp/fcm")
+    def admin_fcm_delete():
+        with lock:
+            for p in (fcm_path, fcm_meta_path):
                 try:
                     p.unlink()
                 except FileNotFoundError:

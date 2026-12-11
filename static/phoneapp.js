@@ -40,6 +40,8 @@
     const r = j.relay || {}, a = j.apns || {}, devs = (r.localpush || {}).devices || [];
     const relay = r.online ? badge("ok", "läuft") : badge("bad", "keine Verbindung");
     const apns = a.configured ? badge("ok", `eingerichtet (${a.key_id})`) : badge("bad", "fehlt");
+    const fc = j.fcm || {};
+    const fcmBadge = fc.configured ? badge("ok", `eingerichtet (${esc(fc.project_id)})`) : badge("bad", "fehlt");
     const lp = r.last_push && r.last_push.time
       ? `${esc(r.last_push.from || "?")} – ${esc(r.last_push.via || "…")} (${ago(r.last_push.time)})` : '<span class="muted">noch keiner</span>';
     b.innerHTML = `
@@ -50,6 +52,7 @@
       <h3>Status</h3>
       <div class="kv"><span class="muted">push-relay</span><span>${relay}</span></div>
       <div class="kv"><span class="muted">APNs-Schlüssel</span><span>${apns}</span></div>
+      <div class="kv"><span class="muted">FCM-Schlüssel (Android)</span><span>${fcmBadge}</span></div>
       <div class="kv"><span class="muted">Im WLAN verbunden (Local Push)</span><span>${devs.length
         ? devs.map(d => `<span class="mono">${esc(d.peer)}</span> <span class="muted">seit ${ago(d.since)}</span>`).join("<br>")
         : '<span class="muted">kein Gerät</span>'}</span></div>
@@ -163,6 +166,22 @@ telephony-service
         <div class="actions"><button class="primary" type="submit">Speichern</button>
           ${a.configured ? '<button type="button" class="danger" data-act="del-apns">Schlüssel löschen</button>' : ""}</div>
         <div class="msg" id="m-pa-apns"></div>
+      </form>
+
+      <h3>FCM (Push für Android)</h3>
+      <form id="f-pa-fcm">
+        <div class="hint">Firebase-Konsole → Projekteinstellungen → <b>Dienstkonten</b> → <b>Neuen privaten Schlüssel generieren</b>.
+          Die JSON-Datei enthält den Schlüssel; sie wird nur im Volume gespeichert und nicht angezeigt.
+          Paket der App: <span class="mono">de.wiederhol.cmephone</span>.</div>
+        <div class="row">
+          <div><label>Dienstkonto-Datei (.json)${fc.configured ? " – leer lassen, um nichts zu ändern" : ""}</label>
+            <input name="keyfile" type="file" accept=".json,application/json"></div>
+        </div>
+        ${fc.configured ? `<div class="hint">Projekt <span class="mono">${esc(fc.project_id)}</span>, Konto <span class="mono">${esc(fc.client_email)}</span>,
+          gespeichert am ${esc(fc.uploaded || "?")}. Der push-relay übernimmt die Datei sofort.</div>` : ""}
+        <div class="actions"><button class="primary" type="submit">Hochladen</button>
+          ${fc.configured ? '<button type="button" class="danger" data-act="del-fcm">Schlüssel löschen</button>' : ""}</div>
+        <div class="msg" id="m-pa-fcm"></div>
       </form>`;
     const f = $("#f-pa-apns");
     f.keyfile.addEventListener("change", () => {
@@ -225,6 +244,11 @@ telephony-service
       await api(`/api/phoneapp/mobiles/${encodeURIComponent(b.dataset.name)}/password`, { method: "POST", body: "{}" });
       return load();
     }
+    if (act === "del-fcm") {
+      if (!confirm("FCM-Schlüssel löschen? Android-Apps klingeln dann nicht mehr, wenn sie geschlossen sind.")) return;
+      await api("/api/phoneapp/fcm", { method: "DELETE" });
+      return load();
+    }
     if (act === "del-apns") {
       if (!confirm("APNs-Schlüssel löschen? Unterwegs klingeln die Apps dann nicht mehr.")) return;
       await api("/api/phoneapp/apns", { method: "DELETE" });
@@ -243,6 +267,11 @@ telephony-service
         gateway_host: f.gateway_host.value, gateway_port: f.gateway_port.value,
         localpush_port: f.localpush_port.value, ssids: f.ssids.value,
         ...(f.sip_domains.disabled ? {} : { sip_domains: f.sip_domains.value }) }) });
+    } else if (f.id === "f-pa-fcm") {
+      const fd = new FormData(f);
+      if (!f.keyfile.files.length) fd.delete("keyfile");
+      const r = await fetch("/api/phoneapp/fcm", { method: "POST", body: fd, headers: { "X-CME-Request": "1" } });
+      try { j = await r.json(); } catch { j = { ok: false, error: `HTTP ${r.status}` }; }
     } else if (f.id === "f-pa-apns") {
       const fd = new FormData(f);
       if (!f.keyfile.files.length) fd.delete("keyfile");

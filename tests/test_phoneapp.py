@@ -219,4 +219,26 @@ g = c.get("/client/v1/info?ext=21&tls=1", headers=H).get_json()["gateway"]
 check(g["transport"] == "tls" and g["port"] == 5061 and g["host"] == "sip-gw.wiederhol.de", f"Apps über TLS: {g}")
 os.environ["SIP_GW_TLS"] = "0"
 check(c.get("/client/v1/info?ext=21&tls=1", headers=H).get_json()["gateway"]["transport"] == "tcp", "SIP_GW_TLS=0 -> TCP")
+
+# FCM-Schlüssel (Android): Prüfung, Upload, Status, Löschen
+import phoneapp
+good = {"type": "service_account", "project_id": "softphone-3f8d8",
+        "client_email": "dienst@softphone-3f8d8.iam.gserviceaccount.com",
+        "private_key": "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"}
+check(phoneapp.validate_fcm_key(json.dumps(good).encode())["project_id"] == "softphone-3f8d8", "FCM-Schlüssel: Projekt erkannt")
+for bad in [b"kein json", json.dumps({**good, "type": "user"}).encode(), json.dumps({**good, "private_key": "x"}).encode(),
+            json.dumps({**good, "client_email": "a@example.de"}).encode()]:
+    try:
+        phoneapp.validate_fcm_key(bad)
+        check(False, "FCM-Schlüssel: ungültige Datei wird abgelehnt")
+    except phoneapp.AppError:
+        check(True, "FCM-Schlüssel: ungültige Datei wird abgelehnt")
+r = c.post("/api/phoneapp/fcm", data={"keyfile": (io.BytesIO(json.dumps(good).encode()), "sa.json")},
+           headers={"X-CME-Request": "1"})
+check(r.status_code == 200 and r.json["ok"], "FCM-Schlüssel hochgeladen")
+st = c.get("/api/phoneapp").json
+check(st["fcm"]["configured"] and st["fcm"]["project_id"] == "softphone-3f8d8", "Status zeigt FCM eingerichtet")
+check(os.path.exists(os.path.join(P, "fcm", "firebase-sa.json")), "FCM-Schlüssel liegt im Volume")
+c.delete("/api/phoneapp/fcm", headers={"X-CME-Request": "1"})
+check(not c.get("/api/phoneapp").json["fcm"]["configured"], "FCM-Schlüssel gelöscht")
 print("ALLE PHONEAPP-TESTS OK")

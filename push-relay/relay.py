@@ -67,6 +67,10 @@ class Config:
     lp_ack_timeout: float = float(os.getenv("RELAY_LOCALPUSH_ACK_TIMEOUT", "2.0"))
     # Gemeinsames Volume mit cme-web (Schlüssel, Secret, Status)
     data_dir: str = os.getenv("RELAY_DATA_DIR", "/data")
+    # Android: FCM über die HTTP-v1-API mit einem Dienstkonto (Datei read-only eingebunden)
+    # Leer = <RELAY_DATA_DIR>/fcm/firebase-sa.json (cme-web legt die Datei dort ab, wie den APNs-Schlüssel)
+    fcm_sa_path: str = os.getenv("FCM_SERVICE_ACCOUNT", "")
+    fcm_project: str = os.getenv("FCM_PROJECT", "softphone-3f8d8")
 
     def secret(self) -> str:
         """Local-Push-Secret: aus cme-web (Datei im Volume), sonst aus der Umgebung."""
@@ -339,6 +343,78 @@ class LocalPushHub:
 # ---------------------------------------------------------------------------
 
 
+FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
+
+
+def fcm_body(token: str, data: dict[str, str]) -> dict:
+    """Nachricht für FCM v1. Nur Datenfelder (Strings), hohe Priorität, 30 s gültig: die App zeigt den Anruf selbst."""
+    return {
+        "message": {
+            "token": token,
+            "data": {k: str(v) for k, v in data.items()},
+            "android": {"priority": "high", "ttl": "30s"},
+        }
+    }
+
+
+class FCMSender:
+    """Sendet Anrufe an Android-Geräte (pn-provider=fcm). Zugangsdaten: Dienstkonto-JSON aus Firebase."""
+
+    def __init__(self, cfg: Config):
+        self.path = cfg.fcm_sa_path or str(Path(cfg.data_dir) / "fcm" / "firebase-sa.json")
+        self._sa: dict | None = None
+        self._mtime: float = 0.0
+        self._access: str = ""
+        self._exp: float = 0.0
+        self.last_result = ""
+
+    def _account(self) -> dict | None:
+        """Dienstkonto laden; bei geänderter Datei neu einlesen (Upload in cme-web wirkt ohne Neustart)."""
+        try:
+            mtime = os.path.getmtime(self.path)
+        except OSError:
+            self._sa, self._mtime, self._access = None, 0.0, ""
+            return None
+        if self._sa is None or mtime != self._mtime:
+            with open(self.path) as f:
+                sa = json.load(f)
+            ok = sa.get("type") == "service_account" and sa.get("private_key") and sa.get("client_email")
+            self._sa = sa if ok else None
+            self._mtime = mtime
+            self._access = ""
+        return self._sa
+
+    @property
+    def configured(self) -> bool:
+        return self._account() is not None
+
+    async def _access_token(self, client: httpx.AsyncClient) -> str:
+        now = time.time()
+        if self._access and now < self._exp - 300:
+            return self._access
+        sa = self._account()
+        aud = sa.get("token_uri", "https://oauth2.googleapis.com/token")
+        assertion = jwt.encode(
+            {"iss": sa["client_email"], "scope": FCM_SCOPE, "aud": aud, "iat": int(now), "exp": int(now) + 3600},
+            sa["private_key"], algorithm="RS256")
+        r = await client.post(aud, data={"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                                          "assertion": assertion})
+        if r.status_code != 200:
+            raise RuntimeError(f"OAuth {r.status_code}: {r.text[:200]}")
+        j = r.json()
+        self._access = j["access_token"]
+        self._exp = now + int(j.get("expires_in", 3600))
+        return self._access
+
+    async def send(self, token: str, project: str, data: dict[str, str]) -> tuple[int, str]:
+        async with httpx.AsyncClient(timeout=10) as client:
+            access = await self._access_token(client)
+            r = await client.post(
+                f"https://fcm.googleapis.com/v1/projects/{project}/messages:send",
+                headers={"Authorization": f"Bearer {access}"}, json=fcm_body(token, data))
+            return r.status_code, r.text
+
+
 class APNs:
     def __init__(self, cfg: Config, keys: "KeyStore | None" = None):
         self.cfg = cfg
@@ -452,8 +528,9 @@ async def outbox_loop(cfg: Config, apns: APNs, every: float = 1.0) -> None:
 # ---------------------------------------------------------------------------
 
 
-def build_app(cfg: Config, hub: LocalPushHub, apns: APNs) -> web.Application:
+def build_app(cfg: Config, hub: LocalPushHub, apns: APNs, fcm: "FCMSender | None" = None) -> web.Application:
     app = web.Application()
+    fcm = fcm or FCMSender(cfg)
 
     async def push(request: web.Request) -> web.Response:
         q = dict(request.query)
@@ -464,6 +541,9 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs) -> web.Application:
             except Exception:  # noqa: BLE001
                 pass
         log.info("push-request: %s", {k: (v[:16] + "…" if k == "token" and len(v) > 16 else v) for k, v in q.items()})
+
+        if q.get("pn-provider", "") == "fcm":
+            return await fcm_push(q)
 
         token = voip_token(q.get("token", "") or q.get("pn-prid", ""))
         if not token:
@@ -511,6 +591,34 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs) -> web.Application:
         if status == 200:
             return web.json_response({"delivered": "apns"})
         return web.json_response({"error": "apns", "status": status, "body": text}, status=502)
+
+    async def fcm_push(q: dict) -> web.Response:
+        """Android: Datennachricht an das Gerät (pn-prid = FCM-Token, app-id = Firebase-Projekt)."""
+        tok = (q.get("pn-prid") or q.get("token") or "").strip()
+        if not tok:
+            return web.json_response({"error": "no fcm token"}, status=400)
+        if not fcm.configured:
+            log.error("FCM nicht konfiguriert (%s fehlt) – Anruf nicht zustellbar", cfg.fcm_sa_path)
+            return web.json_response({"error": "fcm not configured"}, status=503)
+        cancel = q.get("cancel", "") == "1"
+        data = {
+            "call-id": q.get("call-id", ""),
+            "from-uri": q.get("from-uri", ""),
+            "display-name": q.get("from-name", ""),
+            "video": "1" if q.get("video", "") == "1" else "0",
+            "cancel": "1" if cancel else "0",
+        }
+        project = q.get("app-id", "") or cfg.fcm_project
+        try:
+            status, text = await fcm.send(tok, project, data)
+        except Exception as e:  # noqa: BLE001 – Netz oder Anmeldung; der Anrufer soll nicht hängen
+            log.error("FCM-Fehler: %s", e)
+            return web.json_response({"error": "fcm", "detail": str(e)[:200]}, status=502)
+        log.info("FCM (%s) -> %s %s", project, status, text[:200])
+        fcm.last_result = f"{time.strftime('%H:%M:%S')} {status} {text[:120]}"
+        if status == 200:
+            return web.json_response({"delivered": "fcm"})
+        return web.json_response({"error": "fcm", "status": status, "body": text[:300]}, status=502)
 
     async def health(_: web.Request) -> web.Response:
         return web.json_response({"ok": True, "local_devices": len(hub.devices), "apns": apns.configured})
