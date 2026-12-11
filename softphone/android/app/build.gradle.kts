@@ -1,0 +1,52 @@
+plugins {
+    id("com.android.application")
+}
+
+// Build-Nummer wie bei iOS/Mac/Windows: Anzahl der Commits im Repo (Fallback 1).
+val gitCommits: Int = try {
+    val p = ProcessBuilder("git", "rev-list", "--count", "HEAD")
+        .directory(rootDir).redirectErrorStream(true).start()
+    p.inputStream.bufferedReader().readText().trim().toInt()
+} catch (e: Exception) { 1 }
+
+android {
+    namespace = "de.wiederhol.cmephone"
+    compileSdk = 35
+    ndkVersion = "27.2.12479018"
+
+    defaultConfig {
+        applicationId = "de.wiederhol.cmephone"
+        minSdk = 26
+        targetSdk = 35
+        versionCode = gitCommits
+        versionName = "1.0 ($gitCommits)"
+
+        // Die SIP-Schicht ist für arm64 gebaut (third_party/build-android.sh); x86_64 folgt für den Emulator.
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+}

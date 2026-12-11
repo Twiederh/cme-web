@@ -1,0 +1,7 @@
+[
+{
+  "directory": "/Users/thomas/Projekte/cme-web/softphone/android/app/.cxx/Debug/2y166i10/arm64-v8a",
+  "command": "/Users/thomas/Library/Android/sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/darwin-x86_64/bin/clang --target=aarch64-none-linux-android26 --sysroot=/Users/thomas/Library/Android/sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/darwin-x86_64/sysroot -Dcmesip_jni_EXPORTS -I/Users/thomas/Projekte/cme-web/softphone/android/app/src/main/cpp/../../../../../third_party/cmesip -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security  -fno-limit-debug-info  -fPIC -Wall -Wno-unused-parameter -o CMakeFiles/cmesip_jni.dir/cmesip_jni.c.o -c /Users/thomas/Projekte/cme-web/softphone/android/app/src/main/cpp/cmesip_jni.c",
+  "file": "/Users/thomas/Projekte/cme-web/softphone/android/app/src/main/cpp/cmesip_jni.c"
+}
+]
