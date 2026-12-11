@@ -192,6 +192,29 @@ check(lines[0] == "version:1" and f"+4961874191283@cme.local md5:{ha1} ; MOBIpho
       and f"+4961874191283@192.168.1.110 md5:{ha1} ; MOBIphone" in lines
       and f"+4961874191283@sip-gw.example.de md5:{ha1} ; MOBIphone" in lines, "Zeilen für SIP-Domain, CME-IP, Flexisip-IP, Apps-Domain")
 check(pw not in pf[0], "kein Passwort im Klartext")
+from phoneapp import tail
+HX0 = {}
+# Nummer eines Mobilgeräts ändern: Passwort bleibt, Passwortdatei mit neuer Nummer, App übernimmt mit follow=1
+nums = c.get("/api/phoneapp/devices").get_json().get("numbers", [])
+other = next((n for n in nums if tail(n["number"]) != tail("+4961874191283")), None)
+if other:
+    r = c.post("/api/phoneapp/mobiles/MOBIphone/number", json={"dn": other["tag"]}, headers=HX0)
+    check(r.get_json().get("ok") and r.get_json()["number"] == other["number"], f"Nummer geändert {r.get_json()}")
+    mm = json.load(open(mf))["MOBIphone"]
+    check(mm["number"] == other["number"] and mm["password"] == pw, "neue Nummer, Passwort unverändert")
+    pf = [open(p + "/flexisip-passwd").read() for p in (d + "/push", P) if os.path.exists(p + "/flexisip-passwd")][0]
+    check(f"{other['number']}@cme.local md5:{ha1} ; MOBIphone" in pf, "Passwortdatei mit neuer Nummer")
+    check(c.get("/client/v1/info?ext=4961874191283&device=MOBIphone", headers=H).status_code == 400,
+          "alte Nummer ohne follow: Fehler wie bisher")
+    ji = c.get("/client/v1/info?ext=4961874191283&device=MOBIphone&follow=1", headers=H).get_json()
+    check(ji["ok"] and ji["number"] == other["number"] and ji["mobile_auth"]["password"] == pw,
+          "follow=1: App bekommt die neue Nummer")
+    check(c.post("/api/phoneapp/mobiles/MOBIphone/number", json={"dn": "999"}, headers=HX0).status_code == 400,
+          "unbekannte Rufnummer -> 400")
+    # zurück, damit die folgenden Tests die alte Nummer sehen
+    mm = json.load(open(mf)); mm["MOBIphone"]["number"] = "+4961874191283"; json.dump(mm, open(mf, "w"))
+else:
+    print("Hinweis: Demo-Anlage hat keine zweite Rufnummer, Test „Nummer ändern“ übersprungen")
 # Adressen für Anrufe von draußen aus den Benutzern (E-Mail -> erste Rufnummer), nur Domain SIP_PUBLIC_DOMAIN
 os.environ["SIP_PUBLIC_DOMAIN"] = "example.de"
 HX = {"X-CME-Request": "1"}

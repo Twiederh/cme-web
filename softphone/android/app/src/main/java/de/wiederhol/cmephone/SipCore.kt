@@ -275,6 +275,12 @@ object SipCore {
     }
 
     private fun applyInfo(s: Settings, info: org.json.JSONObject) {
+        // Nummer des Mobilgeräts in cme-web geändert: übernehmen (Konto wird danach neu angelegt)
+        info.optString("number").takeIf { it.isNotEmpty() && it != s.extension }?.let {
+            post("cme-web: Nummer geändert ${s.extension} → $it")
+            s.extension = it
+            main.post { held.clear(); notifyChange() }
+        }
         info.optString("cme_host").takeIf { it.isNotEmpty() }?.let { s.cmeHost = it }
         info.optString("cme_ip").takeIf { it.isNotEmpty() }?.let { s.cmeIp = it }
         info.optJSONObject("gateway")?.let { gw ->

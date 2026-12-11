@@ -14,7 +14,8 @@ object CmeWebApi {
     fun info(s: Settings): Result {
         val query = "ext=" + enc(s.extension) +
             (if (s.deviceLabel.isNotEmpty()) "&device=" + enc(s.deviceLabel) else "") +
-            "&tls=1" // TLS zum Gateway; auch von unterwegs ohne VPN
+            "&tls=1" + // TLS zum Gateway; auch von unterwegs ohne VPN
+            "&follow=1" // Nummer in cme-web geändert: die des Geräts übernehmen
         return get(s, "/client/v1/info?$query")
     }
 

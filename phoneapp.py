@@ -671,6 +671,32 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             mobile_save(m)
         return jsonify(ok=True)
 
+    @app.post("/api/phoneapp/mobiles/<name>/number")
+    def admin_mobile_number(name):
+        """{"dn": "<tag>"} - Rufnummer eines Mobilgeraets aendern. Passwort und Push-Tokens bleiben; den Pool
+        MOB<neue Nummer> legt cme-web an, falls er fehlt. Die App uebernimmt die Nummer beim naechsten Abruf
+        (/client/v1/info mit follow=1), sonst muss sie in der App geaendert werden."""
+        from cme_web import parse_voice_register_config
+        tag_dn = str((request.get_json(force=True) or {}).get("dn", "")).strip()
+        dns, _ = parse_voice_register_config(router.show("show running-config | section voice register"))
+        if tag_dn not in dns or not dns[tag_dn].get("number"):
+            raise AppError("Unbekannte Rufnummer.")
+        if not mobile_account(name):
+            raise AppError("Unbekanntes Gerät.")
+        number = dns[tag_dn]["number"]
+        group = ensure_group_pool(tag_dn)
+        with lock:
+            m = mobiles()
+            key = next((k for k in m if k.lower() == name.lower()), None)
+            if key is None:
+                raise AppError("Unbekanntes Gerät.")
+            old = m[key].get("number", "")
+            m[key]["number"] = number
+            m[key]["set"] = time.strftime("%Y-%m-%d %H:%M")
+            mobile_save(m)
+        print(f"Softphone: {key} von {old} auf {number} umgestellt (Pool {group})", flush=True)
+        return jsonify(ok=True, name=key, number=number, pool=group)
+
     @app.post("/api/phoneapp/mobiles/<name>/password")
     def admin_mobile_password(name):
         with lock:
@@ -800,13 +826,17 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         name = str(request.args.get("device", "")).strip()[:40]
         mob = mobile_account(name) if name else {}
         if mob and tail(mob["number"]) != tail(ext):
-            raise AppError(f"Das Gerät {name} gehört zu {mob['number']}, nicht zu {ext}.")
+            # Nummer in cme-web geaendert: Apps, die das koennen (follow=1, Android), uebernehmen sie
+            if request.args.get("follow") != "1":
+                raise AppError(f"Das Gerät {name} gehört zu {mob['number']}, nicht zu {ext}.")
+            ext = mob["number"]
         r = rec()
         # SIP-Domain der Apps: ein Name (Flexisip nimmt Anmeldungen mit fremder IP-Domain nicht an),
         # Flexisip leitet ihn per Route an CME_HOST weiter
         device = pool_device(ext, DEVICE_PREFIX, "" if mob else name)
         device_raw = next((p["name"] for p in app_pools() if p["device"] == device and p["name"]), device)
         return jsonify(ok=True, ext=ext, device_name=name if mob else device_raw,
+                       number=mob.get("number", "") if mob else "",
                        cme_host=os.environ.get("SIP_DOMAIN", "").strip() or os.environ.get("CME_HOST", ""),
                        # direkte Anmeldung an CME (Mac, wie Jabber): Shared Line funktioniert nur ohne Flexisip
                        cme_ip=os.environ.get("CME_HOST", "").strip(),

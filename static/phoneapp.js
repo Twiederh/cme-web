@@ -77,7 +77,10 @@
       ${((mob && mob.devices) || []).map(m => `
         <div class="kv"><span><span class="mono">${esc(m.name)}</span> <span class="muted">${esc(m.number)}${m.push ? " · Mitteilungen an" : ""}</span>
           <br>${appState(m.name)}</span>
-          <span><button class="small" data-act="mob-pw" data-name="${esc(m.name)}">Neues Passwort</button>
+          <span>${(d && d.numbers && d.numbers.length > 1) ? `<select class="pa-mob-num" data-name="${esc(m.name)}">${d.numbers.map(n =>
+              `<option value="${esc(n.tag)}"${n.number === m.number ? " selected" : ""}>${esc(n.number)}</option>`).join("")}</select>
+            <button class="small" data-act="mob-num" data-name="${esc(m.name)}">Nummer ändern</button>` : ""}
+            <button class="small" data-act="mob-pw" data-name="${esc(m.name)}">Neues Passwort</button>
             <button class="small" data-act="mob-del" data-name="${esc(m.name)}">Entfernen</button></span></div>`).join("")
         || '<div class="empty">Noch kein Mobilgerät.</div>'}
       ${((d && d.devices) || []).filter(x => x.kind === "mobile").map(x => `
@@ -237,6 +240,17 @@ telephony-service
     if (act === "mob-del") {
       if (!confirm(`${b.dataset.name} entfernen? Das Gerät kann sich danach nicht mehr anmelden.`)) return;
       await api(`/api/phoneapp/mobiles/${encodeURIComponent(b.dataset.name)}`, { method: "DELETE" });
+      return load();
+    }
+    if (act === "mob-num") {
+      const sel = [...document.querySelectorAll(".pa-mob-num")].find(x => x.dataset.name === b.dataset.name);
+      const nr = sel.options[sel.selectedIndex].text;
+      if (!confirm(`${b.dataset.name} auf ${nr} umstellen? Die App meldet sich danach mit der neuen Nummer an ` +
+                   `(Android übernimmt sie selbst, iPhone/Mac: Nummer in der App ändern).`)) return;
+      b.disabled = true;
+      const r = await api(`/api/phoneapp/mobiles/${encodeURIComponent(b.dataset.name)}/number`, { method: "POST",
+        body: JSON.stringify({ dn: sel.value }) });
+      if (!r.ok) { alert(r.error || "Fehler"); b.disabled = false; return; }
       return load();
     }
     if (act === "mob-pw") {
