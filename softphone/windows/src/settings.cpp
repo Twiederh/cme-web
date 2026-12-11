@@ -251,4 +251,10 @@ void RegisterUrlHandlers()
 	for (const wchar_t *p : { L"tel", L"sip", L"callto" })
 		SetRegValue(HKEY_CURRENT_USER, cap + L"\\URLAssociations", p, L"CMEPhone.URL");
 	SetRegValue(HKEY_CURRENT_USER, L"Software\\RegisteredApplications", L"CME Phone", cap);
+	// cmephone://setup?… – Einrichtungs-Link aus cme-web (Mail mit QR-Code); eigenes Schema, immer diese App
+	std::wstring own = L"Software\\Classes\\cmephone";
+	SetRegValue(HKEY_CURRENT_USER, own, nullptr, L"URL:CME Phone");
+	SetRegValue(HKEY_CURRENT_USER, own, L"URL Protocol", L"");
+	SetRegValue(HKEY_CURRENT_USER, own + L"\\DefaultIcon", nullptr, std::wstring(exe) + L",0");
+	SetRegValue(HKEY_CURRENT_USER, own + L"\\shell\\open\\command", nullptr, cmd);
 }

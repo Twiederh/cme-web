@@ -36,6 +36,11 @@ enum CallRouter {
     }
 
     static func handle(url: URL) {
+        // Einrichtung per QR-Code/Link aus cme-web (Kamera-App öffnet cmephone://setup?…)
+        if let link = SetupLink(url) {
+            confirmSetup(link)
+            return
+        }
         guard let scheme = url.scheme?.lowercased(), ["tel", "telprompt", "sip", "cmephone"].contains(scheme) else { return }
         var s = url.absoluteString
         if let r = s.range(of: ":") { s = String(s[r.upperBound...]) }
@@ -45,6 +50,17 @@ enum CallRouter {
         let number = clean(s)
         guard !number.isEmpty else { return }
         CallKitProvider.shared.startOutgoing(number: number, video: false)
+    }
+
+    /// Rückfrage vor dem Übernehmen der Einrichtung (ein fremder Link soll die App nicht umstellen)
+    static func confirmSetup(_ link: SetupLink) {
+        let alert = UIAlertController(title: "CME Phone einrichten?", message: link.summary, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Abbrechen", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Übernehmen", style: .default) { _ in link.apply() })
+        let root = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first?.rootViewController
+        var top = root
+        while let p = top?.presentedViewController { top = p }
+        top?.present(alert, animated: true)
     }
 
     /// "+49 711 1234-5" -> "+4971112345"; sip:21@... -> 21

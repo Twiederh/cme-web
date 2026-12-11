@@ -279,7 +279,8 @@ enum ClientAPI {
 enum Provisioning {
     private static var running = false
 
-    static func refresh() {
+    /// forceApply: Konto auch dann neu anmelden, wenn cme-web nichts Neues liefert (Einrichtungs-Link: andere Nummer)
+    static func refresh(forceApply: Bool = false) {
         let s = PhoneSettings.shared
         guard s.hasCmeWeb, !s.extensionNumber.isEmpty, !running else { return }
         running = true
@@ -299,7 +300,7 @@ enum Provisioning {
                         : "\(s.deviceLabel) ist in cme-web nicht als Mobilgerät angelegt (Tab Softphone → Mobilgeräte)"
                 }
                 SIPManager.shared.log("cme-web: Einstellungen übernommen, Gateway \(info.gateway.host):\(info.gateway.port)")
-                if changed { SIPManager.shared.applyAccount() }
+                if changed || forceApply { SIPManager.shared.applyAccount() }
                 #if os(iOS)
                 LocalPushController.shared.apply()
                 #endif

@@ -726,18 +726,20 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         msg["From"], msg["To"], msg["Subject"] = sender, ", ".join(to), f"CME Phone einrichten: {name}"
         msg.set_content(
             f"CME Phone für {name} ({number}) einrichten:\n\n"
-            "1. App CME Phone öffnen, Einstellungen → „QR-Code scannen“ und den Code aus dieser Mail scannen.\n"
-            "   Liest du die Mail auf dem Gerät selbst (Android), stattdessen diesen Link antippen:\n"
-            f"   {link}\n"
-            "2. „Speichern und anmelden“ tippen.\n\n"
+            "- iPhone/iPad: Kamera-App auf den QR-Code in dieser Mail richten und „In CME Phone öffnen“ tippen.\n"
+            "- Android: in der App Einstellungen → „QR-Code scannen“, dann „Speichern und anmelden“.\n"
+            "- Mac, Windows oder Mail auf dem Gerät selbst: diesen Link öffnen:\n"
+            f"  {link}\n\n"
+            "Die App fragt vor dem Übernehmen nach.\n"
             "Der Code enthält den Zugang zur App. Mail bitte nicht weiterleiten und nach der Einrichtung löschen.\n")
         msg.add_alternative(
             f"<p>CME Phone für <b>{escape(name)}</b> ({escape(number)}) einrichten:</p>"
-            "<ol><li>App CME Phone öffnen, <b>Einstellungen → QR-Code scannen</b> und diesen Code scannen:<br>"
-            '<img src="cid:qr" alt="QR-Code" width="240" height="240"></li>'
-            f'<li>Liest du die Mail auf dem Gerät selbst (Android): <a href="{escape(link)}">hier antippen</a>.</li>'
-            "<li><b>Speichern und anmelden</b> tippen.</li></ol>"
-            "<p>Der Code enthält den Zugang zur App. Mail bitte nicht weiterleiten und nach der Einrichtung löschen.</p>",
+            '<p><img src="cid:qr" alt="QR-Code" width="240" height="240"></p>'
+            "<ul><li><b>iPhone/iPad:</b> Kamera-App auf den Code richten und „In CME Phone öffnen“ tippen.</li>"
+            "<li><b>Android:</b> in der App <b>Einstellungen → QR-Code scannen</b>, dann <b>Speichern und anmelden</b>.</li>"
+            f'<li><b>Mac, Windows</b> oder Mail auf dem Gerät selbst: <a href="{escape(link)}">hier klicken</a>.</li></ul>'
+            "<p>Die App fragt vor dem Übernehmen nach. Der Code enthält den Zugang zur App. "
+            "Mail bitte nicht weiterleiten und nach der Einrichtung löschen.</p>",
             subtype="html")
         msg.get_payload()[1].add_related(png, maintype="image", subtype="png", cid="<qr>", filename="cmephone-qr.png")
         port = int(os.environ.get("VM_SMTP_PORT", "587") or 587)

@@ -11,6 +11,7 @@
 #include <commctrl.h>
 #include <cstdio>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <thread>
 
@@ -251,11 +252,77 @@ static void TrayMenu()
 	}
 }
 
+// %XX in Abfrageparametern auflösen (+ = Leerzeichen, wie urlencode in cme-web)
+static std::string UrlDecode(const std::string &v)
+{
+	std::string out;
+	for (size_t i = 0; i < v.size(); i++) {
+		if (v[i] == '+')
+			out += ' ';
+		else if (v[i] == '%' && i + 2 < v.size() && isxdigit((unsigned char)v[i + 1]) && isxdigit((unsigned char)v[i + 2])) {
+			out += (char)strtol(v.substr(i + 1, 2).c_str(), nullptr, 16);
+			i += 2;
+		} else
+			out += v[i];
+	}
+	return out;
+}
+
+// Einrichtungs-Link aus cme-web: cmephone://setup?url=…&key=…&ext=…&device=… (QR-Code/Mail).
+// Erst nachfragen – ein fremder Link soll die App nicht unbemerkt auf einen anderen Server umstellen.
+static bool HandleSetupLink(const std::string &a)
+{
+	std::string lower = a;
+	for (auto &c : lower) c = (char)tolower((unsigned char)c);
+	if (lower.rfind("cmephone://setup", 0) != 0)
+		return false;
+	std::map<std::string, std::string> q;
+	size_t qm = a.find('?');
+	if (qm != std::string::npos) {
+		std::string rest = a.substr(qm + 1);
+		size_t pos = 0;
+		while (pos <= rest.size()) {
+			size_t amp = rest.find('&', pos);
+			std::string part = rest.substr(pos, amp == std::string::npos ? std::string::npos : amp - pos);
+			size_t eq = part.find('=');
+			if (eq != std::string::npos)
+				q[part.substr(0, eq)] = UrlDecode(part.substr(eq + 1));
+			if (amp == std::string::npos)
+				break;
+			pos = amp + 1;
+		}
+	}
+	std::string url = q["url"], key = q["key"], ext = q["ext"], dev = q["device"];
+	if (url.rfind("http", 0) != 0 || key.empty() || ext.empty() || dev.empty()) {
+		MessageBoxW(nullptr, L"Der Einrichtungs-Link ist unvollständig.", L"CME Phone", MB_ICONWARNING);
+		return true;
+	}
+	std::wstring msg = L"CME Phone einrichten?\n\nGerät " + W(dev) + L", Rufnummer " + W(ext) + L"\ncme-web: " + W(url) +
+	                   L"\n\nDie bisherigen Einstellungen werden ersetzt.";
+	if (MessageBoxW(nullptr, msg.c_str(), L"CME Phone", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) != IDYES)
+		return true;
+	{
+		std::lock_guard<std::mutex> l(g_settingsLock);
+		Settings &s = g_settings;
+		s.cmeWebURL = url;
+		s.appToken = key;
+		s.extensionNumber = ext;
+		s.deviceLabel = dev;
+		s.provisioningStatus = "Wird von cme-web geholt …";
+		s.save();
+	}
+	Log("Einrichtung aus cme-web übernommen: " + dev + " (" + ext + ")");
+	g_sip.Provision(true);
+	return true;
+}
+
 // Kommandozeile/tel:-Link aus einer zweiten Instanz oder beim Start
 void HandleCommandLine(const std::wstring &arg)
 {
 	std::string a = U(arg);
 	if (a.empty() || a == "--autostart")
+		return;
+	if (HandleSetupLink(a))
 		return;
 	std::string n = NormalizeNumber(a);
 	if (n.empty())

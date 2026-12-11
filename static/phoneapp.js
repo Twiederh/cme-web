@@ -98,8 +98,8 @@
           <button class="small" data-act="mob-add">Hinzufügen</button></span></div>` : ""}
 
       <h3>Einrichtung in der App</h3>
-      <div class="hint">Android: unter Mobilgeräte beim Gerät <b>QR-Code</b> wählen und in der App scannen.
-        iPhone/iPad: <b>Einstellungen → Apps → CME Phone</b>. Mac: Menüleiste → <b>Einstellungen</b>.
+      <div class="hint">Am einfachsten: unter Mobilgeräte beim Gerät <b>QR-Code</b> wählen (geht auch per Mail an den Benutzer).
+        Von Hand: iPhone/iPad <b>Einstellungen → Apps → CME Phone</b>. Mac: Menüleiste → <b>Einstellungen</b>.
         Mehr braucht die App nicht – den Rest (Gateway, CME, Local Push, Voicemail-Nummer) holt sie sich hier ab.</div>
       <div class="kv"><span class="muted">cme-web-Adresse</span><span class="mono">${esc(j.url)}</span></div>
       <div class="kv"><span class="muted">App-Schlüssel</span><span><span class="mono">${secretTxt(j.token)}</span>
@@ -332,8 +332,8 @@ function showOnboarding(r) {
   const esc2 = v => String(v).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   box.innerHTML = `<div style="background:var(--bg,#fff);color:inherit;padding:20px;border-radius:10px;max-width:420px;text-align:center">
       <h3 style="margin-top:0">${esc2(r.name)} einrichten</h3>
-      <div class="hint">In der App <b>Einstellungen → QR-Code scannen</b> wählen und diesen Code scannen.
-        Die App übernimmt cme-web-Adresse, App-Schlüssel, Rufnummer ${esc2(r.number)} und Gerätename.</div>
+      <div class="hint">iPhone/iPad: mit der Kamera-App scannen. Android: in der App <b>Einstellungen → QR-Code scannen</b>.
+        Mac/Windows: Link kopieren und öffnen (oder in der Mail anklicken). Die App übernimmt cme-web-Adresse, App-Schlüssel, Rufnummer ${esc2(r.number)} und Gerätename.</div>
       <div style="background:#fff;display:inline-block;padding:8px;margin:12px 0">${r.svg ||
         '<div class="muted">QR-Code nicht verfügbar (Paket segno fehlt) – Link unten verwenden.</div>'}</div>
       <div class="hint">Der Code enthält den App-Schlüssel. Nicht weitergeben oder abfotografieren lassen.</div>

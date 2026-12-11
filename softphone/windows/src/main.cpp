@@ -1,6 +1,7 @@
 // main.cpp – Start von CME Phone für Windows: eine Instanz, Infobereich, baresip.
 //   CMEPhone.exe                 starten (bzw. Wähltastatur der laufenden Instanz zeigen)
 //   CMEPhone.exe tel:+49...      wählen (tel:, sip:, callto:)
+//   CMEPhone.exe cmephone://setup?…  Einrichtung aus cme-web übernehmen (QR-Code/Mail, mit Rückfrage)
 //   CMEPhone.exe --autostart     beim Anmelden an Windows (ohne Fenster)
 #include "app.h"
 #include "settings.h"
@@ -84,9 +85,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
 		return 1;
 	}
 	g_sip.Start();
+	// Einrichtungs-Link (cmephone://setup) auch bei noch leerer Einrichtung annehmen: das ist das Onboarding
+	bool setupLink = _wcsnicmp(arg.c_str(), L"cmephone://setup", 16) == 0;
+	if (setupLink)
+		HandleCommandLine(arg);
 	if (!g_settings.hasCmeWeb() || g_settings.extensionNumber.empty() || g_settings.deviceLabel.empty())
 		ShowSettings();
-	else if (!arg.empty() && arg != L"--autostart")
+	else if (!setupLink && !arg.empty() && arg != L"--autostart")
 		HandleCommandLine(arg);
 
 	MSG msg;
