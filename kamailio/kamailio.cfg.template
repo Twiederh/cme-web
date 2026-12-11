@@ -464,11 +464,11 @@ route[FROM_CME] {
 }
 
 branch_route[TO_APP] {
-	# Warte-Zweig (sip:wait@…:WAIT_PORT) nie an ein Gerät schicken: $rp ist der Port des
-	# eingehenden Requests, nicht des Zweigs. Ohne diese Prüfung bekam die App einen zweiten
-	# INVITE mit wait-Request-URI, lehnte ihn mit 404 ab und der Anruf brach ab.
+	# Warte-Zweig (sip:wait@…:WAIT_PORT) nie an ein Gerät schicken: "return" beendet nur die
+	# Route, der Zweig wird trotzdem gesendet. "drop" verwirft ihn. Ohne das bekam die App einen
+	# zweiten INVITE mit wait-Request-URI, lehnte ihn mit 404 ab und der Anruf brach ab.
 	if ($rp == ${WAIT_PORT} || $ru =~ "^sip:wait@") {
-		return;
+		drop;
 	}
 	xlog("L_INFO", "Zweig $T_branch_idx an $ru über $du\n");
 	# tote TCP-Verbindung (App schläft): nicht selbst aufbauen, der Push weckt das Gerät
