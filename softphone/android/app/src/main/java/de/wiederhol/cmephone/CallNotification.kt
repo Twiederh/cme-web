@@ -27,6 +27,9 @@ object CallNotification {
     const val ACTION_DECLINE = "de.wiederhol.cmephone.DECLINE"
     const val EXTRA_CALL = "call"
     const val EXTRA_INCOMING = "incoming"
+    const val ACTION_TAKEOVER = "de.wiederhol.cmephone.TAKEOVER"
+    private const val HELD_CHANNEL = "held"
+    private val HELD_KEYS = listOf("callId", "localTag", "remoteTag", "remoteURI", "remoteName", "holder")
 
     private fun ensureChannel(ctx: Context) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
@@ -103,6 +106,59 @@ object CallNotification {
 
     fun cancel(ctx: Context, callId: String) {
         NotificationManagerCompat.from(ctx).cancel(callId.hashCode())
+    }
+
+    private fun heldId(callId: String) = ("held:" + callId).hashCode()
+
+    /** Mitteilung „Gehalten – Übernehmen“: Gespräch, das ein anderes Gerät der Nummer hält. */
+    fun showHeld(ctx: Context, h: SipCore.Held) {
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        if (nm.getNotificationChannel(HELD_CHANNEL) == null) {
+            nm.createNotificationChannel(
+                NotificationChannel(HELD_CHANNEL, "Gehaltene Gespräche", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "Gespräch auf einem anderen Gerät gehalten – zum Übernehmen"
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                })
+        }
+        // Alle Dialogdaten in den Intent: Übernehmen klappt auch, wenn die App inzwischen neu gestartet wurde
+        val i = Intent(ctx, MainActivity::class.java)
+            .setAction(ACTION_TAKEOVER)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val values = listOf(h.callId, h.localTag, h.remoteTag, h.remoteUri, h.remoteName, h.holder)
+        HELD_KEYS.zip(values).forEach { (k, v) -> i.putExtra(k, v) }
+        val take = PendingIntent.getActivity(ctx, heldId(h.callId), i,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val open = PendingIntent.getActivity(ctx, heldId(h.callId) + 1,
+            Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val n = NotificationCompat.Builder(ctx, HELD_CHANNEL)
+            .setSmallIcon(android.R.drawable.stat_sys_phone_call_on_hold)
+            .setContentTitle(h.title)
+            .setContentText("Gehalten – tippen zum Übernehmen")
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setAutoCancel(true)
+            .setContentIntent(take)
+            .addAction(android.R.drawable.sym_action_call, "Übernehmen", take)
+            .addAction(0, "Öffnen", open)
+            .build()
+        try {
+            NotificationManagerCompat.from(ctx).notify(heldId(h.callId), n)
+        } catch (e: SecurityException) {
+            SipCore.post("Benachrichtigung nicht erlaubt: ${e.message}")
+        }
+    }
+
+    fun cancelHeld(ctx: Context, callId: String) {
+        NotificationManagerCompat.from(ctx).cancel(heldId(callId))
+    }
+
+    /** Gehaltenes Gespräch aus dem Intent der Mitteilung. */
+    fun heldFromIntent(i: Intent): SipCore.Held? {
+        val v = HELD_KEYS.map { i.getStringExtra(it).orEmpty() }
+        if (v[0].isEmpty() || !v[3].startsWith("sip")) return null
+        return SipCore.Held(v[0], v[1], v[2], v[3], v[4], v[5])
     }
 
     /** Darf die App Anrufe im Vollbild auf dem Sperrbildschirm zeigen? (Android 14+: Einstellung des Nutzers) */

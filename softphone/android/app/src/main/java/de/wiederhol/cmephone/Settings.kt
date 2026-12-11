@@ -34,6 +34,14 @@ class Settings(ctx: Context) {
     var cmeHost: String
         get() = str("cmeHost")
         set(v) = put("cmeHost", v)
+    /** IP der CME: From beim Übernehmen (sonst ordnet die CME das Gespräch keiner Shared Line zu). */
+    var cmeIp: String
+        get() = str("cmeIp")
+        set(v) = put("cmeIp", v)
+    /** FCM-Token, der zuletzt an cme-web gemeldet wurde (für Mitteilungen „Übernehmen“). */
+    var fcmTokenSent: String
+        get() = str("fcmTokenSent")
+        set(v) = put("fcmTokenSent", v)
     var gatewayHost: String
         get() = str("gatewayHost")
         set(v) = put("gatewayHost", v)

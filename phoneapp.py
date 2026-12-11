@@ -940,6 +940,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     # ---------------- Mitteilungen an die Mobilgeräte (gehaltene Gespräche) ----------------
 
     RE_APNS_TOKEN = re.compile(r"^[0-9a-fA-F]{32,200}$")
+    RE_FCM_TOKEN = re.compile(r"^[A-Za-z0-9_:\-]{32,400}$")
     outbox = data / "outbox"
 
     @app.post("/client/v1/push")
@@ -948,16 +949,24 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         (Mitteilungen; der VoIP-Token für Anrufe steckt in der Anmeldung bei Flexisip)."""
         d = request.get_json(force=True) or {}
         name = str(d.get("device", "")).strip()
+        fcm = str(d.get("fcm", "")).strip()
         token = str(d.get("token", "")).strip()
         env = "sandbox" if d.get("env") == "sandbox" else "prod"
-        if not RE_APNS_TOKEN.match(token):
+        if fcm:
+            # Android: {"device", "fcm": "<FCM-Token>"} – Mitteilungen per FCM über den push-relay
+            if not RE_FCM_TOKEN.match(fcm):
+                raise AppError("Ungültiger FCM-Token.")
+        elif not RE_APNS_TOKEN.match(token):
             raise AppError("Ungültiger Push-Token.")
         with lock:
             m = mobiles()
             key = next((k for k in m if k.lower() == name.lower()), None)
             if key is None:
                 raise AppError(f"{name or 'Das Gerät'} ist nicht als Mobilgerät angelegt.")
-            m[key]["apns"] = {"token": token.lower(), "env": env, "set": time.strftime("%Y-%m-%d %H:%M")}
+            if fcm:
+                m[key]["fcm"] = {"token": fcm, "set": time.strftime("%Y-%m-%d %H:%M")}
+            else:
+                m[key]["apns"] = {"token": token.lower(), "env": env, "set": time.strftime("%Y-%m-%d %H:%M")}
             mobile_save(m)
         return jsonify(ok=True)
 
@@ -992,6 +1001,12 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                "type": "alert" if alert else "background"}
         _write(outbox / f"{time.time_ns()}-{secrets.token_hex(3)}.json", json.dumps(job), 0o600)
 
+    def queue_fcm(token: str, data: dict) -> None:
+        """Auftrag für den push-relay: FCM-Datennachricht an ein Android-Gerät."""
+        job = {"time": time.time(), "provider": "fcm", "token": token,
+               "data": {k: str(v) for k, v in data.items()}}
+        _write(outbox / f"{time.time_ns()}-{secrets.token_hex(3)}.json", json.dumps(job), 0o600)
+
     def notify_held(kind: str, number: str, d: dict, holder: str, exclude: str = "") -> int:
         """sharedline: auf einem anderen Gerät gehalten -> Mitteilung „Übernehmen“; fortgesetzt -> wieder entfernen.
         exclude: Mobilgerät, das selbst hält (/client/v1/held), bekommt keine Mitteilung."""
@@ -1003,12 +1018,22 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                                   "remoteName": d.get("remote_name", ""), "holder": holder})
         else:
             notify_event(number, {"type": "heldEnd", "callId": d.get("call_id", "")})
-        targets = [v["apns"] for k, v in mobiles().items()
-                   if tail(v.get("number", "")) == tail(number) and v.get("apns", {}).get("token")
-                   and k.lower() != exclude.lower()]
-        if not targets:
-            return 0
+        same = [(k, v) for k, v in mobiles().items()
+                if tail(v.get("number", "")) == tail(number) and k.lower() != exclude.lower()]
         call_id = d.get("call_id", "")
+        # Android: FCM-Datennachricht mit denselben Feldern wie das Long-Poll-Ereignis
+        fcm_targets = [v["fcm"]["token"] for _, v in same if v.get("fcm", {}).get("token")]
+        if kind == "held":
+            fdata = {"type": "held", "callId": call_id, "localTag": d.get("local_tag", ""),
+                     "remoteTag": d.get("remote_tag", ""), "remoteURI": d.get("remote_uri", ""),
+                     "remoteName": d.get("remote_name", ""), "holder": holder}
+        else:
+            fdata = {"type": "heldEnd", "callId": call_id}
+        for t in fcm_targets:
+            queue_fcm(t, fdata)
+        targets = [v["apns"] for _, v in same if v.get("apns", {}).get("token")]
+        if not targets:
+            return len(fcm_targets)
         collapse = "held-" + re.sub(r"[^\w-]", "", call_id)[:40]
         if kind == "held":
             other = d.get("remote_uri", "").removeprefix("sip:").split("@")[0]
@@ -1027,7 +1052,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             payload = {"aps": {"content-available": 1}, "heldEnd": {"callId": call_id}}
             for t in targets:
                 queue_push(t["token"], t.get("env", "prod"), payload, "", alert=False)
-        return len(targets)
+        return len(targets) + len(fcm_targets)
 
     # Ereignisse für die Apps (z.B. „jemand wartet in der Lobby“): iOS per Push, Mac per Long-Poll auf /client/v1/events
     events: list[dict] = []

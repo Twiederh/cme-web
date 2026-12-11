@@ -88,6 +88,11 @@ class MainActivity : AppCompatActivity() {
                 setTurnScreenOn(true)
             }
         }
+        if (i.action == CallNotification.ACTION_TAKEOVER) {
+            CallNotification.heldFromIntent(i)?.let { SipCore.takeOver(it) }
+            i.action = null
+            return
+        }
         if (answer) {
             val id = i.getStringExtra(CallNotification.EXTRA_CALL) ?: return
             CallNotification.cancel(this, id)
@@ -137,6 +142,17 @@ class MainActivity : AppCompatActivity() {
                             .setData(android.net.Uri.parse("package:$packageName"))
                     )
                 }
+            }, match())
+        }
+        // Gespräche, die ein anderes Gerät der Nummer hält
+        for (h in SipCore.held.values.toList()) {
+            callsBox.addView(TextView(this).apply {
+                text = "${h.title} – gehalten" + (if (h.holder.isNotEmpty()) " (${h.holder})" else "")
+                textSize = 16f
+            })
+            callsBox.addView(Button(this).apply {
+                text = "Übernehmen"
+                setOnClickListener { SipCore.takeOver(h) }
             }, match())
         }
         for (c in SipCore.calls.values) {

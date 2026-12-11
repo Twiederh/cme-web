@@ -133,6 +133,27 @@ check(c.post("/client/v1/held", json={"device": "MOBIphone", "held": "1", "callI
       "ohne Tags -> 400")
 check(c.post("/client/v1/held", json={"device": "SIPMacMini", "held": "1", "callId": "x"}, headers=H).get_json()["sent"] == 0,
       "Gerät ohne Mobil-Eintrag (Mac an der CME): nichts")
+# Android: FCM-Token speichern, Mitteilungen „gehalten“/„beendet“ als FCM-Auftrag
+mm = json.load(open(mf)); mm["MOBAndroid"] = {"number": "+4961874191283", "password": "z"}; json.dump(mm, open(mf, "w"))
+fcm_tok = "dcEhfVepSsKt:APA91b" + "x" * 120
+check(c.post("/client/v1/push", json={"device": "MOBAndroid", "fcm": fcm_tok}, headers=H).get_json().get("ok"),
+      "FCM-Token speichern")
+check(json.load(open(mf))["MOBAndroid"]["fcm"]["token"] == fcm_tok, "FCM-Token im Mobilgerät")
+check(c.post("/client/v1/push", json={"device": "MOBAndroid", "fcm": "a b"}, headers=H).status_code == 400,
+      "ungültiger FCM-Token -> 400")
+for p in (d + "/push", tempfile.gettempdir() + "/cme-web-demo-push"):
+    for f in glob.glob(p + "/outbox/*.json"): os.remove(f)
+r = c.post("/client/v1/held", json={"device": "MOBIphone", "held": "1", "callId": "B7@192.168.11.4",
+           "localTag": "c1a0", "remoteTag": "1609", "remoteURI": "sip:thomas@192.168.11.4", "remoteName": "Thomas"},
+           headers=H)
+fj = [x for x in outjobs() if x.get("provider") == "fcm"]
+check(r.get_json().get("sent") == 2 and len(fj) == 1 and fj[0]["token"] == fcm_tok
+      and fj[0]["data"] == {"type": "held", "callId": "B7@192.168.11.4", "localTag": "c1a0", "remoteTag": "1609",
+                            "remoteURI": "sip:thomas@192.168.11.4", "remoteName": "Thomas", "holder": "MOBIphone"},
+      "App hält: FCM-Mitteilung an Android")
+r = c.post("/client/v1/held", json={"device": "MOBAndroid", "held": "0", "callId": "B7@192.168.11.4"}, headers=H)
+fj = [x for x in outjobs() if x.get("provider") == "fcm"]
+check(len(fj) == 1, "haltendes Android-Gerät bekommt keine eigene Mitteilung")
 
 # Voicemail in der App (Demo-Postfach 101) und Gesprächsaufnahmen der Nebenstelle
 vmj = c.get("/client/v1/voicemail?ext=101", headers=H).get_json()

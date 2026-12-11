@@ -26,6 +26,12 @@ object SipCore {
         var muted = false
     }
 
+    /** Gehaltenes Gespräch eines anderen Geräts der Nummer, das sich übernehmen lässt. */
+    data class Held(val callId: String, val localTag: String, val remoteTag: String, val remoteUri: String,
+                    val remoteName: String, val holder: String) {
+        val title: String get() = remoteName.ifEmpty { CallNotification.displayName(remoteUri) }
+    }
+
     /** Firebase-Projekt (keine Geheimnis-Angabe, steht in google-services.json). */
     const val FCM_PROJECT = "softphone-3f8d8"
 
@@ -45,6 +51,8 @@ object SipCore {
 
     /** Gesprächsliste, Anzeige und Protokoll: nur auf dem Hauptthread verändern. */
     val calls = LinkedHashMap<String, Call>()
+    /** Gehaltene Gespräche anderer Geräte (Hauptthread). */
+    val held = LinkedHashMap<String, Held>()
     val log = ArrayDeque<String>()
     var regText = "Nicht angemeldet"
         private set
@@ -152,10 +160,123 @@ object SipCore {
             }
         }
         applyAccount()
+        sendPushToken()
+        startEventPoll()
+    }
+
+    /** FCM-Token an cme-web melden (einmal je Token). Läuft im Hintergrund. */
+    fun sendPushToken() {
+        val s = Settings(appContext)
+        val tok = s.fcmToken
+        if (tok.isEmpty() || tok == s.fcmTokenSent || !s.hasCmeWeb || s.deviceLabel.isEmpty()) return
+        val r = CmeWebApi.pushToken(s, tok)
+        if (r.ok) {
+            s.fcmTokenSent = tok
+            post("cme-web: Push-Token gemeldet")
+        } else {
+            post("Push-Token melden: ${r.error}")
+        }
+    }
+
+    @Volatile
+    private var pollRunning = false
+
+    /** Long-Poll /client/v1/events (wie Windows): „gehalten“ auf einem anderen Gerät der Nummer. */
+    private fun startEventPoll() {
+        if (pollRunning) return
+        pollRunning = true
+        Thread({
+            var since = 0L
+            var failures = 0
+            while (true) {
+                val s = Settings(appContext)
+                if (!s.hasCmeWeb || s.extension.isEmpty()) {
+                    Thread.sleep(5000)
+                    continue
+                }
+                val r = CmeWebApi.events(s, since, if (since > 0) 25 else 0)
+                if (!r.ok || r.json == null) {
+                    failures++
+                    Thread.sleep(minOf(60_000L, 2000L * failures))
+                    continue
+                }
+                failures = 0
+                val last = r.json.optLong("last", since)
+                if (since > 0) {
+                    val arr = r.json.optJSONArray("events")
+                    for (i in 0 until (arr?.length() ?: 0)) {
+                        val e = arr!!.getJSONObject(i)
+                        val m = HashMap<String, String>()
+                        for (k in e.keys()) m[k] = e.optString(k)
+                        main.post { onAppEvent(m) }
+                    }
+                }
+                since = last
+            }
+        }, "cme-events").apply { isDaemon = true }.start()
+    }
+
+    /** Ereignis von cme-web (Long-Poll oder FCM), Hauptthread. Beide Wege dürfen dasselbe melden. */
+    fun onAppEvent(e: Map<String, String>) {
+        when (e["type"]) {
+            "held" -> {
+                val h = Held(e["callId"].orEmpty(), e["localTag"].orEmpty(), e["remoteTag"].orEmpty(),
+                    e["remoteURI"].orEmpty(), e["remoteName"].orEmpty(), e["holder"].orEmpty())
+                if (h.callId.isEmpty() || !h.remoteUri.startsWith("sip")) return
+                if (calls.containsKey(h.callId)) return           // eigenes Gespräch
+                val me = Settings(appContext).deviceLabel
+                if (me.isNotEmpty() && h.holder.equals(me, ignoreCase = true)) return
+                val isNew = !held.containsKey(h.callId)
+                held[h.callId] = h
+                if (isNew) {
+                    post("Gehalten auf ${h.holder.ifEmpty { "anderem Gerät" }}: ${h.remoteUri}")
+                    CallNotification.showHeld(appContext, h)
+                }
+            }
+            "heldEnd" -> dismissHeld(e["callId"].orEmpty())
+        }
+        notifyChange()
+    }
+
+    fun dismissHeld(callId: String) {
+        held.remove(callId)
+        CallNotification.cancelHeld(appContext, callId)
+        notifyChange()
+    }
+
+    /**
+     * Übernehmen wie ein Cisco-Telefon: INVITE an die Gegenstelle mit
+     * "Replaces: <call-id>;to-tag=<Tag des haltenden Geräts>;from-tag=<Tag der CME>", From mit der CME-IP.
+     */
+    fun takeOver(h: Held) {
+        dismissHeld(h.callId)
+        if (!hasMicPermission(appContext)) {
+            post("Mikrofon-Berechtigung fehlt – Übernehmen nicht möglich")
+            return
+        }
+        val s = Settings(appContext)
+        val from = if (s.cmeIp.isNotEmpty()) "sip:${s.extension}@${s.cmeIp}" else null
+        val rep = "${h.callId};to-tag=${h.localTag};from-tag=${h.remoteTag}"
+        post("Übernehme gehaltenes Gespräch ${h.remoteUri}")
+        bg.execute {
+            startIfNeeded()
+            if (!accountActive) provisionOrApply()
+            val id = CmeSipNative.nativeDial(h.remoteUri, from, rep, false)
+            main.post {
+                if (id == null) {
+                    post("Übernehmen fehlgeschlagen")
+                } else {
+                    calls[id] = Call(id, h.remoteUri, false).apply { state = "Übernehme" }
+                    setAudioMode(true)
+                    notifyChange()
+                }
+            }
+        }
     }
 
     private fun applyInfo(s: Settings, info: org.json.JSONObject) {
         info.optString("cme_host").takeIf { it.isNotEmpty() }?.let { s.cmeHost = it }
+        info.optString("cme_ip").takeIf { it.isNotEmpty() }?.let { s.cmeIp = it }
         info.optJSONObject("gateway")?.let { gw ->
             gw.optString("host").takeIf { it.isNotEmpty() }?.let {
                 s.gatewayHost = it
@@ -247,7 +368,7 @@ object SipCore {
                 if (id == null) {
                     post("Anruf fehlgeschlagen")
                 } else {
-                    calls[id] = Call(id, n, false)
+                    calls[id] = Call(id, uri, false)   // SIP-Adresse: wird beim Halten an cme-web gemeldet
                     setAudioMode(true)
                     notifyChange()
                 }
@@ -273,12 +394,41 @@ object SipCore {
 
     fun hold(id: String, held: Boolean) {
         val hdr = "Call-Info: <urn:x-cisco-remotecc:" + (if (held) "hold" else "resume") + ">\r\n"
+        val peer = calls[id]?.peer.orEmpty()
         bg.execute {
             val err = CmeSipNative.nativeHold(id, held, hdr)
-            if (err != 0) main.post { post("Halten: Fehler $err") }
+            if (err != 0) {
+                main.post { post("Halten: Fehler $err") }
+                return@execute
+            }
+            reportHeld(id, held, peer)
         }
         calls[id]?.held = held
         notifyChange()
+    }
+
+    /**
+     * Halten an cme-web melden (läuft auf bg): Für die CME sind alle Apps einer Nummer EIN Pool, sie meldet das
+     * Halten den anderen Apps nicht. cme-web schickt ihnen dann „Übernehmen“ (Call-ID und Tags).
+     */
+    private fun reportHeld(id: String, held: Boolean, peer: String) {
+        val s = Settings(appContext)
+        if (!s.hasCmeWeb || s.deviceLabel.isEmpty()) return
+        var localTag = ""
+        var remoteTag = ""
+        if (held) {
+            val tags = CmeSipNative.nativeCallTags(id)?.split(' ')
+            if (tags == null || tags.size < 2) {
+                post("Halten melden: keine Dialog-Tags")
+                return
+            }
+            localTag = tags[0]
+            remoteTag = tags[1]
+        }
+        Thread {
+            val r = CmeWebApi.reportHeld(s, held, id, localTag, remoteTag, peer, "")
+            if (!r.ok) post("Halten melden: ${r.error}")
+        }.start()
     }
 
     fun mute(id: String, muted: Boolean) {

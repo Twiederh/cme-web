@@ -489,7 +489,7 @@ class APNs:
 # ---------------------------------------------------------------------------
 
 
-async def outbox_loop(cfg: Config, apns: APNs, every: float = 1.0) -> None:
+async def outbox_loop(cfg: Config, apns: APNs, every: float = 1.0, fcm: "FCMSender | None" = None) -> None:
     box = Path(cfg.data_dir) / "outbox"
     while True:
         await asyncio.sleep(every)
@@ -506,7 +506,22 @@ async def outbox_loop(cfg: Config, apns: APNs, every: float = 1.0) -> None:
                 f.unlink()
             except OSError:
                 pass
-            if not job or time.time() - float(job.get("time", 0)) > 60 or not apns.configured:
+            if not job or time.time() - float(job.get("time", 0)) > 60:
+                continue
+            if job.get("provider") == "fcm":
+                # Android (gehaltene Gespraeche): Datennachricht per FCM
+                if fcm is None or not fcm.configured:
+                    log.warning("Mitteilung per FCM nicht moeglich: kein FCM-Schluessel")
+                    continue
+                tok = str(job.get("token", ""))
+                try:
+                    status, text = await fcm.send(tok, cfg.fcm_project, job.get("data", {}))
+                    log.info("Mitteilung (FCM, %s) an %s… -> %s %s", job.get("data", {}).get("type", ""),
+                             tok[:10], status, text[:120])
+                except Exception as e:  # noqa: BLE001
+                    log.warning("Mitteilung per FCM an %s… fehlgeschlagen: %s", tok[:10], e)
+                continue
+            if not apns.configured:
                 continue
             token = str(job.get("token", ""))
             alert = job.get("type") != "background"
@@ -689,12 +704,13 @@ async def main():
         log.warning("APNs nicht konfiguriert – Schlüssel in cme-web (Tab Softphone) hochladen. Bis dahin nur Local Push.")
 
     lp_server = await asyncio.start_server(hub.handle, cfg.lp_host, cfg.lp_port)
-    runner = web.AppRunner(build_app(cfg, hub, apns))
+    fcm = FCMSender(cfg)
+    runner = web.AppRunner(build_app(cfg, hub, apns, fcm))
     await runner.setup()
     await web.TCPSite(runner, cfg.http_host, cfg.http_port).start()
     log.info("HTTP %s:%s, Local Push %s:%s", cfg.http_host, cfg.http_port, cfg.lp_host, cfg.lp_port)
     asyncio.create_task(write_status(cfg, hub, apns))
-    asyncio.create_task(outbox_loop(cfg, apns))
+    asyncio.create_task(outbox_loop(cfg, apns, fcm=fcm))
     async with lp_server:
         await lp_server.serve_forever()
 

@@ -18,6 +18,21 @@ object CmeWebApi {
         return get(s, "/client/v1/info?$query")
     }
 
+    /** FCM-Token an cme-web: dorthin gehen die Mitteilungen „gehalten → übernehmen“. */
+    fun pushToken(s: Settings, token: String): Result =
+        post(s, "/client/v1/push", JSONObject().put("device", s.deviceLabel).put("fcm", token))
+
+    /** Eigenes Halten melden; cme-web schickt den anderen Apps der Nummer „Übernehmen“. */
+    fun reportHeld(s: Settings, held: Boolean, callId: String, localTag: String, remoteTag: String,
+                   remoteUri: String, remoteName: String): Result =
+        post(s, "/client/v1/held", JSONObject().put("device", s.deviceLabel).put("held", if (held) "1" else "0")
+            .put("callId", callId).put("localTag", localTag).put("remoteTag", remoteTag)
+            .put("remoteURI", remoteUri).put("remoteName", remoteName))
+
+    /** Long-Poll auf Ereignisse der Nebenstelle (held, heldEnd, lobby). */
+    fun events(s: Settings, since: Long, wait: Int): Result =
+        get(s, "/client/v1/events?ext=" + enc(s.extension) + "&since=$since&wait=$wait", (wait + 15) * 1000)
+
     private fun enc(v: String): String = URLEncoder.encode(v, "UTF-8")
 
     private fun baseUrl(s: Settings): String {
@@ -26,17 +41,28 @@ object CmeWebApi {
         return b
     }
 
-    private fun get(s: Settings, path: String): Result {
+    private fun get(s: Settings, path: String, readTimeout: Int = 10_000): Result =
+        request(s, "GET", path, null, readTimeout)
+
+    private fun post(s: Settings, path: String, body: JSONObject): Result =
+        request(s, "POST", path, body, 10_000)
+
+    private fun request(s: Settings, method: String, path: String, body: JSONObject?, readTimeout: Int): Result {
         val base = baseUrl(s)
         if (base.isEmpty()) return Result(false, null, "cme-web-Adresse fehlt")
         return try {
             val conn = URL(base + path).openConnection() as HttpURLConnection
-            conn.requestMethod = "GET"
+            conn.requestMethod = method
             conn.connectTimeout = 10_000
-            conn.readTimeout = 10_000
+            conn.readTimeout = readTimeout
             conn.setRequestProperty("Authorization", "Bearer " + s.appToken)
             conn.setRequestProperty("Accept", "application/json")
             conn.setRequestProperty("User-Agent", "CME Phone (Android)")
+            if (body != null) {
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.outputStream.use { it.write(body.toString().toByteArray()) }
+            }
             val code = conn.responseCode
             val stream = if (code < 400) conn.inputStream else conn.errorStream
             val body = stream?.bufferedReader()?.use { it.readText() } ?: ""

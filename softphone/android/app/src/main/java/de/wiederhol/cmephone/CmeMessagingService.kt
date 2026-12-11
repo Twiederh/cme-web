@@ -12,12 +12,17 @@ class CmeMessagingService : FirebaseMessagingService() {
     override fun onNewToken(token: String) {
         SipCore.init(applicationContext)
         Settings(applicationContext).fcmToken = token
-        SipCore.startAsync()
+        SipCore.startAsync()   // meldet den Token an Kamailio (Anmeldung) und cme-web (Mitteilungen)
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
         SipCore.init(applicationContext)
         val data = message.data
+        // Mitteilungen von cme-web: Gespräch auf einem anderen Gerät gehalten / nicht mehr gehalten
+        if (data["type"] == "held" || data["type"] == "heldEnd") {
+            android.os.Handler(android.os.Looper.getMainLooper()).post { SipCore.onAppEvent(HashMap(data)) }
+            return
+        }
         // Abbruch-Push: nichts zu tun, das CANCEL kommt per SIP und beendet die Anzeige (CallNotification)
         if (data["cancel"] == "1" || data["cancel"] == "true") return
         // Anmeldung auffrischen, damit das INVITE ankommt (Kamailio wartet bis 30 s auf die Anmeldung).
