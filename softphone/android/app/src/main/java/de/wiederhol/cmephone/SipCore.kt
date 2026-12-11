@@ -24,6 +24,9 @@ object SipCore {
         var established = false
         var held = false
         var muted = false
+        /** Beginn des Gesprächs (Annahme), für die Dauer in der Anzeige */
+        var startedAt = 0L
+        val created = System.currentTimeMillis()
     }
 
     /** Gehaltenes Gespräch eines anderen Geräts der Nummer, das sich übernehmen lässt. */
@@ -61,6 +64,13 @@ object SipCore {
 
     /** Wird auf dem Hauptthread aufgerufen, wenn sich etwas geändert hat. */
     var onChange: (() -> Unit)? = null
+
+    /** Zähler für die Oberfläche (Compose liest ihn und zeichnet bei jeder Änderung neu). */
+    val version = androidx.compose.runtime.mutableIntStateOf(0)
+
+    /** Lautsprecher an (Hauptthread) */
+    var speakerOn = false
+        private set
 
     private val listener = CmeSipNative.Listener { ev, callId, peer, text ->
         main.post { onEvent(ev, callId, peer, text) }
@@ -437,6 +447,51 @@ object SipCore {
         }.start()
     }
 
+    /** Eingehenden Anruf an die Voicemail umleiten (302), sonst mit „besetzt“ ablehnen – wie iOS. */
+    fun declineToVoicemail(id: String) {
+        val s = Settings(appContext)
+        bg.execute {
+            if (s.voicemail.isNotEmpty()) {
+                val err = CmeSipNative.nativeRedirect(id, "sip:${s.voicemail}@${s.cmeHost}")
+                if (err == 0) {
+                    post("An Voicemail umgeleitet (${s.voicemail})")
+                    return@execute
+                }
+                post("Umleiten an Voicemail fehlgeschlagen ($err) – lehne mit besetzt ab")
+            }
+            CmeSipNative.nativeHangup(id, 486)
+        }
+    }
+
+    /** Lautsprecher ein/aus (Gesprächsmodus ist während eines Gesprächs gesetzt). */
+    fun toggleSpeaker() {
+        val am = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val want = !speakerOn
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            if (want) {
+                am.availableCommunicationDevices.firstOrNull {
+                    it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                }?.let { am.setCommunicationDevice(it) }
+            } else {
+                am.clearCommunicationDevice()
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = want
+        }
+        speakerOn = want
+        notifyChange()
+    }
+
+    /** Einstellungen neu von cme-web holen und neu anmelden (Knopf „Neu anmelden“). */
+    fun refresh() {
+        bg.execute {
+            startIfNeeded()
+            provisionOrApply()
+            if (accountActive) CmeSipNative.nativeRegister()
+        }
+    }
+
     fun mute(id: String, muted: Boolean) {
         bg.execute { CmeSipNative.nativeMute(id, muted) }
         calls[id]?.muted = muted
@@ -480,6 +535,7 @@ object SipCore {
                 CallNotification.cancel(appContext, id)
                 calls[id]?.apply {
                     state = "Verbunden"
+                    if (!established) startedAt = System.currentTimeMillis()
                     established = true
                 }
             }
@@ -487,7 +543,9 @@ object SipCore {
                 CallNotification.cancel(appContext, callId ?: return)
                 val c = calls.remove(callId)
                 post("Gespräch beendet${c?.let { " (${it.peer})" }.orEmpty()}: ${text.orEmpty()}")
+                c?.let { CallHistory.add(appContext, it) }
                 if (calls.isEmpty()) {
+                    if (speakerOn) toggleSpeaker()
                     setAudioMode(false)
                     if (applyPending) {
                         applyPending = false
@@ -511,6 +569,7 @@ object SipCore {
     }
 
     private fun notifyChange() {
+        version.intValue++
         onChange?.invoke()
     }
 
