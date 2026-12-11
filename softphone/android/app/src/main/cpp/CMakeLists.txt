@@ -17,3 +17,6 @@ target_compile_options(cmesip_jni PRIVATE -Wall -Wno-unused-parameter)
 target_link_libraries(cmesip_jni PRIVATE
   -Wl,--whole-archive "${CMESIP_LIB}" -Wl,--no-whole-archive
   OpenSLES log android z m dl)
+
+# Android 15+ mit 16-KB-Seiten: LOAD-Segmente auf 16 KB ausrichten (NDK 27 setzt das noch nicht selbst)
+target_link_options(cmesip_jni PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384")
