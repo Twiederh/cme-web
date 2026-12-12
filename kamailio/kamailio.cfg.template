@@ -721,6 +721,7 @@ route[F2B] {
 		xlog("L_WARN", "F2B: $var(f2b) ($rm über $pr) von $si\n");
 	}
 #!endif
+	return;   # ohne WITH_EXT wäre die Route sonst leer (Syntaxfehler, Kamailio startet nicht)
 }
 
 # Asterisk (Warteraum) nennt sich im Contact <sip:${HOST_IP}:5060> – auf dieser Adresse hört Kamailio selbst
