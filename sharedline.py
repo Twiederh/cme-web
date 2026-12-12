@@ -162,7 +162,11 @@ class Reg:
 
     def __init__(self, number: str, device: str, username: str, password: str):
         self.number, self.device, self.username, self.password = number, device, username, password
-        self.call_id, self.tag, self.cseq = _rnd(16), _rnd(9), 20
+        # Call-ID je Pool fest, CSeq aus der Uhrzeit: Nach einem Neustart von cme-web ist das REGISTER für die CME eine
+        # Auffrischung. Mit neuer Call-ID galten zwei Anmeldungen, und die CME nahm den Pool bis zum Ablauf der alten
+        # (bis 10 min) von der Shared Line – die Apps klingelten solange nicht.
+        self.call_id = hashlib.md5(f"cme-web-reg:{device}".encode()).hexdigest()[:16]
+        self.tag, self.cseq = _rnd(9), int(time.time())
         self.state, self.error, self.since, self.next = "neu", "", 0.0, 0.0
 
 
