@@ -111,6 +111,8 @@ modparam("htable", "db_url", "text://${DBDIR}")
 modparam("htable", "htable", "ha1=>size=6;dbtable=subs_ha1;")
 modparam("htable", "htable", "num=>size=6;dbtable=subs_num;")
 modparam("htable", "htable", "pushed=>size=6;autoexpire=120;")
+# Geräte-Kennung (+sip.instance) -> Call-ID der letzten Anmeldung, gegen verspätete Abmeldungen (route REGISTER)
+modparam("htable", "htable", "reg=>size=6;autoexpire=30;")
 # Anrufe, bei denen die CME schon ein Klingeln bekommen hat (onreply_route[TO_APP])
 modparam("htable", "htable", "ring=>size=6;autoexpire=120;")
 # Gespräche mit SRTP zur App (iOS): Call-ID -> 1, damit re-INVITEs der CME wieder SRTP zur App bekommen
@@ -390,6 +392,22 @@ route[REGISTER] {
 	# nicht, wenn die Verbindung abbrach (z. B. Neustart von Kamailio), und war bis zum Auffrischen nicht erreichbar.
 	if ($ct =~ ";reg-id=" && is_present_hf("Supported") && $hdr(Supported) =~ "outbound") {
 		append_to_reply("Require: outbound\r\nFlow-Timer: 30\r\n");
+	}
+	# Nach einem Push baut die App ihre Verbindung neu auf: neue Anmeldung (neue Call-ID) und zugleich die Abmeldung
+	# der alten Sitzung (expires=0). Beide brauchen eine 401-Runde; kam die Abmeldung als zweite an, war das Gerät
+	# gelöscht, bekam weder INVITE noch Abbruch-Push und war bis zur nächsten Anmeldung nicht erreichbar.
+	$var(inst) = "";
+	if ($ct =~ "sip\.instance=\"<urn:uuid:[0-9a-fA-F-]+>") {
+		$var(inst) = $(ct{re.subst,/^.*sip\.instance="<urn:uuid:([0-9a-fA-F-]+)>.*$/\1/});
+	}
+	if ($ct =~ ";expires=0([^0-9]|$)" || $hdr(Expires) == "0") {
+		if ($var(inst) != "" && $sht(reg=>$var(inst)) != $null && $sht(reg=>$var(inst)) != $ci) {
+			xlog("L_INFO", "verspätete Abmeldung übergangen: $au von $si:$sp\n");
+			sl_send_reply("200", "OK");
+			exit;
+		}
+	} else if ($var(inst) != "") {
+		$sht(reg=>$var(inst)) = $ci;
 	}
 	if (!save("location")) {
 		sl_reply_error();

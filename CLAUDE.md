@@ -122,6 +122,8 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 - Das Brauerei-Konto `acc-xmpp-1` (jigasi@auth) speichert sein Passwort base64-kodiert. Es muss zu `org.jitsi.jigasi.xmpp.acc.PASS` passen, sonst `SASLError … not-authorized` (angeglichen am 28.11.).
 - Jitsi verlangt JWT (`authentication = "token"`), Jigasi muss mit `jigasi@auth.<domain>` in den Raum (`org.jitsi.jigasi.xmpp.acc.*`). Prosodys eigenes Zertifikat war selbstsigniert und abgelaufen (Jigasi: „unable to find valid certification path“), Abhilfe: Let's-Encrypt-Zertifikat über den Renewal-Hook `prosody-cme-web.sh`.
 
+- **Verspätete Abmeldung** (12.12.): Nach einem Push baut die App die Verbindung neu auf (`uag_reset_transp`) und schickt zugleich eine neue Anmeldung und die Abmeldung (`expires=0`) der alten Sitzung. Kam die Abmeldung als zweite durch, war das Gerät bei Kamailio gelöscht: kein INVITE, kein Abbruch-Push, bis zur nächsten Anmeldung nicht erreichbar. `route[REGISTER]` übergeht jetzt Abmeldungen, deren Call-ID nicht die der letzten Anmeldung des Geräts ist (htable `reg`, 30 s).
+
 **APNs**
 - Alert-Push mit Topic `de.wiederhol.cmephone`, Kategorie `HELD_CALL`, Aktion `TAKEOVER` („Übernehmen“).
 - Für „Halten beendet“ geht ein Hintergrund-Push mit `content-available`.
