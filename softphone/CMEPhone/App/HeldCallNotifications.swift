@@ -79,6 +79,12 @@ final class HeldCallNotifications: NSObject, ObservableObject {
         held.removeAll { $0.callId == callId }
     }
 
+    /// „Nicht stören“ eingeschaltet: alle Angebote zum Übernehmen entfernen
+    func clearAll() {
+        for h in held { removeNotifications(callId: h.callId) }
+        held = []
+    }
+
     /// Gehaltenes Gespräch übernehmen (aus der App oder der Mitteilung)
     func takeOver(_ h: SIPManager.HeldLineCall) {
         held.removeAll { $0.callId == h.callId }

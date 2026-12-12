@@ -52,6 +52,12 @@ object SipCore {
     /** Kontoänderung während eines Gesprächs: nach dem letzten Gespräch nachholen. */
     @Volatile
     private var applyPending = false
+    /**
+     * „Nicht stören“ eingeschaltet, ohne angemeldet zu sein: erst anmelden, dann abmelden. Sonst bliebe eine frühere
+     * Anmeldung bei Kamailio stehen, und das Gerät klingelte per Push weiter.
+     */
+    @Volatile
+    private var signOffPending = false
 
     /** Gesprächsliste, Anzeige und Protokoll: nur auf dem Hauptthread verändern. */
     val calls = LinkedHashMap<String, Call>()
@@ -102,6 +108,8 @@ object SipCore {
         if (on == doNotDisturb) return
         doNotDisturb = on
         Settings(appContext).doNotDisturb = on
+        signOffPending = on && !regOk
+        if (on) held.keys.toList().forEach { dismissHeld(it) }
         post(if (on) "Nicht stören an – Gerät wird abgemeldet" else "Nicht stören aus – Gerät wird angemeldet")
         notifyChange()
         bg.execute {
@@ -254,6 +262,7 @@ object SipCore {
     fun onAppEvent(e: Map<String, String>) {
         when (e["type"]) {
             "held" -> {
+                if (doNotDisturb) return
                 val h = Held(e["callId"].orEmpty(), e["localTag"].orEmpty(), e["remoteTag"].orEmpty(),
                     e["remoteURI"].orEmpty(), e["remoteName"].orEmpty(), e["holder"].orEmpty())
                 if (h.callId.isEmpty() || !h.remoteUri.startsWith("sip")) return
@@ -348,7 +357,7 @@ object SipCore {
             ";outbound=\"sip:${s.gatewayHost}:${s.gatewayPort};transport=$tp\"" +
             // 7 Tage wie iOS: Schläft die App (Doze) oder ist sie beendet, muss die Anmeldung in Kamailio bleiben,
             // sonst gibt es keinen Kontakt mit pn-prid und damit keinen FCM-Push für eingehende Anrufe
-            ";regint=${if (s.doNotDisturb) 0 else 7 * 24 * 3600};sipnat=outbound;answermode=manual;ptime=20" +
+            ";regint=${if (s.doNotDisturb && !signOffPending) 0 else 7 * 24 * 3600};sipnat=outbound;answermode=manual;ptime=20" +
             ";audio_codecs=${s.codecList};mediaenc=srtp"
         // CME ordnet Anrufe dem Pool über den Gerätenamen im Contact zu (MOB<Nummer>)
         val hdr = "+u.sip!devicename.ccm.cisco.com=\"${s.mobilePoolName}\";+u.sip!model.ccm.cisco.com=\"503\""
@@ -539,6 +548,10 @@ object SipCore {
             CmeSipNative.REGISTER_OK -> {
                 // bei „Nicht stören“ ist das die Antwort auf das Abmelden
                 regOk = !doNotDisturb
+                if (doNotDisturb && signOffPending) {
+                    signOffPending = false
+                    bg.execute { applyAccount() }
+                }
                 regText = if (doNotDisturb) DND_TEXT else "Angemeldet (${Settings(appContext).extension})"
                 post("Angemeldet: ${text.orEmpty()}")
             }

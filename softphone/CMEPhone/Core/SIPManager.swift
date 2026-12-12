@@ -78,6 +78,10 @@ final class SIPManager: ObservableObject {
     @Published private(set) var doNotDisturb = UserDefaults.standard.bool(forKey: "doNotDisturb")
     /// Während eines Gesprächs umgeschaltet: Konto erst danach neu setzen (das Entfernen beendet Gespräche)
     private var applyAfterCalls = false
+    /// Beim Einschalten nicht angemeldet: erst anmelden, dann abmelden. Sonst bliebe eine frühere Anmeldung (bis zu
+    /// 7 Tage gültig) bei Kamailio stehen, und das Gerät klingelte per Push weiter.
+    private var signOffPending = false
+    private var registerZero: Bool { doNotDisturb && !signOffPending }
     @Published private(set) var micMuted = false
     @Published private(set) var speakerOn = false
     @Published private(set) var voipToken: String?
@@ -306,9 +310,9 @@ final class SIPManager: ObservableObject {
         }
         #if os(iOS)
         // Über das Gateway mit Push: die Anmeldung muss bis zum nächsten Öffnen gelten (Kamailio max_expires 7 Tage)
-        aor += ";regint=\(doNotDisturb ? 0 : settings.jabberMode ? Self.jabberExpires : 7 * 24 * 3600)"
+        aor += ";regint=\(registerZero ? 0 : settings.jabberMode ? Self.jabberExpires : 7 * 24 * 3600)"
         #else
-        aor += ";regint=\(doNotDisturb ? 0 : settings.jabberMode ? Self.jabberExpires : 600)"
+        aor += ";regint=\(registerZero ? 0 : settings.jabberMode ? Self.jabberExpires : 600)"
         #endif
         #if os(macOS)
         // Mac über Kamailio (TCP): RFC 5626 – baresip hält die Verbindung mit Keepalives offen und meldet sich nach
@@ -369,6 +373,10 @@ final class SIPManager: ObservableObject {
         doNotDisturb = on
         UserDefaults.standard.set(on, forKey: "doNotDisturb")
         log("Nicht stören \(on ? "an – Gerät wird abgemeldet" : "aus – Gerät wird angemeldet")")
+        signOffPending = on && registration != .ok
+        #if os(iOS)
+        if on { HeldCallNotifications.shared.clearAll() }
+        #endif
         guard started else { return }
         if entries.isEmpty {
             applyAccount()
@@ -1034,7 +1042,13 @@ final class SIPManager: ObservableObject {
             forbiddenRetry?.cancel(); forbiddenRetry = nil
             connectFailures = 0
             // Antwort auf das Abmelden während eines Gesprächs (setDoNotDisturb)
-            if doNotDisturb { registration = .doNotDisturb; return }
+            if doNotDisturb {
+                let signOff = signOffPending
+                signOffPending = false
+                registration = signOff ? .progress : .doNotDisturb      // .progress: applyAccount meldet zuerst ab
+                if signOff { if entries.isEmpty { applyAccount() } else { applyAfterCalls = true; _ = cmesip_unregister() } }
+                return
+            }
             if registration != .ok { log("Registrierung: Ok \(e.text)") }
             registration = .ok
             subscribeOwnLine()
