@@ -322,7 +322,9 @@ object SipCore {
         val authId = s.authUser.ifEmpty { s.extension.removePrefix("+") }
         val aor = "<sip:${s.extension}@${s.cmeHost}>;auth_user=$authId;auth_pass=${s.password}" +
             ";outbound=\"sip:${s.gatewayHost}:${s.gatewayPort};transport=$tp\"" +
-            ";regint=600;sipnat=outbound;answermode=manual;ptime=20" +
+            // 7 Tage wie iOS: Schläft die App (Doze) oder ist sie beendet, muss die Anmeldung in Kamailio bleiben,
+            // sonst gibt es keinen Kontakt mit pn-prid und damit keinen FCM-Push für eingehende Anrufe
+            ";regint=${7 * 24 * 3600};sipnat=outbound;answermode=manual;ptime=20" +
             ";audio_codecs=${s.codecList};mediaenc=srtp"
         // CME ordnet Anrufe dem Pool über den Gerätenamen im Contact zu (MOB<Nummer>)
         val hdr = "+u.sip!devicename.ccm.cisco.com=\"${s.mobilePoolName}\";+u.sip!model.ccm.cisco.com=\"503\""
