@@ -111,6 +111,8 @@ modparam("htable", "db_url", "text://${DBDIR}")
 modparam("htable", "htable", "ha1=>size=6;dbtable=subs_ha1;")
 modparam("htable", "htable", "num=>size=6;dbtable=subs_num;")
 modparam("htable", "htable", "pushed=>size=6;autoexpire=120;")
+# Anrufe, bei denen die CME schon ein Klingeln bekommen hat (onreply_route[TO_APP])
+modparam("htable", "htable", "ring=>size=6;autoexpire=120;")
 # Gespräche mit SRTP zur App (iOS): Call-ID -> 1, damit re-INVITEs der CME wieder SRTP zur App bekommen
 modparam("htable", "htable", "srtp=>size=8;autoexpire=43200;")
 # Konferenzräume (cme-web: conferences): @ip/@port = Jigasi, Rufnummer -> Raum, =<name> -> Raum (von draußen)
@@ -505,11 +507,17 @@ onreply_route[TO_APP] {
 		set_contact_alias();
 	}
 #!endif
-	# Klingeln mehrere Apps, hat jede 180 ein anderes To-Tag. Die CME merkt sich für die Shared Line das erste; nimmt
-	# eine andere App an, erkennt sie deren Halten nicht und lehnt das Übernehmen (INVITE mit Replaces) mit 302 ab.
-	# Deshalb geht das Klingeln ohne To-Tag zur CME, sie lernt es erst aus dem 200 OK.
+	# Klingeln mehrere Apps, hat jede 180 ein anderes To-Tag und (topos) einen anderen Contact. Die CME merkt sich für
+	# die Shared Line das erste; nimmt eine andere App an, erkennt sie deren Halten nicht und lehnt das Übernehmen
+	# (INVITE mit Replaces) mit 302 ab. Deshalb bekommt sie nur ein Klingeln, ohne To-Tag und Contact (ohne Contact
+	# setzt auch topos keinen ein). Beides lernt sie erst aus dem 200 OK.
 	if ($rm == "INVITE" && $rs =~ "^18[0-9]$") {
+		if ($sht(ring=>$ci) != $null) {
+			drop;
+		}
+		$sht(ring=>$ci) = 1;
 		subst_hf("To", "/;tag=[^;]+//", "a");
+		remove_hf("Contact");
 	}
 	if (t_check_status("2[0-9][0-9]") && isbflagset(1)) {
 		$sht(srtp=>$ci) = 1;

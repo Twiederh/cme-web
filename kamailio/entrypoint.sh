@@ -202,7 +202,11 @@ awk -W interactive -v f="$F2BLOG" -v on="$F2B_ON" -v cb="$CALLBACKS" \
   '{ print; fflush() } on == 1 && / F2B: / { print >> f; fflush(f) } / XN: / { print >> cb; fflush(cb) }' < "$LOGPIPE" &
 kamailio -DD -E -f /run/kamailio/kamailio.cfg > "$LOGPIPE" 2>&1 &
 KPID=$!
+# Anmeldungen (usrloc) und topos auf die Platte: db_text schreibt Änderungen sonst nicht von selbst zurück, nach
+# einem Neustart fehlten Apps und bekamen auch keinen Push mehr
+db_dump() { kamcmd -s unix:/run/kamailio/kamailio_ctl db_text.dump >/dev/null 2>&1 || true; }
 stop() {
+  db_dump
   kill -TERM $KPID 2>/dev/null || true
   wait $KPID || true
   [ "$F2B_ON" = 1 ] && fail2ban-client stop >/dev/null 2>&1 || true
@@ -214,6 +218,7 @@ trap stop TERM INT
 while kill -0 $KPID 2>/dev/null; do
   sleep 20 &
   wait $! || true
+  db_dump
   if out=$(python3 /usr/local/bin/passwd2htable.py "$PASSWD" "$DBDIR" 2>/dev/null) && [ "$out" = "changed" ]; then
     kamcmd -s unix:/run/kamailio/kamailio_ctl htable.reload ha1 >/dev/null 2>&1 || true
     kamcmd -s unix:/run/kamailio/kamailio_ctl htable.reload num >/dev/null 2>&1 || true
