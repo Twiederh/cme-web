@@ -505,6 +505,12 @@ onreply_route[TO_APP] {
 		set_contact_alias();
 	}
 #!endif
+	# Klingeln mehrere Apps, hat jede 180 ein anderes To-Tag. Die CME merkt sich für die Shared Line das erste; nimmt
+	# eine andere App an, erkennt sie deren Halten nicht und lehnt das Übernehmen (INVITE mit Replaces) mit 302 ab.
+	# Deshalb geht das Klingeln ohne To-Tag zur CME, sie lernt es erst aus dem 200 OK.
+	if ($rm == "INVITE" && $rs =~ "^18[0-9]$") {
+		subst_hf("To", "/;tag=[^;]+//", "a");
+	}
 	if (t_check_status("2[0-9][0-9]") && isbflagset(1)) {
 		$sht(srtp=>$ci) = 1;
 	}
