@@ -134,7 +134,7 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 1. `sharedline._track_held` wertet die dialog-NOTIFYs der MOB-Subscriptions aus.
 2. Von dort geht es über `notify_held` (phoneapp) und `queue_push` in die Outbox und weiter ans Relay.
 3. Auf dem iPhone zeigt `HeldCallNotifications` die Mitteilung. Tippt man auf „Übernehmen“, startet `CallKitProvider.startTakeover` und dann `SIPManager.takeOver`.
-4. Auf dem Mac erscheint stattdessen ein Toast in `CallToast.swift` mit „Tink“ als Doppelton.
+4. Auf dem Mac erscheint stattdessen ein Toast in `CallToast.swift` mit „Tink“ als Doppelton. Über Kamailio hat der Mac kein eigenes dialog-Abo, er bekommt `held`/`heldEnd` per Long-Poll `/client/v1/events` (`LobbyWatcher` → `SIPManager.handleHeldEvent`, seit Build 462, getestet 12.12.).
 
 ## Bauen und Testen
 
