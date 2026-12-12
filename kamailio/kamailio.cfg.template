@@ -71,6 +71,7 @@ loadmodule "maxfwd.so"
 loadmodule "usrloc.so"
 loadmodule "registrar.so"
 loadmodule "textops.so"
+loadmodule "textopsx.so"
 loadmodule "siputils.so"
 loadmodule "xlog.so"
 loadmodule "sanity.so"
@@ -90,7 +91,6 @@ loadmodule "uac.so"
 loadmodule "tls.so"
 loadmodule "pike.so"
 loadmodule "sdpops.so"
-loadmodule "textopsx.so"
 #!endif
 
 modparam("jsonrpcs", "transport", 1)
@@ -568,9 +568,12 @@ onreply_route[TO_APP] {
 	# und meldet danach kein Halten mehr an die Shared Line (Mitschnitte 12.12.: mit Fork Leg nie, ohne immer).
 	if ($rm == "INVITE" && $rs =~ "^18[0-9]$") {
 		if ($sht(ring=>$ci) != $null) {
-			drop;
+			# nicht "drop": tm merkt sich die Antwort dann nicht und schickt dem Gerät weder beim Annehmen auf einem
+			# anderen noch beim Auflegen des Anrufers ein CANCEL (der Mac klingelte weiter). 100 gibt tm nicht weiter.
+			change_reply_status("100", "Trying");
+		} else {
+			$sht(ring=>$ci) = 1;
 		}
-		$sht(ring=>$ci) = 1;
 	}
 	# wie das 8845: Identität mit der IP der CME (siehe Halten in WITHINDLG)
 	if ($rm == "INVITE" && t_check_status("2[0-9][0-9]") && !is_present_hf("Remote-Party-ID")) {
