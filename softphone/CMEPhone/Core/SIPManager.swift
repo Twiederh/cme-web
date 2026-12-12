@@ -376,6 +376,8 @@ final class SIPManager: ObservableObject {
         signOffPending = on && registration != .ok
         #if os(iOS)
         if on { HeldCallNotifications.shared.clearAll() }
+        #else
+        if on { clearHeldOnLine() }
         #endif
         guard started else { return }
         if entries.isEmpty {
@@ -474,6 +476,28 @@ final class SIPManager: ObservableObject {
             log("Shared Line: gehalten auf anderem Gerät: \(list.map { "\($0.remoteURI) (\($0.holder))" }.joined(separator: ", "))")
         }
     }
+
+    #if os(macOS)
+    /// „gehalten“/„nicht mehr gehalten“ von cme-web (Long-Poll, LobbyWatcher). Über Kamailio hat der Mac kein eigenes
+    /// Abo auf die Shared Line; direkt an der CME (jabberMode) kommt dasselbe per dialog-NOTIFY (handleLineNotify).
+    func handleHeldEvent(_ e: ClientAPI.AppEvent) {
+        guard !settings.jabberMode, let callId = e.callId, !callId.isEmpty else { return }
+        var list = heldOnLine.filter { $0.callId != callId }
+        if e.type == "held", !doNotDisturb, let uri = e.remoteURI, !uri.isEmpty,
+           let lt = e.localTag, !lt.isEmpty, let rt = e.remoteTag, !rt.isEmpty,
+           entries[callId]?.established == nil,        // eigenes Gespräch
+           (e.holder ?? "").caseInsensitiveCompare(settings.deviceLabel) != .orderedSame {
+            list.append(HeldLineCall(callId: callId, localTag: lt, remoteTag: rt, remoteURI: uri,
+                                     remoteName: e.remoteName ?? "", holder: e.holder ?? ""))
+            log("Gehalten auf anderem Gerät: \(uri) (\(e.holder ?? ""))")
+        }
+        if list != heldOnLine { heldOnLine = list }
+    }
+
+    func clearHeldOnLine() {
+        if !heldOnLine.isEmpty { heldOnLine = [] }
+    }
+    #endif
 
     /// Übernehmen wie ein Cisco-Telefon: INVITE an die Gegenstelle mit
     /// "Replaces: <call-id>;to-tag=<Tag des haltenden Geräts>;from-tag=<Tag der CME>"

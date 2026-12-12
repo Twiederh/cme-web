@@ -151,6 +151,13 @@ enum ClientAPI {
         var room: String?
         var name: String?
         var url: String?
+        // type "held"/"heldEnd": auf einem anderen Gerät gehaltenes Gespräch (Übernehmen per Replaces)
+        var callId: String?
+        var localTag: String?
+        var remoteTag: String?
+        var remoteURI: String?
+        var remoteName: String?
+        var holder: String?
     }
     struct EventsResponse: Decodable, Sendable { var events: [AppEvent]; var last: Int }
 
