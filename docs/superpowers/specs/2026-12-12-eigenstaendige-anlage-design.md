@@ -1,6 +1,6 @@
 # Entwurf: cme-web als eigenständige Telefonanlage
 
-Stand 12.12.2026. Status: zur Freigabe. Baut auf dem Konzept „Einrichtung und Anlagen-Unabhängigkeit“ (29.11.) auf und ersetzt dessen Fahrplan ab Phase 2.
+Stand 12.12.2026. Status: freigegeben am 12.12.2026. Baut auf dem Konzept „Einrichtung und Anlagen-Unabhängigkeit“ (29.11.) auf und ersetzt dessen Fahrplan ab Phase 2.
 
 Mit **[Festlegung]** markierte Punkte sind Vorschläge aus diesem Entwurf, keine Vorgaben von Thomas.
 
@@ -46,7 +46,7 @@ cme-web wird eine vollständige Kommunikationslösung für kleine Installationen
 | Docker Swarm | Startet Dienste auf anderen Knoten neu | Braucht drei Manager, repliziert keine Daten, Ingress-Netz verfälscht die Absender bei SIP/RTP, `cpu_shares` fehlt |
 | Kubernetes (k3s) | Verbreitet | Zu viel Betrieb für kleine Installationen |
 
-Thomas hatte Swarm vorgeschlagen. Der Abweichung hat er im Gespräch nicht widersprochen. Mit der Freigabe dieses Dokuments gilt sie als entschieden.
+Thomas hatte Swarm vorgeschlagen und mit der Freigabe dieses Dokuments Docker Compose zugestimmt.
 
 ## 3. Aufbau
 
@@ -122,7 +122,7 @@ Die Schnittstelle eines Treibers: Nummern und Geräte auflisten, Gerätekonto an
 ### 4.5 Standort-Proxy
 - Telefone vor Ort melden sich bei ihm an, er reicht die Anmeldung durch den Tunnel weiter.
 - Eine Fritz!Box oder TK-Anlage vor Ort erreicht Asterisk über ihn.
-- Fällt die Internetverbindung aus, können sich die Geräte am Standort weiter untereinander anrufen. Externe Anrufe ohne Zentrale sind nicht vorgesehen. **[Festlegung]** Die Notrufnummern müssen dann über ein anderes Telefon gewählt werden; der Assistent weist darauf hin.
+- Fällt die Internetverbindung aus, können sich die Geräte am Standort weiter untereinander anrufen. Externe Anrufe ohne Zentrale sind nicht vorgesehen, mit einer Ausnahme: 110 und 112 gibt der Standort-Proxy direkt an die Fritz!Box oder TK-Anlage vor Ort, wenn es eine gibt. Gibt es keine, weist der Assistent darauf hin, dass bei Internetausfall kein Notruf möglich ist. **[Festlegung]** (Empfehlung, bei der Freigabe nicht ausdrücklich bestätigt.)
 
 ## 5. Daten
 
@@ -225,7 +225,7 @@ Jedes bekommt einen eigenen Plan und ist für sich nutzbar. Was zum Schluss offe
 3. **Installation und Module:** Skript, Assistent, Dienste-Agent, Traefik und Zertifikate, Push-Dienst für mehrere Installationen.
    Fertig, wenn ein leerer Server in unter 30 Minuten telefoniert, ohne Kommandozeile nach dem ersten Befehl.
 4. **Standort-Proxy:** WireGuard, Kopplung, Telefone und Fritz!Box vor Ort an einer Zentrale in der Cloud.
-   Fertig, wenn Gigaset und Fritz!Box über den Tunnel laufen und interne Anrufe einen Internetausfall überstehen.
+   Fertig, wenn Gigaset und Fritz!Box über den Tunnel laufen und bei Internetausfall interne Anrufe sowie der Notrufweg zur Fritz!Box gehen (geprüft mit einer Testnummer, nicht mit 110/112).
 5. **Redundanz:** Kopie, Abstimmung, Umschalten.
    Fertig, wenn nach dem Ausschalten der aktiven Zentrale innerhalb von 60 Sekunden ein Anruf auf einem schlafenden iPhone klingelt, und nie beide aktiv waren.
 6. **Jitsi in Docker** als Modul.
