@@ -79,6 +79,11 @@ class Settings(ctx: Context) {
             return fresh
         }
 
+    /** „Nicht stören“: Konto ohne Anmeldung, Kamailio stellt diesem Gerät nichts zu (weder Push noch INVITE). */
+    var doNotDisturb: Boolean
+        get() = prefs.getBoolean("doNotDisturb", false)
+        set(v) = prefs.edit().putBoolean("doNotDisturb", v).apply()
+
     val hasCmeWeb: Boolean get() = cmeWebUrl.isNotBlank() && appToken.isNotBlank()
 
     val isConfigured: Boolean

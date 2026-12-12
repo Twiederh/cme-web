@@ -23,16 +23,19 @@ import androidx.compose.material.icons.automirrored.filled.CallReceived
 import androidx.compose.material.icons.automirrored.filled.Notes
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Dialpad
+import androidx.compose.material.icons.filled.DoNotDisturbOn
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.outlined.DoNotDisturbOn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -85,6 +88,10 @@ fun MainScreen() {
             TopAppBar(
                 title = { Text(if (tab == 0) "CME Phone" else "Anrufe") },
                 actions = {
+                    IconToggleButton(checked = SipCore.doNotDisturb, onCheckedChange = { SipCore.switchDoNotDisturb(it) }) {
+                        Icon(if (SipCore.doNotDisturb) Icons.Filled.DoNotDisturbOn else Icons.Outlined.DoNotDisturbOn,
+                            if (SipCore.doNotDisturb) "Nicht stören ausschalten" else "Nicht stören einschalten")
+                    }
                     IconButton(onClick = { SipCore.refresh() }) { Icon(Icons.Filled.Refresh, "Neu anmelden") }
                     IconButton(onClick = { showLog = true }) { Icon(Icons.AutoMirrored.Filled.Notes, "Protokoll") }
                     IconButton(onClick = { ctx.startActivity(Intent(ctx, SettingsActivity::class.java)) }) {

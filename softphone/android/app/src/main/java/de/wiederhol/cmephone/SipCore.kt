@@ -37,6 +37,7 @@ object SipCore {
 
     /** Firebase-Projekt (keine Geheimnis-Angabe, steht in google-services.json). */
     const val FCM_PROJECT = "softphone-3f8d8"
+    private const val DND_TEXT = "Nicht stören – abgemeldet"
 
     private val main = Handler(Looper.getMainLooper())
     private val bg: ExecutorService = Executors.newSingleThreadExecutor()
@@ -65,6 +66,10 @@ object SipCore {
     /** Wird auf dem Hauptthread aufgerufen, wenn sich etwas geändert hat. */
     var onChange: (() -> Unit)? = null
 
+    /** „Nicht stören“ (Hauptthread) */
+    var doNotDisturb = false
+        private set
+
     /** Zähler für die Oberfläche (Compose liest ihn und zeichnet bei jeder Änderung neu). */
     val version = androidx.compose.runtime.mutableIntStateOf(0)
 
@@ -78,6 +83,7 @@ object SipCore {
 
     fun init(ctx: Context) {
         appContext = ctx.applicationContext
+        doNotDisturb = Settings(appContext).doNotDisturb
     }
 
     /** Startet baresip (falls nötig), holt die Einstellungen von cme-web und meldet das Konto an. */
@@ -89,10 +95,28 @@ object SipCore {
     }
 
     /**
+     * „Nicht stören“ umschalten: meldet das Gerät bei Kamailio ab, es klingelt nicht mehr. Selbst anrufen und
+     * Gehaltenes übernehmen geht weiter. Während eines Gesprächs wird das Konto erst danach umgestellt.
+     */
+    fun switchDoNotDisturb(on: Boolean) {
+        if (on == doNotDisturb) return
+        doNotDisturb = on
+        Settings(appContext).doNotDisturb = on
+        post(if (on) "Nicht stören an – Gerät wird abgemeldet" else "Nicht stören aus – Gerät wird angemeldet")
+        notifyChange()
+        bg.execute {
+            if (on && started && accountActive && CmeSipNative.nativeCallCount() > 0) CmeSipNative.nativeUnregister()
+            startIfNeeded()
+            applyAccount()
+        }
+    }
+
+    /**
      * Anruf-Push: nur die Anmeldung auffrischen, damit Kamailio das INVITE zustellt.
      * Kein Abruf bei cme-web und kein neues Konto, sonst bricht ein schon klingelnder Anruf ab.
      */
     fun wake() {
+        if (Settings(appContext).doNotDisturb) return
         bg.execute {
             startIfNeeded()
             if (accountActive) {
@@ -324,7 +348,7 @@ object SipCore {
             ";outbound=\"sip:${s.gatewayHost}:${s.gatewayPort};transport=$tp\"" +
             // 7 Tage wie iOS: Schläft die App (Doze) oder ist sie beendet, muss die Anmeldung in Kamailio bleiben,
             // sonst gibt es keinen Kontakt mit pn-prid und damit keinen FCM-Push für eingehende Anrufe
-            ";regint=${7 * 24 * 3600};sipnat=outbound;answermode=manual;ptime=20" +
+            ";regint=${if (s.doNotDisturb) 0 else 7 * 24 * 3600};sipnat=outbound;answermode=manual;ptime=20" +
             ";audio_codecs=${s.codecList};mediaenc=srtp"
         // CME ordnet Anrufe dem Pool über den Gerätenamen im Contact zu (MOB<Nummer>)
         val hdr = "+u.sip!devicename.ccm.cisco.com=\"${s.mobilePoolName}\";+u.sip!model.ccm.cisco.com=\"503\""
@@ -358,7 +382,11 @@ object SipCore {
         accountActive = true
         accountKey = key
         post("Konto ${s.extension}@${s.cmeHost} über ${s.gatewayHost}:${s.gatewayPort} ($tp)")
-        main.post { regText = "Anmeldung läuft (${s.extension})"; notifyChange() }
+        main.post {
+            regOk = false
+            regText = if (s.doNotDisturb) DND_TEXT else "Anmeldung läuft (${s.extension})"
+            notifyChange()
+        }
     }
 
     // ---------- Anrufe (aus der Oberfläche, auf bg) ----------
@@ -373,7 +401,7 @@ object SipCore {
             post("Mikrofon-Berechtigung fehlt – in den Android-Einstellungen erlauben")
             return
         }
-        if (!regOk) {
+        if (!regOk && !doNotDisturb) {
             post("Nicht angemeldet – Anruf nicht möglich")
             return
         }
@@ -509,8 +537,9 @@ object SipCore {
     private fun onEvent(ev: Int, callId: String?, peer: String?, text: String?) {
         when (ev) {
             CmeSipNative.REGISTER_OK -> {
-                regOk = true
-                regText = "Angemeldet (${Settings(appContext).extension})"
+                // bei „Nicht stören“ ist das die Antwort auf das Abmelden
+                regOk = !doNotDisturb
+                regText = if (doNotDisturb) DND_TEXT else "Angemeldet (${Settings(appContext).extension})"
                 post("Angemeldet: ${text.orEmpty()}")
             }
             CmeSipNative.REGISTER_FAIL -> {
@@ -520,7 +549,7 @@ object SipCore {
             }
             CmeSipNative.UNREGISTERED -> {
                 regOk = false
-                regText = "Nicht angemeldet"
+                regText = if (doNotDisturb) DND_TEXT else "Nicht angemeldet"
             }
             CmeSipNative.CALL_INCOMING -> {
                 val id = callId ?: return

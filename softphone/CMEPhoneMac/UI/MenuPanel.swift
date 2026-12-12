@@ -93,6 +93,11 @@ struct MenuPanel: View {
                 Circle().fill(statusColor).frame(width: 8, height: 8)
                 Text(statusLine).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 Spacer()
+                Button { sip.setDoNotDisturb(!sip.doNotDisturb) } label: {
+                    Image(systemName: sip.doNotDisturb ? "moon.fill" : "moon")
+                }
+                .buttonStyle(.borderless)
+                .help(sip.doNotDisturb ? "Nicht stören ausschalten" : "Nicht stören: abmelden, dieser Mac klingelt nicht")
                 Button { StatusBarController.shared.close(); SettingsWindow.shared.show() } label: {
                     Image(systemName: "gearshape")
                 }

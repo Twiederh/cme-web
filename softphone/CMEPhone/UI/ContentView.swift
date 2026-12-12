@@ -31,6 +31,13 @@ struct ContentView: View {
                         Text(settings.extensionNumber.isEmpty ? "CME Phone" : "Nebenstelle \(settings.extensionNumber)")
                             .font(.headline)
                         RegistrationBadge(status: sip.registration)
+                        Toggle(isOn: Binding(get: { sip.doNotDisturb }, set: { sip.setDoNotDisturb($0) })) {
+                            Label("Nicht stören", systemImage: sip.doNotDisturb ? "moon.fill" : "moon")
+                        }
+                        .toggleStyle(.button)
+                        .font(.callout)
+                        .tint(.indigo)
+                        .padding(.vertical, 4)
                         if !settings.provisioningStatus.isEmpty {
                             Text(settings.provisioningStatus).font(.caption2).foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
@@ -485,6 +492,7 @@ struct RegistrationBadge: View {
         case .ok: return .green
         case .progress: return .orange
         case .failed: return .red
+        case .doNotDisturb: return .indigo
         default: return .gray
         }
     }
