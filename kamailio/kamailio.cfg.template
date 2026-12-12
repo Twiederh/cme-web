@@ -295,6 +295,13 @@ route[WITHINDLG] {
 			}
 		}
 #!endif
+		# Halten/Fortsetzen einer App: Bei angenommenen Anrufen steht im From unsere IP statt der der CME. Die CME
+		# bestätigt das Halten dann nur, meldet es aber nicht an die Shared Line. Das 8845 schickt dazu diese
+		# Remote-Party-ID mit der CME-IP.
+		if (is_method("INVITE") && $nh(d) == "${CME_IP}" && $hdr(Call-Info) =~ "remotecc:(hold|resume)"
+		    && $fd != "${CME_IP}" && !is_present_hf("Remote-Party-ID")) {
+			append_hf("Remote-Party-ID: <sip:$fU@${CME_IP}>;party=called;id-type=subscriber;privacy=off;screen=yes\r\n");
+		}
 		if (is_method("BYE")) {
 			rtpengine_delete();
 			sht_rm("srtp", "$ci");
@@ -507,10 +514,8 @@ onreply_route[TO_APP] {
 		set_contact_alias();
 	}
 #!endif
-	# Klingeln mehrere Apps, hat jede 180 ein anderes To-Tag und (topos) einen anderen Contact. Die CME merkt sich für
-	# die Shared Line das erste; nimmt eine andere App an, erkennt sie deren Halten nicht und lehnt das Übernehmen
-	# (INVITE mit Replaces) mit 302 ab. Deshalb bekommt sie nur ein Klingeln, ohne To-Tag und Contact (ohne Contact
-	# setzt auch topos keinen ein). Beides lernt sie erst aus dem 200 OK.
+	# Klingeln mehrere Apps, hat jede 180 ein anderes To-Tag und (topos) einen anderen Contact. Die CME bekommt nur
+	# ein Klingeln, ohne beides (ohne Contact setzt auch topos keinen ein), und lernt sie erst aus dem 200 OK.
 	if ($rm == "INVITE" && $rs =~ "^18[0-9]$") {
 		if ($sht(ring=>$ci) != $null) {
 			drop;
@@ -518,6 +523,10 @@ onreply_route[TO_APP] {
 		$sht(ring=>$ci) = 1;
 		subst_hf("To", "/;tag=[^;]+//", "a");
 		remove_hf("Contact");
+	}
+	# wie das 8845: Identität mit der IP der CME (siehe Halten in WITHINDLG)
+	if ($rm == "INVITE" && t_check_status("2[0-9][0-9]") && !is_present_hf("Remote-Party-ID")) {
+		append_hf("Remote-Party-ID: <sip:$tU@${CME_IP}>;party=called;id-type=subscriber;privacy=off;screen=yes\r\n");
 	}
 	if (t_check_status("2[0-9][0-9]") && isbflagset(1)) {
 		$sht(srtp=>$ci) = 1;

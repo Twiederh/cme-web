@@ -66,7 +66,7 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 - Ein `INVITE` an die Remote-URI mit `Replaces: <call-id>;to-tag=<local-tag des Halters>;from-tag=<remote-tag (CME)>`.
 - Ein re-INVITE, der noch einen `Replaces`-Header trägt, wird von der CME ignoriert („invalid IE content“). Deshalb baut `SIPManager.updateParams(for:)` die Parameter immer frisch, denn `createCallParams(call:)` kopiert Custom-Header mit.
 
-- Klingeln mehrere Apps einer Nummer, schickte Kamailio der CME je App ein 180 mit eigenem To-Tag und (topos) eigenem Contact. Nahm eine andere App an als die zuerst klingelnde, erkannte die CME deren Halten nicht (kein `GEHALTEN` im dialog-NOTIFY) und beantwortete das Übernehmen mit 302 und `%VOICE_IEC-3-GW: C SCRIPTS: Internal Error` (12.12.). Nur das To-Tag zu entfernen genügte nicht; deshalb bekommt die CME nur ein 180, ohne To-Tag und Contact (`onreply_route[TO_APP]`).
+- **Halten einer App bei angenommenen Anrufen** (12.12.): Die CME bestätigte das Halten mit 200 OK, meldete es aber nicht an die Shared Line (kein `GEHALTEN` im dialog-NOTIFY, in `debug shared-line all` kein Ereignis) und beantwortete das Übernehmen mit 302 und `%VOICE_IEC-3-GW: C SCRIPTS: Internal Error`. Vermutete Ursache (Bestätigung steht aus): keine Identität mit der CME-IP. Im From steht bei angenommenen Anrufen `@192.168.1.110`, das 8845 schickt zusätzlich `Remote-Party-ID … @192.168.11.4;party=called`. Kamailio ergänzt sie bei 200 OK und Halten/Fortsetzen. Als Ursache ausgeschlossen: Aufzeichnung, MOB-Pool 8 mit gleicher Adresse, mehrere Klingel-Antworten (die CME bekommt trotzdem nur ein 180 ohne To-Tag und Contact).
 
 **dialog-NOTIFY**
 - Gehalten erscheint als `<param pname="+sip.rendering" pval="no"/>`. Cisco schreibt `pval`, nicht `pvalue`.
