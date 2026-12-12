@@ -90,15 +90,21 @@ Zentrale und Standort-Proxy nutzen dieselben Images für Kamailio und rtpengine,
 Jeder Anruf läuft über Asterisk, auch intern. So funktionieren Halten, Übernehmen und Aufzeichnung immer gleich.
 
 ### 4.2 Shared Line ohne CME
-1. Asterisk schickt den Anruf an die Nummer in Kamailio. Kamailio klingelt alle Geräte und weckt die Apps.
-2. Hält ein Gerät, erfährt cme-web es auf zwei Wegen: von der App über `/client/v1/held` (vorhanden), bei anderen Geräten von Kamailio, das den re-INVITE sieht.
-3. Die übrigen Apps bekommen die Mitteilung „Übernehmen“ wie heute.
-4. Die übernehmende App schickt ein INVITE mit `Replaces`, Asterisk tauscht die Gesprächsseite aus.
-5. Das Gigaset klingelt mit. Gehaltene Gespräche holt es per Kennziffer. **[Festlegung]** Kennziffer `*8`; der Wählplan ermittelt das gehaltene Gespräch der Nummer.
+Am 12.12.2026 mit iPad, Mac und Gigaset erprobt, siehe `2026-12-12-versuch-ohne-cme-bericht.md`.
 
-Bekannte Lücken im heutigen Stand:
-- Der Asterisk-Container lädt `res_pjsip_refer` nicht. Das Modul verarbeitet `Replaces`.
-- Die Apps schicken als `to-tag` das Tag des haltenden Geräts (`SIPManager.takeOver`), so wie die CME es braucht. Nach RFC 3891 ist `to-tag` das Tag der angesprochenen Seite, also Asterisk. Die Reihenfolge muss voraussichtlich je Treiber einstellbar werden. Das klärt der Versuch.
+1. Asterisk schickt den Anruf an die Nummer in Kamailio. Kamailio klingelt alle Geräte und weckt die Apps.
+2. Hält ein Gerät, erfährt cme-web es von Asterisk (AMI: Hold, Unhold, Hangup), für alle Geräte auf demselben Weg. Die Meldung der App über `/client/v1/held` sagt nur noch, welches Gerät hält.
+3. Die übrigen Apps bekommen die Mitteilung „Übernehmen“ wie heute, aber erst, wenn das Gespräch einige Sekunden gehalten ist. Sonst löst Makeln eine Flut aus.
+4. Die übernehmende App schickt ein INVITE mit `Replaces`, Asterisk tauscht die Gesprächsseite aus.
+5. Das Gigaset klingelt mit. Gehaltene Gespräche holt es mit `*8`. Der Wählplan nimmt das zuletzt gehaltene Gespräch der Nummer.
+
+Dabei gilt:
+- **Reihenfolge der Tags:** Asterisk erwartet sein eigenes Tag als `to-tag`, die CME umgekehrt. Der Treiber liefert die Tags in der Mitteilung passend, die Apps bleiben unverändert.
+- **Nur die eigene Nummer darf übernehmen.** Asterisk prüft das nicht. Kamailio prüft deshalb jedes `Replaces`, im INVITE und im `Refer-To` eines REFER, gegen die Nummer des angemeldeten Geräts. Noch nicht erprobt.
+- **Identität der Geräte:** nur aus dem geprüften From. `P-Asserted-Identity` und `Remote-Party-ID` der Geräte entfernt Kamailio, Asterisk läuft mit `trust_id_inbound=no`. Sonst holt sich eine fremde Nummer mit `*8` das Gespräch.
+- **Freizeichen:** Kamailio unterdrückt das 180 bei mehreren Geräten nur beim Treiber CME. Sonst hört der Anrufer nichts.
+- **Asterisk-Konfiguration:** `res_pjsip_refer` laden, Wartemusik installieren, das ab Werk belegte `*8` in `features.conf` verlegen.
+- **Verbinden durch Auflegen** (Gigaset) nur, wenn mindestens eine Seite intern ist.
 
 ### 4.3 Treiber für Leitungen und Anlagen
 
