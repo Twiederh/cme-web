@@ -406,12 +406,39 @@ route[REGISTER] {
 			sl_send_reply("200", "OK");
 			exit;
 		}
-	} else if ($var(inst) != "") {
-		$sht(reg=>$var(inst)) = $ci;
+		$var(keep) = "";
+	} else {
+		$var(keep) = $ci;
+		if ($var(inst) != "") {
+			$sht(reg=>$var(inst)) = $ci;
+		}
 	}
 	if (!save("location")) {
 		sl_reply_error();
 		exit;
+	}
+	# Frühere Anmeldungen desselben Geräts (gleiche Geräte-Kennung oder, nach Neuinstallation der App, gleiche
+	# private Adresse) mit anderer Call-ID entfernen, beim Abmelden alle. Sonst
+	# bekam ein abgemeldetes Gerät („Nicht stören“) über den alten Contact weiter Pushes und klingelte.
+	if ($var(inst) != "" && reg_fetch_contacts("location", "sip:$tU@${SIP_DOMAIN}", "r")) {
+		$var(i) = 0;
+		while ($var(i) < $(ulc(r=>count))) {
+			$var(same) = 0;
+			if ($(ulc(r=>instance)[$var(i)]) =~ "$var(inst)") {
+				$var(same) = 1;
+			} else if ($si =~ "^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)") {
+				$var(rcv) = $(ulc(r=>received)[$var(i)]);
+				if ($(var(rcv){uri.host}) == $si) {
+					$var(same) = 1;
+				}
+			}
+			if ($var(same) == 1 && $(ulc(r=>callid)[$var(i)]) != $var(keep)) {
+				$var(ruid) = $(ulc(r=>ruid)[$var(i)]);
+				unregister("location", "sip:$tU@${SIP_DOMAIN}", "$var(ruid)");
+				xlog("L_INFO", "alte Anmeldung entfernt: $au $(ulc(r=>received)[$var(i)])\n");
+			}
+			$var(i) = $var(i) + 1;
+		}
 	}
 	xlog("L_INFO", "angemeldet: $au ($tU) von $si:$sp/$pr, Expires $hdr(Expires)\n");
 	# cme-web (Anzeige "Softphone angemeldet") Bescheid geben
@@ -473,6 +500,10 @@ route[FROM_CME] {
 	# Push an alle Geräte der Nummer, Anruf für deren Neuanmeldung vormerken
 	route(PUSH);
 	ts_store("sip:$rU@${SIP_DOMAIN}");
+	# mehrere Apps: Klingeln nicht an die CME weitergeben (onreply_route[TO_APP])
+	if (reg_fetch_contacts("location", "sip:$rU@${SIP_DOMAIN}", "c") && $(ulc(c=>count)) > 1) {
+		$sht(ring=>$ci) = 2;
+	}
 	if (!lookup("location")) {
 		if ($var(pushed) == 0) {
 			t_reply("480", "Temporarily Unavailable");
@@ -532,8 +563,8 @@ onreply_route[TO_APP] {
 		set_contact_alias();
 	}
 #!endif
-	# Klingeln mehrere Apps, hat jede 180 ein anderes To-Tag. Die CME bekommt nur das erste Klingeln, aber
-	# unverändert: Kommt das 200 OK mit einem anderen (oder erstmals einem) To-Tag, legt sie einen "Fork Leg" an
+	# Klingeln mehrere Apps, hat jede 180 ein anderes To-Tag. Die CME bekommt dann gar kein Klingeln (FROM_CME setzt
+	# ring), bei nur einer App das erste unverändert: Kommt das 200 OK mit einem anderen (oder erstmals einem) To-Tag, legt sie einen "Fork Leg" an
 	# und meldet danach kein Halten mehr an die Shared Line (Mitschnitte 12.12.: mit Fork Leg nie, ohne immer).
 	if ($rm == "INVITE" && $rs =~ "^18[0-9]$") {
 		if ($sht(ring=>$ci) != $null) {

@@ -123,6 +123,16 @@ check(r.get_json().get("sent") == 1 and p["heldEnd"] == {"callId": "AF49@192.168
       and p["aps"]["content-available"] == 1 and p["aps"]["interruption-level"] == "passive" and "sound" not in p["aps"]
       and "category" not in p["aps"] and j[-1]["type"] == "alert" and j[-1]["collapse"] == j[-2]["collapse"] != "",
       "App setzt fort: lautlose Mitteilung ersetzt die alte")
+# Abgemeldete App („Nicht stören“) bekommt keine Mitteilung, nach dem Anmelden wieder
+reg = app.config["PHONEAPP_MOBILE"]["app_registered"]
+held = lambda: app.config["PHONEAPP_MOBILE"]["notify_held"]("held", "+4961874191283", {
+    "call_id": "DND@x", "remote_uri": "sip:1@x"}, "MOBIphone", "MOBIphone")
+reg("mobIPAD", False); n_off = held(); reg("MOBipad", False); n_off2 = held(); reg("MOBipad", True); n_on = held()
+check((n_off, n_off2, n_on) == (0, 0, 1), "abgemeldete App: keine Mitteilung „gehalten“")
+ev_last = c.get("/client/v1/events?ext=4961874191283&since=0", headers=H).get_json()["last"]
+r = c.post("/client/v1/held", json={"device": "MOBIphone", "held": "1", "callId": "AF49@192.168.11.4",
+           "localTag": "c1a0", "remoteTag": "1609", "remoteURI": "sip:thomas@192.168.11.4", "remoteName": "Thomas"}, headers=H)
+c.post("/client/v1/held", json={"device": "MOBIphone", "held": "0", "callId": "AF49@192.168.11.4"}, headers=H)
 # Apps ohne APNs (Windows): dieselben Meldungen über den Long-Poll /client/v1/events
 ev = c.get(f"/client/v1/events?ext=4961874191283&since={ev_last}&wait=0", headers=H).get_json()["events"]
 check([e["type"] for e in ev] == ["held", "heldEnd"]

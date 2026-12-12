@@ -189,6 +189,7 @@ class Agent:
         self.held: dict[tuple[str, str], dict] = {}
         self.on_held = None
         self.on_held_end = None
+        self.on_app_reg = None      # (gerät, angemeldet): App bei Kamailio an- oder abgemeldet
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("0.0.0.0", port))
         threading.Thread(target=self._recv_loop, daemon=True, name="sharedline-recv").start()
@@ -344,6 +345,8 @@ class Agent:
         self.app_devices[name.lower()] = {"name": name, "number": number, "time": now, "expires": expires,
                                           "ip": _header(msg, "X-CME-Source").strip(),
                                           "ua": _header(msg, "X-CME-UA")[:60]}
+        if self.on_app_reg:
+            self.on_app_reg(name, expires > 0)
 
     def app_status(self) -> list[dict]:
         """Anmeldungen der Mobilgeräte bei Flexisip: angemeldet (gültig), abgelaufen oder abgemeldet."""
@@ -611,6 +614,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                         pass
                     a.on_held = lambda number, d, holder: notify("held", number, d, holder)
                     a.on_held_end = lambda number, call_id: notify("held_end", number, {"call_id": call_id}, "")
+                    a.on_app_reg = mobile_cfg().get("app_registered")
                     info["agent"] = a
                 check()
                 a = info["agent"]

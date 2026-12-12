@@ -222,6 +222,26 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         except (FileNotFoundError, ValueError):
             return {}
 
+    # Abgemeldete Apps („Nicht stören“): bekommen keine Mitteilung „Übernehmen“. Auf der Platte, weil eine App sich
+    # nach einem Neustart von cme-web nicht noch einmal abmeldet.
+    signed_off_path = data / "app-abgemeldet.json"
+    signed_off_lock = threading.Lock()
+
+    def signed_off() -> set[str]:
+        try:
+            return {str(n).lower() for n in json.loads(signed_off_path.read_text())}
+        except (FileNotFoundError, ValueError, TypeError):
+            return set()
+
+    def app_registered(device: str, on: bool) -> None:
+        """sharedline: App hat sich bei Kamailio an- oder abgemeldet"""
+        with signed_off_lock:
+            off = signed_off()
+            if (device.lower() in off) != on:
+                return
+            off ^= {device.lower()}
+            _write(signed_off_path, json.dumps(sorted(off)), 0o600)
+
     def mobile_save(m: dict) -> None:
         _write(mobile_path, json.dumps(m, indent=1), 0o600)
         write_flexisip_passwd(m)
@@ -1141,8 +1161,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                                   "remoteName": d.get("remote_name", ""), "holder": holder})
         else:
             notify_event(number, {"type": "heldEnd", "callId": d.get("call_id", "")})
+        off = signed_off()
         same = [(k, v) for k, v in mobiles().items()
-                if tail(v.get("number", "")) == tail(number) and k.lower() != exclude.lower()]
+                if tail(v.get("number", "")) == tail(number) and k.lower() != exclude.lower() and k.lower() not in off]
         call_id = d.get("call_id", "")
         # Android: FCM-Datennachricht mit denselben Feldern wie das Long-Poll-Ereignis
         fcm_targets = [v["fcm"]["token"] for _, v in same if v.get("fcm", {}).get("token")]
@@ -1229,7 +1250,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
 
     # fuer sharedline.py: Mobilgeraete-Pools anmelden, Passwoerter der Apps pruefen, gehaltene Gespräche melden
     app.config["PHONEAPP_MOBILE"] = {"prefix": MOBILE_PREFIX, "pools": app_pools, "credentials": device_credentials,
-                                     "account": mobile_account, "notify_held": notify_held,
+                                     "account": mobile_account, "notify_held": notify_held, "app_registered": app_registered,
                                      "notify_event": notify_event}
 
     if not demo:
