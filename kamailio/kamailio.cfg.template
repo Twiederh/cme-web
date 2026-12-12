@@ -532,15 +532,14 @@ onreply_route[TO_APP] {
 		set_contact_alias();
 	}
 #!endif
-	# Klingeln mehrere Apps, hat jede 180 ein anderes To-Tag und (topos) einen anderen Contact. Die CME bekommt nur
-	# ein Klingeln, ohne beides (ohne Contact setzt auch topos keinen ein), und lernt sie erst aus dem 200 OK.
+	# Klingeln mehrere Apps, hat jede 180 ein anderes To-Tag. Die CME bekommt nur das erste Klingeln, aber
+	# unverändert: Kommt das 200 OK mit einem anderen (oder erstmals einem) To-Tag, legt sie einen "Fork Leg" an
+	# und meldet danach kein Halten mehr an die Shared Line (Mitschnitte 12.12.: mit Fork Leg nie, ohne immer).
 	if ($rm == "INVITE" && $rs =~ "^18[0-9]$") {
 		if ($sht(ring=>$ci) != $null) {
 			drop;
 		}
 		$sht(ring=>$ci) = 1;
-		subst_hf("To", "/;tag=[^;]+//", "a");
-		remove_hf("Contact");
 	}
 	# wie das 8845: Identität mit der IP der CME (siehe Halten in WITHINDLG)
 	if ($rm == "INVITE" && t_check_status("2[0-9][0-9]") && !is_present_hf("Remote-Party-ID")) {
