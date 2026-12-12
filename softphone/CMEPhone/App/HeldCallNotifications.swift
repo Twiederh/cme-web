@@ -70,9 +70,13 @@ final class HeldCallNotifications: NSObject, ObservableObject {
     /// Stiller Push "heldEnd": Mitteilung zu diesem Gespräch entfernen.
     func handleBackground(_ userInfo: [AnyHashable: Any]) -> Bool {
         guard let end = userInfo["heldEnd"] as? [String: Any], let callId = end["callId"] as? String else { return false }
+        ended(callId: callId)
+        return true
+    }
+
+    private func ended(callId: String) {
         removeNotifications(callId: callId)
         held.removeAll { $0.callId == callId }
-        return true
     }
 
     /// Gehaltenes Gespräch übernehmen (aus der App oder der Mitteilung)
@@ -125,7 +129,13 @@ extension HeldCallNotifications: UNUserNotificationCenterDelegate {
     /// Auch bei geöffneter App als Banner zeigen.
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                             withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        if let h = Self.held(from: notification.request.content.userInfo) {
+        let info = notification.request.content.userInfo
+        if info["heldEnd"] != nil {         // ersetzt nur die alte Mitteilung, bei offener App nichts anzeigen
+            let end = (info["heldEnd"] as? [String: Any])?["callId"] as? String ?? ""
+            Task { @MainActor in HeldCallNotifications.shared.ended(callId: end) }
+            return completionHandler([])
+        }
+        if let h = Self.held(from: info) {
             Task { @MainActor in HeldCallNotifications.shared.remember(h) }
         }
         completionHandler([.banner, .sound, .list])

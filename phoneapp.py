@@ -1172,9 +1172,14 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                 queue_push(t["token"], t.get("env", "prod"), payload, collapse)
             print(f"Softphone: gehalten {title} ({number}) -> Mitteilung an {len(targets)} Gerät(e)", flush=True)
         else:
-            payload = {"aps": {"content-available": 1}, "heldEnd": {"callId": call_id}}
+            # Einen stillen Push stellt iOS verspaetet oder gar nicht zu, "Übernehmen" blieb dann stehen. Deshalb ersetzt
+            # eine lautlose Mitteilung mit derselben Collapse-ID die alte; content-available weckt die App, die sie ganz
+            # entfernt. "held" ohne remoteURI: Die App findet die Mitteilung ueber die Call-ID, bietet aber nichts an.
+            payload = {"aps": {"alert": {"title": "Nicht mehr gehalten"}, "interruption-level": "passive",
+                               "thread-id": "held", "content-available": 1},
+                       "held": {"callId": call_id}, "heldEnd": {"callId": call_id}}
             for t in targets:
-                queue_push(t["token"], t.get("env", "prod"), payload, "", alert=False)
+                queue_push(t["token"], t.get("env", "prod"), payload, collapse)
         return len(targets) + len(fcm_targets)
 
     # Ereignisse für die Apps (z.B. „jemand wartet in der Lobby“): iOS per Push, Mac per Long-Poll auf /client/v1/events

@@ -118,8 +118,11 @@ check(r.get_json().get("sent") == 1 and len(j) == 1 and j[0]["token"] == "cd" * 
       "App hält: Mitteilung nur an die andere App derselben Nummer")
 r = c.post("/client/v1/held", json={"device": "MOBIphone", "held": "0", "callId": "AF49@192.168.11.4"}, headers=H)
 j = outjobs()
-check(r.get_json().get("sent") == 1 and j[-1]["payload"] == {"aps": {"content-available": 1}, "heldEnd": {"callId": "AF49@192.168.11.4"}}
-      and j[-1]["type"] == "background", "App setzt fort: stiller Push zum Entfernen")
+p = j[-1]["payload"]
+check(r.get_json().get("sent") == 1 and p["heldEnd"] == {"callId": "AF49@192.168.11.4"} and p["held"] == p["heldEnd"]
+      and p["aps"]["content-available"] == 1 and p["aps"]["interruption-level"] == "passive" and "sound" not in p["aps"]
+      and "category" not in p["aps"] and j[-1]["type"] == "alert" and j[-1]["collapse"] == j[-2]["collapse"] != "",
+      "App setzt fort: lautlose Mitteilung ersetzt die alte")
 # Apps ohne APNs (Windows): dieselben Meldungen über den Long-Poll /client/v1/events
 ev = c.get(f"/client/v1/events?ext=4961874191283&since={ev_last}&wait=0", headers=H).get_json()["events"]
 check([e["type"] for e in ev] == ["held", "heldEnd"]
