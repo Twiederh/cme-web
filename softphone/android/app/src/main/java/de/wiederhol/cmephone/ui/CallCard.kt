@@ -70,6 +70,7 @@ fun CallCard(call: SipCore.Call) {
                     }
                 }
                 Text(status, style = MaterialTheme.typography.bodyMedium,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                     color = if (call.held) CallColors.held else MaterialTheme.colorScheme.onSurfaceVariant)
             }
 

@@ -544,6 +544,9 @@ object SipCore {
                 val c = calls.remove(callId)
                 post("Gespräch beendet${c?.let { " (${it.peer})" }.orEmpty()}: ${text.orEmpty()}")
                 c?.let { CallHistory.add(appContext, it) }
+                // Gehalten aufgelegt: den anderen Geräten das Ende melden, sonst bleibt ihre Mitteilung
+                // „Übernehmen“ stehen (wie iOS, SIPManager beim Gesprächsende)
+                if (c?.held == true) reportHeld(callId, false, c.peer)
                 if (calls.isEmpty()) {
                     if (speakerOn) toggleSpeaker()
                     setAudioMode(false)
