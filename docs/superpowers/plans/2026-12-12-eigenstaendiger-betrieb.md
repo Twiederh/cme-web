@@ -177,7 +177,7 @@ def betrieb(env=os.environ) -> str                         # "cme"|"asterisk", s
 - [ ] **Vor dem Push fragen.** Vorher auf docker01 den Ordner des Volumes `vm-config` nach `~/sicherung-vor-db` kopieren.
 - [ ] Nach dem Neustart: cme-web `healthy`, `import_errors` leer (steht im Protokoll), alle Tabs zeigen dieselben Werte wie vorher.
 - [ ] Mit Thomas: Anruf von außen, iPhone ↔ Mac ↔ 8845 je einmal Halten und Übernehmen, Voicemail abhören, Aufzeichnung ein/aus, eine Einstellung ändern. Build-Nummern nennen. Erst danach Abschnitt B.
-- [ ] Rückweg, falls etwas fehlt: altes Image-Tag, `db.py --export` in den Konfigurationsordner, Neustart.
+- [ ] Rückweg, falls etwas fehlt: **zuerst** noch mit dem neuen Image `docker exec cme-web python db.py --export /data/asterisk /data/asterisk` (das alte Image kennt `db.py` nicht; so gehören die Dateien auch cme-web), danach `cme-web.db*` löschen, altes Image-Tag setzen, Neustart.
 
 ---
 

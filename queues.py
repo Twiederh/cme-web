@@ -96,11 +96,11 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
 
     def data() -> dict:
         d = {"queues": [], "music": []}
-        d.update(db.get("cme-queues", {}))
+        d.update(db.get("cme-queues", {}, strict=True))
         return d
 
     def apps() -> dict:
-        return db.get("cme-apps", {"fax": [], "ivrs": []})
+        return db.get("cme-apps", {"fax": [], "ivrs": []}, strict=True)
 
     def dial_target(num: str, secs: int = 60) -> str:
         return f"Dial(PJSIP/{num}@cme,{secs})"

@@ -3,8 +3,9 @@ Einstellungen von cme-web in einer SQLite-Datenbank: <VM_CONFIG_DIR>/cme-web.db
 
 Die früheren JSON-Dateien sind Dokumente in der Tabelle "dokument" (Name = Dateiname ohne .json, Inhalt = JSON).
 Beim Öffnen wird jede Datei übernommen, deren Name noch nicht in der Tabelle steht. Die Dateien bleiben als
-Sicherung liegen und werden danach nicht mehr gelesen. Eine kaputte Datei bleibt unverändert, steht in
-import_errors und wird beim nächsten Start wieder versucht.
+Sicherung liegen und werden danach nicht mehr gelesen. Eine kaputte Datei bleibt unverändert, wird in der
+Oberfläche gemeldet (problems) und beim nächsten Start wieder versucht. Bis dahin lehnt put() ihr Dokument ab, damit
+keine Vorgaben gespeichert werden.
 
 Nur cme-web schreibt in die Datenbank.
 
@@ -40,6 +41,10 @@ def _now() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
+class KaputteDatei(OSError, ValueError):
+    """Einstellungen aus einer unlesbaren JSON-Datei. Beide Basisklassen, weil die Module bisher diese abfingen."""
+
+
 class Db:
     def __init__(self, cfgdir: Path):
         self.dir = Path(cfgdir)
@@ -48,58 +53,102 @@ class Db:
         self._local = threading.local()     # eine Verbindung je Thread
         self._lock = threading.Lock()
         self._ready = False
+        self._later = ""                    # warum die Datenbank noch nicht angelegt werden konnte
         self._prepare()
 
     def _writable(self) -> bool:
         return os.access(self.dir, os.W_OK)
 
     def _prepare(self) -> bool:
-        """Datenbank anlegen und Dateien übernehmen. False, solange der Ordner nicht beschreibbar ist: Bei einer
-        Neuinstallation gibt ihn erst der Asterisk-Container frei, cme-web kann früher starten."""
+        """Datenbank anlegen und Dateien übernehmen. False, solange das nicht geht: Bei einer Neuinstallation gibt erst
+        der Asterisk-Container den Ordner frei, cme-web kann früher starten; oder das Volume ist voll."""
         if self._ready:
             return True
         with self._lock:
             if self._ready:
                 return True
-            if not self.path.exists():
-                try:
+            try:
+                if not self.path.exists():
                     self.dir.mkdir(parents=True, exist_ok=True)
-                except OSError:
-                    return False
-                if not self._writable():
-                    return False
-                # gleich mit 0600 anlegen, -wal und -shm übernehmen die Rechte
-                os.close(os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600))
+                    if not self._writable():
+                        raise PermissionError(f"{self.dir} ist nicht beschreibbar.")
+                    # gleich mit 0600 anlegen, -wal und -shm übernehmen die Rechte
+                    os.close(os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600))
+            except OSError as e:
+                return self._not_yet(e)
             os.chmod(self.path, 0o600)
             c = self._conn()
-            c.execute("PRAGMA journal_mode = WAL")
             v = c.execute("PRAGMA user_version").fetchone()[0]
             if v > VERSION:
                 raise RuntimeError(f"{self.path} stammt von einer neueren Fassung von cme-web "
                                    f"(Stand {v}, diese kennt {VERSION}).")
-            c.execute(SCHEMA)
-            if v < VERSION:
-                c.execute(f"PRAGMA user_version = {VERSION}")
-            self._import(c)
-            self._ready = True
+            try:
+                c.execute("PRAGMA journal_mode = WAL")
+                self._import(c, v)
+            except sqlite3.OperationalError as e:
+                if v:           # die Datenbank gilt schon, dann nie mehr auf die alten Dateien ausweichen
+                    raise
+                # halb angelegt und nie gültig gewesen: wegräumen, der nächste Zugriff fängt neu an
+                c.close()
+                self._local.conn = None
+                for x in ("", "-wal", "-shm"):
+                    Path(f"{self.path}{x}").unlink(missing_ok=True)
+                return self._not_yet(e)
+            self._ready, self._later = True, ""
             return True
 
-    def _import(self, c: sqlite3.Connection) -> None:
-        have = {r["name"] for r in c.execute("SELECT name FROM dokument")}
+    def _not_yet(self, e: Exception) -> bool:
+        if not self._later:
+            print(f"Datenbank: noch nicht angelegt, cme-web liest die JSON-Dateien ({e})", flush=True)
+        self._later = str(e)
+        return False
+
+    def _import(self, c: sqlite3.Connection, version: int) -> None:
+        """Tabelle anlegen und fehlende Dokumente übernehmen, ganz oder gar nicht"""
+        self.import_errors = []
+        have = {r["name"] for r in c.execute("SELECT name FROM dokument")} if version else set()
+        found = {}
         for name in NAMEN:
             f = self.dir / f"{name}.json"
             if name in have or not f.exists():
                 continue
             try:
-                value = json.loads(f.read_text(encoding="utf-8"))
+                found[name] = json.loads(f.read_text(encoding="utf-8"))
             except (OSError, ValueError) as e:
                 self.import_errors.append(f.name)
                 print(f"Datenbank: {f.name} nicht übernommen, Datei bleibt liegen ({type(e).__name__}: {e})", flush=True)
-                continue
-            # OR IGNORE: ein zweiter Prozess kann schneller gewesen sein
-            c.execute("INSERT OR IGNORE INTO dokument VALUES (?, ?, ?)",
-                      (name, json.dumps(value, ensure_ascii=False), _now()))
-            print(f"Datenbank: {f.name} übernommen", flush=True)
+        if version and not found:
+            return
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            c.execute(SCHEMA)
+            for name, value in found.items():
+                self._insert(c, name, value)
+            c.execute(f"PRAGMA user_version = {VERSION}")
+            c.execute("COMMIT")
+        except BaseException:
+            if c.in_transaction:
+                c.execute("ROLLBACK")
+            raise
+        if found:
+            print(f"Datenbank: übernommen {', '.join(found)}", flush=True)
+
+    def _insert(self, c: sqlite3.Connection, name: str, value) -> None:
+        # OR IGNORE: ein zweiter Prozess kann schneller gewesen sein
+        c.execute("INSERT OR IGNORE INTO dokument VALUES (?, ?, ?)", (name, json.dumps(value), _now()))
+
+    def problems(self) -> list[str]:
+        """Meldungen für die Oberfläche"""
+        out = [str(self._broken(n[:-5])) for n in self.import_errors]
+        if not self._prepare():
+            out.append(f"Einstellungen lassen sich nicht speichern: {self._later}")
+        return out
+
+    def _broken(self, name: str) -> KaputteDatei | None:
+        if f"{name}.json" not in self.import_errors:
+            return None
+        return KaputteDatei(f"{self.dir / name}.json ist unlesbar, die Einstellungen darin gelten nicht und lassen sich "
+                            "nicht ändern. Datei reparieren (oder löschen, dann gelten die Vorgaben) und cme-web neu starten.")
 
     def _conn(self) -> sqlite3.Connection:
         c = getattr(self._local, "conn", None)
@@ -113,12 +162,16 @@ class Db:
     def connect(self) -> sqlite3.Connection:
         """Verbindung dieses Threads (Autocommit; mehrere Änderungen in BEGIN IMMEDIATE … COMMIT)"""
         if not self._prepare():
-            raise PermissionError(f"{self.dir} ist nicht beschreibbar.")
+            raise OSError(f"Datenbank noch nicht angelegt: {self._later}")
         return self._conn()
 
-    def get(self, name: str, default):
-        """Kopie des Dokuments oder der Vorgabe"""
-        if not self._prepare():
+    def get(self, name: str, default, strict: bool = False):
+        """Kopie des Dokuments oder der Vorgabe. strict: KaputteDatei statt der Vorgabe, wenn die alte Datei unlesbar
+        ist – für alles, woraus Dateien für Asterisk entstehen."""
+        ready = self._prepare()
+        if strict and (e := self._broken(name)):
+            raise e
+        if not ready:
             try:
                 return json.loads((self.dir / f"{name}.json").read_text(encoding="utf-8"))
             except (OSError, ValueError):
@@ -127,8 +180,11 @@ class Db:
         return copy.deepcopy(default) if r is None else json.loads(r["inhalt"])
 
     def put(self, name: str, value) -> None:
-        text = json.dumps(value, ensure_ascii=False)
-        self.connect().execute(
+        text = json.dumps(value)
+        c = self.connect()
+        if e := self._broken(name):
+            raise e
+        c.execute(
             "INSERT INTO dokument VALUES (?, ?, ?) "
             "ON CONFLICT(name) DO UPDATE SET inhalt = excluded.inhalt, stand = excluded.stand", (name, text, _now()))
 
@@ -146,6 +202,11 @@ def open_db(cfgdir: Path) -> Db:
         return _dbs[key]
 
 
+def problems() -> list[str]:
+    """Meldungen aller geöffneten Datenbanken"""
+    return [p for d in list(_dbs.values()) for p in d.problems()]
+
+
 def export(cfgdir: Path, ziel: Path) -> list[str]:
     path = Path(cfgdir) / DATEI
     if not path.exists():
@@ -158,7 +219,7 @@ def export(cfgdir: Path, ziel: Path) -> list[str]:
         tmp = ziel / f".{name}.json.tmp"
         tmp.unlink(missing_ok=True)
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT, 0o600), "w", encoding="utf-8") as f:
-            f.write(json.dumps(json.loads(text), indent=1, ensure_ascii=False))
+            f.write(json.dumps(json.loads(text), indent=1))
         tmp.replace(ziel / f"{name}.json")
         names.append(name)
     c.close()

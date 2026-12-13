@@ -65,7 +65,7 @@ def register(app, router, apply, demo: bool, ctx: dict) -> dict:
 
     def data() -> dict:
         d = {"fax": [], "ivrs": []}
-        d.update(db.get("cme-apps", {}))
+        d.update(db.get("cme-apps", {}, strict=True))
         return d
 
     def dial_target(num: str) -> str:
@@ -215,7 +215,7 @@ def register(app, router, apply, demo: bool, ctx: dict) -> dict:
         return r
 
     def queue_list() -> list[dict]:
-        return db.get("cme-queues", {}).get("queues", [])
+        return db.get("cme-queues", {}, strict=True).get("queues", [])
 
     def conf_list() -> list[dict]:
         return db.get("cme-conf", {}).get("rooms", [])

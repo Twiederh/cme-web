@@ -230,7 +230,7 @@ def register(app, router, apply, demo: bool) -> None:
 
     def settings() -> dict:
         s = {"pilot": "8000", "maxsecs": 180, "maxmsg": 100, "skip_pin": True, "mailboxes": {}}
-        s.update(db.get("cme-voicemail", {}))
+        s.update(db.get("cme-voicemail", {}, strict=True))
         return s
 
     def mbid(number: str) -> str:

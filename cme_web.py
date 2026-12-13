@@ -37,6 +37,7 @@ from pathlib import Path
 
 from flask import Flask, jsonify, request, send_from_directory
 
+import db
 import media
 import translation
 import voicemail
@@ -968,7 +969,7 @@ def create_app(router, web_user: str = "", web_pass: str = "") -> Flask:
         elif time.time() - state["cache_ts"] > 10 and not state.get("refreshing"):
             state["refreshing"] = True
             threading.Thread(target=refresh_background, daemon=True).start()
-        return {**state["cache"], "dirty": state["dirty"]}
+        return {**state["cache"], "dirty": state["dirty"], "errors": state["cache"].get("errors", []) + db.problems()}
 
     if not isinstance(router, DemoRouter):
         # Beim Start schon einmal alles lesen, damit der erste Seitenaufruf nicht wartet

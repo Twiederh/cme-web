@@ -53,6 +53,15 @@ check(c.execute("PRAGMA foreign_keys").fetchone()[0] == 1 and c.execute("PRAGMA 
       and c.execute("SELECT stand FROM dokument WHERE name='phonebook'").fetchone()["stand"], "Verbindung für Tabellen")
 check(db.open_db(cfg) is db.open_db(Path(str(cfg) + "/.")), "je Ordner ein Objekt")
 
+# kaputte Datei: Vorgaben dürfen den Inhalt nicht ersetzen, sonst gälte die reparierte Datei nicht mehr
+for what in (lambda: e.put("cme-apps", {}), lambda: e.get("cme-apps", {}, strict=True)):
+    try:
+        what()
+        check(False, "kaputte Datei")
+    except db.KaputteDatei as ex:
+        check("cme-apps.json" in str(ex) and isinstance(ex, OSError) and isinstance(ex, ValueError), "kaputte Datei: abgelehnt")
+check(len(e.problems()) == 1 and "cme-apps.json" in e.problems()[0], "Meldung für die Oberfläche")
+
 # gleichzeitige Schreiber
 fehler = []
 def schreiben(i):
@@ -92,6 +101,32 @@ g.zu = False
 g.put("cme-conf", {"rooms": []})
 check(g.get("cme-users", {}) == {"users": {"a": {}}} and g.get("cme-conf", None) == {"rooms": []},
       "danach beschreibbar: Dateien übernommen, Speichern geht")
+
+# einzelnes Surrogat (gültiges JSON): darf den Start nicht verhindern
+su = Path(tempfile.mkdtemp())
+(su / "cme-users.json").write_text('{"n": "\\ud83d"}')
+(su / "phonebook.json").write_text('{"entries": []}')
+check(db.Db(su).get("cme-users", {}) == {"n": "\ud83d"} and db.Db(su).get("phonebook", None) == {"entries": []}, "einzelnes Surrogat")
+check(db.export(su, su / "x") and json.loads((su / "x" / "cme-users.json").read_text()) == {"n": "\ud83d"}, "… auch im Export")
+
+# Volume voll beim Umstieg: läuft mit den Dateien weiter, übernimmt später alles oder nichts
+import sqlite3
+class Voll(db.Db):
+    voll = True
+    def _insert(self, c, name, value):
+        if self.voll and name == "phonebook":
+            raise sqlite3.OperationalError("database or disk is full")
+        super()._insert(c, name, value)
+vo = Path(tempfile.mkdtemp())
+(vo / "cme-users.json").write_text('{"users": {}}'); (vo / "phonebook.json").write_text('{"entries": [1]}')
+v = Voll(vo)
+check(v.get("phonebook", {}) == {"entries": [1]} and v.get("cme-users", {}) == {"users": {}}, "Volume voll: liest die Dateien")
+try:
+    v.put("cme-users", {"neu": 1}); check(False, "Volume voll: put")
+except OSError:
+    check(v.problems() != [], "Volume voll: Speichern abgelehnt, Meldung in der Oberfläche")
+v.voll = False
+check(v.get("phonebook", {}) == {"entries": [1]} and v.import_errors == [] and v.problems() == [], "danach übernommen")
 
 # Rückweg
 ziel = Path(tempfile.mkdtemp()) / "zurueck"
