@@ -1,0 +1,107 @@
+"""Test der Datenbank (db.py). Start: tests/run.sh test_db"""
+import json, os, subprocess, sys, tempfile, threading
+from pathlib import Path
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, ROOT)
+import db
+
+
+def check(cond, msg):
+    print("✓" if cond else "✗", msg)
+    assert cond, msg
+
+
+cfg = Path(tempfile.mkdtemp())
+(cfg / "cme-users.json").write_text('{"users": {"a": {"numbers": ["21"]}}}')
+(cfg / "cme-queues.json").write_text('{"queues": [')                      # abgeschnitten
+(cfg / "cme-apps.json").write_bytes(b'{"ivrs": "\xff"}')                  # kein UTF-8
+(cfg / "fremd.json").write_text('{"x": 1}')
+d = db.Db(cfg)
+check(d.get("cme-users", {})["users"]["a"]["numbers"] == ["21"], "JSON übernommen")
+check((cfg / "cme-users.json").exists(), "Datei bleibt als Sicherung liegen")
+check(sorted(d.import_errors) == ["cme-apps.json", "cme-queues.json"]
+      and d.get("cme-queues", {"x": 1}) == {"x": 1}, "kaputte Dateien gemeldet")
+check((cfg / "cme-queues.json").read_text() == '{"queues": [', "kaputte Datei unverändert")
+check(d.get("fremd", None) is None, "fremde Datei bleibt draußen")
+check(d.get("phonebook", None) is None, "fehlende Datei: Vorgabe")
+
+d.put("cme-users", {"users": {}})
+(cfg / "cme-users.json").write_text('{"users": {"alt": {}}}')
+check(db.Db(cfg).get("cme-users", None) == {"users": {}}, "zweiter Start übernimmt die alte Datei nicht noch einmal")
+(cfg / "cme-queues.json").write_text('{"queues": [{"id": 1}]}')
+e = db.Db(cfg)
+check(e.get("cme-queues", {}) == {"queues": [{"id": 1}]} and e.import_errors == ["cme-apps.json"],
+      "reparierte Datei wird beim nächsten Start übernommen")
+
+x = d.get("cme-users", {}); x["users"]["b"] = {}
+check(d.get("cme-users", {}) == {"users": {}}, "get liefert eine Kopie")
+vorgabe = {"a": []}
+d.get("gibtsnicht", vorgabe)["a"].append(1)
+check(vorgabe == {"a": []}, "auch die Vorgabe wird kopiert")
+d.put("phonebook", {"entries": [{"name": "Jürgen Süß"}]})
+check(d.get("phonebook", {})["entries"][0]["name"] == "Jürgen Süß", "Umlaute")
+try:
+    d.put("phonebook", {"entries": {1, 2}})
+    check(False, "nicht speicherbarer Wert")
+except TypeError:
+    check(d.get("phonebook", {})["entries"][0]["name"] == "Jürgen Süß", "nicht speicherbarer Wert lässt den alten stehen")
+
+for f in cfg.glob("cme-web.db*"):
+    check(oct(os.stat(f).st_mode)[-3:] == "600", f"Rechte 0600: {f.name}")
+c = d.connect()
+check(c.execute("PRAGMA foreign_keys").fetchone()[0] == 1 and c.execute("PRAGMA user_version").fetchone()[0] == 1
+      and c.execute("SELECT stand FROM dokument WHERE name='phonebook'").fetchone()["stand"], "Verbindung für Tabellen")
+check(db.open_db(cfg) is db.open_db(Path(str(cfg) + "/.")), "je Ordner ein Objekt")
+
+# gleichzeitige Schreiber
+fehler = []
+def schreiben(i):
+    try:
+        for n in range(50):
+            d.put(f"t{i}", {"n": n})
+    except Exception as ex:  # noqa: BLE001
+        fehler.append(ex)
+ts = [threading.Thread(target=schreiben, args=(i,)) for i in range(8)]
+[t.start() for t in ts]; [t.join() for t in ts]
+check(not fehler and all(d.get(f"t{i}", {}) == {"n": 49} for i in range(8)), f"8 Threads gleichzeitig {fehler}")
+
+# Datenbank einer neueren Fassung nicht anfassen
+neu = Path(tempfile.mkdtemp())
+db.Db(neu).connect().execute("PRAGMA user_version = 99")
+try:
+    db.Db(neu)
+    check(False, "neuere Datenbank")
+except RuntimeError as ex:
+    check("neuer" in str(ex), "neuere Datenbank wird abgelehnt")
+
+# Ordner (noch) nicht beschreibbar, z. B. Volume erst nach dem Start freigegeben: läuft an, liest die JSON-Dateien
+class Gesperrt(db.Db):
+    zu = True
+    def _writable(self):
+        return not self.zu
+sp = Path(tempfile.mkdtemp())
+(sp / "cme-users.json").write_text('{"users": {"a": {}}}')
+g = Gesperrt(sp)
+check(g.get("cme-users", {}) == {"users": {"a": {}}} and g.get("cme-conf", 7) == 7, "nicht beschreibbar: liest die Dateien")
+try:
+    g.put("cme-users", {})
+    check(False, "nicht beschreibbar: put")
+except OSError:
+    check(not (sp / "cme-web.db").exists(), "nicht beschreibbar: Speichern meldet einen Fehler")
+g.zu = False
+g.put("cme-conf", {"rooms": []})
+check(g.get("cme-users", {}) == {"users": {"a": {}}} and g.get("cme-conf", None) == {"rooms": []},
+      "danach beschreibbar: Dateien übernommen, Speichern geht")
+
+# Rückweg
+ziel = Path(tempfile.mkdtemp()) / "zurueck"
+def export(*a):
+    return subprocess.run([sys.executable, ROOT + "/db.py", "--export", *map(str, a)], capture_output=True, text=True)
+r = export(cfg, ziel)
+check(r.returncode == 0, f"Export {r.stderr}")
+check(all(json.loads((ziel / f"{n}.json").read_text()) == d.get(n, None) for n in ("cme-users", "phonebook", "cme-queues"))
+      and not (ziel / "cme-acme.json").exists(), "exportierte Dateien gleich dem Inhalt")
+check(oct(os.stat(ziel / "cme-users.json").st_mode)[-3:] == "600", "Export nur für cme-web lesbar")
+leer = Path(tempfile.mkdtemp())
+check(export(leer, ziel).returncode != 0 and not (leer / "cme-web.db").exists(), "Export ohne Datenbank: Fehler, nichts angelegt")
+print("alles ok")
