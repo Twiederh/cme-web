@@ -193,6 +193,28 @@ def parse_binds(out: str) -> dict[str, str]:
 
 # ---------------- Web ----------------
 
+WATCH_SECS = 1800
+
+
+def watch(reapply, sleep=time.sleep, log=print, fatal=()) -> None:
+    """Erzeugt CME die Dateien an cme-web vorbei neu ("create profile" per SSH), sind die Anpassungen weg, und das
+    Telefon lädt sie beim nächsten Start so. Deshalb regelmäßig nachsehen und wieder einsetzen."""
+    pause = 60
+    while True:
+        sleep(pause)
+        pause = WATCH_SECS
+        try:
+            done = reapply()
+        except fatal:
+            raise
+        except Exception as e:
+            log(f"Telefon-Anpassungen: Prüfung fehlgeschlagen ({type(e).__name__}: {e})")
+            continue
+        if done:
+            log(f"Telefon-Anpassungen: auf CME verloren, wieder eingesetzt: {', '.join(done)} "
+                "(wirkt nach dem nächsten Neustart des Telefons)")
+
+
 def register(app, router, apply) -> None:
     demo = type(router).__name__ == "DemoRouter"
     files = media.DemoFiles(router) if demo else media.RouterFiles(router)
@@ -289,6 +311,11 @@ def register(app, router, apply) -> None:
             return out
         router.configure = configure
         router._phonecfg_wrapped = True
+
+    app.config["PHONECFG_REAPPLY"] = reapply
+    if not demo:
+        threading.Thread(target=watch, args=(reapply, time.sleep, lambda t: print(t, flush=True)), daemon=True,
+                         name="phonecfg-watch").start()
 
     if demo:
         # Beispieldatei je Telefon mit MAC

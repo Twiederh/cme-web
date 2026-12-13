@@ -33,7 +33,8 @@
       const info = ` <span class="muted">${esc(ago(a.time))}${a.ip ? ` · <span class="mono">${esc(a.ip)}</span>` : ""}${
         a.ua ? ` · ${esc(a.ua)}` : ""}</span>`;
       if (a.state === "angemeldet") return badge("ok", `angemeldet bis ${until(a.until)}`) + info;
-      return badge("bad", a.state === "abgemeldet" ? "abgemeldet" : `abgelaufen seit ${until(a.until)}`) + info;
+      if (a.state === "abgemeldet") return badge("warn", "abgemeldet („Nicht stören“ oder App beendet) – klingelt nicht") + info;
+      return badge("bad", `abgelaufen seit ${until(a.until)}`) + info;
     };
     const b = $("#pa-body");
     if (!j.ok) { b.innerHTML = `<div class="msg bad" style="display:block">${esc(j.error || "Fehler")}</div>`; return; }

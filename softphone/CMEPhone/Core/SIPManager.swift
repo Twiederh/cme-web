@@ -78,9 +78,13 @@ final class SIPManager: ObservableObject {
     @Published private(set) var doNotDisturb = UserDefaults.standard.bool(forKey: "doNotDisturb")
     /// Während eines Gesprächs umgeschaltet: Konto erst danach neu setzen (das Entfernen beendet Gespräche)
     private var applyAfterCalls = false
-    /// Beim Einschalten nicht angemeldet: erst anmelden, dann abmelden. Sonst bliebe eine frühere Anmeldung (bis zu
-    /// 7 Tage gültig) bei Kamailio stehen, und das Gerät klingelte per Push weiter.
-    private var signOffPending = false
+    /// Abmeldung steht noch aus: erst über eine frische Verbindung anmelden, dann abmelden. Nötig, wenn das Gerät beim
+    /// Einschalten nicht angemeldet war, und auf iOS immer: Nach dem Aufwachen ist die alte Verbindung oft tot, ohne
+    /// dass baresip es merkt. Die Abmeldung ging dann verloren, die Anmeldung (bis zu 7 Tage gültig) blieb bei
+    /// Kamailio stehen, und das Gerät klingelte per Push weiter (13.12.). Gespeichert, falls iOS die App vorher beendet.
+    private var signOffPending = UserDefaults.standard.bool(forKey: "signOffPending") {
+        didSet { UserDefaults.standard.set(signOffPending, forKey: "signOffPending") }
+    }
     private var registerZero: Bool { doNotDisturb && !signOffPending }
     @Published private(set) var micMuted = false
     @Published private(set) var speakerOn = false
@@ -373,13 +377,23 @@ final class SIPManager: ObservableObject {
         doNotDisturb = on
         UserDefaults.standard.set(on, forKey: "doNotDisturb")
         log("Nicht stören \(on ? "an – Gerät wird abgemeldet" : "aus – Gerät wird angemeldet")")
-        signOffPending = on && registration != .ok
         #if os(iOS)
+        let fresh = on && accountActive && entries.isEmpty
+        signOffPending = on && (fresh || registration != .ok)
         if on { HeldCallNotifications.shared.clearAll() }
         #else
+        signOffPending = on && registration != .ok
         if on { clearHeldOnLine() }
         #endif
         guard started else { return }
+        #if os(iOS)
+        if fresh {
+            // Nach der Bestätigung (CMESIP_REGISTER_OK) meldet applyAccount ab; scheitert die Anmeldung, wird sie wiederholt
+            registration = .progress
+            ensureRegistered()
+            return
+        }
+        #endif
         if entries.isEmpty {
             applyAccount()
         } else {
@@ -931,7 +945,7 @@ final class SIPManager: ObservableObject {
         guard started else { start(); return }
         guard accountActive else { log("Neu anmelden übersprungen: kein Konto aktiv"); return }
         let err = cmesip_network_changed()
-        log("Verbindungen neu aufgebaut, \(doNotDisturb ? "Nicht stören: keine Anmeldung" : "Anmeldung läuft")\(err == 0 ? "" : " (Fehler \(Self.errText(err)))")")
+        log("Verbindungen neu aufgebaut, \(registerZero ? "Nicht stören: keine Anmeldung" : "Anmeldung läuft")\(err == 0 ? "" : " (Fehler \(Self.errText(err)))")")
     }
 
     /// Von Local Push: Anmeldung erneuern, damit Kamailio das INVITE zustellt
