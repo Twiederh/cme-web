@@ -34,6 +34,8 @@ from pathlib import Path
 
 from flask import jsonify, request
 
+from db import open_db
+
 EXPIRES = 600
 # Anmeldungen der Apps (iPhone/iPad) bei Flexisip: im Hintergrund erneuert iOS sie nicht – sie müssen bis zum
 # nächsten Öffnen der App gelten, sonst antwortet Flexisip auf Anrufe mit 404 und es gibt keinen Push.
@@ -537,10 +539,9 @@ class Agent:
 def register(app, router, demo: bool, cfgdir: Path) -> None:
     from cme_web import parse_pool_brief, parse_voice_register_config
 
-    store = cfgdir / "cme-sharedline.json"
+    db = open_db(cfgdir)
     # Anmeldungen der Mobilgeräte: gelten bis zu 7 Tage, die App erneuert sie im Hintergrund nicht - nach einem
-    # Neustart von cme-web sonst bis zum nächsten Öffnen der App unbekannt
-    apps_store = cfgdir / "cme-sharedline-apps.json"
+    # Neustart von cme-web sonst bis zum nächsten Öffnen der App unbekannt (Dokument cme-sharedline-apps)
     cme = os.environ.get("CME_HOST", "").strip()
     host = os.environ.get("SHARED_LINE_HOST", "").strip() or os.environ.get("VM_HOST_IP", "").strip()
     port = int(os.environ.get("SHARED_LINE_PORT", "5074") or 5074)
@@ -585,10 +586,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
 
     def settings() -> dict:
         s = {"enabled": True}
-        try:
-            s.update(json.loads(store.read_text()))
-        except (FileNotFoundError, ValueError):
-            pass
+        s.update(db.get("cme-sharedline", {}))
         return s
 
     def check() -> None:
@@ -608,10 +606,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
             try:
                 if info["agent"] is None and cme and host:
                     a = Agent(cme, host, port, flexisip, credentials, realm)
-                    try:
-                        a.app_devices = json.loads(apps_store.read_text())
-                    except (FileNotFoundError, ValueError):
-                        pass
+                    a.app_devices = db.get("cme-sharedline-apps", a.app_devices)
                     a.on_held = lambda number, d, holder: notify("held", number, d, holder)
                     a.on_held_end = lambda number, call_id: notify("held_end", number, {"call_id": call_id}, "")
                     a.on_app_reg = mobile_cfg().get("app_registered")
@@ -620,7 +615,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                 a = info["agent"]
                 if a and a.app_devices != info.get("apps_saved"):
                     info["apps_saved"] = json.loads(json.dumps(a.app_devices))
-                    apps_store.write_text(json.dumps(a.app_devices))
+                    db.put("cme-sharedline-apps", info["apps_saved"])
                 info["error"] = ""
             except Exception as e:  # noqa: BLE001
                 info["error"] = str(e)[:300]
@@ -641,7 +636,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         d = request.get_json(force=True) or {}
         s = settings()
         s["enabled"] = bool(d.get("enabled"))
-        store.write_text(json.dumps(s))
+        db.put("cme-sharedline", s)
         if not s["enabled"] and info["agent"]:
             threading.Thread(target=info["agent"].stop_all, daemon=True).start()
         else:

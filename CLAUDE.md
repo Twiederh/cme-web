@@ -34,6 +34,8 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 - Voicemail-Ansagen: deutscher 16-kHz-Satz von asterisksounds.org (2.11.19, CC BY-SA 3.0). `asterisk/Dockerfile` lädt ihn aus dem Internet Archive und prüft per SHA-256. Die alten GSM-Ansagen aus `asterisk-prompt-de` waren übersteuert und klangen mit G.722 nach periodischem Knacksen. Die Domain asterisksounds.org leitet inzwischen auf eine Casino-Seite um, also nicht von dort laden.
 - CPU-Vorrang in den Compose-Dateien: Asterisk und Recorder `cpu_shares: 4096`, Kamailio 2048, rtpengine 4096, whisper 128 mit `cpus: 2`. Grund: whisper belegt beim Transkribieren alle 4 Kerne, die Ansagen stocken dann.
 
+**Datenbank (`db.py`, seit 13.12.):** Die Einstellungen von cme-web liegen in `cme-web.db` im Volume `vm-config`, nicht mehr in `cme-*.json`, `phonebook.json` und `phonecfg.json`. Beim ersten Start werden die Dateien übernommen und bleiben als Sicherung liegen; Änderungen daran wirken nicht mehr. Wo hier noch von `cme-users.json` usw. die Rede ist, ist das Dokument gleichen Namens gemeint (`open_db(cfgdir).get("cme-users", {})`). Nur `cme-recording.json` wird weiter geschrieben, der Recorder liest sie. Zurück zu einer älteren Fassung: `python3 db.py --export <Konfigurationsordner> <Zielordner>`; vor einem erneuten Umstieg `cme-web.db*` löschen.
+
 **Kommunikation cme-web → push-relay:**
 - Beide nutzen das gemeinsame Volume `softphone-data` (in cme-web unter `/data/push`, im Relay unter `/data`).
 - cme-web legt Jobs als `outbox/*.json` ab, `outbox_loop` im Relay verschickt sie.

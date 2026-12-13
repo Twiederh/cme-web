@@ -16,7 +16,6 @@ Am Router richtet es ein:
 from __future__ import annotations
 
 import configparser
-import json
 import math
 import os
 import re
@@ -29,6 +28,8 @@ import wave
 from pathlib import Path
 
 from flask import jsonify, request, send_file
+
+from db import open_db
 
 BASE = Path(__file__).resolve().parent
 RE_NUM = re.compile(r"^\+?[0-9*#]{1,32}$")
@@ -183,12 +184,12 @@ def list_messages(spool: Path, mailbox: str) -> list[dict]:
 
 
 def demo_seed(spool: Path, cfgdir: Path) -> None:
-    if (cfgdir / "cme-voicemail.json").exists():
+    db = open_db(cfgdir)
+    if db.get("cme-voicemail", None) is not None:
         return
-    cfgdir.mkdir(parents=True, exist_ok=True)
-    (cfgdir / "cme-voicemail.json").write_text(json.dumps({
+    db.put("cme-voicemail", {
         "pilot": "8000", "maxsecs": 180, "maxmsg": 50, "skip_pin": True,
-        "mailboxes": {"101": {"pin": "1234", "timeout": 20, "busy": True}}}, indent=2))
+        "mailboxes": {"101": {"pin": "1234", "timeout": 20, "busy": True}}})
     d = spool / "default" / "101" / "INBOX"
     d.mkdir(parents=True, exist_ok=True)
     now = int(time.time())
@@ -223,15 +224,13 @@ def register(app, router, apply, demo: bool) -> None:
         ami = AMI(os.environ.get("VM_AMI_HOST", "asterisk"), int(os.environ.get("VM_AMI_PORT", "5038")),
                   os.environ.get("VM_AMI_USER", "cmeweb"), secret) if secret else None
     enabled = ami is not None and bool(host_ip)
+    db = open_db(cfgdir)
     # E-Mail-Versand eingerichtet (SMTP-Zugang im Stack)?
     mail_ready = demo or bool(os.environ.get("VM_SMTP_USER"))
 
     def settings() -> dict:
         s = {"pilot": "8000", "maxsecs": 180, "maxmsg": 100, "skip_pin": True, "mailboxes": {}}
-        try:
-            s.update(json.loads((cfgdir / "cme-voicemail.json").read_text()))
-        except FileNotFoundError:
-            pass
+        s.update(db.get("cme-voicemail", {}))
         return s
 
     def mbid(number: str) -> str:
@@ -280,8 +279,8 @@ def register(app, router, apply, demo: bool) -> None:
                 f"VMR_{vm_key(r)}={mbid(number)}\nVMRP_{vm_key(r)}={0 if b.get('remote_pin') is False else 1}\n"
                 for number, b in sorted(boxes.items()) for r in b.get("remote", [])) + "".join(
                 f"VMA_{mbid(member)}={mbid(number)}\n" for member, number in sorted(alias.items())),
-            "cme-voicemail.json": json.dumps(s, indent=2),
         }
+        db.put("cme-voicemail", s)
         try:
             mwi_changed = (cfgdir / "pjsip_mwi.conf").read_text() != files["pjsip_mwi.conf"]
         except FileNotFoundError:

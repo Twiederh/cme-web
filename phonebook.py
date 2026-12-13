@@ -8,16 +8,14 @@
   - Verzeichnis am Telefon (XML-Dienst /ipphone/dir, Taste Verzeichnisse ueber directoryURL).
   - Kurzwahltasten je Telefon (voice register pool / speed-dial).
 
-Ablage: <VM_CONFIG_DIR>/phonebook.json. Wird aus voicemail.register() eingehaengt;
+Ablage: Datenbank (db.py, phonebook). Wird aus voicemail.register() eingehaengt;
 Oberflaeche: static/phonebook.js (Tab Telefonbuch).
 """
 from __future__ import annotations
 
 import html
-import json
 import os
 import re
-import tempfile
 import threading
 import time
 import unicodedata
@@ -28,6 +26,8 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from flask import Response, jsonify, request, send_file
+
+from db import open_db
 
 BASE = Path(__file__).resolve().parent
 RE_NUM = re.compile(r"^\+?[0-9*#]{2,32}$")
@@ -202,17 +202,12 @@ def parse_peers(cfg: str) -> list[dict]:
 # --------------------------------------------------------------------------
 
 def register(app, router, apply, demo: bool, cfgdir: Path, host_ip: str) -> None:
-    store = cfgdir / "phonebook.json"
-    if demo:
-        store = Path(tempfile.gettempdir()) / "cme-web-demo-phonebook.json"
+    db = open_db(cfgdir)
     lock = threading.Lock()
     status = {"poll": 0, "error": "", "added": 0}
 
     def load() -> dict:
-        try:
-            d = json.loads(store.read_text())
-        except (FileNotFoundError, ValueError):
-            d = {}
+        d = db.get("phonebook", {})
         d.setdefault("entries", [])
         d.setdefault("seen", [])
         s = d.setdefault("settings", {})
@@ -225,13 +220,10 @@ def register(app, router, apply, demo: bool, cfgdir: Path, host_ip: str) -> None
         return d
 
     def save(d: dict) -> None:
-        store.parent.mkdir(parents=True, exist_ok=True)
         d["seen"] = d["seen"][-1000:]
-        tmp = store.with_name("." + store.name + ".tmp")
-        tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False))
-        tmp.replace(store)
+        db.put("phonebook", d)
 
-    if demo and not store.exists():
+    if demo and db.get("phonebook", None) is None:
         now = int(time.time())
         save({"entries": [
             {"id": "d1", "number": "061871234567", "name": "Max Muster", "source": "manual", "calls": 3, "answered": 2, "last": now - 3600},

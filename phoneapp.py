@@ -31,6 +31,8 @@ from pathlib import Path
 
 from flask import Response, jsonify, request, send_file
 
+from db import open_db
+
 BASE = Path(__file__).resolve().parent
 RE_KEYID = re.compile(r"^[A-Z0-9]{10}$")
 RE_EXT = re.compile(r"^\+?[0-9]{1,32}$")
@@ -135,10 +137,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     if demo:
         import tempfile
         data = Path(tempfile.gettempdir()) / "cme-web-demo-push"
-    store = cfgdir / "cme-phoneapp.json"
+    db = open_db(cfgdir)
     # SIP-Zugangsdaten der CME-Phone-Pools: der Router speichert Passwoerter verschluesselt (password 6/7),
     # die App braucht sie aber im Klartext -> cme-web merkt sie sich, wenn es sie setzt.
-    creds_path = cfgdir / "cme-phoneapp-creds.json"
     apns_dir = data / "apns"
     key_path, meta_path = apns_dir / "AuthKey.p8", apns_dir / "apns.json"
     # Android: Dienstkonto-Schlüssel für FCM (der push-relay liest ihn aus demselben Volume)
@@ -157,14 +158,11 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
              "gateway_port": int(os.environ.get("SIP_GW_PORT", "5062") or 5062),
              "localpush_port": int(os.environ.get("RELAY_LOCALPUSH_PORT", "5072") or 5072),
              "ssids": "", "sip_domains": []}
-        try:
-            s.update(json.loads(store.read_text()))
-        except (FileNotFoundError, ValueError):
-            pass
+        s.update(db.get("cme-phoneapp", {}))
         return s
 
     def save(s: dict) -> None:
-        _write(store, json.dumps(s, indent=1), 0o600)
+        db.put("cme-phoneapp", s)
 
     def exec_pw() -> str:
         """Passwort fuer die Telefon-Steuerung (CGI/Execute): nur Buchstaben/Ziffern, wie CME es verlangt."""
@@ -197,16 +195,13 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             return s
 
     def creds_all() -> dict:
-        try:
-            return json.loads(creds_path.read_text())
-        except (FileNotFoundError, ValueError):
-            return {}
+        return db.get("cme-phoneapp-creds", {})
 
     def creds_store(device: str, username: str, password: str) -> None:
         with lock:
             c = creds_all()
             c[device.upper()] = {"username": username, "password": password, "set": time.strftime("%Y-%m-%d %H:%M")}
-            _write(creds_path, json.dumps(c, indent=1), 0o600)
+            db.put("cme-phoneapp-creds", c)
 
     # fuer cme_web.py: Telefon anlegen/bearbeiten mit Passwort -> hier merken
     app.config["PHONEAPP_CREDS"] = creds_store
@@ -214,13 +209,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     # Mobilgeraete (iPhone, iPad, Vision Pro): melden sich nur an Flexisip an, jedes mit eigenem Namen
     # (z.B. MOBIphone) und Passwort, das cme-web prueft. Fuer CME bilden alle Mobilgeraete einer Nummer
     # EINEN Pool MOB<Nummer> (Ziel Flexisip), den sharedline.py anmeldet.
-    mobile_path = cfgdir / "cme-phoneapp-mobile.json"
-
     def mobiles() -> dict:
-        try:
-            return json.loads(mobile_path.read_text())
-        except (FileNotFoundError, ValueError):
-            return {}
+        return db.get("cme-phoneapp-mobile", {})
 
     # Abgemeldete Apps („Nicht stören“): bekommen keine Mitteilung „Übernehmen“. Auf der Platte, weil eine App sich
     # nach einem Neustart von cme-web nicht noch einmal abmeldet.
@@ -243,7 +233,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             _write(signed_off_path, json.dumps(sorted(off)), 0o600)
 
     def mobile_save(m: dict) -> None:
-        _write(mobile_path, json.dumps(m, indent=1), 0o600)
+        db.put("cme-phoneapp-mobile", m)
         write_flexisip_passwd(m)
         write_sip_aliases()
 
@@ -278,7 +268,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             print(f"Softphone: {flexisip_passwd} nicht beschreibbar ({e})", flush=True)
 
     # Adressen für Anrufe von draußen (Kamailio: kamailio/passwd2htable.py --aliases): <name>@SIP_PUBLIC_DOMAIN aus den
-    # Benutzern (Tab Benutzer, cme-users.json: E-Mail-Adresse -> Rufnummern). Ziel ist die erste Rufnummer mit
+    # Benutzern (Tab Benutzer, cme-users: E-Mail-Adresse -> Rufnummern). Ziel ist die erste Rufnummer mit
     # CME Phone (Mobilgerät), sonst die erste, die kein Fax ist. Volume softphone-data, in Kamailio nur lesbar.
     aliases_path = data / "sip-aliases"
 
@@ -293,10 +283,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         lines = ["version:1"] + [f"@d {d}" for d in doms[1:]]
         seen: set[str] = set()
         if dom:
-            try:
-                ud = json.loads((cfgdir / "cme-users.json").read_text())
-            except (OSError, ValueError):
-                ud = {}
+            ud = db.get("cme-users", {})
             users, seen_users = ud.get("users", {}), ud.get("seen", {})
             try:
                 faxnums = {x["number"] for x in (app.config.get("FAX") or {}).get("numbers", list)()}
@@ -725,10 +712,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
 
     def users_for_number(number: str) -> list[str]:
         """E-Mail-Adressen der Benutzer (Tab Benutzer), denen die Rufnummer zugeordnet ist."""
-        try:
-            users = json.loads((cfgdir / "cme-users.json").read_text()).get("users", {})
-        except (OSError, ValueError):
-            return []
+        users = db.get("cme-users", {}).get("users", {})
         return sorted(k for k, u in users.items()
                       if "@" in k and any(tail(n) == tail(number) for n in u.get("numbers", [])))
 

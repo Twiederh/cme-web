@@ -26,6 +26,8 @@ from pathlib import Path
 
 from flask import jsonify, request, send_file
 
+from db import open_db
+
 RE_NUM = re.compile(r"^\+?[0-9*#]{1,32}$")
 RE_EMAIL = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
 RE_NAME = re.compile(r"^[A-Za-z0-9 äöüÄÖÜß_.,()/+\-]{1,40}$")
@@ -49,6 +51,7 @@ class AppError(ValueError):
 
 def register(app, router, apply, demo: bool, ctx: dict) -> dict:
     cfgdir: Path = ctx["cfgdir"]
+    db = open_db(cfgdir)
     faxdir: Path = ctx["spool"] / "fax"
     outdir: Path = faxdir / "out"         # gesendete Faxe
     sounds = cfgdir / "sounds"
@@ -62,10 +65,7 @@ def register(app, router, apply, demo: bool, ctx: dict) -> dict:
 
     def data() -> dict:
         d = {"fax": [], "ivrs": []}
-        try:
-            d.update(json.loads((cfgdir / "cme-apps.json").read_text()))
-        except FileNotFoundError:
-            pass
+        d.update(db.get("cme-apps", {}))
         return d
 
     def dial_target(num: str) -> str:
@@ -133,8 +133,8 @@ def register(app, router, apply, demo: bool, ctx: dict) -> dict:
     def save(d: dict) -> None:
         cfgdir.mkdir(parents=True, exist_ok=True)
         dn_numbers = [n["number"] for n in ctx["numbers"]()]
-        files = {"cme-apps.json": json.dumps(d, indent=2, ensure_ascii=False),
-                 "extensions_cme.conf": extensions(d, dn_numbers)}
+        files = {"extensions_cme.conf": extensions(d, dn_numbers)}
+        db.put("cme-apps", d)
         for name, text in files.items():
             tmp = cfgdir / f".{name}.tmp"
             tmp.write_text(text, encoding="utf-8")
@@ -215,16 +215,10 @@ def register(app, router, apply, demo: bool, ctx: dict) -> dict:
         return r
 
     def queue_list() -> list[dict]:
-        try:
-            return json.loads((cfgdir / "cme-queues.json").read_text()).get("queues", [])
-        except FileNotFoundError:
-            return []
+        return db.get("cme-queues", {}).get("queues", [])
 
     def conf_list() -> list[dict]:
-        try:
-            return json.loads((cfgdir / "cme-conf.json").read_text()).get("rooms", [])
-        except (FileNotFoundError, ValueError):
-            return []
+        return db.get("cme-conf", {}).get("rooms", [])
 
     def dial_targets() -> list[dict]:
         import queues
@@ -234,11 +228,8 @@ def register(app, router, apply, demo: bool, ctx: dict) -> dict:
         taken = {f["number"]: f"Fax {f['number']}" for f in d["fax"]}
         taken.update({i["number"]: f"IVR {i['name']}" for i in d["ivrs"] if i.get("number")})
         taken.update({q["number"]: f"Warteschlange {q['name']}" for q in queue_list() if q.get("number")})
-        try:
-            for r in json.loads((cfgdir / "cme-conf.json").read_text()).get("rooms", []):
-                taken.update({n: f"Konferenz {r['name']}" for n in (r.get("number"), r.get("external")) if n})
-        except (FileNotFoundError, ValueError):
-            pass
+        for r in conf_list():
+            taken.update({n: f"Konferenz {r['name']}" for n in (r.get("number"), r.get("external")) if n})
         taken.pop(own, None)
         if number in taken:
             raise AppError(f"{number} ist schon vergeben ({taken[number]}).")

@@ -8,11 +8,11 @@ sys.path.insert(0, ROOT)
 import shutil
 P = tempfile.gettempdir() + "/cme-web-demo-push"
 shutil.rmtree(P, ignore_errors=True)
-try:
-    os.remove(tempfile.gettempdir() + "/cme-web-demo-vm/config/cme-phoneapp.json")
-except FileNotFoundError:
-    pass
+shutil.rmtree(tempfile.gettempdir() + "/cme-web-demo-vm", ignore_errors=True)
 import cme_web
+from pathlib import Path
+from db import open_db
+DB = open_db(Path(tempfile.gettempdir() + "/cme-web-demo-vm/config"))
 app = cme_web.create_app(cme_web.DemoRouter())
 c = app.test_client()
 def check(cond, msg): print("✓" if cond else "✗", msg); assert cond, msg
@@ -84,8 +84,7 @@ r = c.post("/client/v1/calls/20261122-160000-abcdef", json={"ext": "22", "on": T
 check(r.status_code == 400, "fremde Nebenstelle darf nicht schalten")
 # Mitteilungen: Push-Token eines Mobilgeräts, gehaltenes Gespräch -> Auftrag im outbox-Ordner des Relays
 import glob
-json.dump({"MOBIphone": {"number": "+4961874191283", "password": "x"}},
-          open(tempfile.gettempdir() + "/cme-web-demo-vm/config/cme-phoneapp-mobile.json", "w"))
+DB.put("cme-phoneapp-mobile", {"MOBIphone": {"number": "+4961874191283", "password": "x"}})
 r = c.post("/client/v1/push", json={"device": "mobiphone", "token": "ab" * 32, "env": "prod"}, headers=H)
 check(r.get_json().get("ok"), "Push-Token speichern")
 check(c.post("/client/v1/push", json={"device": "Fremd", "token": "ab" * 32}, headers=H).status_code == 400,
@@ -98,10 +97,9 @@ jobs = [json.load(open(f)) for p in (d + "/push", tempfile.gettempdir() + "/cme-
 check(len(jobs) == 1 and jobs[0]["token"] == "ab" * 32 and jobs[0]["payload"]["aps"]["category"] == "HELD_CALL"
       and jobs[0]["payload"]["held"]["localTag"] == "5006ab", "Mitteilung „gehalten“ für den Relay")
 # Eine App hält selbst (alle Apps einer Nummer sind für die CME EIN Pool): Mitteilung an die ANDEREN Apps
-mf = tempfile.gettempdir() + "/cme-web-demo-vm/config/cme-phoneapp-mobile.json"
-mm = json.load(open(mf)); mm["MOBipad"] = {"number": "+4961874191283", "password": "y",
+mm = DB.get("cme-phoneapp-mobile", {}); mm["MOBipad"] = {"number": "+4961874191283", "password": "y",
                                            "apns": {"token": "cd" * 32, "env": "sandbox"}}
-json.dump(mm, open(mf, "w"))
+DB.put("cme-phoneapp-mobile", mm)
 for p in (d + "/push", tempfile.gettempdir() + "/cme-web-demo-push"):
     for f in glob.glob(p + "/outbox/*.json"): os.remove(f)
 def outjobs():
@@ -147,11 +145,11 @@ check(c.post("/client/v1/held", json={"device": "MOBIphone", "held": "1", "callI
 check(c.post("/client/v1/held", json={"device": "SIPMacMini", "held": "1", "callId": "x"}, headers=H).get_json()["sent"] == 0,
       "Gerät ohne Mobil-Eintrag (Mac an der CME): nichts")
 # Android: FCM-Token speichern, Mitteilungen „gehalten“/„beendet“ als FCM-Auftrag
-mm = json.load(open(mf)); mm["MOBAndroid"] = {"number": "+4961874191283", "password": "z"}; json.dump(mm, open(mf, "w"))
+mm = DB.get("cme-phoneapp-mobile", {}); mm["MOBAndroid"] = {"number": "+4961874191283", "password": "z"}; DB.put("cme-phoneapp-mobile", mm)
 fcm_tok = "dcEhfVepSsKt:APA91b" + "x" * 120
 check(c.post("/client/v1/push", json={"device": "MOBAndroid", "fcm": fcm_tok}, headers=H).get_json().get("ok"),
       "FCM-Token speichern")
-check(json.load(open(mf))["MOBAndroid"]["fcm"]["token"] == fcm_tok, "FCM-Token im Mobilgerät")
+check(DB.get("cme-phoneapp-mobile", {})["MOBAndroid"]["fcm"]["token"] == fcm_tok, "FCM-Token im Mobilgerät")
 check(c.post("/client/v1/push", json={"device": "MOBAndroid", "fcm": "a b"}, headers=H).status_code == 400,
       "ungültiger FCM-Token -> 400")
 for p in (d + "/push", tempfile.gettempdir() + "/cme-web-demo-push"):
@@ -194,7 +192,7 @@ check(c.delete("/client/v1/recordings/20261122-150000-abc123?ext=21", headers=H)
 os.environ.update(SIP_DOMAIN="cme.local", CME_HOST="192.168.11.4", VM_HOST_IP="192.168.1.110", SIP_GW_NAME="sip-gw.example.de")
 r = c.post("/api/phoneapp/mobiles/MOBIphone/password", json={})
 check(r.get_json().get("ok"), "neues Passwort für MOBIphone")
-pw = json.load(open(tempfile.gettempdir() + "/cme-web-demo-vm/config/cme-phoneapp-mobile.json"))["MOBIphone"]["password"]
+pw = DB.get("cme-phoneapp-mobile", {})["MOBIphone"]["password"]
 pf = [open(p + "/flexisip-passwd").read() for p in (d + "/push", P) if os.path.exists(p + "/flexisip-passwd")]
 check(len(pf) == 1, "flexisip-passwd geschrieben")
 lines = pf[0].splitlines()
@@ -241,7 +239,7 @@ other = next((n for n in nums if tail(n["number"]) != tail("+4961874191283")), N
 if other:
     r = c.post("/api/phoneapp/mobiles/MOBIphone/number", json={"dn": other["tag"]}, headers=HX0)
     check(r.get_json().get("ok") and r.get_json()["number"] == other["number"], f"Nummer geändert {r.get_json()}")
-    mm = json.load(open(mf))["MOBIphone"]
+    mm = DB.get("cme-phoneapp-mobile", {})["MOBIphone"]
     check(mm["number"] == other["number"] and mm["password"] == pw, "neue Nummer, Passwort unverändert")
     pf = [open(p + "/flexisip-passwd").read() for p in (d + "/push", P) if os.path.exists(p + "/flexisip-passwd")][0]
     check(f"{other['number']}@cme.local md5:{ha1} ; MOBIphone" in pf, "Passwortdatei mit neuer Nummer")
@@ -253,7 +251,7 @@ if other:
     check(c.post("/api/phoneapp/mobiles/MOBIphone/number", json={"dn": "999"}, headers=HX0).status_code == 400,
           "unbekannte Rufnummer -> 400")
     # zurück, damit die folgenden Tests die alte Nummer sehen
-    mm = json.load(open(mf)); mm["MOBIphone"]["number"] = "+4961874191283"; json.dump(mm, open(mf, "w"))
+    mm = DB.get("cme-phoneapp-mobile", {}); mm["MOBIphone"]["number"] = "+4961874191283"; DB.put("cme-phoneapp-mobile", mm)
 else:
     print("Hinweis: Demo-Anlage hat keine zweite Rufnummer, Test „Nummer ändern“ übersprungen")
 # Adressen für Anrufe von draußen aus den Benutzern (E-Mail -> erste Rufnummer), nur Domain SIP_PUBLIC_DOMAIN
@@ -264,11 +262,9 @@ c.put("/api/users/carl@anders.de", json={"numbers": ["+4961874191284"]}, headers
 al = [open(p + "/sip-aliases").read() for p in (d + "/push", P) if os.path.exists(p + "/sip-aliases")]
 check(al and al[0] == "version:1\nanna.b +4961874191283\n", f"sip-aliases {al} (Nummer mit CME Phone zuerst)")
 # Anzeigename aus der letzten Anmeldung (seen) für P-Asserted-Identity nach draußen
-for uf in (d + "/cfg/cme-users.json", tempfile.gettempdir() + "/cme-web-demo-vm/config/cme-users.json"):
-    if os.path.exists(uf):
-        ud = json.load(open(uf))
-        ud.setdefault("seen", {})["anna.b@example.de"] = {"name": "Anna <Bär>: \"B.\""}
-        json.dump(ud, open(uf, "w"))
+ud = DB.get("cme-users", {})
+ud.setdefault("seen", {})["anna.b@example.de"] = {"name": "Anna <Bär>: \"B.\""}
+DB.put("cme-users", ud)
 c.put("/api/users/carl@anders.de", json={"numbers": ["+4961874191285"]}, headers=HX)
 al = [open(p + "/sip-aliases").read() for p in (d + "/push", P) if os.path.exists(p + "/sip-aliases")]
 check(al and al[0] == "version:1\nanna.b +4961874191283 Anna Bär B.\n", f"sip-aliases mit Namen {al}")

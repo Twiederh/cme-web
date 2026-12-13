@@ -7,13 +7,12 @@ ganze Datei, sondern die Unterschiede zur von CME erzeugten Fassung als Regeln
 "create profile" erneut an. Dafuer wird router.configure() umhuellt: Enthaelt eine
 Konfiguration "create profile", werden danach die angepassten Dateien neu geschrieben.
 
-Ablage: <PHONECFG_DIR>/phonecfg.json (Regeln) und orig/<datei> (letzte Fassung von CME).
+Ablage: Datenbank in <PHONECFG_DIR> (db.py, phonecfg: Regeln) und orig/<datei> (letzte Fassung von CME).
 Wird aus firmware.register() eingehaengt; Oberflaeche: static/phonecfg.js (Tab Telefone).
 """
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import tempfile
@@ -25,6 +24,8 @@ from pathlib import Path
 from flask import jsonify, request, send_file
 
 import media
+
+from db import open_db
 
 BASE = Path(__file__).resolve().parent
 RE_NAME = re.compile(r"^[A-Za-z0-9_.\-]{1,80}\.xml$")
@@ -197,20 +198,15 @@ def register(app, router, apply) -> None:
     files = media.DemoFiles(router) if demo else media.RouterFiles(router)
     store = Path(os.environ.get("PHONECFG_DIR") or os.environ.get("VM_CONFIG_DIR") or "/data/asterisk")
     if demo:
-        store = Path(tempfile.gettempdir()) / "cme-web-demo-phonecfg"
+        store = Path(tempfile.gettempdir()) / "cme-web-demo-vm" / "config"
+    db = open_db(store)
     lock = threading.Lock()
 
     def load_rules() -> dict:
-        try:
-            return json.loads((store / "phonecfg.json").read_text())
-        except (FileNotFoundError, ValueError):
-            return {}
+        return db.get("phonecfg", {})
 
     def save_rules(d: dict) -> None:
-        store.mkdir(parents=True, exist_ok=True)
-        tmp = store / ".phonecfg.json.tmp"
-        tmp.write_text(json.dumps(d, indent=2, ensure_ascii=False))
-        tmp.replace(store / "phonecfg.json")
+        db.put("phonecfg", d)
 
     def orig_path(name: str) -> Path:
         return store / "orig" / name

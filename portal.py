@@ -11,7 +11,7 @@ Zwei Rollen:
       - Gespraechsaufzeichnungen, an denen eine der eigenen Rufnummern beteiligt war (anhoeren, herunterladen)
 
 Welche Rufnummern (Durchwahlen, Faxnummern) zu welchem Benutzer gehoeren, legt der Administrator fest
-(Tab Benutzer). Ablage: <VM_CONFIG_DIR>/cme-users.json.
+(Tab Benutzer). Ablage: Datenbank (db.py, cme-users).
 
 Die Benutzerseite nutzt fuer Aktionen die vorhandenen API-Aufrufe; guard() laesst fuer Benutzer nur diese
 zu und prueft, dass Postfach, Fax oder Telefon zu den eigenen Rufnummern gehoert.
@@ -27,6 +27,8 @@ from pathlib import Path
 
 from flask import jsonify, redirect, request, send_file
 
+from db import open_db
+
 BASE = Path(__file__).resolve().parent
 RE_NUM = re.compile(r"^\+?[0-9*#]{1,32}$")
 
@@ -36,23 +38,17 @@ class PortalError(ValueError):
 
 
 def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
-    store = cfgdir / "cme-users.json"
+    db = open_db(cfgdir)
     lock = threading.Lock()
 
     def load() -> dict:
-        try:
-            d = json.loads(store.read_text())
-        except (FileNotFoundError, ValueError):
-            d = {}
+        d = db.get("cme-users", {})
         d.setdefault("users", {})
         d.setdefault("seen", {})
         return d
 
     def save(d: dict) -> None:
-        store.parent.mkdir(parents=True, exist_ok=True)
-        tmp = store.with_name("." + store.name + ".tmp")
-        tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False))
-        tmp.replace(store)
+        db.put("cme-users", d)
         # Adressen für Anrufe von draußen (phoneapp.write_sip_aliases) neu schreiben
         f = app.config.get("SIP_ALIASES")
         if f:

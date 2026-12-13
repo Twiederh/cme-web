@@ -31,13 +31,14 @@ Konferenzraeume (Asterisk ConfBridge)
 
 from __future__ import annotations
 
-import json
 import re
 import threading
 import time
 from pathlib import Path
 
 from flask import jsonify, request, send_file
+
+from db import open_db
 
 BASE = Path(__file__).resolve().parent
 RE_NUM = re.compile(r"^\+?[0-9*#]{1,32}$")
@@ -596,21 +597,18 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
     # Konferenzraeume (Asterisk ConfBridge)
     # =====================================================================
 
-    store = cfgdir / "cme-conf.json"
+    db = open_db(cfgdir)
 
     def data() -> dict:
-        try:
-            d = json.loads(store.read_text())
-        except (FileNotFoundError, ValueError):
-            d = {}
+        d = db.get("cme-conf", {})
         d.setdefault("rooms", [])
         return d
 
     def music() -> list[dict]:
         try:
             return [{"id": m["id"], "name": m["name"]}
-                    for m in json.loads((cfgdir / "cme-queues.json").read_text()).get("music", [])]
-        except (FileNotFoundError, ValueError, KeyError):
+                    for m in db.get("cme-queues", {}).get("music", [])]
+        except KeyError:
             return []
 
     def profiles(r: dict) -> str:
@@ -662,9 +660,9 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
 
     def save(d: dict) -> None:
         cfgdir.mkdir(parents=True, exist_ok=True)
-        files = {"cme-conf.json": json.dumps(d, indent=2, ensure_ascii=False),
-                 "extensions_conf.conf": dialplan(d),
+        files = {"extensions_conf.conf": dialplan(d),
                  "confbridge_cme.conf": "; Von cme-web erzeugt\n\n" + "\n".join(profiles(r) for r in d["rooms"])}
+        db.put("cme-conf", d)
         for name, text in files.items():
             tmp = cfgdir / f".{name}.tmp"
             tmp.write_text(text, encoding="utf-8")
@@ -719,17 +717,11 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
 
     def taken_numbers(d: dict, own_id) -> dict[str, str]:
         taken = {}
-        try:
-            apps = json.loads((cfgdir / "cme-apps.json").read_text())
-            taken.update({f["number"]: f"Fax {f['number']}" for f in apps.get("fax", [])})
-            taken.update({i["number"]: f"Sprachmenü {i['name']}" for i in apps.get("ivrs", []) if i.get("number")})
-        except (FileNotFoundError, ValueError):
-            pass
-        try:
-            qs = json.loads((cfgdir / "cme-queues.json").read_text()).get("queues", [])
-            taken.update({q["number"]: f"Warteschlange {q['name']}" for q in qs if q.get("number")})
-        except (FileNotFoundError, ValueError):
-            pass
+        apps = db.get("cme-apps", {})
+        taken.update({f["number"]: f"Fax {f['number']}" for f in apps.get("fax", [])})
+        taken.update({i["number"]: f"Sprachmenü {i['name']}" for i in apps.get("ivrs", []) if i.get("number")})
+        qs = db.get("cme-queues", {}).get("queues", [])
+        taken.update({q["number"]: f"Warteschlange {q['name']}" for q in qs if q.get("number")})
         for r in d["rooms"]:
             if r["id"] != own_id:
                 for num in (r["number"], r.get("external", "")):
@@ -841,10 +833,7 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
         need()
         with conf_lock:
             d = data()
-            try:
-                ivrs = json.loads((cfgdir / "cme-apps.json").read_text()).get("ivrs", [])
-            except (FileNotFoundError, ValueError):
-                ivrs = []
+            ivrs = db.get("cme-apps", {}).get("ivrs", [])
             used = [i["name"] for i in ivrs
                     if any(a.get("action") == "conf" and a.get("target") == str(rid)
                            for a in [*(i.get("keys") or {}).values(), i.get("on_timeout") or {}, i.get("on_invalid") or {}])]

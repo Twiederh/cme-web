@@ -19,12 +19,13 @@ Die Prüflogik (evaluate, fix_lines) ist ohne Flask testbar (tests/test_setupsta
 from __future__ import annotations
 
 import ipaddress
-import json
 import os
 import re
 import threading
 import time
 from pathlib import Path
+
+from db import open_db
 
 CODEC_TAG = "3"
 CODEC_LINES = ["voice class codec 3", " codec preference 1 g722-64", " codec preference 2 g711alaw",
@@ -508,10 +509,7 @@ def register(app, router, apply, demo: bool, cfgdir: Path) -> None:
             return dns_cache["res"], dns_cache["err"]
 
     def acme_settings() -> dict:
-        try:
-            return json.loads((cfgdir / "cme-acme.json").read_text())
-        except (OSError, ValueError):
-            return {}
+        return open_db(cfgdir).get("cme-acme", {})
 
     def pilot() -> str:
         vm = app.config.get("VOICEMAIL") or {}

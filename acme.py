@@ -6,11 +6,10 @@ https://go-acme.github.io/lego/dns/). Ablage im Volume softphone-data:
   /data/push/acme/              Konto und Zertifikate von lego
   /data/push/tls/cert.pem       Zertifikat mit Kette  } liest Kamailio (TLS_CERT_DIR), übernimmt Änderungen
   /data/push/tls/key.pem        privater Schlüssel    } binnen 20 s ohne Neustart (tls.reload)
-Einstellungen (mit den Zugangsdaten) in cme-acme.json (0600). Verlängert wird automatisch 30 Tage vor Ablauf.
+Einstellungen (mit den Zugangsdaten) in der Datenbank (db.py, cme-acme). Verlängert wird automatisch 30 Tage vor Ablauf.
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
@@ -20,6 +19,8 @@ import time
 from pathlib import Path
 
 from flask import jsonify, request
+
+from db import open_db
 
 LEGO = os.environ.get("LEGO_BIN", "/usr/local/bin/lego")
 MASK = "********"
@@ -126,7 +127,7 @@ def lego_file(domain: str) -> str:
 
 
 def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
-    store = cfgdir / "cme-acme.json"
+    db = open_db(cfgdir)
     acme_dir = data / "acme"
     tls_dir = data / "tls"
     lock = threading.Lock()
@@ -139,17 +140,11 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
     def settings() -> dict:
         s = {"domains": default_domains(), "provider": "allinkl", "env": {}, "email": "", "resolver": "1.1.1.1:53",
              "staging": False, "auto": True}
-        try:
-            s.update(json.loads(store.read_text()))
-        except (FileNotFoundError, ValueError):
-            pass
+        s.update(db.get("cme-acme", {}))
         return s
 
     def save(s: dict) -> None:
-        tmp = store.with_suffix(".tmp")
-        tmp.write_text(json.dumps(s, indent=1))
-        os.chmod(tmp, 0o600)
-        tmp.replace(store)
+        db.put("cme-acme", s)
 
     def current() -> dict | None:
         try:

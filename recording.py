@@ -11,7 +11,7 @@ Router:  media profile recorder / media class ... siprec an den gewaehlten Trunk
          Vorwahl voranstellen; der Dial-Peer wird auf die Kopie umgestellt (Ausschalten stellt ihn zurueck).
 Asterisk: cme/extensions_rec.conf mit [cme-recnotice]: Ansage als Early Media, dann zur Nummer
           (Fax-Nummern ohne Ansage, IVR/Konferenz/Warteschlange direkt in Asterisk).
-Recorder: liest cme-recording.json (Einstellungen, interne und eigene Rufnummern),
+Recorder: liest cme-recording.json (Kopie aus der Datenbank: Einstellungen, interne und eigene Rufnummern),
           schreibt Aufnahmen und .status.json nach VM_REC_DIR.
 Ein/Aus waehrend des Gespraechs: .control.json in VM_REC_DIR (Weboberflaeche und Telefondienst /ipphone/rec);
 Modus "demand" = jedes Gespraech beginnt ohne Aufnahme.
@@ -31,6 +31,8 @@ from pathlib import Path
 from flask import Response, jsonify, request, send_file
 
 import translation as _tr
+
+from db import open_db
 
 RE_EMAIL = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
 RE_NUM = re.compile(r"^\+?[0-9]{1,32}$")
@@ -53,6 +55,7 @@ class RecError(ValueError):
 
 def register(app, router, apply, demo: bool, ctx: dict) -> None:
     cfgdir: Path = ctx["cfgdir"]
+    db = open_db(cfgdir)
     host_ip: str = ctx["host_ip"]
     ami = ctx["ami"]
     tools = ctx["tools"]          # Sprachausgabe aus vmapps.py
@@ -69,10 +72,7 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
         s = {"enabled": True, "transcript": True, "mail": False, "emails": {}, "default_email": "",
              "retention_days": 90, "min_secs": 3, "notice": True, "prefix": "8199", "notice_tts": None,
              "peers": [], "internal": [], "own": [], "mode": "always"}
-        try:
-            s.update(json.loads((cfgdir / "cme-recording.json").read_text()))
-        except (FileNotFoundError, ValueError):
-            pass
+        s.update(db.get("cme-recording", {}))
         return s
 
     def own_numbers() -> list[str]:
@@ -95,10 +95,7 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
         for n in sorted({x for x in s.get("internal") or [] if x.startswith("+") and x[1:].isdigit()}):
             out += [f"exten => {p}{n[1:]},1,Set(RNUM={n})", " same => n,Goto(cme-recnotice-run,s,1)"]
         # Faxe ohne Ansage (die wuerde die Faxuebertragung stoeren)
-        try:
-            faxes = [f["number"] for f in json.loads((cfgdir / "cme-apps.json").read_text()).get("fax", [])]
-        except (FileNotFoundError, ValueError):
-            faxes = []
+        faxes = [f["number"] for f in db.get("cme-apps", {}).get("fax", [])]
         for n in sorted(set(faxes)):
             out += [f"exten => {p}{n.lstrip('+')},1,Goto(cme-numbers,{n},1)"]
         out += ["", "[cme-recnotice-run]",
@@ -122,8 +119,10 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
             except Exception:
                 pass
         cfgdir.mkdir(parents=True, exist_ok=True)
-        for name, text in (("cme-recording.json", json.dumps(s, indent=2, ensure_ascii=False)),
-                           ("extensions_rec.conf", asterisk_conf(s))):
+        # der Recorder-Container liest seine Einstellungen aus der Datei
+        files = {"cme-recording.json": json.dumps(s, indent=2, ensure_ascii=False), "extensions_rec.conf": asterisk_conf(s)}
+        db.put("cme-recording", s)
+        for name, text in files.items():
             tmp = cfgdir / f".{name}.tmp"
             tmp.write_text(text, encoding="utf-8")
             tmp.replace(cfgdir / name)
