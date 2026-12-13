@@ -36,7 +36,7 @@
         ${open === u.key ? `<tr><td colspan="5"><form data-uform="${esc(u.key)}">
           <div style="display:flex;flex-wrap:wrap;gap:4px 18px;margin:4px 0 10px">${D.numbers.map(n => `<label class="check" style="margin:0">
             <input type="checkbox" name="n" value="${esc(n.number)}" ${u.numbers.includes(n.number) ? "checked" : ""}> ${esc(numLabel(n))}</label>`).join("")
-            || '<span class="muted">Keine Rufnummern am Router gefunden.</span>'}</div>
+            || '<span class="muted">Noch keine Rufnummern angelegt.</span>'}</div>
           ${D.domains && D.domains.length ? `<div class="row"><div><label>Absender bei Anrufen nach draußen (SIP-Adresse)</label>
             <select name="sd"><option value="">wie die E-Mail-Adresse (${esc(u.key.split("@")[0])}@${esc(u.key.split("@").pop())})</option>
             ${D.domains.map(d => `<option value="${esc(d)}" ${u.sip_domain === d ? "selected" : ""}>${esc(u.key.split("@")[0])}@${esc(d)}</option>`).join("")}

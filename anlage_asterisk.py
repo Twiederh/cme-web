@@ -73,6 +73,7 @@ class AsteriskAnlage:
         self.db = open_db(cfgdir)
         self.datei = Path(cfgdir) / "extensions_anlage.conf"
         self.ami = None if demo else ami_verbindung()
+        self.demo = demo
         self.lock = threading.RLock()
         self.meldung = ""                  # warum Asterisk den Stand noch nicht hat
         self.halten: Halten | None = None  # register()
@@ -127,7 +128,7 @@ class AsteriskAnlage:
                 if self.offen and self.ami:
                     self.ami.command("dialplan reload")
                     self.offen = False
-                self.meldung = "" if not self.offen or self.ami else "VM_AMI_SECRET ist nicht gesetzt, Asterisk lädt Änderungen nicht."
+                self.meldung = "" if not self.offen or self.ami or self.demo else "VM_AMI_SECRET ist nicht gesetzt, Asterisk lädt Änderungen nicht."
             except OSError as e:
                 self.offen = True
                 self.meldung = f"Asterisk hat die Änderung noch nicht übernommen ({e}). cme-web versucht es weiter."
@@ -257,9 +258,17 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     def on_err(e):
         return jsonify(ok=False, error=str(e)), 400
 
-    @app.get("/static/tabs.js")
-    def tabs_js():
-        return send_file(BASE / "static" / "tabs.js", mimetype="text/javascript", max_age=0)
+    @app.get("/static/anlage.js")
+    def anlage_js():
+        return send_file(BASE / "static" / "anlage.js", mimetype="text/javascript", max_age=0)
+
+    @app.get("/")
+    def index():
+        # eigene Startseite, nur Kopf und Stile aus der Oberfläche der CME
+        kopf = (BASE / "static" / "index.html").read_text(encoding="utf-8").split("</head>", 1)[0]
+        return (kopf.replace("<title>CME Telefonanlage</title>", "<title>Telefonanlage</title>") + "</head>\n"
+                + (BASE / "static" / "anlage.html").read_text(encoding="utf-8")), 200, {
+            "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache"}
 
     @app.get("/api/anlage")
     def anlage_get():

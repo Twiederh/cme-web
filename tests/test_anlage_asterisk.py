@@ -160,8 +160,10 @@ i = c.get("/client/v1/info?ext=21&device=LABa", headers={"Authorization": f"Bear
 check(i["ok"] and i["mobile_auth"]["username"] == "LABa" and i["cme_host"] == "anlage.test" and i["cme_ip"] == "", "Info für die App")
 for pfad in ("/", "/api/users", "/api/phonebook", "/api/phonebook/speeddials", "/api/phoneapp", "/api/phoneapp/devices",
              "/api/sharedline", "/api/acme", "/healthz", "/api/auth/info", "/api/user", "/static/phoneapp.js",
-             "/static/tabs.js", "/static/users.js", "/static/phonebook.js", "/static/acme.js"):
+             "/static/anlage.js", "/static/users.js", "/static/phonebook.js", "/static/acme.js"):
     check(c.get(pfad).status_code == 200, f"{pfad} geht")
+seite = c.get("/").get_data(as_text=True)
+check("anschluss-card" in seite and "CME Telefonanlage" not in seite and "f-phone" not in seite, "eigene Startseite ohne CME-Teile")
 check([x["tag"] for x in c.get("/api/phoneapp/devices").get_json()["numbers"]] == ["21", "22"], "Anschlüsse im Formular")
 check(c.post("/api/phonebook/entries", json={"number": "061871234", "name": "Max"}).get_json()["ok"], "Telefonbuch")
 check(c.post("/api/phonebook/collect", json={}).get_json()["ok"], "keine Anrufliste der CME")

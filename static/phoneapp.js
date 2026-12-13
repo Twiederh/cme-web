@@ -10,6 +10,8 @@
   }
   card.innerHTML = `<h2>CME Phone (Softphone)</h2><div class="body" id="pa-body"><div class="empty">Lädt …</div></div>`;
   let reveal = false;
+  // Ohne CME (ANLAGE=asterisk) stehen die Geräte im Tab „Anlage“
+  const ohneCme = typeof META !== "undefined" && META.anlage === "asterisk";
 
   const ago = (t) => {
     if (!t) return "–";
@@ -46,9 +48,9 @@
     const lp = r.last_push && r.last_push.time
       ? `${esc(r.last_push.from || "?")} – ${esc(r.last_push.via || "…")} (${ago(r.last_push.time)})` : '<span class="muted">noch keiner</span>';
     b.innerHTML = `
-      <div class="hint">Die App meldet sich über das SIP-Gateway (Kamailio) an CME an. Schläft die App, weckt sie der push-relay:
-        im Heim-WLAN direkt über Local Push, unterwegs über Apple (APNs). Am Router wird jede App als Telefon vom Typ
-        <b>CME Phone</b> angelegt (Gerätename <span class="mono">${esc(j.prefix)}&lt;Nebenstelle&gt;</span>, Tab Telefone).</div>
+      <div class="hint">${ohneCme ? "Geräte anlegen und einrichten: Tab <b>Anlage</b>. Schläft" : "Die App meldet sich über das SIP-Gateway (Kamailio) an CME an. Schläft"} die App, weckt sie der push-relay:
+        im Heim-WLAN direkt über Local Push, unterwegs über Apple (APNs).${ohneCme ? "" : ` Am Router wird jede App als Telefon vom Typ
+        <b>CME Phone</b> angelegt (Gerätename <span class="mono">${esc(j.prefix)}&lt;Nebenstelle&gt;</span>, Tab Telefone).`}</div>
 
       <h3>Status</h3>
       <div class="kv"><span class="muted">push-relay</span><span>${relay}</span></div>
@@ -60,7 +62,7 @@
       <div class="kv"><span class="muted">Letzter Anruf-Push</span><span>${lp}</span></div>
       <div class="kv"><span class="muted">Letzter APNs-Versand</span><span class="mono">${esc((r.apns || {}).last_result || "–")}</span></div>
 
-      <h3>Geräte (Pools vom Typ Softphone)</h3>
+      ${ohneCme ? "" : `<h3>Geräte (Pools vom Typ Softphone)</h3>
       <div class="hint">Der <b>Mac</b> meldet sich wie Cisco Jabber direkt an CME an – als Telefon vom Typ <b>Softphone</b>
         (Tab Telefone) mit frei wählbarem Gerätenamen, z. B. <span class="mono">SIPMacMini</span>; denselben Namen in der App eintragen.
         CME speichert Passwörter verschlüsselt, deshalb merkt cme-web sie sich; fehlt eins, hier <b>Zugangsdaten setzen</b>.</div>
@@ -96,20 +98,20 @@
           <input id="pa-mob-name" placeholder="MOBIphone" size="14">
           <select id="pa-mob-dn">${d.numbers.map(n =>
             `<option value="${esc(n.tag)}">${esc(n.number)}${n.shared ? "" : " (wird Shared Line)"}</option>`).join("")}</select>
-          <button class="small" data-act="mob-add">Hinzufügen</button></span></div>` : ""}
+          <button class="small" data-act="mob-add">Hinzufügen</button></span></div>` : ""}`}
 
       <h3>Einrichtung in der App</h3>
-      <div class="hint">Am einfachsten: unter Mobilgeräte beim Gerät <b>QR-Code</b> wählen (geht auch per Mail an den Benutzer).
+      <div class="hint">Am einfachsten: ${ohneCme ? "im Tab Anlage" : "unter Mobilgeräte"} beim Gerät <b>QR-Code</b> wählen (geht auch per Mail an den Benutzer).
         Von Hand: iPhone/iPad <b>Einstellungen → Apps → CME Phone</b>. Mac: Menüleiste → <b>Einstellungen</b>.
-        Mehr braucht die App nicht – den Rest (Gateway, CME, Local Push, Voicemail-Nummer) holt sie sich hier ab.</div>
+        Mehr braucht die App nicht – den Rest (Gateway, ${ohneCme ? "" : "CME, "}Local Push, Voicemail-Nummer) holt sie sich hier ab.</div>
       <div class="kv"><span class="muted">cme-web-Adresse</span><span class="mono">${esc(j.url)}</span></div>
       <div class="kv"><span class="muted">App-Schlüssel</span><span><span class="mono">${secretTxt(j.token)}</span>
         <button class="small" data-act="reveal">${reveal ? "Verbergen" : "Anzeigen"}</button>
         <button class="small" data-act="copy" data-v="${esc(j.token)}">Kopieren</button>
         <button class="small" data-act="renew" data-what="token">Neu erzeugen</button></span></div>
-      <div class="kv"><span class="muted">Nebenstelle</span><span>Rufnummer der ersten Leitung des Telefons</span></div>
+      <div class="kv"><span class="muted">Nebenstelle</span><span>${ohneCme ? "Nummer des Anschlusses" : "Rufnummer der ersten Leitung des Telefons"}</span></div>
 
-      <h3>Tischtelefon-Steuerung (Mac)</h3>
+      ${ohneCme ? "" : `<h3>Tischtelefon-Steuerung (Mac)</h3>
       <div class="hint">Der Mac steuert ein Cisco-Tischtelefon über dessen Webserver (CGI/Execute). Das Telefon prüft die
         Zugangsdaten über die <b>Authentication URL</b> – CMEs eigenes <span class="mono">authenticate.asp</span> kennt nur
         SCCP-Telefone, deshalb beantwortet cme-web die Abfrage. Die Mac-App übernimmt Benutzer und Passwort automatisch.
@@ -123,7 +125,7 @@ telephony-service
       <div class="kv"><span class="muted">Benutzer</span><span class="mono">${esc(j.exec_user)}</span></div>
       <div class="kv"><span class="muted">Passwort</span><span><span class="mono">${secretTxt(j.exec_password)}</span>
         <button class="small" data-act="copy" data-v="${esc(j.exec_password)}">Kopieren</button>
-        <button class="small" data-act="renew" data-what="exec">Neu erzeugen</button></span></div>
+        <button class="small" data-act="renew" data-what="exec">Neu erzeugen</button></span></div>`}
 
       <h3>Push-Gateway und Local Push</h3>
       <form id="f-pa-set">

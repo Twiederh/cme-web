@@ -989,11 +989,6 @@ def create_app(router, web_user: str = "", web_pass: str = "") -> Flask:
         cfgdir = Path(tempfile.gettempdir()) / "cme-web-demo-anlage" if demo \
             else Path(os.environ.get("VM_CONFIG_DIR", "/data/asterisk"))
         anlage_asterisk.register(app, router, demo, cfgdir)
-
-        @app.get("/")
-        def index_anlage():
-            return (BASE / "static" / "index.html").read_text(encoding="utf-8"), 200, {
-                "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache"}
         return app
 
     if not isinstance(router, DemoRouter):
