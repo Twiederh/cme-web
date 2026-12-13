@@ -2,9 +2,13 @@
 # Startet Asterisk als Voicemail fuer CME. Konfiguration aus Vorlagen + Umgebungsvariablen.
 set -euo pipefail
 
+# cme = Voicemail fuer die CME, asterisk = Asterisk ist selbst die Anlage (hinter Kamailio, SIP auf UDP 5080)
+ANLAGE="${ANLAGE:-cme}"
+case "$ANLAGE" in cme|asterisk) ;; *) echo "ANLAGE=$ANLAGE unbekannt (cme oder asterisk)" >&2; exit 1 ;; esac
+
 missing=""
 [ -n "${HOST_IP:-}" ] || missing="$missing VM_HOST_IP"
-[ -n "${CME_IP:-}" ] || missing="$missing CME_HOST"
+[ -n "${CME_IP:-}" ] || [ "$ANLAGE" = asterisk ] || missing="$missing CME_HOST"
 [ -n "${AMI_SECRET:-}" ] || missing="$missing VM_AMI_SECRET"
 if [ -n "$missing" ]; then
   # Nicht neu starten lassen, sondern warten, bis die Variablen gesetzt sind
@@ -14,8 +18,13 @@ fi
 # Neuere Docker-Versionen geben Containern ein riesiges Datei-Limit (~1 Mrd.).
 # Asterisk bleibt damit beim Start nach den Codecs haengen -> Limit senken.
 ulimit -n "${ASTERISK_NOFILE:-65536}" 2>/dev/null || true
-RTP_START="${RTP_START:-10000}"
-RTP_END="${RTP_END:-10049}"
+if [ "$ANLAGE" = asterisk ]; then
+  RTP_START="${RTP_START:-40200}"
+  RTP_END="${RTP_END:-40399}"
+else
+  RTP_START="${RTP_START:-10000}"
+  RTP_END="${RTP_END:-10049}"
+fi
 # Eigenes Docker-Netz: dort spricht Asterisk direkt, sonst mit HOST_IP
 LOCAL_NET="${LOCAL_NET:-$( (ip -o -4 route show scope link 2>/dev/null || true) | awk 'NR==1 {print $1}')}"
 LOCAL_NET="${LOCAL_NET:-172.16.0.0/12}"
@@ -35,8 +44,14 @@ for f in queues.conf musiconhold.conf; do
 done
 mkdir -p /etc/asterisk/cme/sounds /etc/asterisk/cme/moh /var/spool/asterisk/voicemail/fax/out
 
-for src in /opt/cme-asterisk/*.conf; do
-  sed -e "s|@HOST_IP@|${HOST_IP}|g" -e "s|@CME_IP@|${CME_IP}|g" \
+sources=(/opt/cme-asterisk/*.conf)
+if [ "$ANLAGE" = asterisk ]; then
+  sources+=(/opt/cme-anlage/*.conf)   # danach: ueberschreibt gleichnamige
+  [ -e /etc/asterisk/cme/pjsip_anlage.conf ] || : > /etc/asterisk/cme/pjsip_anlage.conf
+  [ -e /etc/asterisk/cme/extensions_anlage.conf ] || printf '[von-geraet]\n[anrufer]\n' > /etc/asterisk/cme/extensions_anlage.conf
+fi
+for src in "${sources[@]}"; do
+  sed -e "s|@HOST_IP@|${HOST_IP}|g" -e "s|@CME_IP@|${CME_IP:-}|g" \
       -e "s|@AMI_SECRET@|${AMI_SECRET}|g" -e "s|@LOCAL_NET@|${LOCAL_NET}|g" \
       -e "s|@RTP_START@|${RTP_START}|g" -e "s|@RTP_END@|${RTP_END}|g" \
       "$src" > "/etc/asterisk/$(basename "$src")"
@@ -47,5 +62,5 @@ mkdir -p /var/spool/asterisk/voicemail/default /run/asterisk
 chown -R asterisk:asterisk /etc/asterisk /var/spool/asterisk /var/lib/asterisk /var/log/asterisk /run/asterisk
 chmod -R g+rwX,u+rwX /etc/asterisk/cme /var/spool/asterisk/voicemail
 
-echo "Asterisk-Voicemail: HOST_IP=${HOST_IP} CME_IP=${CME_IP} LOCAL_NET=${LOCAL_NET} RTP ${RTP_START}-${RTP_END}"
+echo "Asterisk (Betrieb ${ANLAGE}): HOST_IP=${HOST_IP} CME_IP=${CME_IP:-} LOCAL_NET=${LOCAL_NET} RTP ${RTP_START}-${RTP_END}"
 exec asterisk -f -U asterisk -G asterisk -vv

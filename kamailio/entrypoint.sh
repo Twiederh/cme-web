@@ -4,7 +4,13 @@ set -eu
 
 : "${HOST_IP:?HOST_IP = LAN-IP des Docker-Hosts setzen}"
 : "${CME_IP:?CME_IP (CME_HOST im Stack) = IP der Anlage setzen}"
-CME_PORT="${CME_PORT:-5060}"
+# ANLAGE=asterisk: Betrieb ohne CME, CME_IP ist dann die feste IP von Asterisk
+ANLAGE="${ANLAGE:-cme}"
+case "$ANLAGE" in
+  cme) CME_PORT="${CME_PORT:-5060}" ;;
+  asterisk) CME_PORT="${CME_PORT:-5080}" ;;
+  *) echo "kamailio: ANLAGE=$ANLAGE unbekannt (cme oder asterisk)" >&2; exit 1 ;;
+esac
 SIP_DOMAIN="${SIP_DOMAIN:-cme.local}"
 # Port der Apps (wie bisher Flexisip) und Port zur CME (Contact des Pools MOB<Nummer>, cme-web: B2BUA_PORT)
 APP_PORT="${SIP_PORT:-5062}"
@@ -123,6 +129,7 @@ sed -e "s|\${HOST_IP}|${HOST_IP}|g" -e "s|\${HOST_IP_RE}|${HOST_IP_RE}|g" -e "s|
     /usr/local/share/kamailio/kamailio.cfg.template > /run/kamailio/kamailio.cfg
 # Zugang von außen einschalten (Präprozessor: #!ifdef WITH_EXT)
 [ "$EXT" = 1 ] && sed -i '1a #!define WITH_EXT' /run/kamailio/kamailio.cfg
+[ "$ANLAGE" = asterisk ] && sed -i '1a #!define WITH_ASTERISK' /run/kamailio/kamailio.cfg
 if grep -n '\${' /run/kamailio/kamailio.cfg; then
   echo "kamailio: Platzhalter nicht ersetzt (siehe oben)" >&2
   exit 1
