@@ -159,6 +159,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     team_default = os.environ.get("APNS_TEAM_ID", "").strip().upper()
     bundle_id = os.environ.get("APNS_BUNDLE_ID", "de.wiederhol.cmephone")
     host_ip = os.environ.get("VM_HOST_IP", "").strip()
+    ohne_cme = app.config["ANLAGE"].name != "cme"           # keine Pools, die Geräte kennt nur cme-web
+    cme_host = "" if ohne_cme else os.environ.get("CME_HOST", "").strip()
 
     # ---------------- Einstellungen ----------------
 
@@ -327,6 +329,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
 
     def app_pools() -> list[dict]:
         """Pools mit Geraetename CSF... aus der Router-Konfiguration."""
+        if ohne_cme:
+            return []
         try:
             out = router.show("show running-config | section voice register pool")
         except Exception:  # noqa: BLE001
@@ -546,7 +550,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         # Anmeldung an CME (Mac direkt, MOB-Pool über cme-web): show voice register pool all brief
         try:
             from cme_web import parse_pool_brief
-            brief = parse_pool_brief(router.show("show voice register pool all brief"))
+            brief = {} if ohne_cme else parse_pool_brief(router.show("show voice register pool all brief"))
         except Exception:  # noqa: BLE001
             brief = {}
         for p in app_pools():
@@ -558,6 +562,10 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                         "kind": "mobile" if p["device"].startswith(MOBILE_PREFIX) else "app"})
         # Rufnummern fuer "Mobilgeraete einrichten" (Pool MOB<Nummer>)
         numbers = []
+        if ohne_cme:
+            return jsonify(ok=True, devices=out, numbers=[{"tag": n["number"], "number": n["number"], "name": n["name"],
+                                                           "shared": True, "mobile": True}
+                                                          for n in app.config["ANLAGE"].numbers()])
         try:
             from cme_web import parse_voice_register_config
             dns, _ = parse_voice_register_config(router.show("show running-config | section voice register"))
@@ -597,6 +605,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     @app.get("/api/phoneapp/mobiles")
     def admin_mobiles():
         return jsonify(ok=True, devices=[{"name": k, "number": v["number"], "set": v.get("set", ""),
+                                          "art": v.get("art", "app"),
                                           "push": bool(v.get("apns", {}).get("token"))}
                                          for k, v in sorted(mobiles().items())])
 
@@ -609,12 +618,18 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             raise AppError("Name: 3–20 Buchstaben/Ziffern, z. B. MOBIphone.")
         if mobile_account(name) or any(p["device"].lower() == name.lower() for p in app_pools()):
             raise AppError(f"Den Namen {name} gibt es schon.")
+        # telefon: Tischtelefon oder Basis, bekommt seine Zugangsdaten von Hand (nur ohne CME)
+        art = str(d.get("art") or "app")
+        if art not in (("app", "telefon") if ohne_cme else ("app",)):
+            raise AppError("Unbekannte Art des Geräts.")
         ziel = str(d.get("dn", "")).strip()
         number = app.config["ANLAGE"].device_number(ziel)
         group = app.config["ANLAGE"].prepare_device(ziel)
         with lock:
             m = mobiles()
             m[name] = {"number": number, "password": new_pw(), "set": time.strftime("%Y-%m-%d %H:%M")}
+            if art != "app":
+                m[name]["art"] = art
             mobile_save(m)
         return jsonify(ok=True, name=name, pool=group)
 
@@ -708,6 +723,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         key = next((k for k in m if k.lower() == name.lower()), None)
         if key is None:
             raise AppError("Unbekanntes Gerät.")
+        if m[key].get("art", "app") != "app":
+            raise AppError("Telefone werden mit Zugangsdaten eingerichtet, nicht mit einem QR-Code.")
         number = m[key].get("number", "")
         link = onboarding_link(key, number)
         svg, png = "", b""
@@ -750,8 +767,27 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                 raise AppError("Unbekanntes Gerät.")
             m[key]["password"] = new_pw()
             m[key]["set"] = time.strftime("%Y-%m-%d %H:%M")
+            m[key].pop("gezeigt", None)
             mobile_save(m)
         return jsonify(ok=True)
+
+    @app.get("/api/phoneapp/mobiles/<name>/zugang")
+    def admin_mobile_zugang(name):
+        """Zugangsdaten eines Telefons zum Abtippen, nur einmal nach dem Anlegen oder nach einem neuen Kennwort"""
+        with lock:
+            m = mobiles()
+            key = next((k for k in m if k.lower() == name.lower()), None)
+            if key is None or m[key].get("art") != "telefon":
+                raise AppError("Zugangsdaten gibt es nur für Telefone.")
+            v = m[key]
+            if v.get("gezeigt"):
+                raise AppError("Das Kennwort wurde schon angezeigt. Bei Bedarf ein neues Kennwort erzeugen.")
+            v["gezeigt"] = True
+            db.put("cme-phoneapp-mobile", m)
+        r = jsonify(ok=True, server=host_ip, port=settings()["gateway_port"], domain=os.environ.get("SIP_DOMAIN", "").strip(),
+                    username=key, number=v["number"], password=v["password"])
+        r.headers["Cache-Control"] = "no-store"
+        return r
 
     @app.post("/api/phoneapp/renew")
     def admin_renew():
@@ -838,7 +874,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         want = (prefix + ext.lstrip("+")).upper()
         pools = [p for p in allp if p["device"].startswith(prefix)
                  or (prefix == DEVICE_PREFIX and not p["device"].startswith(MOBILE_PREFIX))]
-        if any(p["device"] == want for p in pools):
+        if ohne_cme or any(p["device"] == want for p in pools):
             return want
         try:
             from cme_web import parse_voice_register_config
@@ -881,9 +917,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         device_raw = next((p["name"] for p in app_pools() if p["device"] == device and p["name"]), device)
         return jsonify(ok=True, ext=ext, device_name=name if mob else device_raw,
                        number=mob.get("number", "") if mob else "",
-                       cme_host=os.environ.get("SIP_DOMAIN", "").strip() or os.environ.get("CME_HOST", ""),
+                       cme_host=os.environ.get("SIP_DOMAIN", "").strip() or cme_host,
                        # direkte Anmeldung an CME (Mac, wie Jabber): Shared Line funktioniert nur ohne Flexisip
-                       cme_ip=os.environ.get("CME_HOST", "").strip(),
+                       cme_ip=cme_host,
                        # TLS nur für Apps, die es können (ab Build 322: Parameter tls=1)
                        gateway=gateway_info(s, request.args.get("tls") == "1"),
                        localpush={"host": s["gateway_host"], "port": s["localpush_port"], "secret": lp_secret(),

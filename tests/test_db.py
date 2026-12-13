@@ -49,7 +49,7 @@ except TypeError:
 for f in cfg.glob("cme-web.db*"):
     check(oct(os.stat(f).st_mode)[-3:] == "600", f"Rechte 0600: {f.name}")
 c = d.connect()
-check(c.execute("PRAGMA foreign_keys").fetchone()[0] == 1 and c.execute("PRAGMA user_version").fetchone()[0] == 1
+check(c.execute("PRAGMA foreign_keys").fetchone()[0] == 1 and c.execute("PRAGMA user_version").fetchone()[0] == db.VERSION == 2
       and c.execute("SELECT stand FROM dokument WHERE name='phonebook'").fetchone()["stand"], "Verbindung für Tabellen")
 check(db.open_db(cfg) is db.open_db(Path(str(cfg) + "/.")), "je Ordner ein Objekt")
 
@@ -73,6 +73,20 @@ def schreiben(i):
 ts = [threading.Thread(target=schreiben, args=(i,)) for i in range(8)]
 [t.start() for t in ts]; [t.join() for t in ts]
 check(not fehler and all(d.get(f"t{i}", {}) == {"n": 49} for i in range(8)), f"8 Threads gleichzeitig {fehler}")
+
+# Datenbank der ersten Fassung: Tabellen kommen dazu, Einstellungen bleiben
+import sqlite3
+alt = Path(tempfile.mkdtemp())
+v1 = sqlite3.connect(alt / "cme-web.db")
+v1.executescript("""CREATE TABLE dokument (name TEXT PRIMARY KEY, inhalt TEXT NOT NULL, stand TEXT NOT NULL);
+    INSERT INTO dokument VALUES ('cme-users', '{"users": {"a": {}}}', 'x'); PRAGMA user_version = 1""")
+v1.close()
+a1 = db.Db(alt)
+check(a1.get("cme-users", {}) == {"users": {"a": {}}}, "Stand 1: Einstellungen bleiben")
+check([tuple(r) for r in a1.connect().execute("SELECT id, name FROM standort")] == [(1, "Zentrale")]
+      and a1.connect().execute("PRAGMA user_version").fetchone()[0] == 2, "Stand 1 → 2: Tabellen und erster Standort")
+a1.connect().execute("UPDATE standort SET name = 'Büro'"); a1.connect().commit()
+check(db.Db(alt).connect().execute("SELECT name FROM standort").fetchone()[0] == "Büro", "zweiter Start ändert nichts")
 
 # Datenbank einer neueren Fassung nicht anfassen
 neu = Path(tempfile.mkdtemp())

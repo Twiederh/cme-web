@@ -18,9 +18,11 @@ import threading
 import time
 from pathlib import Path
 
-from flask import jsonify, request
+from flask import jsonify, request, send_file
 
 from db import open_db
+
+BASE = Path(__file__).resolve().parent
 
 LEGO = os.environ.get("LEGO_BIN", "/usr/local/bin/lego")
 MASK = "********"
@@ -203,6 +205,10 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
     @app.errorhandler(AcmeError)
     def on_err(e):
         return jsonify(ok=False, error=str(e)), 400
+
+    @app.get("/static/acme.js")
+    def acme_js():
+        return send_file(BASE / "static" / "acme.js", mimetype="text/javascript", max_age=0)
 
     @app.get("/api/acme")
     def acme_status():

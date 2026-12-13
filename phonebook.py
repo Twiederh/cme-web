@@ -205,6 +205,7 @@ def register(app, router, apply, demo: bool, cfgdir: Path, host_ip: str) -> None
     db = open_db(cfgdir)
     lock = threading.Lock()
     status = {"poll": 0, "error": "", "added": 0}
+    ohne_cme = app.config["ANLAGE"].name != "cme"       # keine Anrufliste, Dial-Peers und Kurzwahltasten vom Router
 
     def load() -> dict:
         d = db.get("phonebook", {})
@@ -255,11 +256,13 @@ def register(app, router, apply, demo: bool, cfgdir: Path, host_ip: str) -> None
 
     def dns_cache() -> list[dict]:
         if time.time() - dcache["t"] > 60:
-            dcache["v"] = list(parse_dns(router.show("show running-config | section voice register dn")).values())
+            dcache["v"] = app.config["ANLAGE"].numbers() if ohne_cme else list(parse_dns(router.show("show running-config | section voice register dn")).values())
             dcache["t"] = time.time()
         return dcache["v"]
 
     def pools() -> list[dict]:
+        if ohne_cme:
+            return []
         cfg = router.show("show running-config | section voice register")
         return parse_pools(cfg, parse_dns(cfg))
 
@@ -285,7 +288,7 @@ def register(app, router, apply, demo: bool, cfgdir: Path, host_ip: str) -> None
     # ---------------- Anrufliste sammeln ----------------
 
     def collect_once() -> int:
-        if not load()["settings"]["collect"]:
+        if ohne_cme or not load()["settings"]["collect"]:
             return 0
         legs = parse_history(router.show("show call history voice brief"))
         own = {key(x["number"]) for x in dns_cache()}
@@ -332,7 +335,7 @@ def register(app, router, apply, demo: bool, cfgdir: Path, host_ip: str) -> None
             status["poll"] = int(time.time())
             time.sleep(60)
 
-    if not demo:
+    if not demo and not ohne_cme:
         threading.Thread(target=poller, daemon=True, name="phonebook-poll").start()
 
     def set_name(eid: str, name: str, source: str | None = None) -> None:
@@ -364,6 +367,8 @@ def register(app, router, apply, demo: bool, cfgdir: Path, host_ip: str) -> None
         return rules, tag
 
     def sync_router() -> dict:
+        if ohne_cme:
+            return {"ok": True, "rules": 0, "config": []}
         d = load()
         s = d["settings"]
         rules, tag = profile_lines(d)
@@ -480,7 +485,7 @@ def register(app, router, apply, demo: bool, cfgdir: Path, host_ip: str) -> None
     def pb_get():
         d = load()
         try:
-            peers = parse_peers(router.show("show running-config | section dial-peer voice"))
+            peers = [] if ohne_cme else parse_peers(router.show("show running-config | section dial-peer voice"))
         except Exception:
             peers = []
         pc = app.config.get("PHONECFG")
@@ -617,14 +622,14 @@ def register(app, router, apply, demo: bool, cfgdir: Path, host_ip: str) -> None
 
     @app.get("/api/phonebook/speeddials")
     def sd_get():
-        cfg = router.show("show running-config | section voice register")
-        pools = parse_pools(cfg, parse_dns(cfg))
-        return jsonify(ok=True, pools=pools)
+        return jsonify(ok=True, pools=pools())
 
     @app.put("/api/phonebook/speeddials/<pool>")
     def sd_put(pool):
         if not pool.isdigit():
             raise PBError("Ungültiger Pool.")
+        if ohne_cme:
+            raise PBError(f"Pool {pool} gibt es nicht.")
         b = request.get_json(force=True) or {}
         cfg = router.show("show running-config | section voice register")
         p = next((x for x in parse_pools(cfg, parse_dns(cfg)) if x["tag"] == pool), None)

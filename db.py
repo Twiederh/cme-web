@@ -24,17 +24,40 @@ import time
 from pathlib import Path
 
 DATEI = "cme-web.db"
-VERSION = 1
+VERSION = 2
 NAMEN = ("cme-acme", "cme-apps", "cme-conf", "cme-jitsi", "cme-phoneapp", "cme-phoneapp-creds",
          "cme-phoneapp-mobile", "cme-queues", "cme-recording", "cme-sharedline", "cme-sharedline-apps",
          "cme-users", "cme-voicemail", "phonebook", "phonecfg")
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS dokument (
-    name   TEXT PRIMARY KEY,
-    inhalt TEXT NOT NULL,
-    stand  TEXT NOT NULL
-)"""
+# Schritte von user_version n nach n+1
+SCHEMA = [
+    ["""CREATE TABLE IF NOT EXISTS dokument (
+        name   TEXT PRIMARY KEY,
+        inhalt TEXT NOT NULL,
+        stand  TEXT NOT NULL
+    )"""],
+    # Betrieb ohne CME (anlage_asterisk.py)
+    ["""CREATE TABLE IF NOT EXISTS standort (
+        id             INTEGER PRIMARY KEY,
+        name           TEXT NOT NULL,
+        vorwahl        TEXT NOT NULL DEFAULT '',      -- ohne führende 0, z. B. 6187
+        notruf_leitung INTEGER
+    )""", """CREATE TABLE IF NOT EXISTS anschluss (
+        nummer   TEXT PRIMARY KEY,
+        name     TEXT NOT NULL,
+        standort INTEGER NOT NULL REFERENCES standort(id),
+        abgehend TEXT                                 -- Rufnummer (e164), unter der er nach draußen anruft
+    )""", """CREATE TABLE IF NOT EXISTS gruppe (
+        nummer     TEXT PRIMARY KEY,
+        name       TEXT NOT NULL,
+        mitglieder TEXT NOT NULL,                     -- JSON-Liste von Anschlüssen
+        sekunden   INTEGER NOT NULL DEFAULT 30
+    )""", """CREATE TABLE IF NOT EXISTS rufnummer (
+        e164    TEXT PRIMARY KEY,
+        leitung INTEGER NOT NULL,
+        ziel    TEXT NOT NULL                         -- Anschluss oder Gruppe
+    )""", "INSERT OR IGNORE INTO standort (id, name) VALUES (1, 'Zentrale')"],
+]
 
 
 def _now() -> str:
@@ -104,7 +127,7 @@ class Db:
         return False
 
     def _import(self, c: sqlite3.Connection, version: int) -> None:
-        """Tabelle anlegen und fehlende Dokumente übernehmen, ganz oder gar nicht"""
+        """Tabellen anlegen und fehlende Dokumente übernehmen, ganz oder gar nicht"""
         self.import_errors = []
         have = {r["name"] for r in c.execute("SELECT name FROM dokument")} if version else set()
         found = {}
@@ -117,11 +140,13 @@ class Db:
             except (OSError, ValueError) as e:
                 self.import_errors.append(f.name)
                 print(f"Datenbank: {f.name} nicht übernommen, Datei bleibt liegen ({type(e).__name__}: {e})", flush=True)
-        if version and not found:
+        if version == VERSION and not found:
             return
         c.execute("BEGIN IMMEDIATE")
         try:
-            c.execute(SCHEMA)
+            for schritt in SCHEMA[version:]:
+                for sql in schritt:
+                    c.execute(sql)
             for name, value in found.items():
                 self._insert(c, name, value)
             c.execute(f"PRAGMA user_version = {VERSION}")

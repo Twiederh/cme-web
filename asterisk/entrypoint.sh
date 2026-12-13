@@ -48,7 +48,7 @@ sources=(/opt/cme-asterisk/*.conf)
 if [ "$ANLAGE" = asterisk ]; then
   sources+=(/opt/cme-anlage/*.conf)   # danach: ueberschreibt gleichnamige
   [ -e /etc/asterisk/cme/pjsip_anlage.conf ] || : > /etc/asterisk/cme/pjsip_anlage.conf
-  [ -e /etc/asterisk/cme/extensions_anlage.conf ] || printf '[von-geraet]\n[anrufer]\n' > /etc/asterisk/cme/extensions_anlage.conf
+  [ -e /etc/asterisk/cme/extensions_anlage.conf ] || printf '[von-geraet]\n[anschluss]\n' > /etc/asterisk/cme/extensions_anlage.conf
 fi
 for src in "${sources[@]}"; do
   sed -e "s|@HOST_IP@|${HOST_IP}|g" -e "s|@CME_IP@|${CME_IP:-}|g" \

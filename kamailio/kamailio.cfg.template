@@ -556,7 +556,12 @@ route[FROM_CME] {
 	if ($var(pushed) > 0) {
 		append_branch("sip:wait@${HOST_IP}:${WAIT_PORT};transport=udp");
 	}
+#!ifdef WITH_ASTERISK
+	# Klingeldauer bestimmt Asterisk (Dial, Gruppen bis 120 s)
+	t_set_fr(125000, 30000);
+#!else
 	t_set_fr(30000, 30000);
+#!endif
 	t_on_branch("TO_APP");
 	t_on_reply("TO_APP");
 	t_on_failure("TO_APP");

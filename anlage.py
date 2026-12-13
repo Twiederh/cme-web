@@ -9,6 +9,7 @@ Was sich je Anlage unterscheidet, läuft über einen Treiber: app.config["ANLAGE
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Protocol
 
 from phoneapp import MOBILE_CODEC, MOBILE_PREFIX, AppError, harmless, new_pw
@@ -118,8 +119,8 @@ class CmeAnlage:
         return notify("held" if held else "end", number, {"call_id": call_id, **dlg}, device, exclude=device)
 
 
-def create(app, router) -> Anlage:
-    name = betrieb()
-    if name == "asterisk":
-        raise SystemExit("ANLAGE=asterisk ist in dieser Fassung noch nicht enthalten.")
+def create(app, router, cfgdir: Path | None = None, demo: bool = False) -> Anlage:
+    if betrieb() == "asterisk":
+        from anlage_asterisk import AsteriskAnlage
+        return AsteriskAnlage(cfgdir, demo)
     return CmeAnlage(app, router)
