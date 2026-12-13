@@ -801,6 +801,12 @@ route[FROM_APP] {
 	force_send_socket(udp:${HOST_IP}:${CME_SIDE_PORT});
 	t_on_reply("MANAGE");
 	t_on_failure("FROM_APP");
+#!ifdef WITH_ASTERISK
+	# Klingeldauer bestimmt Asterisk, sonst endete jeder interne Anruf nach 30 s (fr_inv_timer)
+	if (is_method("INVITE")) {
+		t_set_fr(125000, 5000);
+	}
+#!endif
 	route(RELAY);
 }
 

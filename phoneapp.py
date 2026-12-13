@@ -1088,6 +1088,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         name = str(d.get("device", "")).strip()
         m = mobiles()
         key = next((k for k in m if k.lower() == name.lower()), None)
+        print(f"Softphone: {key or f'unbekanntes Gerät {name[:40]!r}'} meldet "
+              f"{'gehalten' if str(d.get('held', '')).lower() in ('1', 'true') else 'nicht mehr gehalten'}", flush=True)
         if key is None:
             return jsonify(ok=True, sent=0)          # z. B. Mac an der CME: sieht die Shared Line selbst
         call_id = str(d.get("callId", "")).strip()

@@ -397,6 +397,19 @@ def s23_kennwort_der_telefone(lab):
 
 
 @scenario
+def s24_lange_klingeln(lab):
+    """Interne Anrufe klingeln 60 s, Kamailio darf nicht vorher abbrechen"""
+    c, d = lab.phone("LABc"), lab.phone("LABd")
+    dd = d.call("22")
+    dc = c.wait_incoming()
+    check(dc, "LABc klingelt nicht")
+    check(not dc.wait_state("ended", 35), f"klingelt nur kurz, Status beim Anrufer {dd.status}")
+    dc.answer()
+    check(dd.wait_state("up"), "nach 35 s nicht mehr annehmbar")
+    hoeren_sich(dd, dc)
+
+
+@scenario
 def s21_makeln(lab):
     """zweimal hin und her: keine Mitteilung, obwohl *8 jederzeit ginge"""
     a, c, d = lab.phone("LABa"), lab.phone("LABc"), lab.phone("LABd")
