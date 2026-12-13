@@ -60,6 +60,10 @@
           <div><label>E-Mail-Adresse für das Konto bei Let's Encrypt</label><input name="email" type="email" value="${esc(s.email)}"></div>
           <div><label>DNS-Server für die Prüfung</label><input name="resolver" class="mono" value="${esc(s.resolver)}" placeholder="1.1.1.1:53">
             <div class="hint">Öffentlicher Server – der interne DNS kennt die Zone selbst und sähe den TXT-Eintrag nicht.</div></div>
+          <div><label>Wartezeit nach dem DNS-Eintrag (Sekunden)</label>
+            <input name="wait" type="number" min="0" max="900" value="${esc(s.wait)}">
+            <div class="hint">Je Name. So lange hat der Eintrag Zeit, bei allen DNS-Servern anzukommen. Meldet Let's Encrypt
+              „No TXT record found“ oder „Incorrect TXT record“, den Wert erhöhen. 0: lego prüft selbst.</div></div>
         </div>
         <label class="check"><input type="checkbox" name="staging" ${s.staging ? "checked" : ""}> Testumgebung von Let's Encrypt (Zertifikat ist nicht vertrauenswürdig, zum Ausprobieren)</label>
         <label class="check"><input type="checkbox" name="auto" ${s.auto ? "checked" : ""}> automatisch verlängern</label>
@@ -76,7 +80,7 @@
       if (f.provider.value && !/=\S/.test(f.env.value)) f.env.value = template(f.provider.value);
     };
     const body = () => ({ domains: f.domains.value, provider: f.provider.value || f.other.value.trim().toLowerCase(),
-      env: f.env.value, email: f.email.value.trim(), resolver: f.resolver.value.trim(), staging: f.staging.checked, auto: f.auto.checked });
+      env: f.env.value, email: f.email.value.trim(), resolver: f.resolver.value.trim(), wait: f.wait.value, staging: f.staging.checked, auto: f.auto.checked });
     f.onsubmit = async (e) => {
       e.preventDefault();
       const r = await post("/api/acme", body());
@@ -86,7 +90,7 @@
     $("#ac-issue").onclick = async () => {
       let r = await post("/api/acme", body());
       if (r.ok) r = await post("/api/acme/issue", {});
-      showMsg($("#m-ac"), r.ok, r.ok ? "Läuft – das kann ein, zwei Minuten dauern (DNS-Eintrag muss sich verbreiten)." : r.error);
+      showMsg($("#m-ac"), r.ok, r.ok ? `Läuft – dauert etwa ${Math.ceil((+f.wait.value * f.domains.value.split(/[,;\s]+/).filter(Boolean).length + 60) / 60)} Minuten (der DNS-Eintrag muss sich verbreiten).` : r.error);
       if (r.ok) setTimeout(load, 1500);
     };
   }
