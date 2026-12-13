@@ -124,8 +124,17 @@
     if (el !== nav && el !== errors && !el.classList.contains("tab-panel")) panels.overview.appendChild(el);
   });
 
+  // Tabs, die zur Anlage nicht passen, ausblenden (/api/meta → tabs, anlage.py). Bis die Antwort da ist: alle zeigen.
+  let allowed = null;
+  const usable = (id) => panels[id] && (!allowed || allowed.includes(id));
+  window.limitTabs = (tabs) => {
+    allowed = tabs;
+    nav.querySelectorAll("button").forEach(b => { b.hidden = !usable(b.dataset.tab); });
+    show(location.hash.slice(1));
+  };
+
   function show(id) {
-    if (!panels[id]) id = "overview";
+    if (!usable(id)) id = TABS.map(t => t.id).find(usable);
     for (const [k, p] of Object.entries(panels)) p.hidden = k !== id;
     nav.querySelectorAll("button").forEach(b => b.classList.toggle("active", b.dataset.tab === id));
     if (location.hash !== `#${id}`) history.replaceState(null, "", `#${id}`);
@@ -136,6 +145,7 @@
   });
   window.addEventListener("hashchange", () => show(location.hash.slice(1)));
   show(location.hash.slice(1) || "overview");
+  if (typeof META !== "undefined" && META.tabs) limitTabs(META.tabs);     // Antwort war schneller als dieses Skript
 
   // Geraeteliste bei jedem Neuladen der Daten aktualisieren
   const origRender = window.render;

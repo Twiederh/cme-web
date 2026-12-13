@@ -84,6 +84,15 @@ def harmless(line: str) -> bool:
     return "Error deleting flash:" in line or "jabber-config" in line
 
 
+def new_pw() -> str:
+    import string
+    abc = string.ascii_letters + string.digits
+    while True:
+        pw = "".join(secrets.choice(abc) for _ in range(12))
+        if re.search(r"\d", pw) and re.search(r"[A-Z]", pw) and re.search(r"[a-z]", pw):
+            return pw
+
+
 def tail(n: str) -> str:
     d = re.sub(r"\D", "", n or "")
     return d[-8:] if len(d) >= 8 else d
@@ -346,14 +355,6 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         return [p for p in pools if p["device"] and (p["type"].lower() == "jabber-csf-client"
                                                       or p["device"].startswith((DEVICE_PREFIX, MOBILE_PREFIX)))]
 
-    def new_pw() -> str:
-        import string
-        abc = string.ascii_letters + string.digits
-        while True:
-            pw = "".join(secrets.choice(abc) for _ in range(12))
-            if re.search(r"\d", pw) and re.search(r"[A-Z]", pw) and re.search(r"[a-z]", pw):
-                return pw
-
     def lp_secret() -> str:
         try:
             return secret_path.read_text().strip()
@@ -591,53 +592,6 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         creds_store(pool["device"], username, pw)
         return jsonify(ok=True, username=username)
 
-    def configure_ok(lines: list[str], what: str) -> None:
-        out = router.configure(lines)
-        bad = [l for l in str(out).splitlines() if not harmless(l)
-               and (l.strip().startswith("%") or "is in use" in l or "Invalid" in l or "Error" in l)]
-        if bad:
-            raise AppError(f"Der Router hat {what} nicht übernommen:\n" + "\n".join(bad[:5]))
-        try:
-            router.save()
-        except Exception:  # noqa: BLE001
-            pass
-
-    def ensure_group_pool(tag_dn: str) -> str:
-        """Pool MOB<Nummer> fuer die Mobilgeraete dieser Rufnummer anlegen (oder fehlende Zugangsdaten setzen)."""
-        from cme_web import parse_voice_register_config
-        dns, pools = parse_voice_register_config(router.show("show running-config | section voice register"))
-        dn = dns.get(tag_dn)
-        if not dn or not dn.get("number"):
-            raise AppError("Unbekannte Rufnummer.")
-        device = (MOBILE_PREFIX + dn["number"].lstrip("+")).upper()
-        have = next((t for t, p in pools.items() if p["device_id"].upper() == device), None)
-        if have:
-            fix = []
-            if not pools[have].get("codec") and not pools[have].get("codec_list"):
-                # Ohne Codec-Angabe bietet CME G.729 an - das kann die App nicht (488 Not acceptable here)
-                fix.append(MOBILE_CODEC)
-            pw = None
-            if not device_credentials(device):
-                pw = new_pw()
-                fix.append(f" username {device} password {pw}")
-            if fix:
-                configure_ok([f"voice register pool {have}", *fix, "voice register global", " create profile"],
-                             "den Pool")
-            if pw:
-                creds_store(device, device, pw)
-            return device
-        tag = str(max([int(t) for t in pools] + [0]) + 1)
-        pw = new_pw()
-        lines = []
-        if not dn.get("shared"):
-            lines += [f"voice register dn {tag_dn}", " shared-line max-calls 5"]
-        lines += [f"voice register pool {tag}", f" id device-id-name {device}", " type Jabber-CSF-Client",
-                  f" number 1 dn {tag_dn}", f" username {device} password {pw}", " dtmf-relay rtp-nte sip-notify", MOBILE_CODEC,
-                  " description CME Mobil", "voice register global", " create profile"]
-        configure_ok(lines, "den Pool")
-        creds_store(device, device, pw)
-        return device
-
     RE_MOBNAME = re.compile(r"^[A-Za-z0-9]{3,20}$")
 
     @app.get("/api/phoneapp/mobiles")
@@ -649,21 +603,18 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     @app.post("/api/phoneapp/mobiles")
     def admin_mobile_add():
         """{"name": "MOBIphone", "dn": "<tag>"} - Mobilgeraet anlegen (Passwort erzeugt cme-web)."""
-        from cme_web import parse_voice_register_config
         d = request.get_json(force=True) or {}
         name = str(d.get("name", "")).strip()
         if not RE_MOBNAME.match(name):
             raise AppError("Name: 3–20 Buchstaben/Ziffern, z. B. MOBIphone.")
         if mobile_account(name) or any(p["device"].lower() == name.lower() for p in app_pools()):
             raise AppError(f"Den Namen {name} gibt es schon.")
-        tag_dn = str(d.get("dn", "")).strip()
-        dns, _ = parse_voice_register_config(router.show("show running-config | section voice register"))
-        if tag_dn not in dns or not dns[tag_dn].get("number"):
-            raise AppError("Unbekannte Rufnummer.")
-        group = ensure_group_pool(tag_dn)
+        ziel = str(d.get("dn", "")).strip()
+        number = app.config["ANLAGE"].device_number(ziel)
+        group = app.config["ANLAGE"].prepare_device(ziel)
         with lock:
             m = mobiles()
-            m[name] = {"number": dns[tag_dn]["number"], "password": new_pw(), "set": time.strftime("%Y-%m-%d %H:%M")}
+            m[name] = {"number": number, "password": new_pw(), "set": time.strftime("%Y-%m-%d %H:%M")}
             mobile_save(m)
         return jsonify(ok=True, name=name, pool=group)
 
@@ -683,15 +634,11 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         """{"dn": "<tag>"} - Rufnummer eines Mobilgeraets aendern. Passwort und Push-Tokens bleiben; den Pool
         MOB<neue Nummer> legt cme-web an, falls er fehlt. Die App uebernimmt die Nummer beim naechsten Abruf
         (/client/v1/info mit follow=1), sonst muss sie in der App geaendert werden."""
-        from cme_web import parse_voice_register_config
-        tag_dn = str((request.get_json(force=True) or {}).get("dn", "")).strip()
-        dns, _ = parse_voice_register_config(router.show("show running-config | section voice register"))
-        if tag_dn not in dns or not dns[tag_dn].get("number"):
-            raise AppError("Unbekannte Rufnummer.")
+        ziel = str((request.get_json(force=True) or {}).get("dn", "")).strip()
+        number = app.config["ANLAGE"].device_number(ziel)
         if not mobile_account(name):
             raise AppError("Unbekanntes Gerät.")
-        number = dns[tag_dn]["number"]
-        group = ensure_group_pool(tag_dn)
+        group = app.config["ANLAGE"].prepare_device(ziel)
         with lock:
             m = mobiles()
             key = next((k for k in m if k.lower() == name.lower()), None)
@@ -1100,8 +1047,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     @app.post("/client/v1/held")
     def client_held():
         """{"device": "MOBiPhone", "held": "1"|"0", "callId", "localTag", "remoteTag", "remoteURI", "remoteName"}:
-        eine App hält ein Gespräch bzw. nicht mehr. Für die CME sind alle Apps einer Nummer EIN Pool (MOB…), sie
-        schickt dazu keine dialog-NOTIFYs – die übrigen Apps der Nummer bekommen hier die Mitteilung „Übernehmen“."""
+        eine App hält ein Gespräch bzw. nicht mehr. Was daraus folgt, entscheidet die Anlage (anlage.py, app_held)."""
         d = request.get_json(force=True) or {}
         name = str(d.get("device", "")).strip()
         m = mobiles()
@@ -1112,14 +1058,14 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         if not call_id or len(call_id) > 200:
             raise AppError("Call-ID fehlt.")
         held = str(d.get("held", "")).lower() in ("1", "true")
-        dlg = {"call_id": call_id, "remote_name": str(d.get("remoteName", ""))[:80]}
+        dlg = {"remote_name": str(d.get("remoteName", ""))[:80]}
         if held:
             for k, f in (("local_tag", "localTag"), ("remote_tag", "remoteTag"), ("remote_uri", "remoteURI")):
                 dlg[k] = str(d.get(f, "")).strip()[:200]
             if not (dlg["local_tag"] and dlg["remote_tag"] and dlg["remote_uri"].startswith("sip:")):
                 raise AppError("Dialog-Daten fehlen.")
         number = m[key].get("number", "")
-        n = notify_held("held" if held else "end", number, dlg, key, exclude=key)
+        n = app.config["ANLAGE"].app_held(number, call_id, key, held, dlg)
         return jsonify(ok=True, sent=n)
 
     def queue_push(token: str, env: str, payload: dict, collapse: str = "", alert: bool = True) -> None:

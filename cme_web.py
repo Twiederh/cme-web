@@ -987,6 +987,10 @@ def create_app(router, web_user: str = "", web_pass: str = "") -> Flask:
         rows = [l for l in (out or "").splitlines() if l.strip()]
         return "\n".join(rows[-n:])
 
+    # Treiber der Telefonanlage (ANLAGE), die Module holen ihn sich bei Bedarf aus app.config
+    import anlage
+    app.config["ANLAGE"] = anlage.create(app, router)
+
     # Hintergrundbilder und Klingeltoene (media.py), Uebersetzungsregeln (translation.py)
     media.register(app, router, apply, isinstance(router, DemoRouter))
     translation.register(app, router, apply)
@@ -1012,6 +1016,7 @@ def create_app(router, web_user: str = "", web_pass: str = "") -> Flask:
         return jsonify(phone_types=PHONE_TYPES, codecs=CODECS, list_codecs=LIST_CODECS, softphone_prefix=SOFTPHONE_PREFIX,
                        hunt_types=HUNT_TYPES,
                        raw_commands=RAW_COMMANDS,
+                       anlage=app.config["ANLAGE"].name, tabs=list(app.config["ANLAGE"].tabs),
                        demo=isinstance(router, DemoRouter))
 
     @app.get("/api/status")

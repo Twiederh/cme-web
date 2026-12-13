@@ -264,9 +264,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     @app.get("/api/users")
     def users_get():
         d = load()
-        v, f = vm(), fax()
+        f = fax()
         try:
-            dns = [{"number": n["number"], "name": n["name"], "kind": "phone"} for n in (v["numbers"]() if v else [])]
+            dns = [{**n, "kind": "phone"} for n in app.config["ANLAGE"].numbers()]
         except Exception:
             dns = []
         faxes = [{"number": x["number"], "name": x.get("name", ""), "kind": "fax"} for x in (f["numbers"]() if f else [])]
