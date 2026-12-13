@@ -1,0 +1,169 @@
+"""Gehaltene Gespräche aus Asterisk (halten.py, ami.py). Start: tests/run.sh test_halten"""
+import os, socket, sys, threading, time
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from ami import AMI
+from halten import Halten
+
+
+def check(cond, msg):
+    print("✓" if cond else "✗", msg)
+    assert cond, msg
+
+
+K = "PJSIP/kamailio-"
+
+
+class Ami:
+    def __init__(self):
+        self.db, self.vars = {}, {}
+
+    def kanal(self, n, nr="21", peer="x"):
+        self.vars[K + n] = {"ANLAGE_NR": nr, "BRIDGEPEER": peer, "CHANNEL(pjsip,call-id)": "call-" + n,
+                            "CHANNEL(pjsip,local_tag)": "ast-" + n, "CHANNEL(pjsip,remote_tag)": "dev-" + n}
+
+    def getvar(self, ch, name):
+        return self.vars.get(ch, {}).get(name, "")
+
+    def dbput(self, f, k, v):
+        self.db[f"{f}/{k}"] = v
+
+    def dbdel(self, f, k):
+        self.db.pop(f"{f}/{k}", None)
+
+    def dbdeltree(self, f):
+        self.db = {k: v for k, v in self.db.items() if not k.startswith(f + "/")}
+
+
+def neu():
+    class T:
+        jetzt = 100.0
+    t = T()
+    t.ami, t.log = Ami(), []
+    t.ami.kanal("1")
+    t.h = Halten(t.ami, lambda kind, nr, dlg, holder, exclude="": t.log.append((kind, nr, dlg, holder, exclude)),
+                 "anlage.test", warten=3.0, uhr=lambda: t.jetzt)
+
+    def ev(art, n, num="21", other="22", name="Carla", vor=0.0):
+        t.h.handle({"Event": art, "Channel": K + n if "/" not in n else n, "CallerIDNum": num,
+                    "ConnectedLineNum": other, "ConnectedLineName": name})
+        t.jetzt += vor
+        t.h.faellig()
+    t.ev = ev
+    return t
+
+
+t = neu()
+t.ev("Hold", "1")
+check(t.ami.db == {"held/21": K + "1"}, "*8 geht sofort: held/21 = haltender Kanal")
+check(t.log == [], "noch keine Meldung")
+t.jetzt += 2.9; t.h.faellig()
+check(t.log == [], "nach 2,9 s noch nicht")
+t.jetzt += 0.2; t.h.faellig(); t.h.faellig()
+check(t.log == [("held", "21", {"call_id": "call-1", "local_tag": "ast-1", "remote_tag": "dev-1",
+                                "remote_uri": "sip:22@anlage.test", "remote_name": "Carla"}, "", "")],
+      f"nach 3 s genau eine Meldung: {t.log}")
+t.ev("Hangup", "1")
+check(t.log[1:] == [("end", "21", {"call_id": "call-1"}, "", "")] and t.ami.db == {}, "Auflegen: Ende gemeldet, Eintrag weg")
+
+t = neu()
+for _ in range(4):
+    t.ev("Hold", "1", vor=1)
+    check(t.ami.db == {"held/21": K + "1"}, "beim Makeln sofort holbar")
+    t.ev("Unhold", "1", vor=1)
+t.jetzt += 10; t.h.faellig()
+check(t.log == [] and t.ami.db == {}, "Makeln: keine Meldung")
+
+for zuerst in (True, False):
+    t = neu()
+    if zuerst:
+        t.h.holder("call-1", "LABa", True)
+    t.ev("Hold", "1", vor=1)
+    if not zuerst:
+        t.h.holder("call-1", "LABa", True)
+    t.jetzt += 3; t.h.faellig()
+    check([x[3:] for x in t.log] == [("LABa", "LABa")], f"haltendes Gerät ausgenommen (App {'vor' if zuerst else 'nach'} Asterisk)")
+    t.h.holder("call-1", "LABa", False)
+    t.ev("Unhold", "1")
+    check(t.log[1][0] == "end", "Ende gemeldet")
+
+t = neu()
+t.ami.kanal("3")
+t.ev("Hold", "1"); t.ev("Hold", "3", other="23")
+check(t.ami.db["held/21"] == K + "3", "zwei gehaltene: das neuere")
+t.ev("Hangup", "3")
+check(t.ami.db["held/21"] == K + "1", "danach das ältere")
+t.ev("Hold", "1")
+t.jetzt += 4; t.h.faellig()
+check(len(t.log) == 1, "doppeltes Hold zählt einmal")
+
+t.h.verbunden()
+check(t.log[-1][0] == "end" and t.ami.db == {}, "neue Verbindung: Ende gemeldet, Familie held leer")
+t.ami.db["held/22"] = "alt"; t.h.verbunden()
+check(t.ami.db == {} and len(t.log) == 2, "Reste eines früheren Laufs weg, keine zweite Meldung")
+
+t = neu()
+t.ami.kanal("5", nr="")
+t.ev("Hold", "5", num="23", name="<unknown>", other="<unknown>", vor=4)
+check(t.ami.db == {"held/23": K + "5"}, "nach dem Übernehmen zählt CallerIDNum")
+check(t.log[0][2]["remote_name"] == "" and t.log[0][2]["remote_uri"] == "sip:anonymous@anlage.test", "unbekannter Anrufer")
+t = neu()
+t.ami.kanal("6", peer="")
+t.ev("Hold", "6", vor=4); t.ev("Hold", "PJSIP/leitung1-1", vor=4); t.ev("Hangup", "9")
+check(t.log == [] and t.ami.db == {}, "ohne Gegenseite oder an einer Leitung gehalten: nichts")
+
+# --- AMI-Verbindung gegen einen kleinen Server ---
+srv = socket.create_server(("127.0.0.1", 0))
+zaehler = []
+
+
+def server():
+    while True:
+        s, _ = srv.accept()
+        s.sendall(b"Asterisk Call Manager/9.0\r\n")
+        buf = b""
+        while True:
+            while b"\r\n\r\n" not in buf:
+                d = s.recv(4096)
+                if not d:
+                    break
+                buf += d
+            if b"\r\n\r\n" not in buf:
+                break
+            m, _, buf = buf.partition(b"\r\n\r\n")
+            f = dict(l.split(": ", 1) for l in m.decode().split("\r\n"))
+            zaehler.append(f["Action"])
+            wert = "Value: a: b\r\n" if f["Action"] == "Getvar" else ""
+            s.sendall(f"Response: Success\r\nActionID: {f['ActionID']}\r\n{wert}\r\n".encode())
+            if f["Action"] == "Login":
+                s.sendall("Event: Hold\r\nChannel: Küche\r\n\r\n".encode())
+            if f["Action"] == "DBDel":
+                s.close()
+                break
+
+
+threading.Thread(target=server, daemon=True).start()
+a = AMI("127.0.0.1", srv.getsockname()[1], "u", "p", pause=0.05)
+verbunden, werte = [], []
+
+
+def handler(e):
+    werte.append((e["Event"], e["Channel"], a.getvar("k", "X")))
+    if len(werte) == 1:
+        raise ValueError("Fehler im Empfänger")
+
+
+threading.Thread(target=a.run, args=(handler, lambda: verbunden.append(1)), daemon=True).start()
+
+
+def warten(f):
+    for _ in range(100):
+        if f():
+            return True
+        time.sleep(0.03)
+
+
+check(warten(lambda: werte), "Ereignis kommt an")
+check(werte[0] == ("Hold", "Küche", "a: b") and verbunden == [1], f"Getvar im Empfänger geht: {werte}")
+a.dbdel("held", "21")
+check(warten(lambda: len(verbunden) == 2 and len(werte) == 2), "nach einem Abbruch verbindet es sich neu, auch nach einem Fehler")
+print("ok")

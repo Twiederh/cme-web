@@ -30,6 +30,7 @@ class Ami:
 
 ami = Ami()
 anlage_asterisk.ami_verbindung = lambda: ami
+anlage_asterisk.Halten.start = lambda self: None        # keine Verbindung im Test
 
 gefragt = []
 class Router(anlage_asterisk.KeineCme):
@@ -194,4 +195,29 @@ ts = [threading.Thread(target=lambda: erg.append(put("anschluss", "40", neu=True
 [t.start() for t in ts]; [t.join() for t in ts]
 check(sorted(erg) == [200] + [400] * 5, f"gleichzeitig angelegt: {erg}")
 print("ok")
+
+# gehaltene Gespräche: Meldung der App und Ereignis aus Asterisk treffen sich in halten.py
+class Ereignisse:
+    def getvar(self, ch, name):
+        return {"ANLAGE_NR": "21", "BRIDGEPEER": "x", "CHANNEL(pjsip,call-id)": "c1", "CHANNEL(pjsip,local_tag)": "ast",
+                "CHANNEL(pjsip,remote_tag)": "dev"}.get(name, "")
+
+    def dbput(self, *a): pass
+    dbdel = dbdeltree = dbput
+
+
+ami.kaputt = False
+check(an.halten is not None, "Halten ist eingerichtet")
+an.halten.ami, an.halten.warten = Ereignisse(), 0
+H = {"Authorization": "Bearer " + c.get("/api/phoneapp").get_json()["token"]}
+last = c.get("/client/v1/events?ext=21&since=0", headers=H).get_json()["last"]
+r = c.post("/client/v1/held", headers=H, json={"device": "LABgig", "held": "1", "callId": "c1", "localTag": "x",
+                                               "remoteTag": "y", "remoteURI": "sip:22@z"}).get_json()
+check(r["ok"] and r["sent"] == 0, "Meldung der App löst allein nichts aus")
+an.halten.handle({"Event": "Hold", "Channel": "PJSIP/kamailio-1", "ConnectedLineNum": "22", "ConnectedLineName": "Keller"})
+an.halten.faellig()
+e = c.get(f"/client/v1/events?ext=21&since={last}&wait=0", headers=H).get_json()["events"]
+check(len(e) == 1 and {k: v for k, v in e[0].items() if k not in ("id", "time")} == {
+    "type": "held", "callId": "c1", "localTag": "ast", "remoteTag": "dev", "remoteURI": "sip:22@anlage.test",
+    "remoteName": "Keller", "holder": "LABgig"}, f"Ereignis für die anderen Geräte {e}")
 os._exit(0)

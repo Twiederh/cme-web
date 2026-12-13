@@ -218,6 +218,7 @@ def s12_wie_die_apps(lab):
         held = [e for e in r["events"] if e["type"] == "held"]
         check(len(held) == 1 and held[0]["callId"] == da.call_id, f"Ereignisse: {r['events']}")
         e = held[0]
+        check(e["remoteName"] == "Küche", f"Name der Gegenstelle: {e['remoteName']!r}")
         d = b.call(e["remoteURI"][4:].split("@")[0], f"{e['callId']};to-tag={e['localTag']};from-tag={e['remoteTag']}")
         check(d.wait_state("up"), f"Status {d.status}")
         r = events(last, 5)
@@ -306,6 +307,52 @@ def s17_gruppe(lab):
     check(dd.wait_state("up"), f"nicht verbunden ({dd.status})")
     check(ra.wait_state("ended", 2), "21 klingelt nach dem Annehmen weiter")
     hoeren_sich(dd, rc)
+
+
+@scenario
+def s18_neustart_asterisk(lab):
+    """Asterisk stürzt ab und startet neu, während gehalten wird: Mitteilung verschwindet, danach geht alles wieder"""
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    last = events(0, 0)["last"]
+    da, _ = connect(a, c)
+    halten(da)
+    r = events(last, 6)
+    check([e["type"] for e in r["events"]] == ["held"], f"nicht gemeldet: {r['events']}")
+    print("NEUSTART", flush=True)                 # los.sh beendet den Container hart und startet ihn neu
+    start = time.time()
+    while True:
+        r = events(r["last"], 5)
+        if r["events"]:
+            break
+        check(time.time() - start < 25, "kein Ende gemeldet")
+    check([e["type"] for e in r["events"]] == ["heldEnd"], f"Ereignisse: {r['events']}")
+    dauer = time.time() - start
+    leer = b.call("*8")
+    check(leer.wait_state("ended") and 400 <= leer.status < 500, f"*8 ohne gehaltenes Gespräch: {leer.state}, {leer.status}")
+    while a.incoming.qsize():
+        a.incoming.get()
+    dc, da2 = connect(c, a)
+    hoeren_sich(dc, da2, "nach dem Neustart: ")
+    return f"ok, Ende gemeldet nach {dauer:.0f} s"
+
+
+@scenario
+def s21_makeln(lab):
+    """zweimal hin und her: keine Mitteilung, obwohl *8 jederzeit ginge"""
+    a, c, d = lab.phone("LABa"), lab.phone("LABc"), lab.phone("LABd")
+    last = events(0, 0)["last"]
+    da, _ = connect(a, c)
+    halten(da)
+    da2, _ = connect(a, d)
+    for _ in range(2):
+        halten(da2)
+        check(da.resume() == 200, "Fortsetzen abgelehnt")
+        time.sleep(1)
+        halten(da)
+        check(da2.resume() == 200, "Fortsetzen abgelehnt")
+        time.sleep(1)
+    r = events(last, 0)
+    check(r["events"] == [], f"Mitteilung beim Makeln: {r['events']}")
 
 
 @scenario

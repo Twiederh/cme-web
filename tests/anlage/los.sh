@@ -14,10 +14,15 @@ weg
 [ "${BLEIBT:-}" ] || trap weg EXIT
 trap 'exit 130' INT TERM
 dc up -d --build --quiet-pull >/tmp/anlagetest-start.log 2>&1 || { tail -30 /tmp/anlagetest-start.log; exit 1; }
-dc run --rm -T test python -u szenarien.py "$@"
-rc=$?
-if [ $rc -ne 0 ]; then
+rcdatei=$(mktemp)
+{ dc run --rm -T test python -u szenarien.py "$@"; echo $? >"$rcdatei"; } | while IFS= read -r zeile; do
+  if [ "$zeile" = NEUSTART ]; then { dc kill anlage-asterisk; dc up -d --no-build anlage-asterisk; } >/dev/null 2>&1 </dev/null; else echo "$zeile"; fi
+done
+rc=$(cat "$rcdatei"); rm -f "$rcdatei"
+# Fehler im Wählplan (fehlende Funktion, fehlendes Ziel) fallen in den Abläufen nicht immer auf
+if dc logs --no-color --no-log-prefix anlage-asterisk 2>&1 | grep -E "not registered|non-existent|No such function|No application"; then rc=1; fi
+if [ "$rc" -ne 0 ]; then
   dc logs --no-color --timestamps > /tmp/anlagetest.log 2>&1
   echo "Protokoll der Dienste: /tmp/anlagetest.log"
 fi
-exit $rc
+exit "$rc"

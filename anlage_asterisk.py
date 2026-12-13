@@ -20,6 +20,7 @@ from flask import abort, jsonify, request, send_file
 import db
 import waehlplan
 from db import open_db
+from halten import Halten
 from phoneapp import AppError
 
 BASE = Path(__file__).resolve().parent
@@ -49,6 +50,13 @@ def ami_verbindung():
                os.environ.get("VM_AMI_USER", "cmeweb"), secret) if secret else None
 
 
+def ereignisse():
+    """Ständige Verbindung zu Asterisk (gehaltene Gespräche)"""
+    from ami import AMI
+    return AMI(os.environ.get("VM_AMI_HOST", "asterisk"), int(os.environ.get("VM_AMI_PORT", "5038")),
+               os.environ.get("VM_AMI_USER", "cmeweb"), os.environ.get("VM_AMI_SECRET", ""))
+
+
 def _name(d: dict) -> str:
     name = re.sub(r"\s+", " ", str(d.get("name") or "")).strip()
     if not 1 <= len(name) <= 60:
@@ -67,6 +75,7 @@ class AsteriskAnlage:
         self.ami = None if demo else ami_verbindung()
         self.lock = threading.RLock()
         self.meldung = ""                  # warum Asterisk den Stand noch nicht hat
+        self.halten: Halten | None = None  # register()
         self.offen = not demo              # nach dem Start einmal neu laden: der letzte Versuch kann gescheitert sein
 
     # ---------- Daten ----------
@@ -97,7 +106,9 @@ class AsteriskAnlage:
     prepare_device = device_number         # in Asterisk ist je Gerät nichts einzurichten
 
     def app_held(self, number: str, call_id: str, device: str, held: bool, dlg: dict) -> int:  # noqa: ARG002
-        # Die Tags der App nützen den anderen Geräten nichts, sie brauchen die von Asterisk
+        # Die Mitteilung kommt aus halten.py, sie braucht die Tags von Asterisk. Hier zählt nur, welches Gerät hält.
+        if self.halten:
+            self.halten.holder(call_id, device, held)
         return 0
 
     # ---------- Asterisk ----------
@@ -283,5 +294,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         return geaendert()
 
     an.schreiben()
+    if an.ami:
+        an.halten = Halten(ereignisse(), app.config["PHONEAPP_MOBILE"]["notify_held"], os.environ.get("SIP_DOMAIN", "").strip())
+        an.halten.start()
     if not demo:
         threading.Thread(target=an.nachholen, daemon=True, name="anlage").start()
