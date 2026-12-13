@@ -46,6 +46,8 @@ mkdir -p /etc/asterisk/cme/sounds /etc/asterisk/cme/moh /var/spool/asterisk/voic
 
 sources=(/opt/cme-asterisk/*.conf)
 if [ "$ANLAGE" = asterisk ]; then
+  # AstDB: enthaelt nur gehaltene Gespraeche (held/...). Nach einem Neustart zeigten sie auf fremde Kanaele.
+  rm -f /var/lib/asterisk/astdb.sqlite3*
   sources+=(/opt/cme-anlage/*.conf)   # danach: ueberschreibt gleichnamige
   [ -e /etc/asterisk/cme/pjsip_anlage.conf ] || : > /etc/asterisk/cme/pjsip_anlage.conf
   [ -e /etc/asterisk/cme/extensions_anlage.conf ] || printf '[von-geraet]\n[anschluss]\n' > /etc/asterisk/cme/extensions_anlage.conf

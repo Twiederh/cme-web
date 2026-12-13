@@ -21,6 +21,7 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 | Statusseite | `setupstatus.py`, `static/setup.js`, `dnsprovider.py` (Tab Einrichtung) | Prüft alle Einrichtungsschritte; „Einrichten“ mit Vorschau für Trusted-Liste, Codec-Klasse 3, Dial-Peers zu Kamailio, fehlende SRV-Einträge bei All-Inkl (KAS, Zugangsdaten aus `cme-acme.json`; SRV-Format record_aux = Priorität noch nicht gegen das echte KAS geprüft) (Konzept „Einrichtung und Anlagen-Unabhängigkeit“, Phase 1) |
 | Jitsi (Jigasi) | `jitsi.py`, `static/jitsi.js` (Tab Jitsi) | Jigasi auf 192.168.2.111 per SSH einrichten, Räume (Nummer → Raum) für Kamailio und CME-Dial-Peers |
 | asterisk, recorder, whisper | jeweilige Ordner | Voicemail/Aufnahme/Transkription |
+| Betrieb ohne CME | `anlage.py` (Treiber), `anlage_asterisk.py`, `waehlplan.py`, `ami.py`, `halten.py`, `asterisk/etc-anlage/`, `static/anlage.html/.js` | `ANLAGE=asterisk`: Asterisk statt CME, siehe „Betrieb ohne CME“ |
 | Softphone | `softphone/` (`CMEPhone` = iOS, `CMEPhoneMac` = Menüleisten-App, `Shared`) | baresip über `third_party/` (CMESIP.xcframework, C-Schicht `cmesip`), gemeinsamer `CMEPhone/Core/SIPManager.swift`; iOS mit CallKit und eigenem PushKit |
 
 **Deployment:**
@@ -35,6 +36,13 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 - CPU-Vorrang in den Compose-Dateien: Asterisk und Recorder `cpu_shares: 4096`, Kamailio 2048, rtpengine 4096, whisper 128 mit `cpus: 2`. Grund: whisper belegt beim Transkribieren alle 4 Kerne, die Ansagen stocken dann.
 
 **Datenbank (`db.py`, seit 13.12.):** Die Einstellungen von cme-web liegen in `cme-web.db` im Volume `vm-config`, nicht mehr in `cme-*.json`, `phonebook.json` und `phonecfg.json`. Beim ersten Start werden die Dateien übernommen und bleiben als Sicherung liegen; Änderungen daran wirken nicht mehr. Wo hier noch von `cme-users.json` usw. die Rede ist, ist das Dokument gleichen Namens gemeint (`open_db(cfgdir).get("cme-users", {})`). Nur `cme-recording.json` wird weiter geschrieben, der Recorder liest sie. Zurück zu einer älteren Fassung: `python3 db.py --export <Konfigurationsordner> <Zielordner>`; vor einem erneuten Umstieg `cme-web.db*` löschen.
+
+**Betrieb ohne CME (`ANLAGE=asterisk`, seit 13.12.):** eigener Stack `docker-compose.anlage.yml`, Plan in `docs/superpowers/plans/2026-12-12-eigenstaendiger-betrieb.md`. Mit `ANLAGE=cme` (Standard) ändert sich nichts; `kamailio.cfg` bleibt dafür Zeile für Zeile gleich (`tests/test_kamailio_cfg.py`, Teile für Asterisk stehen in `#!ifdef WITH_ASTERISK`).
+- Kamailio prüft Anmeldung und Berechtigung (Nummer, `X-CME-Geraet`, fremde Replaces/REFER/Call-ID → 403) und steht vor Asterisk (UDP 5080) wie sonst vor der CME. Asterisk nimmt nur Anfragen von `HOST_IP` an.
+- cme-web schreibt nur `[von-geraet]` und `[anschluss]` in den Wählplan, die festen Kontexte stehen in `asterisk/etc-anlage/extensions.conf`.
+- Halten: `halten.py` hört über AMI mit, setzt sofort `held/<nummer>` (haltender Kanal, für `*8`) und meldet erst nach 3 s „Übernehmen“. `localTag` ist dabei das Tag von Asterisk.
+- tm schickt einem Gerät kein CANCEL, wenn sein 180 im selben Augenblick wie das 200 eines anderen eintrifft. Deshalb wartet `onreply_route[TO_APP]` dort 20 ms.
+- Module lädt Asterisk einzeln (`modules.conf`, `autoload=no`). Fehlt eine Funktion, scheitert der Wählplan leise; `los.sh` sucht deshalb im Protokoll danach.
 
 **Kommunikation cme-web → push-relay:**
 - Beide nutzen das gemeinsame Volume `softphone-data` (in cme-web unter `/data/push`, im Relay unter `/data`).
@@ -146,6 +154,8 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 tests/run.sh              # alle
 tests/run.sh test_jitsi   # nur eine Datei
 ```
+
+**Testanlage ohne CME:** `tests/anlage/los.sh` baut Kamailio, Asterisk und cme-web lokal, fährt 22 Abläufe mit Test-Telefonen (Klingeln, Halten, Übernehmen, `*8`, Missbrauch, Neustart) und räumt auf. Einzelne: `tests/anlage/los.sh S4 S12`.
 
 **Apps:** `softphone/build.command`
 - `ONLY=ios` oder `ONLY=mac` baut nur eine Plattform.

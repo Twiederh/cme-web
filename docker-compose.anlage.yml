@@ -15,8 +15,8 @@ services:
       - "${HOST_IP}:5074:5074/udp"      # Kamailio meldet hier die Anmeldungen der Apps
     environment:
       ANLAGE: asterisk
-      CME_WEB_USER: ${CME_WEB_USER:-}
-      CME_WEB_PASS: ${CME_WEB_PASS:-}
+      CME_WEB_USER: ${CME_WEB_USER:?CME_WEB_USER setzen (Anmeldung an der Oberfläche)}
+      CME_WEB_PASS: ${CME_WEB_PASS:?CME_WEB_PASS setzen}
       CME_PUBLIC_URL: ${CME_PUBLIC_URL:-}
       CME_SECRET_KEY: ${CME_SECRET_KEY:-}
       VM_HOST_IP: ${HOST_IP}

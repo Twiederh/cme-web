@@ -82,7 +82,7 @@ class AsteriskAnlage:
     # ---------- Daten ----------
 
     def daten(self) -> waehlplan.Daten:
-        c = self.db.connect()
+        c = self.db.anlage()
         def alle(sql):
             return [dict(r) for r in c.execute(sql)]
         return waehlplan.Daten(
@@ -164,7 +164,7 @@ class AsteriskAnlage:
 
     def speichern(self, art: str, key: str, b: dict) -> dict:
         with self.lock:
-            d, c, neu = self.daten(), self.db.connect(), b.get("neu") is True
+            d, c, neu = self.daten(), self.db.anlage(), b.get("neu") is True
             if art == "standort":
                 werte = {"name": _name(b), "vorwahl": str(b.get("vorwahl") or "").strip().removeprefix("0")}
                 if not re.fullmatch(r"([1-9][0-9]{1,4})?", werte["vorwahl"]):
@@ -211,7 +211,7 @@ class AsteriskAnlage:
 
     def loeschen(self, art: str, key: str) -> None:
         with self.lock:
-            d, c = self.daten(), self.db.connect()
+            d, c = self.daten(), self.db.anlage()
             if art == "standort":
                 s = self._vorhanden(d.standorte, "id", self._id(key), "Den Standort")
                 stoert = [f"Anschluss {a['nummer']}" for a in d.anschluesse if a["standort"] == s["id"]]

@@ -929,7 +929,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                        # iPhone/iPad/Vision Pro: Anmeldung nur an Flexisip mit eigenem Namen und Passwort (leer = Gerät
                        # in cme-web nicht angelegt)
                        mobile_auth=({"username": next(k for k in mobiles() if k.lower() == name.lower()),
-                                     "password": mob["password"]} if mob else {}),
+                                     "password": mob["password"]} if mob and mob.get("art") != "telefon" else {}),
                        deskphone={"user": s.get("exec_user", "cmephone"), "password": s.get("exec_password", "")},
                        recording={"available": bool(r), "mode": (r["settings"]().get("mode", "always") if r else "")})
 

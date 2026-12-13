@@ -219,11 +219,11 @@ class Dialog:
     def resume(self) -> int:
         return self._reinvite(False)
 
-    def refer(self, number: str, replaces: str = "") -> int:
+    def refer(self, number: str, replaces: str = "", davor: str = "") -> int:
         """Weiterverbinden: Gegenstelle zu number schicken bzw. in das Gespräch aus replaces()"""
         ziel = f"sip:{number}@{self.phone.domain}"
         if replaces:
-            ziel += "?Replaces=" + urllib.parse.quote(replaces, safe="")
+            ziel += f"?{davor}Replaces=" + urllib.parse.quote(replaces, safe="")
         return self.phone.in_dialog(self, "REFER", extra=(f"Refer-To: <{ziel}>",)).status
 
     def hangup(self) -> None:

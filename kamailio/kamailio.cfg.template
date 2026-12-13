@@ -180,6 +180,14 @@ modparam("htable", "htable", "xo=>size=8;autoexpire=43200;")
 
 ####### Routing ##########
 request_route {
+#!ifdef WITH_ASTERISK
+	# Asterisk nimmt ein einzelnes CR als Zeilenende, Kamailio nicht: Dahinter ließe sich ein Replaces an NUR_EIGENE
+	# vorbeischmuggeln. NUL: der reguläre Ausdruck sähe nur den Teil davor.
+	if ($mb =~ "\r[^\n]" || $(mb{s.encode.hexa}) =~ "^([0-9a-f][0-9a-f])*00") {
+		xlog("L_WARN", "Anfrage mit Steuerzeichen verworfen: $rm von $si:$sp\n");
+		exit;
+	}
+#!endif
 	if (!mf_process_maxfwd_header("10")) {
 		sl_send_reply("483", "Too Many Hops");
 		exit;
@@ -833,6 +841,11 @@ route[NUR_EIGENE] {
 # Verbinden (REFER im Gespräch): nennt Refer-To mit Replaces ein zweites Gespräch, muss es derselben Nummer gehören
 route[REFER_PRUEFEN] {
 	$var(rt) = $(rt{s.unescape.param});
+	if ($rt =~ "[?]" && !($var(rt) =~ "[?]")) {
+		xlog("L_WARN", "Verbinden abgelehnt: Refer-To nicht lesbar ($si:$sp)\n");
+		sl_send_reply("403", "Refer-To nicht lesbar");
+		exit;
+	}
 	if (!($var(rt) =~ "replaces *=")) return;
 	$var(rci) = $(var(rt){re.subst,/^[^?]*\?(.*&)?replaces *= *([^;&]*).*$/\2/i}{s.trim});
 	if ($hdrc(Refer-To) != 1 || $var(rt) =~ "replaces *=.*replaces *=" || $sht(own=>$ci) == $null || $var(rci) == ""

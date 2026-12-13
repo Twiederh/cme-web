@@ -144,6 +144,11 @@ def s6_fremde_nummer(lab):
     dd = d.call("22", replaces(da, "rfc"))
     check(dd.wait_state("ended", 3), "23 hat das gehaltene Gespräch der 21 bekommen")
     check(dd.status == 403, f"Status {dd.status} statt 403")
+    # Ein einzelnes CR ist für Asterisk ein Zeilenende, für Kamailio nicht: Replaces versteckt in einer anderen Kopfzeile
+    for davor in ("x", "x\0"):
+        dd = d.call("22", extra=(f"Subject: {davor}\rReplaces: {replaces(da, 'rfc')}",))
+        check(not dd.wait_state("up", 2), f"23 hat das Gespräch der 21 mit verstecktem Replaces bekommen ({davor!r})")
+        dd.hangup()
     check(da.state == "held", "abgelehnt, aber LABa hat das Gespräch verloren")
 
 
@@ -280,6 +285,9 @@ def s16_weiterverbinden(lab):
     dd, _ = connect(d, b, "21")
     status = dd.refer("22", replaces(da, "rfc"))
     check(status == 403, f"fremdes REFER: Status {status} statt 403")
+    for davor in ("X=%01&", "X=%FF&", "X=%zz&"):      # lässt sich nicht entschlüsseln
+        status = dd.refer("22", replaces(da, "rfc"), davor)
+        check(status == 403, f"fremdes REFER mit {davor}: Status {status} statt 403")
     check(da.state == "held" and dc.state == "up", "das gehaltene Gespräch der 21 ist verloren")
     dd.hangup()
     # 21 verbindet ihre eigenen Gespräche
@@ -334,6 +342,58 @@ def s18_neustart_asterisk(lab):
     dc, da2 = connect(c, a)
     hoeren_sich(dc, da2, "nach dem Neustart: ")
     return f"ok, Ende gemeldet nach {dauer:.0f} s"
+
+
+def neustart(lab, d, c) -> None:
+    """Asterisk hart neu starten und warten, bis Anrufe wieder gehen"""
+    print("NEUSTART", flush=True)
+    time.sleep(3)
+    for _ in range(20):
+        x = d.call("99")
+        x.wait_state("ended", 3)
+        if x.status == 404:
+            return
+        time.sleep(1)
+    raise Fehler("Asterisk kommt nicht wieder")
+
+
+@scenario
+def s22_neustart_ohne_cme_web(lab):
+    """Asterisk stürzt ab, während cme-web weg ist: *8 darf danach kein fremdes Gespräch holen. Die Kanalnamen beginnen
+    nach dem Neustart wieder von vorn, ein alter Eintrag zeigte deshalb auf das nächste Gespräch."""
+    a, b, c, d = (lab.phone(x) for x in ("LABa", "LABb", "LABc", "LABd"))
+    neustart(lab, d, c)
+    for _ in range(20):                           # cme-web hat Asterisk wieder
+        if not ruf("GET", "/api/anlage")["meldung"]:
+            break
+        time.sleep(1)
+    time.sleep(3)
+    da, _ = connect(a, c)
+    halten(da)
+    print("WEBAUS", flush=True)
+    time.sleep(3)
+    neustart(lab, d, c)
+    while c.incoming.qsize():
+        c.incoming.get()
+    dd, dc = connect(d, c)
+    db = b.call("*8")
+    geholt = db.wait_state("up", 3)
+    noch = dd.state == "up" and dc.state == "up"
+    print("WEBAN", flush=True)
+    for _ in range(40):
+        try:
+            ruf("GET", "/api/anlage")
+            break
+        except (OSError, RuntimeError):
+            time.sleep(1)
+    check(not geholt and noch, "21 hat mit *8 das Gespräch von 22 und 23 bekommen")
+
+
+@scenario
+def s23_kennwort_der_telefone(lab):
+    """Der App-Schlüssel (steckt in jedem QR-Code) gibt keine Zugangsdaten von Tischtelefonen her"""
+    i = ruf("GET", "/client/v1/info?ext=21&device=LABgig", schluessel=KEY)
+    check(not i["mobile_auth"], "Kennwort von LABgig abrufbar")
 
 
 @scenario

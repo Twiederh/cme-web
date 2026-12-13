@@ -49,7 +49,7 @@ except TypeError:
 for f in cfg.glob("cme-web.db*"):
     check(oct(os.stat(f).st_mode)[-3:] == "600", f"Rechte 0600: {f.name}")
 c = d.connect()
-check(c.execute("PRAGMA foreign_keys").fetchone()[0] == 1 and c.execute("PRAGMA user_version").fetchone()[0] == db.VERSION == 2
+check(c.execute("PRAGMA foreign_keys").fetchone()[0] == 1 and c.execute("PRAGMA user_version").fetchone()[0] == 1
       and c.execute("SELECT stand FROM dokument WHERE name='phonebook'").fetchone()["stand"], "Verbindung für Tabellen")
 check(db.open_db(cfg) is db.open_db(Path(str(cfg) + "/.")), "je Ordner ein Objekt")
 
@@ -83,10 +83,10 @@ v1.executescript("""CREATE TABLE dokument (name TEXT PRIMARY KEY, inhalt TEXT NO
 v1.close()
 a1 = db.Db(alt)
 check(a1.get("cme-users", {}) == {"users": {"a": {}}}, "Stand 1: Einstellungen bleiben")
-check([tuple(r) for r in a1.connect().execute("SELECT id, name FROM standort")] == [(1, "Zentrale")]
-      and a1.connect().execute("PRAGMA user_version").fetchone()[0] == 2, "Stand 1 → 2: Tabellen und erster Standort")
-a1.connect().execute("UPDATE standort SET name = 'Büro'"); a1.connect().commit()
-check(db.Db(alt).connect().execute("SELECT name FROM standort").fetchone()[0] == "Büro", "zweiter Start ändert nichts")
+check([tuple(r) for r in a1.anlage().execute("SELECT id, name FROM standort")] == [(1, "Zentrale")]
+      and a1.anlage().execute("PRAGMA user_version").fetchone()[0] == 2, "Stand 1 → 2: Tabellen und erster Standort")
+a1.anlage().execute("UPDATE standort SET name = 'Büro'"); a1.anlage().commit()
+check(db.Db(alt).anlage().execute("SELECT name FROM standort").fetchone()[0] == "Büro", "zweiter Start ändert nichts")
 
 # Datenbank einer neueren Fassung nicht anfassen
 neu = Path(tempfile.mkdtemp())
@@ -153,4 +153,17 @@ check(all(json.loads((ziel / f"{n}.json").read_text()) == d.get(n, None) for n i
 check(oct(os.stat(ziel / "cme-users.json").st_mode)[-3:] == "600", "Export nur für cme-web lesbar")
 leer = Path(tempfile.mkdtemp())
 check(export(leer, ziel).returncode != 0 and not (leer / "cme-web.db").exists(), "Export ohne Datenbank: Fehler, nichts angelegt")
+
+# Die Tabellen für den Betrieb ohne CME kommen erst, wenn ihn jemand benutzt: Mit der CME muss die vorige Fassung von
+# cme-web die Datenbank weiter öffnen können (sie lehnt Stände über 1 ab)
+alt = Path(tempfile.mkdtemp())
+(alt / "cme-users.json").write_text('{"users": {}}')
+x = db.Db(alt)
+stand = lambda: x.connect().execute("PRAGMA user_version").fetchone()[0]
+check(stand() == 1, "Betrieb mit CME: Stand bleibt 1")
+check(x.anlage().execute("SELECT name FROM standort").fetchone()[0] == "Zentrale" and stand() == 2, "Betrieb ohne CME: Tabellen da")
+x.put("cme-conf", {"a": 1})
+y = db.Db(alt)
+check(y.get("cme-conf", {}) == {"a": 1} and y.anlage().execute("SELECT count(*) FROM standort").fetchone()[0] == 1 and stand() == 2,
+      "erneutes Öffnen ändert nichts")
 print("alles ok")

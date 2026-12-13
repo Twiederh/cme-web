@@ -24,7 +24,8 @@ import time
 from pathlib import Path
 
 DATEI = "cme-web.db"
-VERSION = 2
+VERSION = 2                 # höchster Stand, den diese Fassung kennt
+VERSION_CME = 1             # reicht für den Betrieb mit der CME, siehe Db.anlage
 NAMEN = ("cme-acme", "cme-apps", "cme-conf", "cme-jitsi", "cme-phoneapp", "cme-phoneapp-creds",
          "cme-phoneapp-mobile", "cme-queues", "cme-recording", "cme-sharedline", "cme-sharedline-apps",
          "cme-users", "cme-voicemail", "phonebook", "phonecfg")
@@ -140,16 +141,16 @@ class Db:
             except (OSError, ValueError) as e:
                 self.import_errors.append(f.name)
                 print(f"Datenbank: {f.name} nicht übernommen, Datei bleibt liegen ({type(e).__name__}: {e})", flush=True)
-        if version == VERSION and not found:
+        if version and not found:
             return
         c.execute("BEGIN IMMEDIATE")
         try:
-            for schritt in SCHEMA[version:]:
+            for schritt in SCHEMA[version:VERSION_CME]:
                 for sql in schritt:
                     c.execute(sql)
             for name, value in found.items():
                 self._insert(c, name, value)
-            c.execute(f"PRAGMA user_version = {VERSION}")
+            c.execute(f"PRAGMA user_version = {max(version, VERSION_CME)}")
             c.execute("COMMIT")
         except BaseException:
             if c.in_transaction:
@@ -189,6 +190,24 @@ class Db:
         if not self._prepare():
             raise OSError(f"Datenbank noch nicht angelegt: {self._later}")
         return self._conn()
+
+    def anlage(self) -> sqlite3.Connection:
+        """Verbindung mit den Tabellen für den Betrieb ohne CME. Sie entstehen erst hier, damit sich die Datenbank einer
+        Anlage mit CME weiter mit der vorigen Fassung von cme-web öffnen lässt."""
+        c = self.connect()
+        if c.execute("PRAGMA user_version").fetchone()[0] < VERSION:
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                for schritt in SCHEMA[c.execute("PRAGMA user_version").fetchone()[0]:]:
+                    for sql in schritt:
+                        c.execute(sql)
+                c.execute(f"PRAGMA user_version = {VERSION}")
+                c.execute("COMMIT")
+            except BaseException:
+                if c.in_transaction:
+                    c.execute("ROLLBACK")
+                raise
+        return c
 
     def get(self, name: str, default, strict: bool = False):
         """Kopie des Dokuments oder der Vorgabe. strict: KaputteDatei statt der Vorgabe, wenn die alte Datei unlesbar
