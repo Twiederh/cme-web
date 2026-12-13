@@ -90,6 +90,9 @@ loadmodule "tsilo.so"
 loadmodule "http_client.so"
 loadmodule "xhttp.so"
 loadmodule "uac.so"
+#!ifdef WITH_ASTERISK
+loadmodule "cfgutils.so"
+#!endif
 #!ifdef WITH_EXT
 loadmodule "tls.so"
 loadmodule "pike.so"
@@ -128,6 +131,8 @@ modparam("htable", "htable", "own=>size=10;autoexpire=43200;")
 # Anmeldename klein -> Adresse ip:port; Call-ID -> Anmeldename des Anrufers (er klingelt nicht selbst mit)
 modparam("htable", "htable", "adr=>size=8;autoexpire=700000;")
 modparam("htable", "htable", "von=>size=8;autoexpire=120;")
+# Angenommene Anrufe, gegen verspätetes Klingeln anderer Geräte (onreply_route[TO_APP])
+modparam("htable", "htable", "fertig=>size=8;autoexpire=120;")
 #!endif
 
 modparam("usrloc", "db_url", "text://${DBDIR}")
@@ -636,6 +641,20 @@ onreply_route[TO_APP] {
 	# wie das 8845: Identität mit der IP der CME (siehe Halten in WITHINDLG)
 	if ($rm == "INVITE" && t_check_status("2[0-9][0-9]") && !is_present_hf("Remote-Party-ID")) {
 		append_hf("Remote-Party-ID: <sip:$tU@${CME_IP}>;party=called;id-type=subscriber;privacy=off;screen=yes\r\n");
+	}
+#!endif
+#!ifdef WITH_ASTERISK
+	# Kommt das 180 eines Geräts gleichzeitig mit dem 200 OK eines anderen, geht das CANCEL verloren und es klingelt
+	# weiter: Der Prozess mit dem 200 gibt erst die Sperre frei und prüft dann, ob der Zweig schon geklingelt hat. Das
+	# hält tm während dieser Route fest, danach gilt bis zum Ende der Verarbeitung wieder der alte Stand. Also kurz
+	# warten, bis das andere 200 fertig ist. Ein späteres 180 fängt tm selbst ab und kommt nicht bis hier.
+	if ($rm == "INVITE") {
+		if ($rs =~ "^2") {
+			$sht(fertig=>$ci) = 1;
+		} else if ($rs =~ "^1" && $sht(fertig=>$ci) != $null) {
+			xlog("L_INFO", "klingelt erst nach dem Annehmen: $si:$sp\n");
+			usleep("20000");
+		}
 	}
 #!endif
 	if (t_check_status("2[0-9][0-9]") && isbflagset(1)) {

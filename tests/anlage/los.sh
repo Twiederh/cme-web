@@ -1,0 +1,23 @@
+#!/bin/sh
+# Testanlage lokal starten, Abläufe mit Test-Telefonen fahren, wegräumen. Braucht Docker, keine echten Geräte.
+#   tests/anlage/los.sh            alle Abläufe
+#   tests/anlage/los.sh S1 S4      nur diese
+#   BLEIBT=1 tests/anlage/los.sh   Anlage danach stehen lassen (wegräumen: tests/anlage/los.sh --weg)
+cd "$(dirname "$0")/../.." || exit 1
+export NETZ=172.30.78 HOST_IP=172.30.78.20 SIP_DOMAIN=anlage.test
+AMI_SECRET=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); export AMI_SECRET
+dc() { docker compose --project-directory . -p anlagetest -f docker-compose.anlage.yml -f tests/anlage/docker-compose.test.yml "$@"; }
+weg() { dc --profile test down -v --remove-orphans >/dev/null 2>&1; }
+
+if [ "${1:-}" = --weg ]; then weg; exit 0; fi
+weg
+[ "${BLEIBT:-}" ] || trap weg EXIT
+trap 'exit 130' INT TERM
+dc up -d --build --quiet-pull >/tmp/anlagetest-start.log 2>&1 || { tail -30 /tmp/anlagetest-start.log; exit 1; }
+dc run --rm -T test python -u szenarien.py "$@"
+rc=$?
+if [ $rc -ne 0 ]; then
+  dc logs --no-color --timestamps > /tmp/anlagetest.log 2>&1
+  echo "Protokoll der Dienste: /tmp/anlagetest.log"
+fi
+exit $rc

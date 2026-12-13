@@ -1,0 +1,55 @@
+# Testanlage auf einem Rechner ohne LAN-Adresse (Docker Desktop): alles im internen Netz, HOST_IP = ${NETZ}.20.
+# Nur zusammen mit docker-compose.anlage.yml, siehe los.sh. Die Dienste des Host-Netzes teilen sich einen Netzwerkraum,
+# dort laufen auch cme-web (Kamailio erreicht es unter HOST_IP) und die Test-Telefone.
+name: anlagetest
+
+services:
+  netz:
+    image: python:3.12-slim
+    command: sleep infinity
+    init: true
+    networks:
+      anlage:
+        ipv4_address: ${NETZ:-172.30.77}.20
+
+  anlage-web:
+    build: .
+    image: anlagetest-web
+    container_name: !reset null
+    network_mode: service:netz
+    networks: !reset null
+    ports: !reset []
+    environment:
+      CME_WEB_USER: ""
+  anlage-asterisk:
+    build: ./asterisk
+    image: anlagetest-asterisk
+    container_name: !reset null
+    ports: !reset []
+  anlage-kamailio:
+    build: ./kamailio
+    image: anlagetest-kamailio
+    container_name: !reset null
+    network_mode: !override service:netz
+  anlage-rtpengine:
+    build: ./rtpengine
+    image: anlagetest-rtpengine
+    container_name: !reset null
+    network_mode: !override service:netz
+  anlage-relay:
+    build: ./push-relay
+    image: anlagetest-relay
+    container_name: !reset null
+    network_mode: !override service:netz
+
+  test:
+    image: python:3.12-slim
+    network_mode: service:netz
+    profiles: [test]
+    working_dir: /anlage
+    environment:
+      HOST_IP: ${HOST_IP}
+      SIP_DOMAIN: ${SIP_DOMAIN}
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ./tests/anlage:/anlage:ro

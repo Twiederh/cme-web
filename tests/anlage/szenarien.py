@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+"""Automatische Abläufe mit Test-Telefonen auf der Testanlage. Aufruf: tests/anlage/los.sh [S1 S2 …]
+
+Exit 1, wenn ein Ablauf scheitert.
+  python3 szenarien.py --anrufen 21 [s]  Gegenstelle 22 für Tests mit echten Geräten, legt s Sekunden nach dem
+                                         Annehmen auf
+  python3 szenarien.py --annehmen s      22 (400 Hz) und 23 (800 Hz) nehmen s Sekunden lang Anrufe an
+"""
+import os
+import sys
+import time
+
+from einrichten import HOST_IP, einrichten, ruf
+from sipclient import Phone, replaces
+
+DOMAIN = os.environ["SIP_DOMAIN"]
+DEVICES: dict = {}
+KEY = ""
+TONES = {"LABa": 0x11, "LABb": 0x22, "LABc": 0x33, "LABd": 0x44, "LABgig": 0x66}
+SCENARIOS = {}
+
+
+class Fehler(Exception):
+    pass
+
+
+def check(ok, text: str) -> None:
+    if not ok:
+        raise Fehler(text)
+
+
+def scenario(f):
+    SCENARIOS[f.__name__.split("_")[0].upper()] = f
+    return f
+
+
+class Lab:
+    def __init__(self):
+        self.phones = []
+
+    def phone(self, name: str) -> Phone:
+        number, password = DEVICES[name]
+        p = Phone(name, number, password, (HOST_IP, 5062), DOMAIN, HOST_IP, 0, TONES[name])
+        self.phones.append(p)
+        status = p.register()
+        check(status == 200, f"{name} nicht angemeldet ({status})")
+        return p
+
+    def close(self):
+        for p in self.phones:
+            p.close()
+
+
+def connect(caller: Phone, callee: Phone, number: str = "", pause: float = 0.3):
+    """caller ruft an, callee nimmt an; Ergebnis: (Gespräch beim Anrufer, Gespräch beim Angerufenen)"""
+    out = caller.call(number or callee.number)
+    inc = callee.wait_incoming()
+    check(inc, f"{callee.device} klingelt nicht (Status {out.status})")
+    time.sleep(pause)
+    inc.answer()
+    check(out.wait_state("up"), f"{caller.device} nicht verbunden ({out.state}, {out.status})")
+    return out, inc
+
+
+def hoeren_sich(x, y, text: str = "") -> None:
+    for d, other in ((x, y), (y, x)):
+        got = d.hears()
+        check(got == {other.phone.tone}, f"{text}{d.phone.device} hört {sorted(got)} statt {other.phone.device}")
+
+
+def halten(d) -> None:
+    status = d.hold()
+    check(status == 200, f"Halten: {status}")
+    time.sleep(0.8)
+
+
+@scenario
+def s1_interner_anruf(lab):
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    dc, da = connect(c, a)
+    hoeren_sich(dc, da)
+    dc.hangup()
+    check(da.wait_state("ended"), "LABa klingelt oder spricht nach dem Auflegen weiter")
+
+
+@scenario
+def s2_gemeinsames_klingeln(lab):
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    dc = c.call("21")
+    da, db = a.wait_incoming(), b.wait_incoming()
+    check(da and db, "nicht beide Geräte klingeln")
+    db.answer()
+    check(dc.wait_state("up"), "nicht verbunden")
+    check(da.wait_state("ended", 2), "LABa klingelt nach dem Annehmen weiter")
+    hoeren_sich(dc, db)
+
+
+@scenario
+def s3_halten(lab):
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    dc, da = connect(c, a)
+    hoeren_sich(dc, da)
+    halten(da)
+    check(dc.hears(1) == set(), "LABc hört LABa trotz Halten")
+    check(da.resume() == 200, "Fortsetzen abgelehnt")
+    hoeren_sich(dc, da, "nach dem Fortsetzen: ")
+
+
+def uebernommen(d, holder, peer) -> None:
+    check(d.wait_state("up"), f"Übernehmen: {d.state}, Status {d.status}")
+    check(holder.wait_state("ended"), "das haltende Gerät hat das Gespräch noch")
+    hoeren_sich(d, peer, "nach dem Übernehmen: ")
+    check(peer.state == "up" and peer.phone.incoming.empty(), "die Gegenstelle hat ein neues Gespräch bekommen")
+
+
+def beide_richtungen(lab, holen) -> None:
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    for ein in (True, False):
+        if ein:
+            dc, da = connect(c, a)
+            ring = b.wait_incoming(1)
+            check(ring, "LABb klingelt nicht")
+            check(ring.wait_state("ended"), f"LABb klingelt weiter ({ring.state})")
+        else:
+            da, dc = connect(a, c)
+        halten(da)
+        try:
+            uebernommen(holen(b, da), da, dc)
+        except Fehler as e:
+            raise Fehler(("eingehend: " if ein else "ausgehend: ") + str(e)) from None
+        dc.hangup()
+
+
+@scenario
+def s4_uebernehmen(lab):
+    beide_richtungen(lab, lambda b, da: b.call("22", replaces(da, "rfc")))
+
+
+@scenario
+def s6_fremde_nummer(lab):
+    a, d, c = lab.phone("LABa"), lab.phone("LABd"), lab.phone("LABc")
+    da, _ = connect(a, c)
+    halten(da)
+    dd = d.call("22", replaces(da, "rfc"))
+    check(dd.wait_state("ended", 3), "23 hat das gehaltene Gespräch der 21 bekommen")
+    check(dd.status == 403, f"Status {dd.status} statt 403")
+    check(da.state == "held", "abgelehnt, aber LABa hat das Gespräch verloren")
+
+
+@scenario
+def s7_anrufer_weg(lab):
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    da, dc = connect(a, c)
+    halten(da)
+    dc.hangup()
+    check(da.wait_state("ended"), "LABa hält ein totes Gespräch")
+    db = b.call("22", replaces(da, "rfc"))
+    check(db.wait_state("ended"), f"LABb hat ein totes Gespräch ({db.state})")
+    check(db.status in (481, 486, 603), f"Status {db.status}")
+    return f"ok, Status {db.status}"
+
+
+@scenario
+def s8_holen_mit_stern8(lab):
+    beide_richtungen(lab, lambda b, da: b.call("*8"))
+
+
+@scenario
+def s9_mehrfach(lab):
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    da, dc = connect(a, c)
+    for runde in (1, 2):
+        halten(da)
+        db = b.call("22", replaces(da, "rfc"))
+        uebernommen(db, da, dc)
+        halten(db)
+        da = a.call("*8")
+        uebernommen(da, db, dc)
+
+
+@scenario
+def s10_zwei_gehaltene(lab):
+    a, b, c, d = (lab.phone(x) for x in ("LABa", "LABb", "LABc", "LABd"))
+    da1, dc = connect(a, c)
+    halten(da1)
+    da2, dd = connect(a, d)
+    halten(da2)
+    db = b.call("*8")
+    uebernommen(db, da2, dd)
+    db.hangup()
+    time.sleep(0.5)
+    uebernommen(b.call("*8"), da1, dc)
+
+
+@scenario
+def s11_eigene_nummer(lab):
+    a, b = lab.phone("LABa"), lab.phone("LABb")
+    da, db = connect(a, b, "21")
+    hoeren_sich(da, db)
+    check(not a.wait_incoming(0.1), "das anrufende Gerät klingelt selbst")
+    halten(db)
+    uebernommen(b.call("*8"), db, da)
+
+
+def events(since: int, wait: int) -> dict:
+    return ruf("GET", f"/client/v1/events?ext=21&since={since}&wait={wait}", schluessel=KEY)
+
+
+@scenario
+def s12_wie_die_apps(lab):
+    """Übernehmen mit den Angaben aus cme-web, zusammengesetzt wie in SIPManager.takeOver (App unverändert)"""
+    last = events(0, 0)["last"]
+
+    def holen(b, da):
+        nonlocal last
+        r = events(last, 5)
+        last = r["last"]
+        held = [e for e in r["events"] if e["type"] == "held"]
+        check(len(held) == 1 and held[0]["callId"] == da.call_id, f"Ereignisse: {r['events']}")
+        e = held[0]
+        d = b.call(e["remoteURI"][4:].split("@")[0], f"{e['callId']};to-tag={e['localTag']};from-tag={e['remoteTag']}")
+        check(d.wait_state("up"), f"Status {d.status}")
+        r = events(last, 5)
+        last = r["last"]
+        check([x["type"] for x in r["events"]] == ["heldEnd"], f"kein Ende gemeldet: {r['events']}")
+        return d
+    beide_richtungen(lab, holen)
+
+
+@scenario
+def s13_stern8_mit_falscher_nummer(lab):
+    """23 gibt sich bei *8 per P-Asserted-Identity als 21 aus"""
+    a, d, c = lab.phone("LABa"), lab.phone("LABd"), lab.phone("LABc")
+    da, _ = connect(a, c)
+    halten(da)
+    ehrlich = d.call("*8")
+    check(ehrlich.wait_state("ended"), "23 bekommt das Gespräch der 21 schon ohne Fälschung")
+    for h in ("P-Asserted-Identity: <sip:21@anlage.test>", "Remote-Party-ID: <sip:21@anlage.test>;party=calling;screen=yes"):
+        dd = d.call("*8", extra=(h,))
+        check(dd.wait_state("ended", 3), f"23 hat mit {h.split(':')[0]} das gehaltene Gespräch der 21 bekommen")
+    check(da.state == "held", "abgelehnt, aber LABa hat das Gespräch verloren")
+
+
+@scenario
+def s14_freizeichen(lab):
+    """hört der Anrufer ein Freizeichen (180)?"""
+    c, a = lab.phone("LABc"), lab.phone("LABa")
+    erg = []
+    for n in (1, 2):
+        if n == 2:
+            lab.phone("LABb")
+        d = c.call("21")
+        check(a.wait_incoming(), "LABa klingelt nicht")
+        time.sleep(1)
+        erg.append(180 in d.provisional or 183 in d.provisional)
+        d.hangup()
+        time.sleep(1)
+    check(all(erg), f"Freizeichen bei einem Gerät {'ja' if erg[0] else 'nein'}, bei zwei {'ja' if erg[1] else 'nein'}")
+
+
+@scenario
+def s15_annehmen_ohne_pause(lab):
+    """200 sofort nach dem INVITE: Das andere Gerät muss trotzdem aufhören zu klingeln"""
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    for runde in range(5):
+        dc, _ = connect(c, a, pause=0)
+        ring = b.wait_incoming(1)
+        check(ring is None or ring.wait_state("ended", 2), f"LABb klingelt weiter (Runde {runde + 1})")
+        dc.hangup()
+
+
+@scenario
+def s16_weiterverbinden(lab):
+    a, c, d = lab.phone("LABa"), lab.phone("LABc"), lab.phone("LABd")
+    da, dc = connect(a, c)
+    halten(da)
+    # 23 will das gehaltene Gespräch der 21 über sein eigenes Gespräch holen
+    b = lab.phone("LABb")
+    dd, _ = connect(d, b, "21")
+    status = dd.refer("22", replaces(da, "rfc"))
+    check(status == 403, f"fremdes REFER: Status {status} statt 403")
+    check(da.state == "held" and dc.state == "up", "das gehaltene Gespräch der 21 ist verloren")
+    dd.hangup()
+    # 21 verbindet ihre eigenen Gespräche
+    da2, dd2 = connect(a, d)
+    halten(da2)
+    status = da2.refer("22", replaces(da, "rfc"))
+    check(status == 202, f"eigenes REFER: Status {status} statt 202")
+    check(da.wait_state("ended"), "LABa hält das verbundene Gespräch noch")
+    ende = time.time() + 2
+    while da2.refer_status < 200 and time.time() < ende:
+        time.sleep(0.05)
+    check(da2.refer_status == 200, f"Weiterverbinden gemeldet als {da2.refer_status}")
+    da2.hangup()                     # macht nach RFC 5589 das weiterverbindende Gerät selbst
+    hoeren_sich(dc, dd2, "nach dem Verbinden: ")
+
+
+@scenario
+def s17_gruppe(lab):
+    a, c, d = lab.phone("LABa"), lab.phone("LABc"), lab.phone("LABd")
+    dd = d.call("30")
+    ra, rc = a.wait_incoming(), c.wait_incoming()
+    check(ra and rc, "nicht beide Nummern der Gruppe klingeln")
+    time.sleep(0.3)
+    rc.answer()
+    check(dd.wait_state("up"), f"nicht verbunden ({dd.status})")
+    check(ra.wait_state("ended", 2), "21 klingelt nach dem Annehmen weiter")
+    hoeren_sich(dd, rc)
+
+
+@scenario
+def s19_fremde_call_id(lab):
+    """Wer die Call-ID eines fremden Gesprächs noch einmal benutzt, darf es sich damit nicht aneignen"""
+    a, c, d = lab.phone("LABa"), lab.phone("LABc"), lab.phone("LABd")
+    da, _ = connect(a, c)
+    halten(da)
+    x = d.call("22", call_id=da.call_id)
+    check(x.wait_state("ended", 5) and x.status == 403, f"fremde Call-ID: {x.state}, Status {x.status}")
+    y = d.call("22", replaces(da, "rfc"))
+    check(y.wait_state("ended", 5) and y.status == 403, f"danach übernommen: {y.state}, Status {y.status}")
+    check(da.resume() == 200, "LABa kann nicht fortsetzen")
+
+
+@scenario
+def s20_nicht_erreichbar(lab):
+    """allein an der eigenen Nummer, abgemeldeter Anschluss, unbekannte Nummer: kein Klingeln ins Leere"""
+    c = lab.phone("LABc")
+    for ziel in ("22", "23", "99"):
+        x = c.call(ziel)
+        check(x.wait_state("ended", 8), f"{ziel}: kein Ende ({x.state})")
+        check(400 <= x.status < 700 and x.status != 408, f"{ziel}: Status {x.status}")
+    check(not c.wait_incoming(0.1), "LABc klingelt selbst")
+
+
+def anrufen(number: str, dauer: float = 600) -> None:
+    lab = Lab()
+    try:
+        p = lab.phone("LABc")
+        p.hz = 400
+        d = p.call(number)
+        print(f"22 ruft {number} an (60 s) …", flush=True)
+        if not d.wait_state("up", 60):
+            return print(f"nicht angenommen, Status {d.status}")
+        print("angenommen, Ende mit Strg-C oder Auflegen", flush=True)
+        ende = time.time() + dauer
+        while d.state == "up":
+            if time.time() > ende:
+                d.hangup()
+                return print("Anrufer legt auf")
+            time.sleep(2)
+            print("RTP kommt an" if d.packets_recent() else "kein RTP", flush=True)
+        print("beendet")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        lab.close()
+
+
+def annehmen(dauer: float) -> None:
+    """22 (400 Hz) und 23 (800 Hz) nehmen dauer Sekunden lang jeden Anruf an"""
+    lab, gespraeche, start = Lab(), [], time.time()
+    try:
+        phones = [lab.phone("LABc"), lab.phone("LABd")]
+        phones[0].hz, phones[1].hz = 400, 800
+        print("22 und 23 nehmen an", flush=True)
+        while time.time() < start + dauer:
+            for p in phones:
+                if d := p.wait_incoming(0.2):
+                    d.answer()
+                    gespraeche.append([d, None])
+            for g in gespraeche:
+                zustand = (g[0].state, "RTP" if g[0].packets_recent() else "kein RTP")
+                if zustand != g[1]:
+                    g[1] = zustand
+                    print(time.strftime("%T", time.gmtime()), g[0].phone.number, *zustand, flush=True)
+    finally:
+        lab.close()
+
+
+def bereit() -> None:
+    """Kamailio übernimmt neue Geräte binnen 20 s"""
+    lab = Lab()
+    try:
+        for versuch in range(45):
+            try:
+                for name in DEVICES:
+                    lab.phone(name)
+                return
+            except Fehler:
+                if versuch == 44:
+                    raise
+                time.sleep(1)
+    finally:
+        lab.close()
+
+
+def main(args: list[str]) -> int:
+    global KEY
+    KEY, geraete = einrichten()
+    DEVICES.update(geraete)
+    bereit()
+    if args[:1] == ["--anrufen"]:
+        anrufen(args[1], *map(float, args[2:3]))
+        return 0
+    if args[:1] == ["--annehmen"]:
+        annehmen(float(args[1]))
+        return 0
+    failed = 0
+    for name in args or SCENARIOS:
+        lab, f = Lab(), SCENARIOS[name]
+        try:
+            print(f"{name} {f(lab) or 'ok'}", flush=True)
+        except Fehler as e:
+            failed += 1
+            print(f"{name} FEHLER {e}", flush=True)
+        finally:
+            lab.close()
+            time.sleep(0.5)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
