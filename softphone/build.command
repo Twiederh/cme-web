@@ -3,6 +3,7 @@
 # Doppelklick im Finder oder: ./build.command
 #   nur iOS:   ONLY=ios zsh build.command   (die laufende Mac-App bleibt unberührt)
 #   nur Mac:   ONLY=mac zsh build.command
+#   Mac-App für andere Macs: WEITERGABE=1 zsh build.command   (siehe unten, „Weitergabe“)
 # Die Mac-App wird nach dem Bauen nach /Applications/CMEPhone.app kopiert und neu gestartet
 # (INSTALL=0 schaltet das ab). Starte sie immer von dort – nicht aus build/DerivedData: dort ersetzt jeder
 # Build das Bundle, und macOS beendet die laufende App dabei.
@@ -50,6 +51,20 @@ if true; then
     { zsh third_party/fetch.sh && zsh third_party/build.sh; } > build-logs/cmesip.log 2>&1 \
       && say "SIP-Bibliothek OK" || { say "SIP-Bibliothek FEHLER (siehe build-logs/cmesip.log)"; exit 1; }
   fi
+fi
+
+# Weitergabe: Der normale Bau ist mit dem Entwicklerzertifikat signiert und startet nur auf diesem Mac. Für andere
+# Macs signiert Xcode mit „Developer ID“, und Apple beglaubigt die App (notarytool). Einmalig nötig:
+#   Zertifikat: Xcode → Settings → Accounts → Manage Certificates… → + → Developer ID Application
+#   Zugang:     xcrun notarytool store-credentials cmephone --team-id 83BLV56527
+if [ "${WEITERGABE:-0}" = "1" ]; then
+  ONLY=mac
+  FEHLT=0
+  security find-identity -v -p codesigning | grep -q "Developer ID Application:.*(83BLV56527)" || {
+    say "FEHLER: Zertifikat „Developer ID Application“ fehlt (Xcode → Settings → Accounts → Manage Certificates…)"; FEHLT=1; }
+  xcrun notarytool history --keychain-profile cmephone >/dev/null 2>&1 || {
+    say "FEHLER: kein Zugang zur Beglaubigung: xcrun notarytool store-credentials cmephone --team-id 83BLV56527"; FEHLT=1; }
+  [ $FEHLT = 0 ] || exit 1
 fi
 
 say "--- Projekte erzeugen"
@@ -101,6 +116,38 @@ if [ "${MACSIGN:-1}" = "1" ]; then
   MACSIGNARGS=(-allowProvisioningUpdates)
 else
   MACSIGNARGS=("${SIGNARGS[@]}")
+fi
+if [ "${WEITERGABE:-0}" = "1" ]; then
+  ZIEL="$PWD/build/Weitergabe"
+  ZIP="$ZIEL/CMEPhone-$BUILD_NO.zip"
+  rm -rf "$ZIEL" && mkdir -p "$ZIEL"
+  schritt() {   # Name, Protokoll, Befehl …
+    say "--- $1"
+    local log="build-logs/$2"; shift 2
+    "$@" > "$log" 2>&1 || { say "FEHLER (siehe $log)"; grep -E "error:|status:" "$log" | sort -u | head -20 | tee -a "$LOG"; exit 1; }
+  }
+  # nur arm64: CMESIP.xcframework enthält keinen Intel-Teil
+  schritt "Mac-App für andere Macs bauen" weitergabe-bau.log xcodebuild -project CMEPhoneMac.xcodeproj \
+    -scheme CMEPhoneMac -configuration Release -destination 'generic/platform=macOS' -derivedDataPath "$DD" \
+    -archivePath "$ZIEL/CMEPhone.xcarchive" -allowProvisioningUpdates ARCHS=arm64 \
+    CURRENT_PROJECT_VERSION="$BUILD_NO" CME_BUILD_INFO="$BUILD_INFO" archive
+  OPT="$ZIEL/export.plist"
+  /usr/libexec/PlistBuddy -c "Add :method string developer-id" -c "Add :teamID string 83BLV56527" \
+    -c "Add :signingStyle string automatic" "$OPT" >/dev/null
+  schritt "mit Developer ID signieren" weitergabe-export.log xcodebuild -exportArchive \
+    -archivePath "$ZIEL/CMEPhone.xcarchive" -exportPath "$ZIEL" -exportOptionsPlist "$OPT" -allowProvisioningUpdates
+  APP="$ZIEL/CMEPhone.app"
+  ditto -c -k --keepParent "$APP" "$ZIP"
+  # endet auch bei Ablehnung mit 0, deshalb entscheidet der Status
+  schritt "von Apple beglaubigen lassen (dauert einige Minuten)" weitergabe-notar.log \
+    xcrun notarytool submit "$ZIP" --keychain-profile cmephone --wait
+  grep -q "status: Accepted" build-logs/weitergabe-notar.log || {
+    say "FEHLER: von Apple abgelehnt. Gründe: xcrun notarytool log <id aus build-logs/weitergabe-notar.log> --keychain-profile cmephone"; exit 1; }
+  schritt "Beglaubigung anheften" weitergabe-staple.log xcrun stapler staple "$APP"
+  schritt "prüfen wie ein fremder Mac" weitergabe-pruefen.log spctl -a -t exec -vv "$APP"
+  rm "$ZIP" && ditto -c -k --keepParent "$APP" "$ZIP"
+  say "=== fertig: $ZIP ==="
+  exit 0
 fi
 if [ "${ONLY:-}" != "ios" ]; then
   say "--- macOS bauen"
