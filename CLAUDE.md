@@ -138,17 +138,10 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 
 ## Bauen und Testen
 
-**Python-Tests:**
+**Python-Tests:** alle in einem lokalen Container (braucht Docker), ohne Netz:
 ```
-python3 tests/test_sharedline.py
-python3 tests/test_phoneapp.py
-python3 tests/test_relay.py
-python3 tests/test_jitsi.py
-python3 tests/test_dnscheck.py
-python3 tests/test_callbacks.py
-python3 tests/test_setupstatus.py   # Web-Teil nur mit flask
-python3 tests/test_dnsprovider.py
-python3 tests/test_acme.py      # braucht flask und cryptography (z. B. im cme-web-Container)
+tests/run.sh              # alle
+tests/run.sh test_jitsi   # nur eine Datei
 ```
 
 **Apps:** `softphone/build.command`

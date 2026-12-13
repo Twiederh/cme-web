@@ -56,23 +56,23 @@ mkdir -p "$P/certificates" && cp {d}/src.crt "$P/certificates/sip-gw.example.de.
 os.chmod(lego, 0o755)
 A.LEGO = str(lego)
 import flask
-app = flask.Flask()
+app = flask.Flask("test_acme")
 cfg, data = d / "cfg", d / "data"
 cfg.mkdir(); data.mkdir()
 A.register(app, True, cfg, data)
-r = flask.request
-r._json = {"domains": "sip-gw.example.de, example.net", "provider": "allinkl", "email": "x@example.de",
+web = app.test_client()
+body = {"domains": "sip-gw.example.de, example.net", "provider": "allinkl", "email": "x@example.de",
            "env": "ALL_INKL_LOGIN=w123\nALL_INKL_PASSWORD=geheim99", "resolver": "1.1.1.1:53"}
-check(app.routes[("POST", "/api/acme")]()["ok"], "gespeichert")
+check(web.post("/api/acme", json=body).get_json()["ok"], "gespeichert")
 check(oct((cfg / "cme-acme.json").stat().st_mode)[-3:] == "600", "Einstellungen nur für cme-web lesbar")
-st = app.routes[("GET", "/api/acme")]()
+st = web.get("/api/acme").get_json()
 check("geheim99" not in json.dumps(st) and "ALL_INKL_PASSWORD=" + A.MASK in st["settings"]["env"], "Passwort nicht in der Oberfläche")
-r._json = {**r._json, "env": "ALL_INKL_LOGIN=w123\nALL_INKL_PASSWORD=" + A.MASK}
-app.routes[("POST", "/api/acme")]()
+body = {**body, "env": "ALL_INKL_LOGIN=w123\nALL_INKL_PASSWORD=" + A.MASK}
+web.post("/api/acme", json=body)
 check(json.loads((cfg / "cme-acme.json").read_text())["env"]["ALL_INKL_PASSWORD"] == "geheim99", "Passwort bleibt beim Speichern")
-app.routes[("POST", "/api/acme/issue")]()
+web.post("/api/acme/issue")
 for _ in range(50):
-    st = app.routes[("GET", "/api/acme")]()
+    st = web.get("/api/acme").get_json()
     if not st["state"]["running"]:
         break
     time.sleep(0.1)
