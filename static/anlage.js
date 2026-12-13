@@ -177,8 +177,7 @@ async function api(path, opts = {}) {
     box.addEventListener("click", async (e) => {
       if ("zu" in e.target.dataset) box.remove();
       else if (e.target.dataset.kopie !== undefined) {
-        try { await navigator.clipboard.writeText(e.target.dataset.kopie); e.target.textContent = "Kopiert"; }
-        catch { e.target.textContent = "Bitte markieren"; }        // ohne https gibt es keine Zwischenablage
+        e.target.textContent = await kopieren(e.target.dataset.kopie) ? "Kopiert" : "Bitte markieren";
       }
     });
     document.body.appendChild(box);

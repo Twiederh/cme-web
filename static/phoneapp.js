@@ -218,7 +218,7 @@ telephony-service
     }
     const act = b.dataset.act;
     if (act === "reveal") { reveal = !reveal; return load(); }
-    if (act === "copy") { await navigator.clipboard?.writeText(b.dataset.v); b.textContent = "Kopiert"; return; }
+    if (act === "copy") { b.textContent = await kopieren(b.dataset.v) ? "Kopiert" : "Geht nicht"; return; }
     if (act === "renew") {
       const what = { token: "einen neuen App-Schlüssel (alle Apps müssen ihn neu eintragen)",
                      secret: "ein neues Local-Push-Secret",
@@ -323,6 +323,20 @@ telephony-service
 })();
 
 
+// In die Zwischenablage. navigator.clipboard gibt es nur mit https, deshalb sonst über ein markiertes Textfeld.
+async function kopieren(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* ohne https */ }
+  const t = document.createElement("textarea");
+  t.value = text;
+  t.style.cssText = "position:fixed;opacity:0";
+  document.body.appendChild(t);
+  t.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch { /* nicht erlaubt */ }
+  t.remove();
+  return ok;
+}
+
 // Onboarding: QR-Code mit cme-web-Adresse, App-Schlüssel, Rufnummer und Gerätename. Die App scannt ihn
 // (Android: Einstellungen → „QR-Code scannen“) und übernimmt alles. Der Code enthält den App-Schlüssel.
 function showOnboarding(r) {
@@ -336,16 +350,19 @@ function showOnboarding(r) {
   box.innerHTML = `<div style="background:var(--bg,#fff);color:inherit;padding:20px;border-radius:10px;max-width:420px;text-align:center">
       <h3 style="margin-top:0">${esc2(r.name)} einrichten</h3>
       <div class="hint">iPhone/iPad: mit der Kamera-App scannen. Android: in der App <b>Einstellungen → QR-Code scannen</b>.
-        Mac/Windows: Link kopieren und öffnen (oder in der Mail anklicken). Die App übernimmt cme-web-Adresse, App-Schlüssel, Rufnummer ${esc2(r.number)} und Gerätename.</div>
+        Mac/Windows: diese Seite auf dem Gerät selbst aufrufen und <b>Auf diesem Gerät öffnen</b> anklicken, oder den Link dorthin kopieren. Die App übernimmt cme-web-Adresse, App-Schlüssel, Rufnummer ${esc2(r.number)} und Gerätename.</div>
       <div style="background:#fff;display:inline-block;padding:8px;margin:12px 0">${r.svg ||
         '<div class="muted">QR-Code nicht verfügbar (Paket segno fehlt) – Link unten verwenden.</div>'}</div>
       <div class="hint">Der Code enthält den App-Schlüssel. Nicht weitergeben oder abfotografieren lassen.</div>
       <div class="hint">${r.mail && r.mail.sent ? `Per E-Mail verschickt an ${esc2(r.mail.to.join(", "))}.`
         : `Keine E-Mail: ${esc2((r.mail && r.mail.error) || "unbekannt")}`}</div>
-      <div><button class="small" id="pa-onb-copy">Link kopieren</button>
+      <div><a style="display:inline-block;color:var(--accent);font-weight:600;margin:0 8px 8px" id="pa-onb-open" href="${esc2(r.link)}">Auf diesem Gerät öffnen</a>
+        <button class="small" id="pa-onb-copy">Link kopieren</button>
         <button class="small" id="pa-onb-close">Schließen</button></div></div>`;
   document.body.appendChild(box);
   box.addEventListener("click", e => { if (e.target === box) box.remove(); });
   box.querySelector("#pa-onb-close").onclick = () => box.remove();
-  box.querySelector("#pa-onb-copy").onclick = () => navigator.clipboard && navigator.clipboard.writeText(r.link);
+  box.querySelector("#pa-onb-copy").onclick = async (e) => {
+    e.target.textContent = await kopieren(r.link) ? "Kopiert" : "Geht nicht, bitte den Link daneben öffnen";
+  };
 }
