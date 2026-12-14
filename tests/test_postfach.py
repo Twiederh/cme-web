@@ -22,8 +22,10 @@ class Ami:
     """Asterisk-Attrappe: löscht und verschiebt nach der Nachrichten-Kennung wie app_voicemail"""
     vorher = staticmethod(lambda: None)         # läuft vor der Aktion, für das Umnummerieren im falschen Augenblick
 
-    def command(self, cmd):  # noqa: ARG002
-        return ""
+    kanaele = ""
+
+    def command(self, cmd):
+        return self.kanaele if cmd == "core show channels concise" else ""
 
     def run(self, a):
         if a["Action"] == "VoicemailRefresh":
@@ -193,6 +195,15 @@ for r in (c.delete(f"/api/voicemail/messages/22/INBOX/{k1}"), c.get(f"/api/voice
 wer = {"key": "zwei", "name": "Zwei", "admin": False}
 check([v["number"] for v in c.get("/api/user").get_json()["voicemail"]] == ["21", "30"], "Gruppe nur einmal")
 wer = {"admin": True, "key": "", "name": ""}
+kanal = "PJSIP/kamailio-00000001!abfragen!30!5!Up!VoiceMailMain!{}!21!!!3!12!!1797277358.1"
+ami.kanaele = kanal.format("30@default")
+check(weg("21", "30", "INBOX", g2) == (400, "Das Postfach wird gerade am Telefon abgehört. Bitte danach noch einmal versuchen."),
+      "am Telefon geöffnet: nicht löschen")
+check(g2 in [m["file"] for m in liste("21")], "Nachricht ist noch da")
+ami.kanaele = kanal.format("3@default,s") + "\n" + kanal.format("300@default")
+check(c.post(f"/api/voicemail/messages/30/INBOX/{g2}/move").status_code == 200, "ein anderes Postfach stört nicht")
+check(c.post(f"/api/voicemail/messages/30/Old/{g2}/move").status_code == 200, "und zurück")
+ami.kanaele = ""
 put("/api/anlage/postfach/30", eingeschaltet=False)
 check({m["box"] for m in liste("21")} == {"21"}, "abgeschaltetes Postfach verschwindet")
 check(weg("21", "30", "INBOX", g2) == (400, "Nachricht nicht gefunden."), "und ist gesperrt")

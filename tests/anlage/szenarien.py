@@ -1298,6 +1298,41 @@ def v13_anzeige(lab):
 
 
 @mit_postfach("21")
+def v15_telefon_und_app_zugleich(lab):
+    """Löscht jemand anders, während am Telefon abgehört wird, verschwindet keine andere Nachricht: Asterisk merkt sich
+    dort Plätze und nicht die Nachrichten. Deshalb immer nur einer."""
+    a, b, c, d = (lab.phone(x) for x in ("LABa", "LABgig", "LABc", "LABd"))
+    for n, p in enumerate((c, c, d), 1):
+        x = p.call("21")
+        im_postfach(x, 8)
+        aufsprechen(x)
+        stand_wird("21", (n, 0))
+    liste = lambda: ruf("GET", "/client/v1/voicemail?ext=21", schluessel=KEY)["messages"]
+    dritte, _, erste = liste()
+    x = abfragen(a, "*98")
+    check(hoert_nachricht(x, TONES["LABc"]), "erste Nachricht nicht zu hören")
+    for taste in ("6", "7"):                       # die zweite: am Telefon zum Löschen vormerken
+        x.dtmf(taste)
+        time.sleep(3)
+    weg = lambda: ruf("DELETE", f"/client/v1/voicemail/{erste['box']}/{erste['folder']}/{erste['file']}?ext=21", schluessel=KEY)
+    try:
+        weg()
+        abgelehnt = ""
+    except (OSError, RuntimeError) as e:
+        abgelehnt = str(e)
+    y = b.call("*98")                              # zweites Telefon: Ansage, dann Schluss
+    zweites = y.wait_state("ended", 12)
+    x.hangup()
+    time.sleep(3)
+    rest = [m["file"] for m in liste()]
+    check(dritte["file"] in rest, f"die dritte Nachricht ist weg, niemand hat sie gelöscht; noch da: {len(rest)}")
+    check(abgelehnt and erste["file"] in rest and len(rest) == 2, f"Löschen in der App: {abgelehnt!r}, noch da: {len(rest)}")
+    check(zweites, "zweites Telefon kommt gleichzeitig ins Postfach")
+    weg()
+    check([m["file"] for m in liste()] == [dritte["file"]], "nach dem Auflegen geht das Löschen nicht")
+
+
+@mit_postfach("21")
 def v14_nach_dem_gespraech(lab):
     """Angenommene Gespräche enden nie im Postfach, auch nicht nach dem Übernehmen"""
     a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")

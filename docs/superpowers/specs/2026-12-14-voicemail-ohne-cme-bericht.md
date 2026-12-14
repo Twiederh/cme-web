@@ -1,0 +1,30 @@
+# Bericht: Voicemail ohne CME
+
+Stand 14.12.2026. Zum Plan `docs/superpowers/plans/2026-12-14-voicemail-ohne-cme.md`, Teilprojekt 3, erster Teil.
+
+## Ergebnis
+Anschlüsse und Gruppen haben im Betrieb ohne CME ein Postfach. Nachrichten gibt es in der App, auf der Benutzerseite, am Telefon mit `*98` und per E-Mail, Tischtelefone zeigen neue Nachrichten an. Mit `ANLAGE=cme` (Standard) bleibt alles wie bisher.
+
+**Die Abnahme an echten Geräten steht noch aus.**
+
+## Echte Geräte
+| Ablauf | Ergebnis |
+|---|---|
+| Nachrichtenanzeige am Gigaset N610 | ok, von Hand ausgelöst |
+| Nachricht über die Deutsche Giganetz, App, `*98`, Löschen, Anzeige aus | offen |
+| Knopf „Voicemail“ an Mac und iPhone, das andere Gerät verstummt | offen |
+| „Nicht stören“ auf allen Geräten | offen |
+| E-Mail über einen echten Mailserver, mit und ohne Abschrift | offen |
+
+Alles andere ist nur mit Test-Telefonen geprüft (Abläufe V1 bis V15 in `tests/anlage/los.sh`).
+
+## Was dabei auffiel
+- **Anrufer landete nach dem Gespräch im Postfach**, wenn das Gespräch vorher übernommen worden war. Behoben, Ablauf V14.
+- **Falsche Nachricht gelöscht:** Asterisk merkt sich beim Abhören am Telefon Plätze, nicht Nachrichten, und löscht erst beim Auflegen. Löschte währenddessen jemand in der App, verschwand eine Nachricht, die niemand gelöscht hatte. Jetzt hört immer nur einer ein Postfach am Telefon ab, und die App lehnt Löschen und Verschieben solange ab. Ablauf V15. **Mit der CME besteht der Fehler vermutlich weiter**, die Voicemail dort arbeitet genauso und wurde nicht geändert.
+
+## Bekannte Grenzen
+- **PIN:** `*98<Nummer>` erlaubt drei Versuche je Anruf, aber beliebig viele Anrufe. Das geht nur von angemeldeten Geräten aus, nicht von draußen.
+- **Ordner am Telefon:** Wer eine Nachricht im Telefonmenü nach „Arbeit“, „Familie“ oder „Freunde“ verschiebt, sieht sie nicht mehr in App und Oberfläche. Beim Löschen des Anschlusses zählt die Rückfrage sie nicht mit.
+- **Löschen eines Anschlusses, während jemand aufspricht:** Die Nachricht kann übrig bleiben, der nächste Anschluss mit dieser Nummer bekäme sie. Sehr selten.
+- **Antwortet Asterisk zäh,** kann die Nachrichtenanzeige die Meldung „Übernehmen“ um einige Sekunden verzögern.
+- **Zurück auf eine ältere Fassung** geht bei einer Anlage ohne CME nur mit der Sicherung der Datenbank. Ältere Images lehnen die neue ab. Anlagen mit CME sind nicht betroffen.

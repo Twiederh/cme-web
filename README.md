@@ -195,7 +195,8 @@ Oben im Tab stehen Hinweise, solange etwas fehlt, zum Beispiel eine Notrufleitun
   Anrufe gehen nach der Klingelzeit ins Postfach, sofort bei besetzt, abgelehnt oder wenn kein Gerät angemeldet ist. Abhören
   in der App, auf der Benutzerseite oder am Telefon: `*98` öffnet das eigene Postfach ohne PIN, `*98<Nummer>` ein anderes
   mit PIN, etwa `*9830` das der Gruppe 30. Eigene Ansagen nimmt man über `*98` auf. Mitglieder sehen die Nachrichten ihrer
-  Gruppen; was einer löscht, ist für alle weg. Tischtelefone zeigen neue Nachrichten an, wenn sie das können. Die Nachrichten liegen im Volume `spool`. Höchstens 3 Minuten je Nachricht und
+  Gruppen; was einer löscht, ist für alle weg. Solange jemand ein Postfach am Telefon abhört, lässt sich dort sonst nichts
+  löschen. Tischtelefone zeigen neue Nachrichten an, wenn sie das können. Die Nachrichten liegen im Volume `spool`. Höchstens 3 Minuten je Nachricht und
   100 je Postfach.
 - **Geprüft** ist bisher ein Anbieter (Deutsche Giganetz). Fritz!Box, TK-Anlage, andere Anbieter und der Notruf liefen nur
   gegen ein simuliertes Amt, TCP und TLS zum Anbieter noch gar nicht.

@@ -54,6 +54,7 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 - Voicemail (14.12., Bericht `docs/superpowers/specs/2026-12-14-voicemail-ohne-cme-bericht.md`): `app_voicemail`, Postfächer in der Tabelle `postfach`, cme-web schreibt `mailboxes.conf` und den Kontext `postfach`; feste Kontexte `aufsprechen` und `abfragen` (`*98`, `*98<Nummer>`). Lesen und Löschen: `nachrichten.py` (auch für die CME), Apps und Benutzerseite: `postfach.py`.
   - Asterisk nummeriert die Dateien beim Löschen um. Apps bekommen deshalb `m<msg_id>` statt `msg0000`.
   - Nach einem angenommenen Gespräch läuft der Wählplan weiter, wenn die andere Seite nach dem Übernehmen auflegt. Ohne die Prüfung `DIALSTATUS=ANSWER` landete der Anrufer dann im Postfach (Ablauf V14).
+  - `VoiceMailMain` merkt sich Plätze und löscht erst beim Auflegen. Gleichzeitiges Löschen traf deshalb die falsche Nachricht (Ablauf V15). Je Postfach nur eine Abfrage (Kontext `allein`), und `postfach.py` lehnt Löschen und Verschieben solange ab. Mit der CME nicht behoben.
   - Eine am Telefon geänderte PIN liegt im Spool und gilt vor der aus cme-web, bis dort eine neue gespeichert wird. Asterisk lädt `mailboxes.conf` nur bei neuer Änderungszeit, deshalb fasst cme-web sie dann immer an.
   - Knopf „Voicemail“ der Apps (302): Kamailio macht daraus 603, damit klingelt auch kein anderes Gerät der Nummer weiter.
   - Nachrichtenanzeige (`lampe.py`): `PJSIPNotify` mit `message-summary` an Kamailio, das gibt sie nur an Tischtelefone weiter (`route TO_TELEFON`). Bei jeder Anmeldung eines Telefons kommt der Stand erneut. Das Gigaset N610 zeigt sie an (14.12.). Im AMI-Feld `Variable` stehen alle Angaben mit Komma in einer Zeile, nicht als Liste.
@@ -170,7 +171,7 @@ tests/run.sh              # alle
 tests/run.sh test_jitsi   # nur eine Datei
 ```
 
-**Testanlage ohne CME:** `tests/anlage/los.sh` baut Kamailio, Asterisk und cme-web lokal, fährt 55 Abläufe mit Test-Telefonen (S: Klingeln, Halten, Übernehmen, `*8`, Missbrauch, Neustart; A: Leitungen gegen ein simuliertes Amt, `tests/anlage/amt/`; V: Voicemail) und räumt auf. Einzelne: `tests/anlage/los.sh S4 S12`.
+**Testanlage ohne CME:** `tests/anlage/los.sh` baut Kamailio, Asterisk und cme-web lokal, fährt 56 Abläufe mit Test-Telefonen (S: Klingeln, Halten, Übernehmen, `*8`, Missbrauch, Neustart; A: Leitungen gegen ein simuliertes Amt, `tests/anlage/amt/`; V: Voicemail) und räumt auf. Einzelne: `tests/anlage/los.sh S4 S12`.
 
 **Apps:** `softphone/build.command`
 - `ONLY=ios` oder `ONLY=mac` baut nur eine Plattform.
