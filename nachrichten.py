@@ -70,7 +70,11 @@ def msg_action(ami, spool: Path, box: str, folder: str, file: str, action: dict)
     info = read_msg(msg_path(spool, box, folder, file).with_suffix(".txt"))
     if not info.get("msg_id"):
         raise NachrichtFehler("Nachricht nicht gefunden.")
-    r = ami.run({**action, "Context": "default", "Mailbox": box, "Folder": folder, "ID": info["msg_id"]})[0]
+    return aktion(ami, box, folder, info["msg_id"], action)
+
+
+def aktion(ami, box: str, folder: str, msg_id: str, action: dict) -> dict:
+    r = ami.run({**action, "Context": "default", "Mailbox": box, "Folder": folder, "ID": msg_id})[0]
     if r.get("Response") != "Success":
         raise NachrichtFehler(f"Asterisk: {r.get('Message', 'Fehler')}")
     try:

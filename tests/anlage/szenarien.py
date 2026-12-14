@@ -11,8 +11,9 @@ import re
 import socket
 import sys
 import time
+import urllib.request
 
-from einrichten import HOST_IP, einrichten, ruf
+from einrichten import HOST_IP, WEB, einrichten, ruf
 from sipclient import Phone, replaces
 
 DOMAIN = os.environ["SIP_DOMAIN"]
@@ -1228,6 +1229,29 @@ def v11_neustart(lab):
         time.sleep(2.5)
         x.dtmf(tasten)
     check(hoert_nachricht(x, TONES["LABc"]), "PIN aus der Oberfläche gilt nicht")
+
+
+@mit_postfach("21")
+def v12_in_der_app(lab):
+    c = lab.phone("LABc")
+    for _ in range(2):
+        x = c.call("21")
+        im_postfach(x)
+        aufsprechen(x)
+        warten(lambda: not x.packets_recent(), "Postfach sendet weiter")
+    stand_wird("21", (2, 0))
+    nachrichten = ruf("GET", "/client/v1/voicemail?ext=21", schluessel=KEY)["messages"]
+    neu, alt = nachrichten
+    check(alt["caller"] == "22" and alt["caller_name"] == "Küche" and alt["duration"] >= 3, f"Nachricht {alt}")
+    pfad = lambda m: f"/client/v1/voicemail/{m['box']}/{m['folder']}/{m['file']}"
+    r = urllib.request.Request(f"{WEB}{pfad(alt)}/audio?ext=21", headers={"Authorization": f"Bearer {KEY}"})
+    check(urllib.request.urlopen(r, timeout=5).read(4) == b"RIFF", "keine Aufnahme")
+    ruf("DELETE", pfad(alt) + "?ext=21", schluessel=KEY)              # die andere rückt auf ihren Platz
+    stand_wird("21", (1, 0))
+    ruf("POST", pfad(neu), {"ext": "21", "heard": True}, schluessel=KEY)
+    stand_wird("21", (0, 1))
+    ruf("DELETE", pfad(neu) + "?ext=21", schluessel=KEY)              # mit dem alten Ordner aus der Liste
+    stand_wird("21", (0, 0))
 
 
 @mit_postfach("21")

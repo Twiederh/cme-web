@@ -974,25 +974,36 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         v = app.config.get("VOICEMAIL") or {}
         return v if v.get("enabled") and "msg_path" in v else {}    # enabled ist hier ein Wert (voicemail.py)
 
-    def my_box(ext: str) -> str:
-        """Postfach (mbid) der Nebenstelle oder "" """
+    def my_boxes(ext: str) -> list[str]:
+        """Postfächer (mbid) der Nebenstelle, ohne CME auch die ihrer Gruppen (postfach.py)"""
         v = vm()
         if not v:
-            return ""
+            return []
+        if "boxes" in v:
+            return v["boxes"](ext)
         box = next((n for n in v["settings"]()["mailboxes"] if tail(n) == tail(ext)), None)
-        return v["mbid"](box) if box else ""
+        return [v["mbid"](box)] if box else []
 
     def vm_check(ext: str, box: str, folder: str, file: str) -> dict:
-        if not (box and box == my_box(ext) and RE_VM_FOLDER.match(folder) and RE_VM_FILE.match(file)):
+        v = vm()
+        if not (box in my_boxes(ext) and RE_VM_FOLDER.match(folder) and v.get("kennung", RE_VM_FILE).fullmatch(file)):
             raise AppError("Nachricht nicht gefunden.")
-        return vm()
+        return v
 
     @app.get("/client/v1/voicemail")
     def client_voicemail():
         ext = ext_arg()
-        box = my_box(ext)
-        msgs = vm()["messages"](box) if box else []
-        return jsonify(ok=True, box=box, messages=[{**m, "box": box, "new": m["folder"] == "INBOX"} for m in msgs])
+        boxes, v, msgs = my_boxes(ext), vm(), []
+        for box in boxes:
+            gruppe = v["gruppe"](box) if "gruppe" in v else ""
+            for m in v["messages"](box):
+                if gruppe:
+                    wer = m["caller_name"] or m["caller"]
+                    m["caller_name"] = f"{gruppe}: {wer}" if wer else gruppe
+                msgs.append({**m, "box": box, "new": m["folder"] == "INBOX"})
+        if len(boxes) > 1:
+            msgs.sort(key=lambda m: -m["time"])
+        return jsonify(ok=True, box=boxes[0] if boxes else "", messages=msgs)
 
     @app.get("/client/v1/voicemail/<box>/<folder>/<file>/audio")
     def client_voicemail_audio(box, folder, file):
@@ -1007,7 +1018,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         d = request.get_json(force=True) or {}
         v = vm_check(ext_arg(d), box, folder, file)
         to = "Old" if d.get("heard") else "INBOX"
-        if to != folder:
+        if to != folder or "kennung" in v:            # ohne CME zählt, wo die Nachricht wirklich liegt
             v["msg_action"](box, folder, file, {"Action": "VoicemailMove", "ToFolder": to})
         return jsonify(ok=True)
 

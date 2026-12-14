@@ -554,6 +554,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     import phoneapp
     import phonebook
     import portal
+    import postfach
     import sharedline
 
     an = app.config["ANLAGE"] = anlage.create(app, router, cfgdir, demo)
@@ -561,6 +562,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     def nicht(*_a, **_k):
         raise RuntimeError("In diesem Betrieb gibt es keine CME.")
     phonebook.register(app, router, nicht, demo, cfgdir, os.environ.get("VM_HOST_IP", ""))
+    postfach.register(app, an)
     portal.register(app, router, demo, cfgdir)
     phoneapp.register(app, router, demo, cfgdir)
     acme.register(app, demo, cfgdir, Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push")))
