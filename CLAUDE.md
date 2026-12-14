@@ -41,7 +41,7 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 - Kamailio prüft Anmeldung und Berechtigung (Nummer, `X-CME-Geraet`, fremde Replaces/REFER/Call-ID → 403) und steht vor Asterisk (UDP 5080) wie sonst vor der CME. Asterisk nimmt nur Anfragen von `HOST_IP` an.
 - cme-web schreibt nur `[von-geraet]` und `[anschluss]` in den Wählplan, die festen Kontexte stehen in `asterisk/etc-anlage/extensions.conf`.
 - Halten: `halten.py` hört über AMI mit, setzt sofort `held/<nummer>` (haltender Kanal, für `*8`) und meldet erst nach 3 s „Übernehmen“. `localTag` ist dabei das Tag von Asterisk.
-- Hinweis auf `*8` (14.12.): Mit der Meldung nach 3 s schickt `halten.py` über AMI `MessageSend` eine SIP-Nachricht; Kamailio (`route TO_TELEFON`) gibt sie nur an Tischtelefone der Nummer weiter. Das Gigaset N610 antwortet 200 OK, laut Versionshinweisen des Herstellers zeigt es SIP-Nachrichten aber nicht an (nur N670/N870 mit Lizenz).
+- Hinweis auf `*8` (14.12.): Mit der Meldung nach 3 s schickt `halten.py` über AMI `MessageSend` eine SIP-Nachricht; Kamailio (`route TO_TELEFON`) gibt sie nur an Tischtelefone der Nummer weiter. Das Gigaset N610 antwortet 200 OK, zeigt aber nichts an (getestet 14.12.; laut Hersteller nur N670/N870 mit Lizenz). Möglich wäre dort die Gruppen-Pickup-Anzeige (dialog-NOTIFY), vom Nutzer vorerst verworfen.
 - tm schickt einem Gerät kein CANCEL, wenn sein 180 im selben Augenblick wie das 200 eines anderen eintrifft. Deshalb wartet `onreply_route[TO_APP]` dort 20 ms.
 - Module lädt Asterisk einzeln (`modules.conf`, `autoload=no`). Fehlt eine Funktion, scheitert der Wählplan leise; `los.sh` sucht deshalb im Protokoll danach.
 
