@@ -450,7 +450,11 @@ for _ in range(20):
         break
     except OSError:
         time.sleep(0.2)
-sl = c.get("/api/sharedline").get_json()
+for _ in range(20):                                 # die Bestätigung geht hinaus, bevor die Anmeldung eingetragen ist
+    sl = c.get("/api/sharedline").get_json()
+    if sl["apps"]:
+        break
+    time.sleep(0.1)
 check([(a["name"], a["state"]) for a in sl["apps"]] == [("LABa", "angemeldet")] and not sl["error"], f"Anmeldung sichtbar {sl['error']}")
 
 # gleichzeitiges Anlegen derselben Nummer: genau einer gewinnt
