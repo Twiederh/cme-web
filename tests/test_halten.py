@@ -38,14 +38,14 @@ class Ami:
         self.db = {k: v for k, v in self.db.items() if not k.startswith(f + "/")}
 
 
-def neu():
+def neu(klingeln=False):
     class T:
         jetzt = 100.0
     t = T()
     t.ami, t.log = Ami(), []
     t.ami.kanal("1")
     t.h = Halten(t.ami, lambda kind, nr, dlg, holder, exclude="": t.log.append((kind, nr, dlg, holder, exclude)),
-                 "anlage.test", "192.0.2.1", warten=3.0, uhr=lambda: t.jetzt)
+                 "anlage.test", "192.0.2.1", warten=3.0, uhr=lambda: t.jetzt, klingeln=lambda: klingeln)
 
     def ev(art, n, num="21", other="22", name="Carla", vor=0.0):
         t.h.handle({"Event": art, "Channel": K + n if "/" not in n else n, "CallerIDNum": num,
@@ -119,6 +119,53 @@ t = neu()
 t.ami.kanal("6", peer="")
 t.ev("Hold", "6", vor=4); t.ev("Hold", "PJSIP/leitung1-1", vor=4); t.ev("Hangup", "9")
 check(t.log == [] and t.ami.db == {}, "ohne Gegenseite oder an einer Leitung gehalten: nichts")
+
+# --- Hinweis-Anruf an die Tischtelefone ---
+def namen(t):
+    return [n for n, _ in t.ami.gesendet]
+
+
+def ruf(t):
+    return t.ami.gesendet[0][1]["ChannelId"]
+
+
+t = neu(klingeln=True)
+t.ev("Hold", "1", name='C"a,r\nla', vor=3)
+f = t.ami.gesendet[0][1]
+check(namen(t) == ["Originate"] and f["Channel"] == "PJSIP/21@kamailio" and f["Context"] == "hinweis-ruf", f"Anruf statt Nachricht: {f}")
+check(f["CallerID"] == '"Gehalten: C a r la" <*8>', f"Name entschärft: {f['CallerID']}")
+check(f["Variable"] == f"ANLAGE_NR=21,HALTER={K}1,PJSIP_HEADER(add,X-CME-Call)=call-1", f"Variablen: {f['Variable']}")
+t.jetzt += 9.9; t.h.faellig()
+check(namen(t) == ["Originate"], "klingelt knapp 10 s")
+t.ami.vars[ruf(t)] = {"CHANNEL(state)": "Ringing"}
+t.jetzt += 0.2; t.h.faellig(); t.h.faellig()
+check(t.ami.gesendet[1:] == [("Hangup", {"Channel": ruf(t), "Cause": "26"})], f"danach einmal beendet: {t.ami.gesendet[1:]}")
+
+t = neu(klingeln=True)
+t.ev("Hold", "1", vor=3)
+t.ev("Unhold", "1")
+check(namen(t) == ["Originate"], "Kanal gibt es noch nicht")
+t.ami.vars[ruf(t)] = {"CHANNEL(state)": "Ringing"}
+t.h.faellig()
+check(namen(t) == ["Originate", "Hangup"], "fortgesetzt: Klingeln endet, auch wenn der Kanal erst später da ist")
+
+t = neu(klingeln=True)
+t.ev("Hold", "1", vor=3)
+t.ami.vars[ruf(t)] = {"CHANNEL(state)": "Up"}
+t.ev("Hangup", "1"); t.jetzt += 11; t.h.faellig()
+check(namen(t) == ["Originate"], "abgehoben: das übernommene Gespräch bleibt")
+
+t = neu(klingeln=True)
+t.ami.kanal("3")
+t.ev("Hold", "1", vor=3)
+t.ami.vars[ruf(t)] = {"CHANNEL(state)": "Ringing"}
+t.ev("Hold", "3", other="23")
+check(namen(t) == ["Originate", "Hangup"], "ein neueres gehaltenes Gespräch beendet den alten Hinweis")
+
+t = neu(klingeln=True)
+t.ami.vars[K + "1"]["CHANNEL(pjsip,call-id)"] = "x,HALTER=y"
+t.ev("Hold", "1", vor=3)
+check(t.ami.gesendet[0][1]["Variable"].endswith("=unbekannt"), "Call-ID kann keine Variablen einschleusen")
 
 # --- AMI-Verbindung gegen einen kleinen Server ---
 srv = socket.create_server(("127.0.0.1", 0))

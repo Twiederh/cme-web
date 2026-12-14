@@ -109,6 +109,7 @@ class Dialog:
         self.phone, self.call_id = phone, call_id
         self.local_tag, self.remote_tag = secrets.token_hex(5), ""
         self.state, self.status = "ringing", 0
+        self.grund = ""                            # Reason im CANCEL
         self.refer_status = 0                      # Ausgang des Weiterverbindens (NOTIFY)
         self.provisional: list[int] = []           # vorläufige Antworten auf den eigenen Anruf
         self.cseq = 1
@@ -480,6 +481,7 @@ class Phone:
             self._reply(m, addr, 200, "OK")
             if d and d.state == "ringing" and d.invite:
                 self.sock.sendto(self.response(d.invite, 487, "Request Terminated", d.local_tag), d.invite_addr)
+                d.grund = m.header("reason")
                 d._set("ended")
         elif m.method == "BYE":
             self._reply(m, addr, 200 if d else 481, "OK" if d else "Kein Gespräch")

@@ -92,6 +92,9 @@ class AsteriskAnlage:
             rufnummern=alle("SELECT * FROM rufnummer ORDER BY e164"),
             leitungen=[])
 
+    def einstellungen(self) -> dict:
+        return {"hinweis_ruf": self.db.get("cme-anlage", {}).get("hinweis_ruf", True) is not False}
+
     def geraete(self, nummer: str) -> list[dict]:
         return [{"name": k, "art": v.get("art", "app")}
                 for k, v in sorted(self.db.get("cme-phoneapp-mobile", {}).items()) if v.get("number") == nummer]
@@ -274,7 +277,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     def anlage_get():
         d = an.daten()
         return jsonify(ok=True, standorte=d.standorte, gruppen=d.gruppen, rufnummern=d.rufnummern,
-                       leitungen=d.leitungen, meldung=" ".join([an.meldung, *db.problems()]).strip(),
+                       leitungen=d.leitungen, einstellungen=an.einstellungen(), meldung=" ".join([an.meldung, *db.problems()]).strip(),
                        anschluesse=[{**a, "geraete": an.geraete(a["nummer"])} for a in d.anschluesse])
 
     def geaendert(**mehr):
@@ -282,6 +285,14 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         return jsonify(ok=True, warnung=an.meldung, **mehr)
 
     ARTEN = ("standort", "anschluss", "gruppe")
+
+    @app.put("/api/anlage/einstellungen")
+    def anlage_einstellungen():
+        b = request.get_json(force=True, silent=True)
+        if not isinstance(b, dict) or not isinstance(b.get("hinweis_ruf"), bool):
+            raise AnlageError("Ungültige Anfrage.")
+        an.db.put("cme-anlage", {"hinweis_ruf": b["hinweis_ruf"]})
+        return jsonify(ok=True)
 
     @app.put("/api/anlage/<art>/<key>")
     def anlage_put(art, key):
@@ -305,7 +316,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     an.schreiben()
     if an.ami:
         an.halten = Halten(ereignisse(), app.config["PHONEAPP_MOBILE"]["notify_held"], os.environ.get("SIP_DOMAIN", "").strip(),
-                           os.environ.get("VM_HOST_IP", "").strip())
+                           os.environ.get("VM_HOST_IP", "").strip(),
+                           klingeln=lambda: an.einstellungen()["hinweis_ruf"])
         an.halten.start()
     if not demo:
         threading.Thread(target=an.nachholen, daemon=True, name="anlage").start()

@@ -41,7 +41,7 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 - Kamailio prüft Anmeldung und Berechtigung (Nummer, `X-CME-Geraet`, fremde Replaces/REFER/Call-ID → 403) und steht vor Asterisk (UDP 5080) wie sonst vor der CME. Asterisk nimmt nur Anfragen von `HOST_IP` an.
 - cme-web schreibt nur `[von-geraet]` und `[anschluss]` in den Wählplan, die festen Kontexte stehen in `asterisk/etc-anlage/extensions.conf`.
 - Halten: `halten.py` hört über AMI mit, setzt sofort `held/<nummer>` (haltender Kanal, für `*8`) und meldet erst nach 3 s „Übernehmen“. `localTag` ist dabei das Tag von Asterisk.
-- Hinweis auf `*8` (14.12.): Mit der Meldung nach 3 s schickt `halten.py` über AMI `MessageSend` eine SIP-Nachricht; Kamailio (`route TO_TELEFON`) gibt sie nur an Tischtelefone der Nummer weiter. Das Gigaset N610 antwortet 200 OK, zeigt aber nichts an (getestet 14.12.; laut Hersteller nur N670/N870 mit Lizenz). Möglich wäre dort die Gruppen-Pickup-Anzeige (dialog-NOTIFY), vom Nutzer vorerst verworfen.
+- Hinweis-Anruf an die Tischtelefone (14.12.): Mit der Meldung nach 3 s ruft `halten.py` über AMI `Originate` die Nummer an (`Gehalten: <Name>` von `*8`, 10 s). Kamailio (`route HINWEIS_RUF`, Kopfzeile `X-CME-Call`) lässt Apps und das haltende Gerät aus. Wer abhebt, bekommt das Gespräch (Kontext `hinweis-ruf` → `holen`). Fortsetzen, Übernehmen oder ein neueres gehaltenes Gespräch beenden das Klingeln, immer mit Ursache 26 („woanders angenommen“), damit es nicht als verpasst zählt. Auf der Testanlage geprüft (S27), am Gigaset N610 noch nicht. Abschaltbar im Tab Anlage; dann geht stattdessen wie vorher eine SIP-Nachricht hinaus (`MessageSend`, `route TO_TELEFON`). Die beantwortet das N610 mit 200 OK, zeigt sie aber nicht an (getestet 14.12.; laut Hersteller nur N670/N870 mit Lizenz).
 - tm schickt einem Gerät kein CANCEL, wenn sein 180 im selben Augenblick wie das 200 eines anderen eintrifft. Deshalb wartet `onreply_route[TO_APP]` dort 20 ms.
 - Module lädt Asterisk einzeln (`modules.conf`, `autoload=no`). Fehlt eine Funktion, scheitert der Wählplan leise; `los.sh` sucht deshalb im Protokoll danach.
 
@@ -156,7 +156,7 @@ tests/run.sh              # alle
 tests/run.sh test_jitsi   # nur eine Datei
 ```
 
-**Testanlage ohne CME:** `tests/anlage/los.sh` baut Kamailio, Asterisk und cme-web lokal, fährt 22 Abläufe mit Test-Telefonen (Klingeln, Halten, Übernehmen, `*8`, Missbrauch, Neustart) und räumt auf. Einzelne: `tests/anlage/los.sh S4 S12`.
+**Testanlage ohne CME:** `tests/anlage/los.sh` baut Kamailio, Asterisk und cme-web lokal, fährt 26 Abläufe mit Test-Telefonen (Klingeln, Halten, Übernehmen, `*8`, Missbrauch, Neustart) und räumt auf. Einzelne: `tests/anlage/los.sh S4 S12`.
 
 **Apps:** `softphone/build.command`
 - `ONLY=ios` oder `ONLY=mac` baut nur eine Plattform.

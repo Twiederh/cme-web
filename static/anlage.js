@@ -117,7 +117,9 @@ async function api(path, opts = {}) {
     const name = Object.fromEntries(D.anschluesse.map(a => [a.nummer, a.name]));
     $("#anschluss-card").innerHTML = `<h2>Anschlüsse <span class="count">(${D.anschluesse.length})</span></h2>
       <div class="body"><div class="hint">Ein Anschluss ist eine interne Nummer. Alle seine Geräte klingeln gemeinsam, ein gehaltenes
-        Gespräch lässt sich an jedem davon mit <b>Übernehmen</b> oder <b class="mono">*8</b> weiterführen.</div></div>
+        Gespräch lässt sich an jedem davon mit <b>Übernehmen</b> oder <b class="mono">*8</b> weiterführen.</div>
+        <label class="check"><input type="checkbox" id="hinweis-ruf" ${D.einstellungen.hinweis_ruf ? "checked" : ""}>
+          Tischtelefone klingeln kurz, wenn ein Gespräch länger als 3 Sekunden gehalten wird. Abheben übernimmt es.</label></div>
       <table><thead><tr><th>Nummer</th><th>Name</th>${mehrere ? "<th>Standort</th>" : ""}<th>Geräte</th><th></th></tr></thead><tbody>
       ${D.anschluesse.map(a => `<tr><td class="mono">${esc(a.nummer)}</td><td>${esc(a.name)}</td>
         ${mehrere ? `<td>${esc(ort[a.standort])}</td>` : ""}
@@ -210,6 +212,13 @@ async function api(path, opts = {}) {
     b.disabled = false;
     if (!r.ok) { alert(r.error || "Fehler"); return; }
     if (act !== "qr") load();
+  });
+
+  $("#tab-anlage").addEventListener("change", async (e) => {
+    if (e.target.id !== "hinweis-ruf") return;
+    const r = await api("/api/anlage/einstellungen", { method: "PUT", body: JSON.stringify({ hinweis_ruf: e.target.checked }) });
+    if (!r.ok) alert(r.error || "Fehler");
+    load();
   });
 
   $("#tab-anlage").addEventListener("submit", async (e) => {

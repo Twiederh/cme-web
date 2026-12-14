@@ -4,17 +4,25 @@ halten.py - gehaltene Gespräche aus Asterisk, für alle Geräte gleich und ohne
 Beim Halten steht sofort der haltende Kanal in held/<nummer> (AstDB), damit *8 das Gespräch holen kann. Erst wenn es
 nach WARTEN Sekunden noch gehalten wird, bekommen die anderen Geräte der Nummer die Mitteilung „Übernehmen“. So bleibt
 es beim Makeln und kurzen Rückfragen still.
+
+Die Tischtelefone haben keine solche Mitteilung. Sie klingeln stattdessen kurz („Gehalten: …“ von *8), und wer abhebt,
+hat das Gespräch (Kontext hinweis-ruf). Ist das abgeschaltet, bekommen sie nur eine SIP-Nachricht.
 """
 
 from __future__ import annotations
 
+import re
+import secrets
 import threading
 import time
 from dataclasses import dataclass
 from typing import Callable
 
+from waehlplan import text
+
 KANAL = "PJSIP/kamailio-"       # nur Geräte, nicht die Leitungen
 WARTEN = 3.0
+RUFDAUER = 10.0
 
 
 @dataclass
@@ -26,15 +34,25 @@ class Gehalten:
     gemeldet: bool = False
 
 
+@dataclass
+class Ruf:
+    """Hinweis-Anruf an die Tischtelefone"""
+    g: Gehalten
+    beginn: float
+    ende: bool = False
+
+
 def bekannt(wert: str) -> str:
     return "" if wert == "<unknown>" else wert
 
 
 class Halten:
     def __init__(self, ami, melden: Callable, domain: str, host: str, warten: float = WARTEN,
-                 uhr: Callable = time.monotonic):
+                 uhr: Callable = time.monotonic, klingeln: Callable[[], bool] = lambda: True):
         self.ami, self.melden, self.domain, self.warten, self.uhr = ami, melden, domain, warten, uhr
+        self.klingeln = klingeln                    # sollen die Tischtelefone klingeln? (Tab Anlage)
         self.kamailio = f"{host}:5064"
+        self.rufe: dict[str, Ruf] = {}              # Uniqueid des Kanals -> laufender Hinweis-Anruf
         self.lock = threading.RLock()
         self.liste: list[Gehalten] = []             # das zuletzt gehaltene am Ende
         self.geraet: dict[str, str] = {}            # Call-ID -> Gerät, das laut eigener Meldung hält
@@ -53,6 +71,7 @@ class Halten:
                 self.liste = [g for g in self.liste if g.kanal != kanal]
             for g in weg:
                 self._speichern(g.nummer)
+                self._ruf_beenden(g.nummer)
                 self._ende(g)
 
     def _hold(self, event: dict, kanal: str) -> None:
@@ -71,6 +90,7 @@ class Halten:
         with self.lock:
             self.liste.append(Gehalten(nummer, kanal, dlg, self.uhr() + self.warten))
         self._speichern(nummer)
+        self._ruf_beenden(nummer)                   # gilt dem älteren, holen lässt sich jetzt das neue
 
     def _speichern(self, nummer: str) -> None:
         kanal = next((g.kanal for g in reversed(self.liste) if g.nummer == nummer), "")
@@ -90,6 +110,7 @@ class Halten:
         """Nach jeder Verbindung zu Asterisk: Was vorher gehalten wurde, ist unbekannt oder weg"""
         with self.lock:
             weg, self.liste = self.liste, []
+            self.rufe.clear()
         self.ami.dbdeltree("held")
         for g in weg:
             self._ende(g)
@@ -97,13 +118,48 @@ class Halten:
     # ---------- Tischtelefone ----------
 
     def _hinweis(self, g: Gehalten) -> None:
-        """SIP-Nachricht: Kamailio gibt sie an die Tischtelefone der Nummer weiter, nicht an die Apps und nicht an das
-        Gerät, das laut X-CME-Call selbst hält. Ob ein Telefon sie anzeigt, entscheidet es selbst."""
+        """Anruf oder SIP-Nachricht: Kamailio gibt beides an die Tischtelefone der Nummer weiter, nicht an die Apps und
+        nicht an das Gerät, das laut X-CME-Call selbst hält. Ob ein Telefon die Nachricht anzeigt, entscheidet es."""
         nummer = g.dlg["remote_uri"].removeprefix("sip:").partition("@")[0]
         wer = g.dlg["remote_name"] or (nummer if nummer != "anonymous" else "Gespräch")
+        if self.klingeln():
+            return self._anrufen(g, wer)
         self.ami.action("MessageSend", Destination=f"pjsip:kamailio/sip:{g.nummer}@{self.kamailio}",
                         From=f"sip:*8@{self.domain}", Variable=f"X-CME-Call={g.dlg['call_id']}",
                         Body=f"{wer} wird gehalten. *8 zum Übernehmen")
+
+    def _anrufen(self, g: Gehalten, wer: str) -> None:
+        kennung = "hinweis-" + secrets.token_hex(8)
+        with self.lock:
+            if g not in self.liste:                 # inzwischen fortgesetzt
+                return
+            self.rufe[kennung] = Ruf(g, self.uhr())
+        # Die Call-ID bestimmt das Gerät. Mit Zeichen, die hier eine Bedeutung haben, bleibt sie weg.
+        call_id = g.dlg["call_id"] if re.fullmatch(r"[\w.@:+-]+", g.dlg["call_id"], re.A) else "unbekannt"
+        # Der Timeout ist nur die Absicherung, faellig() beendet den Anruf vorher
+        self.ami.action("Originate", Channel=f"PJSIP/{g.nummer}@kamailio", ChannelId=kennung, Async="true",
+                        Context="hinweis-ruf", Exten="s", Priority="1", Timeout=str(int(RUFDAUER * 1000) + 5000),
+                        CallerID=f'"Gehalten: {text(wer)}" <*8>',
+                        Variable=f"ANLAGE_NR={g.nummer},HALTER={g.kanal},PJSIP_HEADER(add,X-CME-Call)={call_id}")
+
+    def _ruf_beenden(self, nummer: str) -> None:
+        with self.lock:
+            for r in self.rufe.values():
+                r.ende = r.ende or r.g.nummer == nummer
+        self._rufe_pruefen()
+
+    def _rufe_pruefen(self) -> None:
+        """Fällige Hinweis-Anrufe beenden. Wer schon abgehoben hat, behält das Gespräch. Den Kanal gibt es erst kurz nach
+        dem Originate, deshalb so lange wiederholen, bis er da ist."""
+        with self.lock:
+            dran = [(k, r) for k, r in self.rufe.items() if r.ende or self.uhr() - r.beginn >= RUFDAUER]
+        for kennung, r in dran:
+            zustand = self.ami.getvar(kennung, "CHANNEL(state)")
+            if zustand and zustand != "Up":         # 26: woanders angenommen, dann gilt er nicht als verpasst
+                self.ami.action("Hangup", Channel=kennung, Cause="26")
+            if zustand or self.uhr() - r.beginn > RUFDAUER + 10:
+                with self.lock:
+                    self.rufe.pop(kennung, None)
 
     # ---------- von außen ----------
 
@@ -128,6 +184,7 @@ class Halten:
                 self.melden("held", g.nummer, g.dlg, device, exclude=device)
         for g in dran:
             self._hinweis(g)
+        self._rufe_pruefen()
 
     def start(self) -> None:
         def takt():

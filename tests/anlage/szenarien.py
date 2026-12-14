@@ -413,6 +413,14 @@ def s24_lange_klingeln(lab):
 @scenario
 def s25_hinweis_am_tischtelefon(lab):
     """Gehalten: Tischtelefone der Nummer bekommen den Hinweis auf *8, nicht das haltende Gerät und nicht die Apps"""
+    ruf("PUT", "/api/anlage/einstellungen", {"hinweis_ruf": False})
+    try:
+        nachricht_statt_anruf(lab)
+    finally:
+        ruf("PUT", "/api/anlage/einstellungen", {"hinweis_ruf": True})
+
+
+def nachricht_statt_anruf(lab) -> None:
     app = lab.phone("LABb", app=";cme-srtp=1")
     a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
     for halter, anderer, anruf in ((a, b, lambda: connect(c, a)), (b, a, lambda: connect(b, c)[::-1])):
@@ -432,6 +440,57 @@ def s25_hinweis_am_tischtelefon(lab):
         hoeren_sich(d, dc)
         d.hangup()
         time.sleep(0.5)
+
+
+@scenario
+def s27_hinweis_anruf(lab):
+    """Gehalten: Tischtelefone klingeln kurz, Abheben übernimmt. Apps und das haltende Gerät klingeln nicht."""
+    app = lab.phone("LABb", app=";cme-srtp=1")
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+
+    def leeren():
+        for p in lab.phones:
+            while p.incoming.qsize():
+                p.incoming.get()
+
+    def still(*geraete):
+        check(all(p.incoming.empty() for p in geraete), "es klingelt, wo es nicht soll")
+
+    dc, dh = connect(c, a)
+    leeren()
+    halten(dh)
+    check(not b.wait_incoming(1.5), "Hinweis zu früh")
+    r = b.wait_incoming(4)
+    check(r, "Tischtelefon klingelt nicht")
+    von = r.invite.header("from")
+    check("Gehalten: Küche" in von and "*8@" in von.replace("%2A", "*"), f"Anzeige: {von}")
+    still(a, app, c)
+    check(not r.wait_state("ended", 8), "klingelt zu kurz")
+    check(r.wait_state("ended", 4), "klingelt zu lange")
+    check("cause=200" in r.grund or "cause=26" in r.grund, f"gilt als verpasst: {r.grund!r}")
+
+    # Fortsetzen beendet das Klingeln
+    check(dh.resume() == 200, "Fortsetzen abgelehnt")
+    halten(dh)
+    r = b.wait_incoming(5)
+    check(r and dh.resume() == 200 and r.wait_state("ended", 2), "klingelt nach dem Fortsetzen weiter")
+
+    # Abheben übernimmt, in beide Richtungen hintereinander
+    halten(dh)
+    r = b.wait_incoming(5)
+    check(r, "klingelt beim zweiten Halten nicht")
+    r.answer()
+    uebernommen(r, dh, dc)
+    leeren()
+    time.sleep(8)                                  # die Klingelzeit läuft ab, das Gespräch bleibt
+    check(r.state == "up", "Gespräch endet mit der Klingelzeit")
+    halten(r)
+    r2 = a.wait_incoming(5)
+    check(r2, "LABa klingelt nicht, nachdem LABb hält")
+    check("Gehalten: Küche" in r2.invite.header("from"), f"Anzeige danach: {r2.invite.header('from')}")
+    still(b, app)
+    r2.answer()
+    uebernommen(r2, r, dc)
 
 
 @scenario

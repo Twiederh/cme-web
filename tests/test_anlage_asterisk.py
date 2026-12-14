@@ -99,6 +99,10 @@ check(c.delete("/api/anlage/standort/1").status_code == 400, "Standort mit Ansch
 check(c.delete("/api/anlage/standort/2").get_json()["ok"], "leerer Standort gelöscht")
 check(c.delete("/api/anlage/standort/1").status_code == 400, "der letzte Standort bleibt")
 check(c.put("/api/anlage/fremd/1", json={}).status_code == 404, "unbekannte Art")
+check(c.get("/api/anlage").get_json()["einstellungen"] == {"hinweis_ruf": True}, "Hinweis-Anruf ab Werk an")
+check(c.put("/api/anlage/einstellungen", json={"hinweis_ruf": "nein"}).status_code == 400, "nur Wahr oder Falsch")
+check(c.put("/api/anlage/einstellungen", json={"hinweis_ruf": False}).get_json()["ok"]
+      and c.get("/api/anlage").get_json()["einstellungen"] == {"hinweis_ruf": False}, "Hinweis-Anruf abgeschaltet")
 check(c.put("/api/anlage/anschluss/21", json=[1]).status_code == 400, "kein Objekt im Aufruf")
 
 # --- Geräte ---

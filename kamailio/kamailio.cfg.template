@@ -135,6 +135,8 @@ modparam("htable", "htable", "von=>size=8;autoexpire=120;")
 modparam("htable", "htable", "fertig=>size=8;autoexpire=120;")
 # Call-ID -> Adresse ip:port des Geräts, das zuletzt gehalten oder fortgesetzt hat (route TO_TELEFON)
 modparam("htable", "htable", "halt=>size=8;autoexpire=120;")
+# Hinweis-Anruf „Gehalten: …“ nur an Tischtelefone: Call-ID -> Adresse des haltenden Geräts oder "-"
+modparam("htable", "htable", "hinweis=>size=8;autoexpire=120;")
 #!endif
 
 modparam("usrloc", "db_url", "text://${DBDIR}")
@@ -549,6 +551,9 @@ route[FROM_CME] {
 #!endif
 #!ifdef WITH_ASTERISK
 	$sht(own=>$ci) = $rU;
+	if (is_present_hf("X-CME-Call")) {
+		route(HINWEIS_RUF);
+	}
 	# Anruf an die eigene Nummer: das anrufende Gerät (X-CME-Geraet aus FROM_APP) klingelt nicht mit
 	if (is_present_hf("X-CME-Geraet")) {
 		$sht(von=>$ci) = $(hdr(X-CME-Geraet){s.trim}{s.tolower});
@@ -606,6 +611,12 @@ branch_route[TO_APP] {
 	route(SELBST);
 	if ($var(selbst) == 1) {
 		drop;
+	}
+	if ($sht(hinweis=>$ci) != $null) {
+		$var(za) = $(var(ziel){uri.host}) + ":" + $(var(ziel){uri.port});
+		if ($ru =~ "pn-provider=|cme-srtp=1" || $var(za) == $sht(hinweis=>$ci)) {
+			drop;
+		}
 	}
 #!endif
 	xlog("L_INFO", "Zweig $T_branch_idx an $ru über $du\n");
@@ -886,6 +897,29 @@ route[TO_TELEFON] {
 	t_on_branch("TO_TELEFON");
 	if (!t_relay()) {
 		sl_send_reply("480", "Temporarily Unavailable");
+	}
+	exit;
+}
+
+# Hinweis-Anruf von Asterisk (halten.py): klingelt an den Tischtelefonen, ohne Push und ohne die Apps. Wer abhebt,
+# bekommt das gehaltene Gespräch. Die Auswahl trifft branch_route[TO_APP].
+route[HINWEIS_RUF] {
+	$var(halt) = $sht(halt=>$(hdr(X-CME-Call){s.trim}));
+	$sht(hinweis=>$ci) = "-";
+	if ($var(halt) =~ ":") {
+		$sht(hinweis=>$ci) = $var(halt);
+	}
+	remove_hf("X-CME-Call");
+	if (!lookup("location")) {
+		t_reply("480", "Temporarily Unavailable");
+		exit;
+	}
+	t_set_fr(30000, 10000);
+	t_on_branch("TO_APP");
+	t_on_reply("TO_APP");
+	t_on_failure("TO_APP");
+	if (!t_relay()) {
+		t_reply("480", "Temporarily Unavailable");
 	}
 	exit;
 }
