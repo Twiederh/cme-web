@@ -34,7 +34,8 @@ Anbieter Deutsche Giganetz, Anmeldung mit Benutzername, UDP. Geprüft am 14.12. 
 Diese Teile liefen nie gegen eine echte Gegenstelle:
 - Leitungsart **Fritz!Box**
 - Leitungsart **TK-Anlage** (ohne Anmeldung)
-- andere Anbieter als Deutsche Giganetz, darunter sipgate
+- andere Anbieter als Deutsche Giganetz, darunter sipgate. Offen ist dort, ob sipgate die eigene Nummer in der `P-Asserted-Identity` annimmt (die CME schickt `P-Preferred-Identity`).
+- Nummern ohne + (`49…`), hinaus und herein
 - **Notruf**, Reihenfolge der Leitungen und Ausweichen bei Ausfall
 - Grenzen: Minuten pro Tag, gleichzeitige Gespräche, Sperre für Ausland
 - mehrere Leitungen gleichzeitig
@@ -43,7 +44,7 @@ Diese Teile liefen nie gegen eine echte Gegenstelle:
 
 ## Automatische Prüfung
 - `tests/run.sh`: alle Python-Tests
-- `tests/anlage/los.sh`: 40 Abläufe mit Test-Telefonen, S = intern, A = Leitungen
+- `tests/anlage/los.sh`: 41 Abläufe mit Test-Telefonen, S = intern, A = Leitungen
 
 ## Bekannte Grenzen
 - Laufende Gespräche zählen erst am Ende zu den Minuten. Mehrere gleichzeitige können die Grenze überschreiten.

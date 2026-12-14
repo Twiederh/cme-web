@@ -950,6 +950,37 @@ def a14_angerufener_bleibt_intern(lab):
     check(not falsch, f"{len(falsch)} von 25 Antworten nennen den Anschluss: {falsch[:1]}")
 
 
+@amtslauf
+def a15_nummern_ohne_plus(lab):
+    """49… statt +49…: hinaus nach Einstellung, herein immer, wenn es eine eigene Rufnummer ist"""
+    a, b = lab.phone("LABa"), lab.phone("LABb")
+    try:
+        leitung(1, format="ohneplus")
+        for nummer, erwartet in (("004930123456", "4930123456"), (ECHO, "496187999"), ("116117", "116117")):
+            d = waehlen(a, nummer)
+            g = gesehen()[-1]
+            check(g[0] == erwartet, f"{nummer}: das Amt sieht {g[0]}")
+            check(g[1] == "konto1" and f"sip:{NR1[1:]}@" in g[2], f"Absender: {g}")
+            d.hangup()
+        for schreibweise in ("ohneplus", "e164", "national"):
+            leitung(1, format=schreibweise)
+            warten(lambda: amt_gespraeche() == 0, "beim Amt läuft noch ein Gespräch", 5)
+            amt_ruft(NR1[1:], von="491701234567")
+            ra, rb = a.wait_incoming(), b.wait_incoming()
+            check(ra and rb, f"{schreibweise}: Anruf an {NR1[1:]} klingelt nicht")
+            check("sip:+491701234567@" in ra.invite.header("from"), f"{schreibweise}: Anrufer {ra.invite.header('from')}")
+            ra.hangup()
+            rb.hangup()
+        warten(lambda: amt_gespraeche() == 0, "beim Amt läuft noch ein Gespräch", 5)
+        amt_ruft(NR1, von="999000")                # mit + gerufen: der Anrufer ist eine Ortsnummer
+        ra, rb = a.wait_incoming(), b.wait_incoming()
+        check(ra and rb and "sip:+496187999000@" in ra.invite.header("from"), f"Ortsnummer: {ra and ra.invite.header('from')}")
+        ra.hangup()
+        rb.hangup()
+    finally:
+        leitung(1, format="e164")
+
+
 def anrufen(number: str, dauer: float = 600) -> None:
     lab = Lab()
     try:

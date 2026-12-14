@@ -48,6 +48,7 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
   - 110/112 gehen an allen Grenzen vorbei: Notrufleitung des Standorts, eigene Leitung, Leitungen am Standort, übrige. Tote Leitungen (`leitung-weg`, meldet cme-web alle 10 s) kommen zuletzt; „meldet sich an“ (kurz nach Start oder Änderung) gilt nicht als tot. Nie an einer echten Leitung testen.
   - Oberfläche (14.12., Tab Anlage): Leitungen, Rufnummern, Notrufleitung je Standort, Hinweise (`hinweise()` in `anlage_asterisk.py`). Nach dem Ändern des Zugangs (Server, Port, Transport, Benutzer, Kennwort) stößt cme-web `pjsip send register` an, sonst benutzt Asterisk ein neues Kennwort erst beim nächsten Auffrischen (bis 2 min „angemeldet“ trotz falschem Kennwort).
   - Deutsche Giganetz (erste echte Leitung, 14.12.): meldet eingehend in To und Zieladresse nur den Namen des Kontos, nicht die gerufene Nummer (sonst 404). Einstellung je Leitung „Gerufene Nummer bei Anrufen von draußen“ = „Nur der Kontoname“ (`gerufen=fest`, nur eine Rufnummer). Anrufer kommt als `0049…`.
+  - Nummern ohne + (`49…`, z. B. sipgate): hinaus nach `format=ohneplus`, herein immer erkannt, wenn die gerufene Nummer mit + davor eine eigene ist; dann gilt es auch für den Anrufer (Ablauf A15). Bei `gerufen=fest` zählt dafür nur das Format. sipgate nicht echt geprüft: Die CME schickt dort `P-Preferred-Identity`, die Anlage `P-Asserted-Identity`.
   - Anrufe von draußen wählen die Geräte mit Option `I` (`WAHLOPTION`, gesetzt in `herein`): Sonst nannte die erste Antwort dem Provider manchmal Name und Nummer des Anschlusses (`P-Asserted-Identity`), trotz `send_connected_line=no`. Das ist ein Wettlauf in Asterisk, er fällt nur auf einem CPU-Kern auf; deshalb `cpuset: "0"` in `tests/anlage/docker-compose.test.yml` (Ablauf A14).
   - `AmtSperre` in `halten.py` legt auf, wenn zwei Leitungen allein verbunden sind.
 - Module lädt Asterisk einzeln (`modules.conf`, `autoload=no`). Fehlt eine Funktion, scheitert der Wählplan leise; `los.sh` sucht deshalb im Protokoll danach.
@@ -163,7 +164,7 @@ tests/run.sh              # alle
 tests/run.sh test_jitsi   # nur eine Datei
 ```
 
-**Testanlage ohne CME:** `tests/anlage/los.sh` baut Kamailio, Asterisk und cme-web lokal, fährt 40 Abläufe mit Test-Telefonen (S: Klingeln, Halten, Übernehmen, `*8`, Missbrauch, Neustart; A: Leitungen gegen ein simuliertes Amt, `tests/anlage/amt/`) und räumt auf. Einzelne: `tests/anlage/los.sh S4 S12`.
+**Testanlage ohne CME:** `tests/anlage/los.sh` baut Kamailio, Asterisk und cme-web lokal, fährt 41 Abläufe mit Test-Telefonen (S: Klingeln, Halten, Übernehmen, `*8`, Missbrauch, Neustart; A: Leitungen gegen ein simuliertes Amt, `tests/anlage/amt/`) und räumt auf. Einzelne: `tests/anlage/los.sh S4 S12`.
 
 **Apps:** `softphone/build.command`
 - `ONLY=ios` oder `ONLY=mac` baut nur eine Plattform.
