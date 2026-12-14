@@ -595,6 +595,8 @@ def v1_knopf_voicemail(lab):
 def v2_anzeige_nur_telefone(lab):
     """Nachrichtenanzeige: Tischtelefone bekommen sie, Apps nicht"""
     app, tel = lab.phone("LABa", app=";cme-srtp=1"), lab.phone("LABgig")
+    time.sleep(1.5)                                # nach der Anmeldung schickt cme-web den Stand
+    tel.notifies.clear()
     r = ami("PJSIPNotify", URI=f"sip:21@{HOST_IP}:5064", Variable="Event=message-summary,"
             "Content-type=application/simple-message-summary,Content=Messages-Waiting: yes,Content=Voice-Message: 2/5 (0/0)")
     check(r.get("Response") == "Success", f"Asterisk: {r}")
@@ -1252,6 +1254,47 @@ def v12_in_der_app(lab):
     stand_wird("21", (0, 1))
     ruf("DELETE", pfad(neu) + "?ext=21", schluessel=KEY)              # mit dem alten Ordner aus der Liste
     stand_wird("21", (0, 0))
+
+
+@mit_postfach("21")
+def v13_anzeige(lab):
+    """Nachrichtenanzeige am Tischtelefon: neue Nachricht, gelöscht, neu angemeldet, cme-web war weg"""
+    def zeigt(p, ja: str, zahl: str, sekunden: float = 8) -> None:
+        warten(lambda: p.notifies, f"keine Anzeige ({ja}, {zahl})", sekunden)
+        time.sleep(0.5)
+        text = p.notifies[-1].body
+        check(f"Messages-Waiting: {ja}" in text and f"Voice-Message: {zahl} " in text, f"{ja} {zahl} erwartet: {text!r}")
+        p.notifies.clear()
+
+    def nachricht() -> None:
+        x = c.call("21")
+        im_postfach(x, 8)
+        aufsprechen(x)
+
+    gig, c = lab.phone("LABgig"), lab.phone("LABc")
+    zeigt(gig, "no", "0/0")
+    nachricht()
+    zeigt(gig, "yes", "1/0")
+    check(gig.register() == 200, "Anmeldung")
+    zeigt(gig, "yes", "1/0")
+    m = ruf("GET", "/client/v1/voicemail?ext=21", schluessel=KEY)["messages"][0]
+    ruf("DELETE", f"/client/v1/voicemail/{m['box']}/{m['folder']}/{m['file']}?ext=21", schluessel=KEY)
+    zeigt(gig, "no", "0/0")
+    print("WEBAUS", flush=True)
+    time.sleep(3)
+    try:
+        nachricht()
+    finally:
+        print("WEBAN", flush=True)
+        for _ in range(40):
+            try:
+                ruf("GET", "/api/anlage")
+                break
+            except (OSError, RuntimeError):
+                time.sleep(1)
+    zeigt(gig, "yes", "1/0", 20)
+    postfach("21", eingeschaltet=False)
+    zeigt(gig, "no", "0/0")
 
 
 @mit_postfach("21")

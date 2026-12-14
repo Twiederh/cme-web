@@ -21,8 +21,9 @@ from flask import abort, jsonify, request, send_file
 import db
 import waehlplan
 from db import open_db
-from halten import Halten
 from geheim import Geheim
+from halten import Halten
+from lampe import Lampe
 from nachrichten import list_messages
 from phoneapp import AppError
 
@@ -157,6 +158,7 @@ class AsteriskAnlage:
         self.lock = threading.RLock()
         self.meldung = ""                  # warum Asterisk den Stand noch nicht hat
         self.halten: Halten | None = None  # register()
+        self.lampe: Lampe | None = None    # register()
         # Dateien, die Asterisk noch laden muss. Nach dem Start alle: der letzte Versuch kann gescheitert sein
         self.offen = set() if demo else set(NEULADEN)
 
@@ -189,9 +191,9 @@ class AsteriskAnlage:
         """Für die Oberfläche: ohne PIN, mit Zahl der Nachrichten"""
         out = []
         for p in d.postfaecher:
-            ordner = [m["folder"] for m in list_messages(self.spool, p["nummer"])]
+            neu, alt = self.nachrichtenstand([p["nummer"]])
             out.append({"nummer": p["nummer"], "eingeschaltet": bool(p["eingeschaltet"]), "sekunden": p["sekunden"],
-                        "email": p["email"], "neu": ordner.count("INBOX"), "alt": ordner.count("Old")})
+                        "email": p["email"], "neu": neu, "alt": alt})
         return out
 
     def verbraucht(self) -> dict[int, int]:
@@ -245,6 +247,15 @@ class AsteriskAnlage:
     def geraete(self, nummer: str) -> list[dict]:
         return [{"name": k, "art": v.get("art", "app")}
                 for k, v in sorted(self.db.get("cme-phoneapp-mobile", {}).items()) if v.get("number") == nummer]
+
+    def telefone(self) -> dict[str, str]:
+        """Tischtelefon -> Nummer"""
+        return {k: v.get("number", "") for k, v in self.db.get("cme-phoneapp-mobile", {}).items() if v.get("art") == "telefon"}
+
+    def nachrichtenstand(self, nummern: list[str]) -> tuple[int, int]:
+        """(neue, alte) in diesen Postfächern zusammen"""
+        ordner = [m["folder"] for nr in nummern for m in list_messages(self.spool, nr)]
+        return ordner.count("INBOX"), ordner.count("Old")
 
     def numbers(self) -> list[dict]:
         return [{"number": a["nummer"], "name": a["name"]} for a in self.daten().anschluesse]
@@ -566,6 +577,14 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     portal.register(app, router, demo, cfgdir)
     phoneapp.register(app, router, demo, cfgdir)
     acme.register(app, demo, cfgdir, Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push")))
+    mobil, postfaecher = app.config["PHONEAPP_MOBILE"], app.config["VOICEMAIL"]
+    app_gemeldet = mobil["app_registered"]
+
+    def gemeldet(geraet: str, da: bool) -> None:
+        app_gemeldet(geraet, da)
+        if da and an.lampe:                              # eigener Thread: hier kommen alle Meldungen von Kamailio an
+            threading.Thread(target=an.lampe.angemeldet, args=(geraet,), daemon=True).start()
+    mobil["app_registered"] = gemeldet
     sharedline.register(app, router, demo, cfgdir)
 
     @app.errorhandler(404)
@@ -600,8 +619,13 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                        postfaecher=an.postfaecher(d), mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),
                        anschluesse=[{**a, "geraete": an.geraete(a["nummer"])} for a in d.anschluesse])
 
-    def geaendert(**mehr):
+    def schreiben() -> None:
         an.schreiben()
+        if an.lampe:
+            an.lampe.alle()
+
+    def geaendert(**mehr):
+        schreiben()
         return jsonify(ok=True, warnung=an.meldung, **mehr)
 
     ARTEN = ("standort", "anschluss", "gruppe", "leitung", "rufnummer")
@@ -636,15 +660,17 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         if art not in ARTEN:
             abort(404)
         an.loeschen(art, key, request.args.get("nachrichten") == "1")
-        an.schreiben()
+        schreiben()
         warnung = an.postfach_leeren(key) if art in ("anschluss", "gruppe") else ""
         return jsonify(ok=True, warnung=" ".join(w for w in (an.meldung, warnung) if w))
 
     an.schreiben()
     if an.ami:
-        an.halten = Halten(ereignisse(), app.config["PHONEAPP_MOBILE"]["notify_held"], os.environ.get("SIP_DOMAIN", "").strip(),
-                           os.environ.get("VM_HOST_IP", "").strip(),
-                           klingeln=lambda: an.einstellungen()["hinweis_ruf"])
+        verbindung, host = ereignisse(), os.environ.get("VM_HOST_IP", "").strip()
+        an.lampe = Lampe(verbindung, lambda nr: an.nachrichtenstand(postfaecher["boxes"](nr)), an.telefone,
+                         lambda box: [a["nummer"] for a in an.daten().anschluesse if box in postfaecher["boxes"](a["nummer"])], host)
+        an.halten = Halten(verbindung, app.config["PHONEAPP_MOBILE"]["notify_held"], os.environ.get("SIP_DOMAIN", "").strip(),
+                           host, klingeln=lambda: an.einstellungen()["hinweis_ruf"], auch=an.lampe)
         an.halten.start()
     if not demo:
         threading.Thread(target=an.nachholen, daemon=True, name="anlage").start()

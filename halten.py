@@ -18,6 +18,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
+from lampe import Lampe
 from waehlplan import text
 
 KANAL = "PJSIP/kamailio-"       # nur Geräte, nicht die Leitungen
@@ -78,9 +79,10 @@ class AmtSperre:
 
 class Halten:
     def __init__(self, ami, melden: Callable, domain: str, host: str, warten: float = WARTEN,
-                 uhr: Callable = time.monotonic, klingeln: Callable[[], bool] = lambda: True):
+                 uhr: Callable = time.monotonic, klingeln: Callable[[], bool] = lambda: True, auch: Lampe | None = None):
         self.ami, self.melden, self.domain, self.warten, self.uhr = ami, melden, domain, warten, uhr
         self.klingeln = klingeln                    # sollen die Tischtelefone klingeln? (Tab Anlage)
+        self.auch = auch                            # bekommt jedes Ereignis mit
         self.kamailio = f"{host}:5064"
         self.sperre = AmtSperre(ami)
         self.rufe: dict[str, Ruf] = {}              # Uniqueid des Kanals -> laufender Hinweis-Anruf
@@ -92,6 +94,8 @@ class Halten:
 
     def handle(self, event: dict) -> None:
         self.sperre.handle(event)
+        if self.auch:
+            self.auch.handle(event)
         art, kanal = event.get("Event"), event.get("Channel", "")
         if not kanal.startswith(KANAL):
             return
@@ -147,6 +151,8 @@ class Halten:
         self.ami.dbdeltree("held")
         for g in weg:
             self._ende(g)
+        if self.auch:
+            self.auch.alle()
 
     # ---------- Tischtelefone ----------
 
