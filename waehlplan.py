@@ -2,7 +2,7 @@
 waehlplan.py - Wählplan für Asterisk als eigene Anlage (ANLAGE=asterisk)
 
 Reine Funktionen: Daten aus der Datenbank -> Text der Dateien cme/extensions_anlage.conf, cme/pjsip_anlage.conf und cme/mailboxes.conf.
-Die festen Kontexte (anrufer, zum-geraet, holen, raus, notruf, herein, aufsprechen) stehen in asterisk/etc-anlage/extensions.conf.
+Die festen Kontexte (anrufer, zum-geraet, holen, raus, notruf, herein, aufsprechen, abfragen) stehen in asterisk/etc-anlage/extensions.conf.
 """
 
 from __future__ import annotations
@@ -76,6 +76,8 @@ def extensions(d: Daten) -> str:
            "; Übernehmen (INVITE mit Replaces) braucht ein vorhandenes Ziel, der Wählplan läuft dabei nicht",
            "exten => uebernehmen,1,Hangup(21)",
            "exten => *8,1,Goto(holen,s,1)",
+           "exten => *98,1,Goto(abfragen,s,1)",
+           "exten => _*98X!,1,Goto(abfragen,${EXTEN:3},1)",
            "exten => 110,1,Goto(notruf,110,1)",
            "exten => 112,1,Goto(notruf,112,1)"]
     # Interne Nummern haben höchstens 5 Stellen und gehen vor. Alles andere prüft der Kontext raus.

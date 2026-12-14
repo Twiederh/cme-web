@@ -23,12 +23,14 @@ services:
       VM_AMI_HOST: anlage-asterisk
       VM_AMI_SECRET: ${AMI_SECRET:?AMI_SECRET setzen}
       PHONEAPP_DATA_DIR: /data/push
+      VM_SPOOL_DIR: /data/voicemail
       SIP_DOMAIN: ${SIP_DOMAIN:-anlage.local}
       APNS_TEAM_ID: ${APNS_TEAM_ID:-}
       TZ: Europe/Berlin
     volumes:
       - config:/data/asterisk
       - softphone:/data/push
+      - spool:/data/voicemail
     networks:
       - anlage
     depends_on:

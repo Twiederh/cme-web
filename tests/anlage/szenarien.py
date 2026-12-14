@@ -640,8 +640,9 @@ def amt_absender() -> str:
         f"Action: Getvar\r\nChannel: {kanal}\r\nVariable: PJSIP_RESPONSE_HEADER(read,P-Asserted-Identity)"), re.M)[1]
 
 
-def amt_ruft(nummer: str = NR1, konto: str = "konto1", von: str = "+491701234567") -> None:
-    amt(f"Action: Originate\r\nChannel: PJSIP/{nummer}@{konto}\r\nApplication: Echo\r\nAsync: true\r\nTimeout: 20000\r\n"
+def amt_ruft(nummer: str = NR1, konto: str = "konto1", von: str = "+491701234567", app: str = "Echo") -> None:
+    """app: was das Amt nach dem Annehmen tut, Echo oder "Playback\r\nData: …" """
+    amt(f"Action: Originate\r\nChannel: PJSIP/{nummer}@{konto}\r\nApplication: {app}\r\nAsync: true\r\nTimeout: 20000\r\n"
         f"CallerID: <{von}>")
 
 
@@ -969,6 +970,295 @@ def a12_zwei_leitungen_verbinden(lab):
     check(dc.refer("030123456") in (202, 403), "REFER")
     warten(lambda: amt_gespraeche() == 0, "Anrufer von draußen hängt noch", 5)
     check(not any(g[0] == "+4930123456" for g in gesehen()), "Anrufer von draußen telefoniert über die Anlage nach draußen")
+
+
+# ---------- Voicemail (V1 und V2 stehen oben) ----------
+
+PIN = {"21": "0471", "30": "5555"}
+
+
+def postfach(nr: str, **w) -> None:
+    ruf("PUT", f"/api/anlage/postfach/{nr}", {"eingeschaltet": True, "pin": PIN[nr], "sekunden": 5, "email": "", **w})
+
+
+def stand(nr: str) -> tuple[int, int]:
+    """(neue, gehörte Nachrichten)"""
+    return next(((p["neu"], p["alt"]) for p in ruf("GET", "/api/anlage")["postfaecher"] if p["nummer"] == nr), (0, 0))
+
+
+def mit_postfach(*nummern: str, amt: bool = False):
+    """Ablauf mit leeren, eingeschalteten Postfächern; danach sind sie wieder aus und leer"""
+    def huelle(f):
+        def lauf(lab):
+            if amt:
+                leitungen_anlegen()
+            leeren(*nummern)
+            for nr in nummern:
+                postfach(nr)
+            try:
+                return f(lab)
+            finally:
+                for nr in nummern:
+                    postfach(nr, eingeschaltet=False)
+                leeren(*nummern)
+        lauf.__name__ = f.__name__
+        return scenario(lauf)
+    return huelle
+
+
+def leeren(*nummern: str) -> None:
+    if any(stand(nr) != (0, 0) for nr in nummern):
+        print("SPOOLLEER", flush=True)
+        warten(lambda: all(stand(nr) == (0, 0) for nr in nummern), "Nachrichten lassen sich nicht wegräumen")
+
+
+def im_postfach(d, sekunden: float = 2) -> None:
+    check(d.wait_state("up", sekunden), f"nicht im Postfach ({d.state}, Status {d.status})")
+
+
+def aufsprechen(d, sekunden: float = 4) -> None:
+    """Ansage und Ton abwarten (solange schickt Asterisk etwas), sprechen, auflegen"""
+    time.sleep(1.5)
+    check(d.packets_recent(), "keine Ansage zu hören")
+    warten(lambda: not d.packets_recent(), "die Ansage hört nicht auf", 30)
+    time.sleep(sekunden)
+    d.hangup()
+
+
+def stand_wird(nr: str, soll: tuple[int, int]) -> None:
+    warten(lambda: stand(nr) == soll, f"Postfach {nr}: {stand(nr)} statt {soll}", 5)
+
+
+def hoert_nachricht(d, ton: int, sekunden: float = 25) -> bool:
+    """Die Ansagen dazwischen enthalten auch gleichförmige Pakete, deshalb zählt nur der gesuchte Ton"""
+    ende = time.time() + sekunden
+    while time.time() < ende and d.state == "up":
+        if sum(b == ton for _, b in list(d.heard)) >= 25:
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def abfragen(p: Phone, nummer: str, pin: str = "") -> "object":
+    """Postfach öffnen und die erste neue Nachricht verlangen"""
+    d = p.call(nummer)
+    check(d.wait_state("up", 5), f"{nummer}: {d.state}, Status {d.status}")
+    time.sleep(1.5)
+    if pin:
+        d.dtmf(pin + "#")
+        time.sleep(1.5)
+    d.dtmf("1")
+    return d
+
+
+@mit_postfach("21")
+def v3_niemand_nimmt_an(lab):
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    dc = c.call("21")
+    da, start = a.wait_incoming(), time.time()
+    check(da, "LABa klingelt nicht")
+    check(da.wait_state("ended", 9), "LABa klingelt weiter")
+    dauer = time.time() - start
+    check(4.5 < dauer < 7, f"geklingelt {dauer:.1f} s statt 5 s")
+    im_postfach(dc)
+    aufsprechen(dc)
+    stand_wird("21", (1, 0))
+
+
+@mit_postfach("21")
+def v4_besetzt_abgelehnt_knopf(lab):
+    postfach("21", sekunden=60)
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    for code in (486, 603):
+        dc = c.call("21")
+        da = a.wait_incoming()
+        time.sleep(0.3)
+        da.reject(code)
+        im_postfach(dc)
+        dc.hangup()
+    b = lab.phone("LABb")
+    for code in (603, 302):
+        dc = c.call("21")
+        da, db = a.wait_incoming(), b.wait_incoming()
+        check(da and db, "nicht beide Geräte klingeln")
+        time.sleep(0.3)
+        da.redirect("*98") if code == 302 else da.reject(code)
+        check(db.wait_state("ended", 2), f"LABb klingelt nach {code} weiter")
+        im_postfach(dc)
+        dc.hangup()
+
+
+@mit_postfach("21")
+def v5_niemand_angemeldet(lab):
+    dc = lab.phone("LABc").call("21")
+    im_postfach(dc)
+
+
+@scenario
+def v6_ohne_postfach(lab):
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    dc = c.call("21")
+    da = a.wait_incoming()
+    time.sleep(0.3)
+    da.reject(603)
+    check(dc.wait_state("ended", 3) and dc.status >= 400, f"Anruf endet nicht ({dc.state}, {dc.status})")
+
+
+@mit_postfach("21", "30")
+def v7_gruppe(lab):
+    gruppe = {"name": "Alle", "mitglieder": ["21", "22"]}
+    ruf("PUT", "/api/anlage/gruppe/30", {**gruppe, "sekunden": 8})
+    try:
+        a, c, d = lab.phone("LABa"), lab.phone("LABc"), lab.phone("LABd")
+        dd = d.call("30")
+        da, dc = a.wait_incoming(), c.wait_incoming()
+        check(da and dc, "nicht beide Mitglieder klingeln")
+        time.sleep(0.3)
+        da.reject(603)
+        check(not dc.wait_state("ended", 5), "22 verstummt, weil 21 ablehnt")
+        check(dc.wait_state("ended", 5), "22 klingelt nach der Klingelzeit weiter")
+        im_postfach(dd)
+        aufsprechen(dd)
+        stand_wird("30", (1, 0))
+        check(stand("21") == (0, 0), "Nachricht auch bei 21")
+    finally:
+        ruf("PUT", "/api/anlage/gruppe/30", {**gruppe, "sekunden": 20})
+
+
+@mit_postfach("21")
+def v8_gleich_aufgelegt(lab):
+    """während der Ansage und gleich nach dem Ton: keine leere Nachricht"""
+    c = lab.phone("LABc")
+    dc = c.call("21")
+    im_postfach(dc)
+    time.sleep(1)
+    dc.hangup()
+    dc = c.call("21")
+    im_postfach(dc)
+    aufsprechen(dc, 0)
+    time.sleep(2)
+    check(stand("21") == (0, 0), f"Nachrichten {stand('21')}")
+
+
+@mit_postfach("21", amt=True)
+def v9_anruf_von_draussen(lab):
+    falsch = []
+    for _ in range(10):
+        amt_ruft()
+        warten(lambda: "!Up!" in amt_befehl("core show channels concise"), "nicht im Postfach", 5)
+        falsch += [x for x in [amt_absender()] if x]
+        amt_befehl("channel request hangup all")
+        warten(lambda: amt_gespraeche() == 0, "das Amt hat das Gespräch noch", 5)
+    check(not falsch, f"{len(falsch)} von 10 Antworten nennen den Anschluss: {falsch[:1]}")
+    amt_ruft(app="Playback\r\nData: " + "&".join(["/tmp/ton"] * 7))        # 28 s, länger als die Ansage
+    stand_warten = time.time() + 60
+    while stand("21") == (0, 0) and time.time() < stand_warten:
+        time.sleep(1)
+    check(stand("21") == (1, 0), f"Nachrichten {stand('21')}")
+    d = abfragen(lab.phone("LABa"), "*98")
+    check(hoert_nachricht(d, TON_AMT), "Nachricht von draußen nicht zu hören")
+
+
+@mit_postfach("21", "30", amt=True)
+def v10_abfragen(lab):
+    c, d = lab.phone("LABc"), lab.phone("LABd")
+    for wer, nr in ((c, "21"), (d, "30")):
+        if nr == "30":
+            c.register(0)                          # sonst klingelt es dort
+        x = wer.call(nr)
+        im_postfach(x)
+        aufsprechen(x)
+        stand_wird(nr, (1, 0))
+    c.register()
+    a = lab.phone("LABa")
+    x = abfragen(a, "*98")
+    check(hoert_nachricht(x, TONES["LABc"]), "*98: Nachricht nicht zu hören")
+    x.hangup()
+    stand_wird("21", (0, 1))
+    x = abfragen(c, "*9830", PIN["30"])
+    check(hoert_nachricht(x, TONES["LABd"]), "*9830 mit PIN: Nachricht nicht zu hören")
+    x.hangup()
+    stand_wird("30", (0, 1))
+    x = c.call("*9830")                            # nie ohne PIN
+    check(x.wait_state("up", 5), f"*9830: {x.status}")
+    for _ in range(3):
+        time.sleep(3)
+        check(x.state == "up", "vor dem dritten Versuch getrennt")
+        x.dtmf("9999#")
+    check(x.wait_state("ended", 10), "dreimal falsche PIN: nicht getrennt")
+    for nr in ("*9822", "*9899", "*98x", "*98*"):
+        x = c.call(nr)
+        check(x.wait_state("ended", 5) and x.status >= 400, f"{nr}: {x.state}, Status {x.status}")
+    x = c.call("*98")                              # 22 hat kein Postfach
+    check(x.wait_state("ended", 5) and x.status >= 400, f"*98 ohne Postfach: {x.state}, Status {x.status}")
+    for nr in ("*98", "*9821"):
+        amt_ruft()
+        da = a.wait_incoming()
+        check(da, "LABa klingelt nicht")
+        da.answer()
+        echo(da)
+        check(da.refer(nr) in (202, 403), "REFER")
+        warten(lambda: amt_gespraeche() == 0, f"Anrufer von draußen bleibt an {nr}", 4)
+
+
+@mit_postfach("21")
+def v11_neustart(lab):
+    """Nachrichten und am Telefon geänderte PIN überstehen den Neustart"""
+    c = lab.phone("LABc")
+    x = c.call("21")
+    im_postfach(x)
+    aufsprechen(x)
+    stand_wird("21", (1, 0))
+    a = lab.phone("LABa")
+    x = a.call("*98")
+    check(x.wait_state("up", 5), f"*98: {x.status}")
+    for tasten in ("0", "5", "7777#", "7777#"):
+        time.sleep(2)
+        x.dtmf(tasten)
+    time.sleep(3)
+    x.hangup()
+    neustart(lab, a, c)
+    check(stand("21") == (1, 0), f"Nachrichten nach dem Neustart {stand('21')}")
+    x = abfragen(c, "*9821", "7777")
+    check(hoert_nachricht(x, TONES["LABc"]), "am Telefon geänderte PIN gilt nicht")
+    x.hangup()
+    postfach("21")                                 # neue PIN aus der Oberfläche gilt wieder
+    x = c.call("*9821")
+    for tasten in (PIN["21"] + "#", "2", "1", "1"):        # die Nachricht ist jetzt gehört: Ordner wechseln, Gehört, abspielen
+        time.sleep(2.5)
+        x.dtmf(tasten)
+    check(hoert_nachricht(x, TONES["LABc"]), "PIN aus der Oberfläche gilt nicht")
+
+
+@mit_postfach("21")
+def v14_nach_dem_gespraech(lab):
+    """Angenommene Gespräche enden nie im Postfach, auch nicht nach dem Übernehmen"""
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    dc, da = connect(c, a)
+    da.hangup()
+    check(dc.wait_state("ended", 3), "Anrufer landet nach dem Gespräch im Postfach")
+    for holen in (lambda da: b.call("22", replaces(da, "rfc")), lambda da: b.call("*8")):
+        while b.incoming.qsize():
+            b.incoming.get()
+        dc, da = connect(c, a)
+        halten(da)
+        db = holen(da)
+        uebernommen(db, da, dc)
+        db.hangup()
+        check(dc.wait_state("ended", 3), "Anrufer landet nach dem Übernehmen im Postfach")
+    # weitergegeben: zählt wie ein neuer Anruf
+    d = lab.phone("LABd")
+    dc, dd = connect(c, d)
+    hoeren_sich(dc, dd)
+    while a.incoming.qsize():
+        a.incoming.get()
+    check(dd.refer("21") == 202, "REFER abgelehnt")
+    da = a.wait_incoming()
+    check(da, "21 klingelt nach dem Weitergeben nicht")
+    time.sleep(0.3)
+    da.reject(603)
+    time.sleep(2)
+    check(dc.state == "up" and dc.packets_recent(), f"weitergegebener Anrufer nicht im Postfach ({dc.state})")
 
 
 @amtslauf

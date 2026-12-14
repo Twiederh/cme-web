@@ -31,7 +31,7 @@ def kontexte(text):
 
 k = kontexte(extensions(daten()))
 nummern = [m.group(1) for z in k["von-geraet"] if (m := re.match(r"exten => ([^,]+),1,", z))]
-check(sorted(nummern) == sorted(["21", "22", "30", "*8", "uebernehmen", "110", "112", "_+X.", "_0X.", "_[1-9]XXXX!", "_11X"]), f"je Nummer ein Eintrag: {nummern}")
+check(sorted(nummern) == sorted(["21", "22", "30", "*8", "uebernehmen", "110", "112", "*98", "_*98X!", "_+X.", "_0X.", "_[1-9]XXXX!", "_11X"]), f"je Nummer ein Eintrag: {nummern}")
 t = "\n".join(k["von-geraet"])
 check("Dial(PJSIP/21@kamailio,60," in t, "Anschluss klingelt an allen Geräten über Kamailio")
 check("Dial(PJSIP/21@kamailio&PJSIP/22@kamailio,25," in t, "Gruppe klingelt gemeinsam, eigene Dauer")
