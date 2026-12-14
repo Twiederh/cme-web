@@ -176,6 +176,7 @@ tests/run.sh test_jitsi   # nur eine Datei
 
 **iOS-Eigenheiten mit baresip:**
 - Wählen nach dem Ruhezustand: Die Verbindung der Anmeldung ist tot, `ua_connect` scheitert sofort mit EPIPE, der Anruf war gleich weg. `do_dial` baut die Verbindungen dann neu auf und wählt einmal erneut (14.12.). Test: `zsh third_party/tests/run_dead_conn_test.sh`.
+- Das reichte nicht (14.12.): Ist der Server neu gestartet worden, klappt das Senden noch, und erst danach kommt das RST. libre meldet das dem Anruf nicht, er hing ohne Klingeln. „Neu anmelden“ schrieb ebenfalls in die tote Verbindung („Broken pipe“, erst nach 5 s heilte es). iOS wählt deshalb ohne laufendes Gespräch immer über eine frische Verbindung und meldet sich auch darüber neu an (`cmesip_reset_transports`). Test: `zsh third_party/tests/run_stale_conn_test.sh`. Auf dem iPhone SE noch nicht bestätigt.
 - CallKit gibt die Audio-Sitzung erst nach dem Annehmen frei. baresip startet den Ton vorher, iOS lehnt das ab (`'!pri'`). Bei didActivate baut `cmesip_audio_session(true)` den Ton per `audio_update` neu auf.
 - Jede Anmeldung lässt Kamailio (tsilo) das INVITE erneut zustellen. Ein zweites INVITE mit bekannter Call-ID lehnt cmesip mit 482 ab, ein zweiter Push zum selben Anruf meldet nicht erneut an.
 - Feste `+sip.instance` (UserDefaults `sipInstanceUUID`), damit Kamailio die Anmeldung des Geräts ersetzt.

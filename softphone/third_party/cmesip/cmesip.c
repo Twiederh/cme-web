@@ -695,6 +695,22 @@ int cmesip_network_changed(void)
 }
 
 
+static int do_reset_transports(void *p)
+{
+	struct network *net = baresip_network();
+	(void)p;
+	net_flush_addresses(net);
+	(void)net_if_apply(readd_laddr, net);
+	net_dns_refresh(net);
+	return uag_reset_transp(false, false);
+}
+
+int cmesip_reset_transports(void)
+{
+	return run(do_reset_transports, NULL);
+}
+
+
 /* --- Gespräche --- */
 
 /* Replaces-Wert für den URI-Header escapen */

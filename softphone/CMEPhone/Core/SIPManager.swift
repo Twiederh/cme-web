@@ -240,6 +240,10 @@ final class SIPManager: ObservableObject {
         forbiddenRetry?.cancel(); forbiddenRetry = nil
         let wasRegistered = accountActive && (registration == .ok || registration == .progress)
         registration = .none
+        #if os(iOS)
+        // Ab- und Anmeldung über eine frische Verbindung, über die alte kam nach dem Ruhezustand „Broken pipe“
+        if accountActive, entries.isEmpty { _ = cmesip_reset_transports() }
+        #endif
         // CME kennt pro Pool nur EINE Anmeldung: erst die alte abmelden lassen, dann neu anmelden
         if accountActive {
             cmesip_remove_account()
@@ -640,6 +644,15 @@ final class SIPManager: ObservableObject {
     private func dial(_ uri: String, from: String?, replaces: String?, remote: String, name: String,
                       video: Bool = false) -> String? {
         var buf = [CChar](repeating: 0, count: 256)
+        #if os(iOS)
+        // Nach dem Ruhezustand oder einem Neustart des Servers ist die Verbindung der Anmeldung oft tot. Das Senden klappt
+        // trotzdem, der Anruf hing dann ohne Klingeln und ohne Fehler. Ohne laufendes Gespräch deshalb immer über eine
+        // frische Verbindung wählen. (Test: third_party/tests/run_stale_conn_test.sh)
+        if entries.isEmpty, accountActive {
+            let e = registerZero ? cmesip_reset_transports() : cmesip_network_changed()
+            if e != 0 { log("Frische Verbindung zum Wählen: \(Self.errText(e))") }
+        }
+        #endif
         let err = cmesip_dial(uri, from, replaces, video, &buf, buf.count)
         guard err == 0 else { log("Anruf fehlgeschlagen: \(Self.errText(err))"); return nil }
         let id = String(cString: buf)
