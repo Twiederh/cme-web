@@ -21,7 +21,7 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 | Statusseite | `setupstatus.py`, `static/setup.js`, `dnsprovider.py` (Tab Einrichtung) | Prüft alle Einrichtungsschritte; „Einrichten“ mit Vorschau für Trusted-Liste, Codec-Klasse 3, Dial-Peers zu Kamailio, fehlende SRV-Einträge bei All-Inkl (KAS, Zugangsdaten aus `cme-acme.json`; SRV-Format record_aux = Priorität noch nicht gegen das echte KAS geprüft) (Konzept „Einrichtung und Anlagen-Unabhängigkeit“, Phase 1) |
 | Jitsi (Jigasi) | `jitsi.py`, `static/jitsi.js` (Tab Jitsi) | Jigasi auf 192.168.2.111 per SSH einrichten, Räume (Nummer → Raum) für Kamailio und CME-Dial-Peers |
 | asterisk, recorder, whisper | jeweilige Ordner | Voicemail/Aufnahme/Transkription |
-| Betrieb ohne CME | `anlage.py` (Treiber), `anlage_asterisk.py`, `waehlplan.py`, `ami.py`, `halten.py`, `asterisk/etc-anlage/`, `static/anlage.html/.js` | `ANLAGE=asterisk`: Asterisk statt CME, siehe „Betrieb ohne CME“ |
+| Betrieb ohne CME | `anlage.py` (Treiber), `anlage_asterisk.py`, `waehlplan.py`, `ami.py`, `halten.py`, `lampe.py`, `postfach.py`, `asterisk/etc-anlage/`, `static/anlage.html/.js` | `ANLAGE=asterisk`: Asterisk statt CME, siehe „Betrieb ohne CME“ |
 | Softphone | `softphone/` (`CMEPhone` = iOS, `CMEPhoneMac` = Menüleisten-App, `Shared`) | baresip über `third_party/` (CMESIP.xcframework, C-Schicht `cmesip`), gemeinsamer `CMEPhone/Core/SIPManager.swift`; iOS mit CallKit und eigenem PushKit |
 
 **Deployment:**
@@ -51,6 +51,12 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
   - Nummern ohne + (`49…`, z. B. sipgate): hinaus nach `format=ohneplus`, herein immer erkannt, wenn die gerufene Nummer mit + davor eine eigene ist; dann gilt es auch für den Anrufer (Ablauf A15). Bei `gerufen=fest` zählt dafür nur das Format. sipgate nicht echt geprüft: Die CME schickt dort `P-Preferred-Identity`, die Anlage `P-Asserted-Identity`.
   - Anrufe von draußen wählen die Geräte mit Option `I` (`WAHLOPTION`, gesetzt in `herein`): Sonst nannte die erste Antwort dem Provider manchmal Name und Nummer des Anschlusses (`P-Asserted-Identity`), trotz `send_connected_line=no`. Das ist ein Wettlauf in Asterisk, er fällt nur auf einem CPU-Kern auf; deshalb `cpuset: "0"` in `tests/anlage/docker-compose.test.yml` (Ablauf A14).
   - `AmtSperre` in `halten.py` legt auf, wenn zwei Leitungen allein verbunden sind.
+- Voicemail (14.12., Bericht `docs/superpowers/specs/2026-12-14-voicemail-ohne-cme-bericht.md`): `app_voicemail`, Postfächer in der Tabelle `postfach`, cme-web schreibt `mailboxes.conf` und den Kontext `postfach`; feste Kontexte `aufsprechen` und `abfragen` (`*98`, `*98<Nummer>`). Lesen und Löschen: `nachrichten.py` (auch für die CME), Apps und Benutzerseite: `postfach.py`.
+  - Asterisk nummeriert die Dateien beim Löschen um. Apps bekommen deshalb `m<msg_id>` statt `msg0000`.
+  - Nach einem angenommenen Gespräch läuft der Wählplan weiter, wenn die andere Seite nach dem Übernehmen auflegt. Ohne die Prüfung `DIALSTATUS=ANSWER` landete der Anrufer dann im Postfach (Ablauf V14).
+  - Eine am Telefon geänderte PIN liegt im Spool und gilt vor der aus cme-web, bis dort eine neue gespeichert wird. Asterisk lädt `mailboxes.conf` nur bei neuer Änderungszeit, deshalb fasst cme-web sie dann immer an.
+  - Knopf „Voicemail“ der Apps (302): Kamailio macht daraus 603, damit klingelt auch kein anderes Gerät der Nummer weiter.
+  - Nachrichtenanzeige (`lampe.py`): `PJSIPNotify` mit `message-summary` an Kamailio, das gibt sie nur an Tischtelefone weiter (`route TO_TELEFON`). Bei jeder Anmeldung eines Telefons kommt der Stand erneut. Das Gigaset N610 zeigt sie an (14.12.). Im AMI-Feld `Variable` stehen alle Angaben mit Komma in einer Zeile, nicht als Liste.
 - Module lädt Asterisk einzeln (`modules.conf`, `autoload=no`). Fehlt eine Funktion, scheitert der Wählplan leise; `los.sh` sucht deshalb im Protokoll danach.
 
 **Kommunikation cme-web → push-relay:**
@@ -164,7 +170,7 @@ tests/run.sh              # alle
 tests/run.sh test_jitsi   # nur eine Datei
 ```
 
-**Testanlage ohne CME:** `tests/anlage/los.sh` baut Kamailio, Asterisk und cme-web lokal, fährt 41 Abläufe mit Test-Telefonen (S: Klingeln, Halten, Übernehmen, `*8`, Missbrauch, Neustart; A: Leitungen gegen ein simuliertes Amt, `tests/anlage/amt/`) und räumt auf. Einzelne: `tests/anlage/los.sh S4 S12`.
+**Testanlage ohne CME:** `tests/anlage/los.sh` baut Kamailio, Asterisk und cme-web lokal, fährt 55 Abläufe mit Test-Telefonen (S: Klingeln, Halten, Übernehmen, `*8`, Missbrauch, Neustart; A: Leitungen gegen ein simuliertes Amt, `tests/anlage/amt/`; V: Voicemail) und räumt auf. Einzelne: `tests/anlage/los.sh S4 S12`.
 
 **Apps:** `softphone/build.command`
 - `ONLY=ios` oder `ONLY=mac` baut nur eine Plattform.
