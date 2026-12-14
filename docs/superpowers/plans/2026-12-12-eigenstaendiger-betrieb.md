@@ -369,7 +369,7 @@ Vorgaben je Art: Fritz!Box → `udp`, 5060, `national`, `fest`, `konto`. Provide
 - [ ] **Schritt 1:** Thomas trägt die Zugangsdaten auf der Testanlage ein. Prüfen: angemeldet, Absender, Ton beidseitig über 2 Minuten, G.711 und wenn möglich G.722, Anruf herein mit Push aufs gesperrte iPad, Halten und Übernehmen iPad ↔ Mac, `*8` am Gigaset, Auflegen von beiden Seiten. Leitung 15 Minuten stehen lassen, dann herein anrufen (Anmeldung und NAT noch offen). Die Notrufleitung nur in der Oberfläche prüfen, **nicht wählen**.
 - [ ] **Schritt 2:** Nicht geprüfte Arten (Provider, Fritz!Box, TK-Anlage) ausdrücklich als „nur gegen das simulierte Amt geprüft“ festhalten.
 - [ ] **Schritt 3:** Bericht `docs/superpowers/specs/<Datum>-eigenstaendiger-betrieb-bericht.md`, README-Abschnitt „Betrieb ohne CME“, `CLAUDE.md` (neue Dateien, `ANLAGE`, Stolpersteine, Testbefehle).
-- [ ] **Schritt 4:** Nach Rückfrage Merge und Push. Danach auf Thomas' Anlage wie bei Halt A prüfen.
+- [x] **Schritt 4:** Nach Rückfrage Merge und Push. Danach auf Thomas' Anlage wie bei Halt A prüfen.
 
 ## Abnahme
 
