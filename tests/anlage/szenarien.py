@@ -698,7 +698,17 @@ def a2_herein(lab):
     ra.hangup()
     rb.hangup()
     warten(lambda: amt_gespraeche() == 0, "nach dem Ablehnen klingelt es beim Amt weiter", 5)
-    for fremd in ("+4961879999", "22", "*8", "+4930123456"):        # nicht unsere Nummern
+    leitung(1, gerufen="fest")                     # Provider meldet nur den Namen des Kontos
+    try:
+        amt_ruft("konto1")
+        ra, rb = a.wait_incoming(), b.wait_incoming()
+        check(ra and rb, "Anruf an den Kontonamen klingelt nicht bei der Rufnummer der Leitung")
+        ra.hangup()
+        rb.hangup()
+        warten(lambda: amt_gespraeche() == 0, "nach dem Ablehnen klingelt es beim Amt weiter", 5)
+    finally:
+        leitung(1, gerufen="to")
+    for fremd in ("konto1", "+4961879999", "22", "*8", "+4930123456"):        # nicht unsere Nummern
         amt_ruft(fremd)
         time.sleep(1)
         check(all(p.incoming.empty() for p in lab.phones), f"Anruf an {fremd} klingelt")

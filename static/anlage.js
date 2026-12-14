@@ -133,15 +133,17 @@ async function api(path, opts = {}) {
           Ausland, 0900 und 118xx erlauben</label></div><div class="row" style="margin:0">
         ${feld("minuten", "Minuten je Tag", 'type="number" min="1" max="1440" required')}
         ${feld("gleichzeitig", "Gespräche gleichzeitig", 'type="number" min="1" max="50" required')}</div></div>
+      <div class="row">${liste("gerufen", "Gerufene Nummer bei Anrufen von draußen", [["to", "Rufnummer steht im To"],
+          ["ruri", "Rufnummer steht in der Zieladresse"], ["fest", "Nur der Kontoname, immer die eine Rufnummer der Leitung"]])}
+        <div class="hint">Klingelt es bei Anrufen von draußen nicht, obwohl die Leitung angemeldet ist, meldet der Provider vermutlich nur den Namen
+          des Kontos. Dann „Nur der Kontoname“ wählen. Die Leitung kann in dem Fall nur eine Rufnummer haben.</div></div>
       <details ${w.offen ? "open" : ""}><summary>Weitere Einstellungen</summary>
         <div class="row">${liste("transport", "Transport", [["udp", "UDP (unverschlüsselt)"], ["tcp", "TCP (unverschlüsselt)"], ["tls", "TLS (verschlüsselt)"]])}
           ${feld("port", "Port", 'type="number" min="1" max="65535" required')}</div>
         <div class="row">${liste("format", "Rufnummern wählen als", [["e164", "+49…"], ["ohneplus", "49…"], ["national", "0…"]])}
           ${liste("absender", "Eigene Nummer melden in", [["pai", "P-Asserted-Identity"], ["from", "From"], ["konto", "gar nicht, das Konto bestimmt sie"]])}</div>
-        <div class="row">${liste("gerufen", "Gerufene Nummer bei Anrufen von draußen", [["to", "aus dem To"], ["ruri", "aus der Zieladresse"],
-            ["fest", "wird nicht gemeldet (eine Rufnummer)"]])}
-          <div><label>Anmeldung</label><label class="check"><input type="checkbox" name="anmelden" ${w.anmelden ? "checked" : ""}>
-            bei der Gegenstelle anmelden</label></div></div></details>
+        <div class="row"><div><label>Anmeldung</label><label class="check"><input type="checkbox" name="anmelden" ${w.anmelden ? "checked" : ""}>
+            bei der Gegenstelle anmelden</label></div><div></div></div></details>
       <div class="actions"><button class="primary" type="submit">${l ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
   };
   const leitungWerte = (f) => ({ ...Object.fromEntries(["art", "name", "host", "standort", "benutzer", "minuten", "gleichzeitig", "transport", "port",
