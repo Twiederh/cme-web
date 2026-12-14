@@ -102,6 +102,23 @@ async function api(path, opts = {}) {
         <div><label>Klingeldauer in Sekunden</label><input name="sekunden" type="number" min="5" max="120" value="${esc(g ? g.sekunden : 30)}"></div></div>
       <div class="actions"><button class="primary" type="submit">${g ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
 
+  const postfach = (nr) => D.postfaecher.find(p => p.nummer === nr);
+  const formPostfach = (nr, gruppe) => {
+    const p = postfach(nr) || { eingeschaltet: false, sekunden: 25, email: "", neu: 0, alt: 0 }, neu = !postfach(nr);
+    const mail = `<div><label>E-Mail (freiwillig)</label><input name="email" type="email" maxlength="200" value="${esc(p.email)}">
+        ${D.mail ? "" : '<div class="hint">E-Mail-Versand ist nicht eingerichtet.</div>'}</div>`;
+    return `<form data-form="postfach" data-key="${esc(nr)}" autocomplete="off" style="margin-top:18px">
+      <div class="row"><div><label class="check"><input type="checkbox" name="eingeschaltet" ${p.eingeschaltet ? "checked" : ""}> Postfach</label>
+          ${neu ? "" : `<span class="muted">${esc(p.neu)} neue, ${esc(p.alt)} alte Nachrichten</span>`}</div>
+        <div class="hint">Abhören am Telefon mit <b class="mono">*98${gruppe ? esc(nr) : ""}</b>${gruppe ? " und PIN" : ""}.</div></div>
+      <div class="row">${gruppe ? "" : `<div><label>Klingelzeit in Sekunden</label><input name="sekunden" type="number" min="5" max="120" required
+          value="${esc(p.sekunden)}"></div>`}
+        <div><label>PIN (4–10 Ziffern)</label><input name="pin" type="password" inputmode="numeric" autocomplete="new-password" maxlength="10"
+          placeholder="${neu ? "" : "gespeichert, leer lassen zum Behalten"}"></div>${gruppe ? mail : ""}</div>
+      ${gruppe ? "" : `<div class="row">${mail}<div></div></div>`}
+      <div class="actions"><button class="primary" type="submit">Postfach speichern</button></div><div class="msg"></div></form>`;
+  };
+
   const formStandort = (s) => `<form data-form="standort" data-key="${esc(s ? s.id : "neu")}">
       <div class="row"><div><label>Name</label><input name="name" required maxlength="60" value="${esc(s ? s.name : "")}"></div>
         <div><label>Vorwahl (für Anrufe ohne Vorwahl)</label><input name="vorwahl" inputmode="numeric" placeholder="06187"
@@ -184,7 +201,7 @@ async function api(path, opts = {}) {
           <div><button class="small" data-act="auf" data-id="geraet/${esc(a.nummer)}">${offen === `geraet/${a.nummer}` ? "Abbrechen" : "+ Gerät"}</button></div>
           ${offen === `geraet/${a.nummer}` ? formGeraet(a) : ""}</td>
         <td>${knoepfe("anschluss", a.nummer)}</td></tr>
-        ${offen === `anschluss/${a.nummer}` ? `<tr><td colspan="5">${formAnschluss(a)}</td></tr>` : ""}`).join("")
+        ${offen === `anschluss/${a.nummer}` ? `<tr><td colspan="5">${formAnschluss(a)}${formPostfach(a.nummer, false)}</td></tr>` : ""}`).join("")
         || `<tr><td colspan="5" class="empty">Noch kein Anschluss.</td></tr>`}</tbody></table>
       ${neu("anschluss", "Anschluss anlegen", formAnschluss)}`;
     $("#gruppe-card").innerHTML = `<h2>Gruppen <span class="count">(${D.gruppen.length})</span></h2>
@@ -193,7 +210,7 @@ async function api(path, opts = {}) {
       ${D.gruppen.map(g => `<tr><td class="mono">${esc(g.nummer)}</td><td>${esc(g.name)}</td>
         <td>${g.mitglieder.map(m => `<span class="mono">${esc(m)}</span> ${esc(name[m])}`).join("<br>")}</td><td>${esc(g.sekunden)} s</td>
         <td>${knoepfe("gruppe", g.nummer)}</td></tr>
-        ${offen === `gruppe/${g.nummer}` ? `<tr><td colspan="5">${formGruppe(g)}</td></tr>` : ""}`).join("")
+        ${offen === `gruppe/${g.nummer}` ? `<tr><td colspan="5">${formGruppe(g)}${formPostfach(g.nummer, true)}</td></tr>` : ""}`).join("")
         || `<tr><td colspan="5" class="empty">Noch keine Gruppe.</td></tr>`}</tbody></table>
       ${D.anschluesse.length ? neu("gruppe", "Gruppe anlegen", formGruppe) : ""}`;
     $("#hinweise-card").hidden = !D.hinweise.length;
@@ -277,8 +294,10 @@ async function api(path, opts = {}) {
     let r = { ok: true };
     b.disabled = true;
     if (act === "weg") {
-      if (confirm(`${{ anschluss: "Anschluss", gruppe: "Gruppe", standort: "Standort", leitung: "Leitung", rufnummer: "Rufnummer" }[art]} wirklich löschen?`))
-        r = await api(url(art, key), { method: "DELETE" });
+      const p = art === "anschluss" || art === "gruppe" ? postfach(key) : null, n = p ? p.neu + p.alt : 0;
+      if (confirm(`${{ anschluss: "Anschluss", gruppe: "Gruppe", standort: "Standort", leitung: "Leitung", rufnummer: "Rufnummer" }[art]} wirklich löschen?`
+                  + (n ? ` Auch ${n} Nachricht${n === 1 ? " wird" : "en werden"} gelöscht.` : "")))
+        r = await api(url(art, key) + (n ? "?nachrichten=1" : ""), { method: "DELETE" });
     } else if (act === "geraet-weg") {
       if (confirm(`${name} entfernen? Das Gerät kann sich danach nicht mehr anmelden.`)) r = await api(geraetUrl(name), { method: "DELETE" });
     } else if (act === "kennwort") {
@@ -290,7 +309,8 @@ async function api(path, opts = {}) {
     } else if (act === "qr") await qr(name);
     b.disabled = false;
     if (!r.ok) { alert(r.error || "Fehler"); return; }
-    if (act !== "qr") load();
+    if (act !== "qr") await load();
+    if (act === "weg" && r.warnung) hinweis(r.warnung);      // z. B. Nachrichten ließen sich nicht löschen
   });
 
   $("#tab-anlage").addEventListener("change", async (e) => {
@@ -324,6 +344,8 @@ async function api(path, opts = {}) {
       if (art === "gruppe") Object.assign(b, { sekunden: v("sekunden"),
         mitglieder: [...f.querySelectorAll("input[name=m]:checked")].map(i => i.value) });
       if (art === "standort") Object.assign(b, { vorwahl: v("vorwahl"), notruf_leitung: v("notruf_leitung") || null });
+      if (art === "postfach") Object.assign(b, { eingeschaltet: f.elements.eingeschaltet.checked, pin: v("pin"), email: v("email"),
+        ...(f.elements.sekunden ? { sekunden: v("sekunden") } : {}) });
       if (art === "rufnummer") Object.assign(b, { leitung: v("leitung"), ziel: v("ziel") });
       r = await api(url(art, key), { method: "PUT", body: JSON.stringify(b) });
     }
