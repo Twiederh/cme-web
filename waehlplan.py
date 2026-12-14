@@ -46,8 +46,9 @@ def e164(gewaehlt: str, vorwahl: str) -> str:
 
 def _klingeln(nummern: list[str], sekunden: int) -> str:
     # r: Asterisk meldet dem Anrufer das Klingeln selbst. b: Nummer und Anrufer am Kanal zum Gerät (zum-geraet)
+    # WAHLOPTION: setzt der Kontext herein
     ziele = "&".join(f"PJSIP/{n}@kamailio" for n in nummern)
-    return f" same => n(klingeln),Dial({ziele},{int(sekunden)},rb(zum-geraet^s^1(${{GERAET}})))"
+    return f" same => n(klingeln),Dial({ziele},{int(sekunden)},${{WAHLOPTION}}rb(zum-geraet^s^1(${{GERAET}})))"
 
 
 def extensions(d: Daten) -> str:

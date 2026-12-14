@@ -26,6 +26,7 @@ services:
     image: anlagetest-asterisk
     container_name: !reset null
     ports: !reset []
+    cpuset: "0"                 # ein Kern: Wettläufe in Asterisk fallen auf (Ablauf A14)
   anlage-kamailio:
     build: ./kamailio
     image: anlagetest-kamailio

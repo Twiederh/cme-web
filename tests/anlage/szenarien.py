@@ -7,6 +7,7 @@ Exit 1, wenn ein Ablauf scheitert.
   python3 szenarien.py --annehmen s      22 (400 Hz) und 23 (800 Hz) nehmen s Sekunden lang Anrufe an
 """
 import os
+import re
 import socket
 import sys
 import time
@@ -585,6 +586,13 @@ def amt_gespraeche() -> int:
     return sum("PJSIP/" in z for z in amt_befehl("core show channels concise").splitlines())
 
 
+def amt_absender() -> str:
+    """Wen die Anlage dem Amt in ihrer Antwort als Angerufenen nennt"""
+    kanal = next(x.partition(": ")[2] for x in amt("Action: CoreShowChannels").splitlines() if x.startswith("Channel: "))
+    return re.search(r"^Value: (.*?)\r?$", amt(
+        f"Action: Getvar\r\nChannel: {kanal}\r\nVariable: PJSIP_RESPONSE_HEADER(read,P-Asserted-Identity)"), re.M)[1]
+
+
 def amt_ruft(nummer: str = NR1, konto: str = "konto1", von: str = "+491701234567") -> None:
     amt(f"Action: Originate\r\nChannel: PJSIP/{nummer}@{konto}\r\nApplication: Echo\r\nAsync: true\r\nTimeout: 20000\r\n"
         f"CallerID: <{von}>")
@@ -924,6 +932,22 @@ def a13_ansage_vor_dem_annehmen(lab):
     check(got == {TON_AMT}, f"Ansage nicht zu hören: {sorted(got)}")
     check(d.state == "ringing", f"gilt als {d.state}")
     check(d.wait_state("ended", 8) and d.status == 486, f"danach {d.state}, Status {d.status}")
+
+
+@amtslauf
+def a14_angerufener_bleibt_intern(lab):
+    """Name und Nummer des Anschlusses gehen nicht nach draußen. Ob Asterisk sie mitschickte, war Zufall: viele Anrufe"""
+    c = lab.phone("LABa")
+    falsch = []
+    for _ in range(25):
+        amt_ruft()
+        d = c.wait_incoming()
+        d.answer()
+        warten(lambda: "|Up|" in amt_befehl("core show channels concise").replace("!", "|"), "Amt nicht verbunden", 5)
+        falsch += [x for x in [amt_absender()] if x]
+        d.hangup()
+        warten(lambda: amt_gespraeche() == 0, "das Amt hat das Gespräch noch", 5)
+    check(not falsch, f"{len(falsch)} von 25 Antworten nennen den Anschluss: {falsch[:1]}")
 
 
 def anrufen(number: str, dauer: float = 600) -> None:
