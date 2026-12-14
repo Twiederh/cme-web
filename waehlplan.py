@@ -1,0 +1,155 @@
+"""
+waehlplan.py - Wählplan für Asterisk als eigene Anlage (ANLAGE=asterisk)
+
+Reine Funktionen: Daten aus der Datenbank -> Text der Dateien cme/extensions_anlage.conf und cme/pjsip_anlage.conf. Die festen Kontexte
+(anrufer, zum-geraet, holen, raus, notruf, herein) stehen in asterisk/etc-anlage/extensions.conf.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from urllib.parse import quote
+
+WIEDERHOLEN = 30    # Sekunden bis zum nächsten Anmeldeversuch, wenn die Gegenstelle nicht antwortet
+KLINGELN = 60       # Sekunden, einzelner Anschluss
+KOPF = "; von cme-web erzeugt, Änderungen gehen verloren\n"
+
+
+@dataclass(frozen=True)
+class Daten:
+    """Zeilen der Tabellen als dicts; mitglieder einer Gruppe ist schon eine Liste"""
+    standorte: list
+    anschluesse: list
+    gruppen: list
+    rufnummern: list
+    leitungen: list
+
+
+def text(name: str) -> str:
+    """Anzeigename für den Wählplan: alles, was dort eine Bedeutung hat, wird ein Leerzeichen"""
+    return re.sub(r"\s+", " ", re.sub(r"[^\w .'&+/@-]", " ", str(name or ""))).strip()[:60]
+
+
+def e164(gewaehlt: str, vorwahl: str) -> str:
+    """Rufnummer mit Landesvorwahl oder "". Dieselben Regeln wie der Kontext e164 im Wählplan."""
+    if gewaehlt.startswith("+"):
+        nr = gewaehlt
+    elif gewaehlt.startswith("00"):
+        nr = "+" + gewaehlt[2:]
+    elif gewaehlt.startswith("0"):
+        nr = "+49" + gewaehlt[1:]
+    else:
+        nr = f"+49{vorwahl}{gewaehlt}" if vorwahl and gewaehlt else ""
+    return nr if re.fullmatch(r"\+(?!490)[1-9][0-9]{4,16}", nr) else ""
+
+
+def _klingeln(nummern: list[str], sekunden: int) -> str:
+    # r: Asterisk meldet dem Anrufer das Klingeln selbst. b: Nummer und Anrufer am Kanal zum Gerät (zum-geraet)
+    # WAHLOPTION: setzt der Kontext herein
+    ziele = "&".join(f"PJSIP/{n}@kamailio" for n in nummern)
+    return f" same => n(klingeln),Dial({ziele},{int(sekunden)},${{WAHLOPTION}}rb(zum-geraet^s^1(${{GERAET}})))"
+
+
+def extensions(d: Daten) -> str:
+    out = [KOPF + "[von-geraet]",
+           "; Übernehmen (INVITE mit Replaces) braucht ein vorhandenes Ziel, der Wählplan läuft dabei nicht",
+           "exten => uebernehmen,1,Hangup(21)",
+           "exten => *8,1,Goto(holen,s,1)",
+           "exten => 110,1,Goto(notruf,110,1)",
+           "exten => 112,1,Goto(notruf,112,1)"]
+    # Interne Nummern haben höchstens 5 Stellen und gehen vor. Alles andere prüft der Kontext raus.
+    for muster in ("_+X.", "_0X.", "_[1-9]XXXX!", "_11X"):
+        out += [f"exten => {muster},1,Set(GEWAEHLT=${{FILTER(0-9+,${{EXTEN}})}})",
+                " same => n,Set(FREMD=$[${LEN(${EXTEN})} - ${LEN(${GEWAEHLT})}])",
+                " same => n,Goto(raus,s,1)"]
+    for a in d.anschluesse:
+        out += [f"exten => {a['nummer']},1,Gosub(anrufer,s,1)", _klingeln([a["nummer"]], KLINGELN), " same => n,Hangup()"]
+    for g in d.gruppen:
+        out += [f"exten => {g['nummer']},1,Gosub(anrufer,s,1)", _klingeln(g["mitglieder"], g["sekunden"]),
+                " same => n,Hangup()"]
+    out += ["", "; Nummer und Name am Kanal eines Anschlusses, für den Anrufer und den Angerufenen", "[anschluss]"]
+    for a in d.anschluesse:
+        n = a["nummer"]
+        out += [f"exten => {n},1,Set(ANLAGE_NR={n})", f" same => n,Set(CALLERID(num)={n})",
+                f" same => n,Set(CALLERID(name)={text(a['name']) or n})", " same => n,Return()"]
+    out += ["exten => _X!,1,Hangup(21)"]
+
+    orte, nummern = {s["id"]: s for s in d.standorte}, {r["e164"]: r for r in d.rufnummern}
+    out += ["", "; Rechte eines Anschlusses nach draußen", "[abgehend]"]
+    for a in d.anschluesse:
+        ort = orte[a["standort"]]
+        eigene = nummern[a["abgehend"]]["leitung"] if a["abgehend"] else None
+        # Notruf: Notrufleitung des Standorts, eigene Leitung, Leitungen am Standort, alle übrigen
+        reihe = [ort["notruf_leitung"], eigene, *(l["id"] for l in d.leitungen if l["standort"] == ort["id"]),
+                 *(l["id"] for l in d.leitungen)]
+        out += [f"exten => {a['nummer']},1,Set(VORWAHL={ort['vorwahl']})",
+                f" same => n,Set(NOTRUF={''.join(f'{i}-' for i in dict.fromkeys(reihe) if i is not None)})"]
+        if eigene is not None:
+            out += [f" same => n,Set(ABGEHEND={a['abgehend']})", f" same => n,Set(_LEITUNG={eigene})"]
+        out += [" same => n,Return()"]
+    out += ["exten => _X!,1,Return()", "", "[leitung]"]
+    for l in d.leitungen:
+        erste = next((r["e164"] for r in d.rufnummern if r["leitung"] == l["id"]), "")
+        out += [f"exten => {l['id']},1,Set(L_FORMAT={l['format']})", f" same => n,Set(L_AUSLAND={l['ausland']})",
+                f" same => n,Set(L_MINUTEN={l['minuten']})", f" same => n,Set(L_GLEICHZEITIG={l['gleichzeitig']})",
+                f" same => n,Set(L_NR={erste})", " same => n,Return()"]
+    out += ["", "; eigene Rufnummern, von innen und von außen gewählt", "[eigene]"]
+    out += [f"exten => {r['e164']},1,Goto(von-geraet,{r['ziel']},klingeln)" for r in d.rufnummern]
+    for l in d.leitungen:
+        out += ["", f"[von-leitung-{l['id']}]"]
+        if l["gerufen"] == "to":            # "Name" <sip:+49…@host>
+            gerufen = ["TO=${PJSIP_HEADER(read,To)}", "TO=${CUT(TO,<,2)}", "TO=${CUT(TO,@,1)}", "GERUFEN=${CUT(TO,:,2)}"]
+        elif l["gerufen"] == "fest":
+            gerufen = ["GERUFEN=" + next((r["e164"] for r in d.rufnummern if r["leitung"] == l["id"]), "")]
+        else:
+            gerufen = ["GERUFEN=${EXTEN}"]
+        out += [f"exten => _[+*0-9a-zA-Z]!,1,Set(LEITUNG={l['id']})", f" same => n,Set(VORWAHL={orte[l['standort']]['vorwahl']})",
+                *(f" same => n,Set({g})" for g in gerufen), " same => n,Goto(herein,s,1)"]
+    return "\n".join(out) + "\n"
+
+
+def _abschnitt(name: str, **werte) -> str:
+    # Leerzeichen nach dem =, sonst läse Asterisk ein > am Anfang als Teil von =>. Ein ; begänne einen Kommentar.
+    return f"[{name}]\n" + "".join(f"{k} = {str(v).replace(';', chr(92) + ';')}\n" for k, v in werte.items() if v is not None)
+
+
+def pjsip(d: Daten, host_ip: str) -> str:
+    """Leitungen nach draußen. kennwort ist hier Klartext oder None. UDP läuft über transport-udp aus
+    etc-anlage/pjsip.conf (Port 5080)."""
+    out = [KOPF]
+    for t in sorted({l["transport"] for l in d.leitungen} - {"udp"}):
+        # nur für Verbindungen, die Asterisk selbst aufbaut, die Ports sind nicht veröffentlicht
+        out.append(_abschnitt(
+            f"transport-{t}", type="transport", protocol=t, bind="0.0.0.0:5080" if t == "tcp" else "0.0.0.0:5081",
+            external_media_address=host_ip, external_signaling_address=host_ip,
+            **({"method": "tlsv1_2", "verify_server": "yes", "ca_list_path": "/etc/ssl/certs"} if t == "tls" else {})))
+    for l in d.leitungen:
+        n, transport = f"leitung-{l['id']}", f"transport-{l['transport']}"
+        auth = n if l["kennwort"] and l["benutzer"] else None
+        konto = quote(l["benutzer"], safe="")
+        param = "" if l["transport"] == "udp" else f";transport={l['transport']}"
+        server = f"sip:{l['host']}:{l['port']}{param}"
+        out.append(f"; {text(l['name'])}\n" + _abschnitt(
+            n, type="endpoint", transport=transport, context=f"von-{n}", disallow="all", allow="g722,alaw,ulaw", aors=n,
+            outbound_auth=auth, from_domain=l["host"],
+            from_user=konto if konto and l["absender"] != "from" else None,
+            send_pai="yes" if l["absender"] == "pai" else None,
+            trust_id_inbound="yes", send_connected_line="no", allow_transfer="no", allow_overlap="no",
+            media_encryption="sdes" if l["transport"] == "tls" else None,
+            direct_media="no", rtp_symmetric="yes", force_rport="yes", rewrite_contact="yes", dtmf_mode="rfc4733", language="de"))
+        # Nachfragen (OPTIONS) nur ohne Anmeldung: Manche Provider antworten nicht, die Leitung gälte dann als tot
+        out.append(_abschnitt(n, type="aor", contact=server, qualify_frequency=None if l["anmelden"] else 60))
+        out.append(_abschnitt(n, type="identify", endpoint=n, match=l["host"]))
+        if auth:
+            out.append(_abschnitt(n, type="auth", auth_type="userpass", username=l["benutzer"], password=l["kennwort"]))
+        if l["anmelden"]:
+            # Asterisk gäbe sonst nach 10 Versuchen für immer auf, nach einer Ablehnung sofort. Mit fatal_retry_interval
+            # versucht es auch nach 401 weiter, auth_rejection_permanent macht daraus die lange Pause (zustand()).
+            out.append(_abschnitt(
+                n, type="registration", transport=transport, outbound_auth=auth, server_uri=server,
+                client_uri=f"sip:{konto}@{l['host']}", contact_user=konto, line="yes", endpoint=n, expiration=120,
+                max_random_initial_delay=1,       # sonst wartet Asterisk nach Start und Änderung bis zu 10 s
+                retry_interval=WIEDERHOLEN, forbidden_retry_interval=300, fatal_retry_interval=300, max_retries=1000000,
+                auth_rejection_permanent="yes"))
+    return "\n".join(out)

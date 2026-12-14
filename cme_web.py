@@ -31,6 +31,7 @@ import ipaddress
 import os
 import re
 import secrets
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -971,6 +972,25 @@ def create_app(router, web_user: str = "", web_pass: str = "") -> Flask:
             threading.Thread(target=refresh_background, daemon=True).start()
         return {**state["cache"], "dirty": state["dirty"], "errors": state["cache"].get("errors", []) + db.problems()}
 
+    # Treiber der Telefonanlage (ANLAGE), die Module holen ihn sich bei Bedarf aus app.config
+    import anlage
+    demo = isinstance(router, DemoRouter)
+
+    @app.get("/api/meta")
+    def meta():
+        return jsonify(phone_types=PHONE_TYPES, codecs=CODECS, list_codecs=LIST_CODECS, softphone_prefix=SOFTPHONE_PREFIX,
+                       hunt_types=HUNT_TYPES,
+                       raw_commands=RAW_COMMANDS,
+                       anlage=app.config["ANLAGE"].name, tabs=list(app.config["ANLAGE"].tabs),
+                       demo=demo)
+
+    if anlage.betrieb() == "asterisk":
+        import anlage_asterisk
+        cfgdir = Path(tempfile.gettempdir()) / "cme-web-demo-anlage" if demo \
+            else Path(os.environ.get("VM_CONFIG_DIR", "/data/asterisk"))
+        anlage_asterisk.register(app, router, demo, cfgdir)
+        return app
+
     if not isinstance(router, DemoRouter):
         # Beim Start schon einmal alles lesen, damit der erste Seitenaufruf nicht wartet
         state["refreshing"] = True
@@ -988,8 +1008,6 @@ def create_app(router, web_user: str = "", web_pass: str = "") -> Flask:
         rows = [l for l in (out or "").splitlines() if l.strip()]
         return "\n".join(rows[-n:])
 
-    # Treiber der Telefonanlage (ANLAGE), die Module holen ihn sich bei Bedarf aus app.config
-    import anlage
     app.config["ANLAGE"] = anlage.create(app, router)
 
     # Hintergrundbilder und Klingeltoene (media.py), Uebersetzungsregeln (translation.py)
@@ -1011,14 +1029,6 @@ def create_app(router, web_user: str = "", web_pass: str = "") -> Flask:
         tags = "".join(f'<script src="{src}"></script>\n' for src in extra_scripts)
         return html.replace("</body>", tags + "</body>", 1), 200, {
             "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache"}
-
-    @app.get("/api/meta")
-    def meta():
-        return jsonify(phone_types=PHONE_TYPES, codecs=CODECS, list_codecs=LIST_CODECS, softphone_prefix=SOFTPHONE_PREFIX,
-                       hunt_types=HUNT_TYPES,
-                       raw_commands=RAW_COMMANDS,
-                       anlage=app.config["ANLAGE"].name, tabs=list(app.config["ANLAGE"].tabs),
-                       demo=isinstance(router, DemoRouter))
 
     @app.get("/api/status")
     def status():
@@ -1702,11 +1712,15 @@ def main():
                     help="Ohne Router mit Beispieldaten starten")
     args = ap.parse_args()
 
+    import anlage
     web_user = os.environ.get("CME_WEB_USER", "")
     web_pass = os.environ.get("CME_WEB_PASS", "")
 
     if args.demo:
         router = DemoRouter()
+    elif anlage.betrieb() == "asterisk":
+        from anlage_asterisk import KeineCme
+        router = KeineCme()
     else:
         if not (args.host and args.user):
             ap.error("--host und --user sind noetig (oder --demo).")

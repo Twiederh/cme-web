@@ -74,6 +74,20 @@ ts = [threading.Thread(target=schreiben, args=(i,)) for i in range(8)]
 [t.start() for t in ts]; [t.join() for t in ts]
 check(not fehler and all(d.get(f"t{i}", {}) == {"n": 49} for i in range(8)), f"8 Threads gleichzeitig {fehler}")
 
+# Datenbank der ersten Fassung: Tabellen kommen dazu, Einstellungen bleiben
+import sqlite3
+alt = Path(tempfile.mkdtemp())
+v1 = sqlite3.connect(alt / "cme-web.db")
+v1.executescript("""CREATE TABLE dokument (name TEXT PRIMARY KEY, inhalt TEXT NOT NULL, stand TEXT NOT NULL);
+    INSERT INTO dokument VALUES ('cme-users', '{"users": {"a": {}}}', 'x'); PRAGMA user_version = 1""")
+v1.close()
+a1 = db.Db(alt)
+check(a1.get("cme-users", {}) == {"users": {"a": {}}}, "Stand 1: Einstellungen bleiben")
+check([tuple(r) for r in a1.anlage().execute("SELECT id, name FROM standort")] == [(1, "Zentrale")]
+      and a1.anlage().execute("PRAGMA user_version").fetchone()[0] == 3, "Stand 1 → 3: Tabellen und erster Standort")
+a1.anlage().execute("UPDATE standort SET name = 'Büro'"); a1.anlage().commit()
+check(db.Db(alt).anlage().execute("SELECT name FROM standort").fetchone()[0] == "Büro", "zweiter Start ändert nichts")
+
 # Datenbank einer neueren Fassung nicht anfassen
 neu = Path(tempfile.mkdtemp())
 db.Db(neu).connect().execute("PRAGMA user_version = 99")
@@ -139,4 +153,17 @@ check(all(json.loads((ziel / f"{n}.json").read_text()) == d.get(n, None) for n i
 check(oct(os.stat(ziel / "cme-users.json").st_mode)[-3:] == "600", "Export nur für cme-web lesbar")
 leer = Path(tempfile.mkdtemp())
 check(export(leer, ziel).returncode != 0 and not (leer / "cme-web.db").exists(), "Export ohne Datenbank: Fehler, nichts angelegt")
+
+# Die Tabellen für den Betrieb ohne CME kommen erst, wenn ihn jemand benutzt: Mit der CME muss die vorige Fassung von
+# cme-web die Datenbank weiter öffnen können (sie lehnt Stände über 1 ab)
+alt = Path(tempfile.mkdtemp())
+(alt / "cme-users.json").write_text('{"users": {}}')
+x = db.Db(alt)
+stand = lambda: x.connect().execute("PRAGMA user_version").fetchone()[0]
+check(stand() == 1, "Betrieb mit CME: Stand bleibt 1")
+check(x.anlage().execute("SELECT name FROM standort").fetchone()[0] == "Zentrale" and stand() == 3, "Betrieb ohne CME: Tabellen da")
+x.put("cme-conf", {"a": 1})
+y = db.Db(alt)
+check(y.get("cme-conf", {}) == {"a": 1} and y.anlage().execute("SELECT count(*) FROM standort").fetchone()[0] == 1 and stand() == 3,
+      "erneutes Öffnen ändert nichts")
 print("alles ok")

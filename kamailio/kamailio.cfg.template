@@ -20,6 +20,9 @@
 # - Konferenzen in Jitsi (Jigasi, cme-web Tab Jitsi, htable conf): CME und Jigasi über ${HOST_IP}:${CONF_PORT}.
 #   CME -> Rufnummer eines Raums -> Jigasi mit Kopfzeile Jitsi-Conference-Room; Jigasi wählt hinaus ->
 #   CME (dort Dial-Peer "incoming uri via" auf ${HOST_IP}:${CONF_PORT}). Von draußen: <name>@${PUBLIC_DOMAIN}.
+# - Ohne CME (nur mit WITH_ASTERISK, ANLAGE=asterisk): Asterisk steht an der Stelle der CME (${CME_IP}:${CME_PORT}).
+#   Kamailio passt dann zusätzlich auf, dass ein Gerät nur Gespräche der eigenen Nummer übernimmt (htable own), und
+#   gibt Asterisk den geprüften Anmeldenamen mit (X-CME-Geraet). SIP-Adressen von draußen sind abgeschaltet.
 
 ####### Global ##########
 debug=${LOG_LEVEL}
@@ -87,6 +90,9 @@ loadmodule "tsilo.so"
 loadmodule "http_client.so"
 loadmodule "xhttp.so"
 loadmodule "uac.so"
+#!ifdef WITH_ASTERISK
+loadmodule "cfgutils.so"
+#!endif
 #!ifdef WITH_EXT
 loadmodule "tls.so"
 loadmodule "pike.so"
@@ -119,6 +125,19 @@ modparam("htable", "htable", "ring=>size=6;autoexpire=120;")
 modparam("htable", "htable", "srtp=>size=8;autoexpire=43200;")
 # Konferenzräume (cme-web: conferences): @ip/@port = Jigasi, Rufnummer -> Raum, =<name> -> Raum (von draußen)
 modparam("htable", "htable", "conf=>size=6;dbtable=conf_room;")
+#!ifdef WITH_ASTERISK
+# Wem gehört ein Gespräch: Call-ID -> Nummer (Übernehmen nur mit der eigenen Nummer). Bleibt nach dem Auflegen stehen.
+modparam("htable", "htable", "own=>size=10;autoexpire=43200;")
+# Anmeldename klein -> Adresse ip:port; Call-ID -> Anmeldename des Anrufers (er klingelt nicht selbst mit)
+modparam("htable", "htable", "adr=>size=8;autoexpire=700000;")
+modparam("htable", "htable", "von=>size=8;autoexpire=120;")
+# Angenommene Anrufe, gegen verspätetes Klingeln anderer Geräte (onreply_route[TO_APP])
+modparam("htable", "htable", "fertig=>size=8;autoexpire=120;")
+# Call-ID -> Adresse ip:port des Geräts, das zuletzt gehalten oder fortgesetzt hat (route TO_TELEFON)
+modparam("htable", "htable", "halt=>size=8;autoexpire=120;")
+# Hinweis-Anruf „Gehalten: …“ nur an Tischtelefone: Call-ID -> Adresse des haltenden Geräts oder "-"
+modparam("htable", "htable", "hinweis=>size=8;autoexpire=120;")
+#!endif
 
 modparam("usrloc", "db_url", "text://${DBDIR}")
 modparam("usrloc", "db_mode", ${USRLOC_DB_MODE})
@@ -165,6 +184,14 @@ modparam("htable", "htable", "xo=>size=8;autoexpire=43200;")
 
 ####### Routing ##########
 request_route {
+#!ifdef WITH_ASTERISK
+	# Asterisk nimmt ein einzelnes CR als Zeilenende, Kamailio nicht: Dahinter ließe sich ein Replaces an NUR_EIGENE
+	# vorbeischmuggeln. NUL: der reguläre Ausdruck sähe nur den Teil davor.
+	if ($mb =~ "\r[^\n]" || $(mb{s.encode.hexa}) =~ "^([0-9a-f][0-9a-f])*00") {
+		xlog("L_WARN", "Anfrage mit Steuerzeichen verworfen: $rm von $si:$sp\n");
+		exit;
+	}
+#!endif
 	if (!mf_process_maxfwd_header("10")) {
 		sl_send_reply("483", "Too Many Hops");
 		exit;
@@ -297,6 +324,7 @@ route[WITHINDLG] {
 			}
 		}
 #!endif
+#!ifndef WITH_ASTERISK
 		# Halten/Fortsetzen einer App: Bei angenommenen Anrufen steht im From unsere IP statt der der CME. Die CME
 		# bestätigt das Halten dann nur, meldet es aber nicht an die Shared Line. Das 8845 schickt dazu diese
 		# Remote-Party-ID mit der CME-IP.
@@ -304,6 +332,22 @@ route[WITHINDLG] {
 		    && $fd != "${CME_IP}" && !is_present_hf("Remote-Party-ID")) {
 			append_hf("Remote-Party-ID: <sip:$fU@${CME_IP}>;party=called;id-type=subscriber;privacy=off;screen=yes\r\n");
 		}
+#!endif
+#!ifdef WITH_ASTERISK
+		if ($sht(own=>$ci) != $null) {
+			$sht(own=>$ci) = $sht(own=>$ci);   # Ablauf erneuern
+		}
+		if ($si != "${CME_IP}") {
+			route(GERAET_HDR);
+			remove_hf("Replaces");             # gilt nur beim Aufbau, dort prüft NUR_EIGENE
+			if (is_method("REFER")) {
+				route(REFER_PRUEFEN);
+			}
+			if (is_method("INVITE")) {
+				$sht(halt=>$ci) = $si + ":" + $sp;
+			}
+		}
+#!endif
 		if (is_method("BYE")) {
 			rtpengine_delete();
 			sht_rm("srtp", "$ci");
@@ -387,6 +431,9 @@ route[REGISTER] {
 	}
 	consume_credentials();
 	fix_nated_register();
+#!ifdef WITH_ASTERISK
+	$sht(adr=>$(au{s.tolower})) = $si + ":" + $sp;
+#!endif
 	# RFC 5626 (Mac, baresip sipnat=outbound, reg-id im Contact): libre überwacht die Verbindung (CRLF-Ping,
 	# Kamailio antwortet per tcp_crlf_ping) nur mit "Require: outbound" in der Antwort. Ohne das merkte der Mac
 	# nicht, wenn die Verbindung abbrach (z. B. Neustart von Kamailio), und war bis zum Auffrischen nicht erreichbar.
@@ -469,6 +516,11 @@ route[REGISTER] {
 # Neue Anfragen der CME: Anrufe an den Pool MOB<Nummer> -> Apps; sonst (NOTIFY service-control, OPTIONS,
 # REFER) bestätigen
 route[FROM_CME] {
+#!ifdef WITH_ASTERISK
+	if (is_method("MESSAGE")) {
+		route(TO_TELEFON);
+	}
+#!endif
 	if (!is_method("INVITE")) {
 		if (is_method("REFER")) {
 			sl_send_reply("202", "Accepted");
@@ -497,13 +549,31 @@ route[FROM_CME] {
 		xlog("L_INFO", "Anrufer für die Apps: $var(xa)\n");
 	}
 #!endif
+#!ifdef WITH_ASTERISK
+	$sht(own=>$ci) = $rU;
+	if (is_present_hf("X-CME-Call")) {
+		route(HINWEIS_RUF);
+	}
+	# Anruf an die eigene Nummer: das anrufende Gerät (X-CME-Geraet aus FROM_APP) klingelt nicht mit
+	if (is_present_hf("X-CME-Geraet")) {
+		$sht(von=>$ci) = $(hdr(X-CME-Geraet){s.trim}{s.tolower});
+		remove_hf("X-CME-Geraet");
+	}
+	route(ANDERE);
+	if ($var(andere) == 0) {
+		t_reply("480", "Temporarily Unavailable");
+		exit;
+	}
+#!endif
 	# Push an alle Geräte der Nummer, Anruf für deren Neuanmeldung vormerken
 	route(PUSH);
 	ts_store("sip:$rU@${SIP_DOMAIN}");
+#!ifndef WITH_ASTERISK
 	# mehrere Apps: Klingeln nicht an die CME weitergeben (onreply_route[TO_APP])
 	if (reg_fetch_contacts("location", "sip:$rU@${SIP_DOMAIN}", "c") && $(ulc(c=>count)) > 1) {
 		$sht(ring=>$ci) = 2;
 	}
+#!endif
 	if (!lookup("location")) {
 		if ($var(pushed) == 0) {
 			t_reply("480", "Temporarily Unavailable");
@@ -514,7 +584,12 @@ route[FROM_CME] {
 	if ($var(pushed) > 0) {
 		append_branch("sip:wait@${HOST_IP}:${WAIT_PORT};transport=udp");
 	}
+#!ifdef WITH_ASTERISK
+	# Klingeldauer bestimmt Asterisk (Dial, Gruppen bis 120 s)
+	t_set_fr(125000, 30000);
+#!else
 	t_set_fr(30000, 30000);
+#!endif
 	t_on_branch("TO_APP");
 	t_on_reply("TO_APP");
 	t_on_failure("TO_APP");
@@ -528,6 +603,22 @@ branch_route[TO_APP] {
 	if ($rp == ${WAIT_PORT} || $ru =~ "^sip:wait@") {
 		drop;
 	}
+#!ifdef WITH_ASTERISK
+	$var(ziel) = $du;
+	if ($var(ziel) == $null || $var(ziel) == "") {
+		$var(ziel) = $ru;
+	}
+	route(SELBST);
+	if ($var(selbst) == 1) {
+		drop;
+	}
+	if ($sht(hinweis=>$ci) != $null) {
+		$var(za) = $(var(ziel){uri.host}) + ":" + $(var(ziel){uri.port});
+		if ($ru =~ "pn-provider=|cme-srtp=1" || $var(za) == $sht(hinweis=>$ci)) {
+			drop;
+		}
+	}
+#!endif
 	xlog("L_INFO", "Zweig $T_branch_idx an $ru über $du\n");
 	# tote TCP-Verbindung (App schläft): nicht selbst aufbauen, der Push weckt das Gerät
 	set_forward_no_connect();
@@ -563,6 +654,7 @@ onreply_route[TO_APP] {
 		set_contact_alias();
 	}
 #!endif
+#!ifndef WITH_ASTERISK
 	# Klingeln mehrere Apps, hat jede 180 ein anderes To-Tag. Die CME bekommt dann gar kein Klingeln (FROM_CME setzt
 	# ring), bei nur einer App das erste unverändert: Kommt das 200 OK mit einem anderen (oder erstmals einem) To-Tag, legt sie einen "Fork Leg" an
 	# und meldet danach kein Halten mehr an die Shared Line (Mitschnitte 12.12.: mit Fork Leg nie, ohne immer).
@@ -579,6 +671,21 @@ onreply_route[TO_APP] {
 	if ($rm == "INVITE" && t_check_status("2[0-9][0-9]") && !is_present_hf("Remote-Party-ID")) {
 		append_hf("Remote-Party-ID: <sip:$tU@${CME_IP}>;party=called;id-type=subscriber;privacy=off;screen=yes\r\n");
 	}
+#!endif
+#!ifdef WITH_ASTERISK
+	# Kommt das 180 eines Geräts gleichzeitig mit dem 200 OK eines anderen, geht das CANCEL verloren und es klingelt
+	# weiter: Der Prozess mit dem 200 gibt erst die Sperre frei und prüft dann, ob der Zweig schon geklingelt hat. Das
+	# hält tm während dieser Route fest, danach gilt bis zum Ende der Verarbeitung wieder der alte Stand. Also kurz
+	# warten, bis das andere 200 fertig ist. Ein späteres 180 fängt tm selbst ab und kommt nicht bis hier.
+	if ($rm == "INVITE") {
+		if ($rs =~ "^2") {
+			$sht(fertig=>$ci) = 1;
+		} else if ($rs =~ "^1" && $sht(fertig=>$ci) != $null) {
+			xlog("L_INFO", "klingelt erst nach dem Annehmen: $si:$sp\n");
+			usleep("20000");
+		}
+	}
+#!endif
 	if (t_check_status("2[0-9][0-9]") && isbflagset(1)) {
 		$sht(srtp=>$ci) = 1;
 	}
@@ -651,7 +758,21 @@ route[FROM_APP] {
 		sl_send_reply("403", "Forbidden");
 		exit;
 	}
+#!ifdef WITH_ASTERISK
+	$var(geraet) = $au;
+	if ($sht(adr=>$(var(geraet){s.tolower})) == $null) {
+		$sht(adr=>$(var(geraet){s.tolower})) = $si + ":" + $sp;   # Kamailio neu gestartet, Anmeldung gilt noch
+	}
+#!endif
 	consume_credentials();
+#!ifdef WITH_ASTERISK
+	route(GERAET_HDR);
+	append_hf("X-CME-Geraet: $var(geraet)\r\n");
+	route(NUR_EIGENE);
+	if (is_method("INVITE")) {
+		$sht(own=>$ci) = $fU;
+	}
+#!endif
 #!ifdef WITH_EXT
 	if ($var(pubsrc) && nat_uac_test("18")) {
 		set_contact_alias();
@@ -661,6 +782,7 @@ route[FROM_APP] {
 		record_route();
 	}
 #!ifdef WITH_EXT
+#!ifndef WITH_ASTERISK
 	# Übernehmen (INVITE mit Replaces) eines Gesprächs mit einer Adresse draußen, das über die CME läuft: die App
 	# kennt als Gegenüber name@domain (FROM_CME), die CME aber nur das Kürzel *9… (FROM_EXT). Ziel also das Kürzel
 	# bei der CME, sonst ginge es als neuer Anruf nach draußen. Gespräche einer App direkt nach draußen ($sht(ext) 3)
@@ -674,6 +796,7 @@ route[FROM_APP] {
 			xlog("L_INFO", "Übernehmen: $var(xa) über die CME als $rU\n");
 		}
 	}
+#!endif
 	# Wahl einer Adresse in einer fremden Domain (name@example.com): direkt nach draußen, nicht zur CME
 	if (is_method("INVITE") && has_body("application/sdp")) {
 		$var(dk) = "@d=" + $(rd{s.tolower});
@@ -699,8 +822,145 @@ route[FROM_APP] {
 	force_send_socket(udp:${HOST_IP}:${CME_SIDE_PORT});
 	t_on_reply("MANAGE");
 	t_on_failure("FROM_APP");
+#!ifdef WITH_ASTERISK
+	# Klingeldauer bestimmt Asterisk, sonst endete jeder interne Anruf nach 30 s (fr_inv_timer)
+	if (is_method("INVITE")) {
+		t_set_fr(125000, 5000);
+	}
+#!endif
 	route(RELAY);
 }
+
+#!ifdef WITH_ASTERISK
+# Angaben zur Identität nimmt Asterisk nur von Kamailio: From (gegen die Anmeldung geprüft) und X-CME-Geraet
+route[GERAET_HDR] {
+	remove_hf("P-Asserted-Identity");
+	remove_hf("P-Preferred-Identity");
+	remove_hf("Remote-Party-ID");
+	remove_hf("Diversion");
+	remove_hf("X-CME-Geraet");
+}
+
+# Neue Anfrage eines Geräts: ein Gespräch übernehmen darf nur ein Gerät derselben Nummer. Ohne diese Prüfung bekäme
+# jeder das Gespräch, der Call-ID und Tags kennt. Eine fremde Call-ID wiederzuverwenden, würde das Gespräch in own
+# umschreiben und ist deshalb ebenfalls verboten.
+route[NUR_EIGENE] {
+	if ($sht(own=>$ci) != $null && $sht(own=>$ci) != $fU) {
+		xlog("L_WARN", "Call-ID eines Gesprächs von $sht(own=>$ci) benutzt: $var(geraet) ($fU)\n");
+		sl_send_reply("403", "Forbidden");
+		exit;
+	}
+	if (is_method("REFER")) {
+		sl_send_reply("403", "Nur im Gespraech");
+		exit;
+	}
+	if (!is_present_hf("Replaces")) return;
+	$var(rci) = $(hdr(Replaces){s.select,0,;}{s.trim});
+	if ($hdrc(Replaces) != 1 || $var(rci) == "" || $sht(own=>$var(rci)) == $null || $sht(own=>$var(rci)) != $fU) {
+		xlog("L_WARN", "Übernehmen abgelehnt: $var(geraet) ($fU), Gespräch $var(rci)\n");
+		sl_send_reply("403", "Nicht das eigene Gespraech");
+		exit;
+	}
+	# Ziel ist das Gespräch, nicht die Nummer der Gegenstelle (sie steht womöglich nicht im Wählplan)
+	$ru = "sip:uebernehmen@${SIP_DOMAIN}";
+}
+
+# Verbinden (REFER im Gespräch): nennt Refer-To mit Replaces ein zweites Gespräch, muss es derselben Nummer gehören
+route[REFER_PRUEFEN] {
+	$var(rt) = $(rt{s.unescape.param});
+	if ($rt =~ "[?]" && !($var(rt) =~ "[?]")) {
+		xlog("L_WARN", "Verbinden abgelehnt: Refer-To nicht lesbar ($si:$sp)\n");
+		sl_send_reply("403", "Refer-To nicht lesbar");
+		exit;
+	}
+	if (!($var(rt) =~ "replaces *=")) return;
+	$var(rci) = $(var(rt){re.subst,/^[^?]*\?(.*&)?replaces *= *([^;&]*).*$/\2/i}{s.trim});
+	if ($hdrc(Refer-To) != 1 || $var(rt) =~ "replaces *=.*replaces *=" || $sht(own=>$ci) == $null || $var(rci) == ""
+	    || $sht(own=>$var(rci)) == $null || $sht(own=>$var(rci)) != $sht(own=>$ci)) {
+		xlog("L_WARN", "Verbinden abgelehnt: Gespräch von $sht(own=>$ci), genannt $var(rci)\n");
+		sl_send_reply("403", "Nicht das eigene Gespraech");
+		exit;
+	}
+}
+
+# Hinweis auf ein gehaltenes Gespräch (halten.py): nur an Tischtelefone der Nummer, die Apps haben ihre Mitteilung.
+# X-CME-Call nennt das Gespräch, das haltende Gerät bekommt nichts.
+route[TO_TELEFON] {
+	$var(halt) = $sht(halt=>$(hdr(X-CME-Call){s.trim}));
+	remove_hf("X-CME-Call");
+	record_route();              # ohne verstümmelt topos die Antwort, und Asterisk wiederholt die Nachricht
+	$ru = "sip:" + $rU + "@${SIP_DOMAIN}";
+	if (!lookup("location")) {
+		sl_send_reply("480", "Temporarily Unavailable");
+		exit;
+	}
+	t_on_branch("TO_TELEFON");
+	if (!t_relay()) {
+		sl_send_reply("480", "Temporarily Unavailable");
+	}
+	exit;
+}
+
+# Hinweis-Anruf von Asterisk (halten.py): klingelt an den Tischtelefonen, ohne Push und ohne die Apps. Wer abhebt,
+# bekommt das gehaltene Gespräch. Die Auswahl trifft branch_route[TO_APP].
+route[HINWEIS_RUF] {
+	$var(halt) = $sht(halt=>$(hdr(X-CME-Call){s.trim}));
+	$sht(hinweis=>$ci) = "-";
+	if ($var(halt) =~ ":") {
+		$sht(hinweis=>$ci) = $var(halt);
+	}
+	remove_hf("X-CME-Call");
+	if (!lookup("location")) {
+		t_reply("480", "Temporarily Unavailable");
+		exit;
+	}
+	t_set_fr(30000, 10000);
+	t_on_branch("TO_APP");
+	t_on_reply("TO_APP");
+	t_on_failure("TO_APP");
+	if (!t_relay()) {
+		t_reply("480", "Temporarily Unavailable");
+	}
+	exit;
+}
+
+branch_route[TO_TELEFON] {
+	$var(za) = $dd + ":" + $dp;
+	if ($du == $null || $du == "") {
+		$var(za) = $rd + ":" + $rp;
+	}
+	if ($ru =~ "pn-provider=|cme-srtp=1" || $var(za) == $var(halt)) {
+		drop;
+	}
+	xlog("L_INFO", "Hinweis auf *8 an $var(za)\n");
+}
+
+# $var(selbst) = 1, wenn $var(ziel) (SIP-URI) das Gerät ist, von dem dieser Anruf kommt
+route[SELBST] {
+	$var(selbst) = 0;
+	if ($sht(von=>$ci) == $null) return;
+	$var(vk) = $sht(von=>$ci);
+	$var(za) = $(var(ziel){uri.host}) + ":" + $(var(ziel){uri.port});
+	if ($sht(adr=>$var(vk)) == $var(za)) {
+		$var(selbst) = 1;
+	}
+}
+
+# $var(andere) = Anzahl der angemeldeten Geräte der gerufenen Nummer ohne das anrufende
+route[ANDERE] {
+	$var(andere) = 0;
+	if (!reg_fetch_contacts("location", "sip:$rU@${SIP_DOMAIN}", "c")) return;
+	$var(i) = 0;
+	while ($var(i) < $(ulc(c=>count))) {
+		$var(ziel) = $(ulc(c=>received)[$var(i)]);
+		route(SELBST);
+		if ($var(selbst) == 0) {
+			$var(andere) = $var(andere) + 1;
+		}
+		$var(i) = $var(i) + 1;
+	}
+}
+#!endif
 
 # Digest falsch: Rückgabe von pv_*_authenticate in $var(ar). Nicht gezählt werden abgelaufene/wiederverwendete
 # Nonces (-4, -6), fehlende Zugangsdaten (-5) und Resync (-9) – das passiert auch richtigen Geräten.
@@ -740,6 +1000,10 @@ route[AST_CONTACT] {
 # im Tab Benutzer (sip-aliases: Rufnummer -> Name, Schlüssel r=<nummer>); ohne Eintrag kein Anruf nach draußen.
 # Medien: rtpengine zwischen App (SRTP) und draußen (RTP, a=crypto nehmen Gegenstellen wie Webex nicht immer an).
 route[TO_EXT_OUT] {
+#!ifdef WITH_ASTERISK
+	sl_send_reply("403", "Adressen von draussen sind abgeschaltet");
+	exit;
+#!endif
 	$var(rk) = "r=" + $fU;
 	if ($sht(alias=>$var(rk)) == $null) {
 		xlog("L_WARN", "Wahl nach draußen ($ru): keine Adresse für $fU im Tab Benutzer\n");
@@ -768,6 +1032,10 @@ route[TO_EXT_OUT] {
 # Rückruf eines Telefons an der CME (8845, Gigaset) an ein Kürzel *9xxxxxxxx: an die gespeicherte Adresse über TLS.
 # Absender: der Name, den der Anrufer damals gewählt hatte ("l" + Kürzel), sonst der Name zur Rufnummer.
 route[CME_TO_EXT] {
+#!ifdef WITH_ASTERISK
+	sl_send_reply("403", "Adressen von draussen sind abgeschaltet");
+	exit;
+#!endif
 	if (!is_method("INVITE") || !has_body("application/sdp")) {
 		sl_send_reply("488", "Not Acceptable Here");
 		exit;
@@ -952,6 +1220,10 @@ route[EXT_SDP] {
 
 # Anruf aus dem Internet an <name>@${PUBLIC_DOMAIN}: an die Rufnummer bei der CME über ${HOST_IP}:${CME_EXT_PORT}
 route[FROM_EXT] {
+#!ifdef WITH_ASTERISK
+	sl_send_reply("403", "Adressen von draussen sind abgeschaltet");
+	exit;
+#!endif
 	$var(num) = $sht(alias=>$(rU{s.tolower}));
 	if (!is_method("INVITE")) {
 		sl_send_reply("405", "Method Not Allowed");
@@ -1002,6 +1274,10 @@ route[FROM_EXT] {
 
 # Anruf aus dem Internet an <name>@${PUBLIC_DOMAIN}, wenn <name> ein Konferenzraum ist: direkt zu Jigasi
 route[FROM_EXT_CONF] {
+#!ifdef WITH_ASTERISK
+	sl_send_reply("403", "Adressen von draussen sind abgeschaltet");
+	exit;
+#!endif
 	if (!is_method("INVITE")) {
 		sl_send_reply("405", "Method Not Allowed");
 		exit;
@@ -1137,6 +1413,13 @@ route[PUSH] {
 		$var(addr) = $(ulc(c=>addr)[$var(i)]);
 		$var(prid) = $(var(addr){uri.param,pn-prid});
 		$var(key) = $ci + "|" + $var(prid);
+#!ifdef WITH_ASTERISK
+		$var(ziel) = $(ulc(c=>received)[$var(i)]);
+		route(SELBST);
+		if ($var(selbst) == 1) {
+			$var(prid) = "";                   # das anrufende Gerät selbst
+		}
+#!endif
 		if ($var(prid) != "" && $sht(pushed=>$var(key)) == $null) {
 			$sht(pushed=>$var(key)) = 1;
 			$var(inst) = $(ulc(c=>instance)[$var(i)]);
@@ -1145,7 +1428,7 @@ route[PUSH] {
 				+ "&pn-provider=" + $(var(addr){uri.param,pn-provider})
 				+ "&call-id=" + $(ci{s.escape.param})
 				+ "&from-uri=" + $(fu{s.escape.param})
-				+ "&from-name=" + $(fn{s.escape.param})
+				+ "&from-name-hex=" + $(fn{s.encode.hexa})      # s.escape.param liefert bei Umlauten nichts
 				+ "&uid=" + $(var(inst){s.escape.param})
 				+ "&video=" + $var(video);
 			$var(rc) = http_client_query("$var(url)", "$var(res)");

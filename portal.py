@@ -221,7 +221,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         v = vm()
         dns = {}
         try:
-            dns = {n["number"]: n for n in v["numbers"]()} if v else {}
+            dns = {n["number"]: n for n in app.config["ANLAGE"].numbers()}
         except Exception as e:
             out["error"] = f"Router: {type(e).__name__}: {e}"
         f = fax()

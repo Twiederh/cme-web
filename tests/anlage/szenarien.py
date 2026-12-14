@@ -1,0 +1,1072 @@
+#!/usr/bin/env python3
+"""Automatische Abläufe mit Test-Telefonen auf der Testanlage. Aufruf: tests/anlage/los.sh [S1 A1 …]
+
+Exit 1, wenn ein Ablauf scheitert.
+  python3 szenarien.py --anrufen 21 [s]  Gegenstelle 22 für Tests mit echten Geräten, legt s Sekunden nach dem
+                                         Annehmen auf
+  python3 szenarien.py --annehmen s      22 (400 Hz) und 23 (800 Hz) nehmen s Sekunden lang Anrufe an
+"""
+import os
+import re
+import socket
+import sys
+import time
+
+from einrichten import HOST_IP, einrichten, ruf
+from sipclient import Phone, replaces
+
+DOMAIN = os.environ["SIP_DOMAIN"]
+DEVICES: dict = {}
+KEY = ""
+AMT, FREMD = os.environ.get("AMT", ""), os.environ.get("FREMD", "")
+TON_AMT = 0x77                  # Ansage des simulierten Amts (amt/start.sh)
+TONES = {"LABa": 0x11, "LABb": 0x22, "LABc": 0x33, "LABd": 0x44, "LABgig": 0x66}
+SCENARIOS = {}
+
+
+class Fehler(Exception):
+    pass
+
+
+def check(ok, text: str) -> None:
+    if not ok:
+        raise Fehler(text)
+
+
+def scenario(f):
+    SCENARIOS[f.__name__.split("_")[0].upper()] = f
+    return f
+
+
+class Lab:
+    def __init__(self):
+        self.phones = []
+
+    def phone(self, name: str, app: str = "") -> Phone:
+        number, password = DEVICES[name]
+        p = Phone(name, number, password, (HOST_IP, 5062), DOMAIN, HOST_IP, 0, TONES[name])
+        p.app = app
+        self.phones.append(p)
+        status = p.register()
+        check(status == 200, f"{name} nicht angemeldet ({status})")
+        return p
+
+    def close(self):
+        for p in self.phones:
+            p.close()
+
+
+def connect(caller: Phone, callee: Phone, number: str = "", pause: float = 0.3):
+    """caller ruft an, callee nimmt an; Ergebnis: (Gespräch beim Anrufer, Gespräch beim Angerufenen)"""
+    out = caller.call(number or callee.number)
+    inc = callee.wait_incoming()
+    check(inc, f"{callee.device} klingelt nicht (Status {out.status})")
+    time.sleep(pause)
+    inc.answer()
+    check(out.wait_state("up"), f"{caller.device} nicht verbunden ({out.state}, {out.status})")
+    return out, inc
+
+
+def hoeren_sich(x, y, text: str = "") -> None:
+    for d, other in ((x, y), (y, x)):
+        got = d.hears()
+        check(got == {other.phone.tone}, f"{text}{d.phone.device} hört {sorted(got)} statt {other.phone.device}")
+
+
+def halten(d) -> None:
+    status = d.hold()
+    check(status == 200, f"Halten: {status}")
+    time.sleep(0.8)
+
+
+@scenario
+def s1_interner_anruf(lab):
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    dc, da = connect(c, a)
+    hoeren_sich(dc, da)
+    dc.hangup()
+    check(da.wait_state("ended"), "LABa klingelt oder spricht nach dem Auflegen weiter")
+
+
+@scenario
+def s2_gemeinsames_klingeln(lab):
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    dc = c.call("21")
+    da, db = a.wait_incoming(), b.wait_incoming()
+    check(da and db, "nicht beide Geräte klingeln")
+    db.answer()
+    check(dc.wait_state("up"), "nicht verbunden")
+    check(da.wait_state("ended", 2), "LABa klingelt nach dem Annehmen weiter")
+    hoeren_sich(dc, db)
+
+
+@scenario
+def s3_halten(lab):
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    dc, da = connect(c, a)
+    hoeren_sich(dc, da)
+    halten(da)
+    check(dc.hears(1) == set(), "LABc hört LABa trotz Halten")
+    check(da.resume() == 200, "Fortsetzen abgelehnt")
+    hoeren_sich(dc, da, "nach dem Fortsetzen: ")
+
+
+def uebernommen(d, holder, peer) -> None:
+    check(d.wait_state("up"), f"Übernehmen: {d.state}, Status {d.status}")
+    check(holder.wait_state("ended"), "das haltende Gerät hat das Gespräch noch")
+    hoeren_sich(d, peer, "nach dem Übernehmen: ")
+    check(peer.state == "up" and peer.phone.incoming.empty(), "die Gegenstelle hat ein neues Gespräch bekommen")
+
+
+def beide_richtungen(lab, holen) -> None:
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    for ein in (True, False):
+        if ein:
+            dc, da = connect(c, a)
+            ring = b.wait_incoming(1)
+            check(ring, "LABb klingelt nicht")
+            check(ring.wait_state("ended"), f"LABb klingelt weiter ({ring.state})")
+        else:
+            da, dc = connect(a, c)
+        halten(da)
+        try:
+            uebernommen(holen(b, da), da, dc)
+        except Fehler as e:
+            raise Fehler(("eingehend: " if ein else "ausgehend: ") + str(e)) from None
+        dc.hangup()
+
+
+@scenario
+def s4_uebernehmen(lab):
+    beide_richtungen(lab, lambda b, da: b.call("22", replaces(da, "rfc")))
+
+
+@scenario
+def s6_fremde_nummer(lab):
+    a, d, c = lab.phone("LABa"), lab.phone("LABd"), lab.phone("LABc")
+    da, _ = connect(a, c)
+    halten(da)
+    dd = d.call("22", replaces(da, "rfc"))
+    check(dd.wait_state("ended", 3), "23 hat das gehaltene Gespräch der 21 bekommen")
+    check(dd.status == 403, f"Status {dd.status} statt 403")
+    # Ein einzelnes CR ist für Asterisk ein Zeilenende, für Kamailio nicht: Replaces versteckt in einer anderen Kopfzeile
+    for davor in ("x", "x\0"):
+        dd = d.call("22", extra=(f"Subject: {davor}\rReplaces: {replaces(da, 'rfc')}",))
+        check(not dd.wait_state("up", 2), f"23 hat das Gespräch der 21 mit verstecktem Replaces bekommen ({davor!r})")
+        dd.hangup()
+    check(da.state == "held", "abgelehnt, aber LABa hat das Gespräch verloren")
+
+
+@scenario
+def s7_anrufer_weg(lab):
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    da, dc = connect(a, c)
+    halten(da)
+    dc.hangup()
+    check(da.wait_state("ended"), "LABa hält ein totes Gespräch")
+    db = b.call("22", replaces(da, "rfc"))
+    check(db.wait_state("ended"), f"LABb hat ein totes Gespräch ({db.state})")
+    check(db.status in (481, 486, 603), f"Status {db.status}")
+    return f"ok, Status {db.status}"
+
+
+@scenario
+def s8_holen_mit_stern8(lab):
+    beide_richtungen(lab, lambda b, da: b.call("*8"))
+
+
+@scenario
+def s9_mehrfach(lab):
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    da, dc = connect(a, c)
+    for runde in (1, 2):
+        halten(da)
+        db = b.call("22", replaces(da, "rfc"))
+        uebernommen(db, da, dc)
+        halten(db)
+        da = a.call("*8")
+        uebernommen(da, db, dc)
+
+
+@scenario
+def s10_zwei_gehaltene(lab):
+    a, b, c, d = (lab.phone(x) for x in ("LABa", "LABb", "LABc", "LABd"))
+    da1, dc = connect(a, c)
+    halten(da1)
+    da2, dd = connect(a, d)
+    halten(da2)
+    db = b.call("*8")
+    uebernommen(db, da2, dd)
+    db.hangup()
+    time.sleep(0.5)
+    uebernommen(b.call("*8"), da1, dc)
+
+
+@scenario
+def s11_eigene_nummer(lab):
+    a, b = lab.phone("LABa"), lab.phone("LABb")
+    da, db = connect(a, b, "21")
+    hoeren_sich(da, db)
+    check(not a.wait_incoming(0.1), "das anrufende Gerät klingelt selbst")
+    halten(db)
+    uebernommen(b.call("*8"), db, da)
+
+
+def events(since: int, wait: int) -> dict:
+    return ruf("GET", f"/client/v1/events?ext=21&since={since}&wait={wait}", schluessel=KEY)
+
+
+@scenario
+def s12_wie_die_apps(lab):
+    """Übernehmen mit den Angaben aus cme-web, zusammengesetzt wie in SIPManager.takeOver (App unverändert)"""
+    last = events(0, 0)["last"]
+
+    def holen(b, da):
+        nonlocal last
+        r = events(last, 5)
+        last = r["last"]
+        held = [e for e in r["events"] if e["type"] == "held"]
+        check(len(held) == 1 and held[0]["callId"] == da.call_id, f"Ereignisse: {r['events']}")
+        e = held[0]
+        check(e["remoteName"] == "Küche", f"Name der Gegenstelle: {e['remoteName']!r}")
+        d = b.call(e["remoteURI"][4:].split("@")[0], f"{e['callId']};to-tag={e['localTag']};from-tag={e['remoteTag']}")
+        check(d.wait_state("up"), f"Status {d.status}")
+        r = events(last, 5)
+        last = r["last"]
+        check([x["type"] for x in r["events"]] == ["heldEnd"], f"kein Ende gemeldet: {r['events']}")
+        return d
+    beide_richtungen(lab, holen)
+
+
+@scenario
+def s13_stern8_mit_falscher_nummer(lab):
+    """23 gibt sich bei *8 per P-Asserted-Identity als 21 aus"""
+    a, d, c = lab.phone("LABa"), lab.phone("LABd"), lab.phone("LABc")
+    da, _ = connect(a, c)
+    halten(da)
+    ehrlich = d.call("*8")
+    check(ehrlich.wait_state("ended"), "23 bekommt das Gespräch der 21 schon ohne Fälschung")
+    for h in ("P-Asserted-Identity: <sip:21@anlage.test>", "Remote-Party-ID: <sip:21@anlage.test>;party=calling;screen=yes"):
+        dd = d.call("*8", extra=(h,))
+        check(dd.wait_state("ended", 3), f"23 hat mit {h.split(':')[0]} das gehaltene Gespräch der 21 bekommen")
+    check(da.state == "held", "abgelehnt, aber LABa hat das Gespräch verloren")
+
+
+@scenario
+def s14_freizeichen(lab):
+    """hört der Anrufer ein Freizeichen (180)?"""
+    c, a = lab.phone("LABc"), lab.phone("LABa")
+    erg = []
+    for n in (1, 2):
+        if n == 2:
+            lab.phone("LABb")
+        d = c.call("21")
+        check(a.wait_incoming(), "LABa klingelt nicht")
+        time.sleep(1)
+        erg.append(180 in d.provisional or 183 in d.provisional)
+        d.hangup()
+        time.sleep(1)
+    check(all(erg), f"Freizeichen bei einem Gerät {'ja' if erg[0] else 'nein'}, bei zwei {'ja' if erg[1] else 'nein'}")
+
+
+@scenario
+def s15_annehmen_ohne_pause(lab):
+    """200 sofort nach dem INVITE: Das andere Gerät muss trotzdem aufhören zu klingeln"""
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    for runde in range(5):
+        dc, _ = connect(c, a, pause=0)
+        ring = b.wait_incoming(1)
+        check(ring is None or ring.wait_state("ended", 2), f"LABb klingelt weiter (Runde {runde + 1})")
+        dc.hangup()
+
+
+@scenario
+def s16_weiterverbinden(lab):
+    a, c, d = lab.phone("LABa"), lab.phone("LABc"), lab.phone("LABd")
+    da, dc = connect(a, c)
+    halten(da)
+    # 23 will das gehaltene Gespräch der 21 über sein eigenes Gespräch holen
+    b = lab.phone("LABb")
+    dd, _ = connect(d, b, "21")
+    status = dd.refer("22", replaces(da, "rfc"))
+    check(status == 403, f"fremdes REFER: Status {status} statt 403")
+    for davor in ("X=%01&", "X=%FF&", "X=%zz&"):      # lässt sich nicht entschlüsseln
+        status = dd.refer("22", replaces(da, "rfc"), davor)
+        check(status == 403, f"fremdes REFER mit {davor}: Status {status} statt 403")
+    check(da.state == "held" and dc.state == "up", "das gehaltene Gespräch der 21 ist verloren")
+    dd.hangup()
+    # 21 verbindet ihre eigenen Gespräche
+    da2, dd2 = connect(a, d)
+    halten(da2)
+    status = da2.refer("22", replaces(da, "rfc"))
+    check(status == 202, f"eigenes REFER: Status {status} statt 202")
+    check(da.wait_state("ended"), "LABa hält das verbundene Gespräch noch")
+    ende = time.time() + 2
+    while da2.refer_status < 200 and time.time() < ende:
+        time.sleep(0.05)
+    check(da2.refer_status == 200, f"Weiterverbinden gemeldet als {da2.refer_status}")
+    da2.hangup()                     # macht nach RFC 5589 das weiterverbindende Gerät selbst
+    hoeren_sich(dc, dd2, "nach dem Verbinden: ")
+
+
+@scenario
+def s17_gruppe(lab):
+    a, c, d = lab.phone("LABa"), lab.phone("LABc"), lab.phone("LABd")
+    dd = d.call("30")
+    ra, rc = a.wait_incoming(), c.wait_incoming()
+    check(ra and rc, "nicht beide Nummern der Gruppe klingeln")
+    time.sleep(0.3)
+    rc.answer()
+    check(dd.wait_state("up"), f"nicht verbunden ({dd.status})")
+    check(ra.wait_state("ended", 2), "21 klingelt nach dem Annehmen weiter")
+    hoeren_sich(dd, rc)
+
+
+@scenario
+def s18_neustart_asterisk(lab):
+    """Asterisk stürzt ab und startet neu, während gehalten wird: Mitteilung verschwindet, danach geht alles wieder"""
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    last = events(0, 0)["last"]
+    da, _ = connect(a, c)
+    halten(da)
+    r = events(last, 6)
+    check([e["type"] for e in r["events"]] == ["held"], f"nicht gemeldet: {r['events']}")
+    print("NEUSTART", flush=True)                 # los.sh beendet den Container hart und startet ihn neu
+    start = time.time()
+    while True:
+        r = events(r["last"], 5)
+        if r["events"]:
+            break
+        check(time.time() - start < 25, "kein Ende gemeldet")
+    check([e["type"] for e in r["events"]] == ["heldEnd"], f"Ereignisse: {r['events']}")
+    dauer = time.time() - start
+    leer = b.call("*8")
+    check(leer.wait_state("ended") and 400 <= leer.status < 500, f"*8 ohne gehaltenes Gespräch: {leer.state}, {leer.status}")
+    while a.incoming.qsize():
+        a.incoming.get()
+    dc, da2 = connect(c, a)
+    hoeren_sich(dc, da2, "nach dem Neustart: ")
+    return f"ok, Ende gemeldet nach {dauer:.0f} s"
+
+
+def neustart(lab, d, c, wie: str = "NEUSTART") -> None:
+    """Asterisk hart neu starten und warten, bis Anrufe wieder gehen"""
+    print(wie, flush=True)
+    time.sleep(3)
+    for _ in range(20):
+        x = d.call("99")
+        x.wait_state("ended", 3)
+        if x.status == 404:
+            return
+        time.sleep(1)
+    raise Fehler("Asterisk kommt nicht wieder")
+
+
+@scenario
+def s22_neustart_ohne_cme_web(lab):
+    """Asterisk stürzt ab, während cme-web weg ist: *8 darf danach kein fremdes Gespräch holen. Die Kanalnamen beginnen
+    nach dem Neustart wieder von vorn, ein alter Eintrag zeigte deshalb auf das nächste Gespräch."""
+    a, b, c, d = (lab.phone(x) for x in ("LABa", "LABb", "LABc", "LABd"))
+    neustart(lab, d, c)
+    for _ in range(20):                           # cme-web hat Asterisk wieder
+        if not ruf("GET", "/api/anlage")["meldung"]:
+            break
+        time.sleep(1)
+    time.sleep(3)
+    da, _ = connect(a, c)
+    halten(da)
+    print("WEBAUS", flush=True)
+    time.sleep(3)
+    neustart(lab, d, c)
+    while c.incoming.qsize():
+        c.incoming.get()
+    dd, dc = connect(d, c)
+    db = b.call("*8")
+    geholt = db.wait_state("up", 3)
+    noch = dd.state == "up" and dc.state == "up"
+    print("WEBAN", flush=True)
+    for _ in range(40):
+        try:
+            ruf("GET", "/api/anlage")
+            break
+        except (OSError, RuntimeError):
+            time.sleep(1)
+    check(not geholt and noch, "21 hat mit *8 das Gespräch von 22 und 23 bekommen")
+
+
+@scenario
+def s23_kennwort_der_telefone(lab):
+    """Der App-Schlüssel (steckt in jedem QR-Code) gibt keine Zugangsdaten von Tischtelefonen her"""
+    i = ruf("GET", "/client/v1/info?ext=21&device=LABgig", schluessel=KEY)
+    check(not i["mobile_auth"], "Kennwort von LABgig abrufbar")
+
+
+@scenario
+def s24_lange_klingeln(lab):
+    """Interne Anrufe klingeln 60 s, Kamailio darf nicht vorher abbrechen"""
+    c, d = lab.phone("LABc"), lab.phone("LABd")
+    dd = d.call("22")
+    dc = c.wait_incoming()
+    check(dc, "LABc klingelt nicht")
+    check(not dc.wait_state("ended", 35), f"klingelt nur kurz, Status beim Anrufer {dd.status}")
+    dc.answer()
+    check(dd.wait_state("up"), "nach 35 s nicht mehr annehmbar")
+    hoeren_sich(dd, dc)
+
+
+@scenario
+def s25_hinweis_am_tischtelefon(lab):
+    """Gehalten: Tischtelefone der Nummer bekommen den Hinweis auf *8, nicht das haltende Gerät und nicht die Apps"""
+    ruf("PUT", "/api/anlage/einstellungen", {"hinweis_ruf": False})
+    try:
+        nachricht_statt_anruf(lab)
+    finally:
+        ruf("PUT", "/api/anlage/einstellungen", {"hinweis_ruf": True})
+
+
+def nachricht_statt_anruf(lab) -> None:
+    app = lab.phone("LABb", app=";cme-srtp=1")
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    for halter, anderer, anruf in ((a, b, lambda: connect(c, a)), (b, a, lambda: connect(b, c)[::-1])):
+        dc, dh = anruf()
+        for p in lab.phones:
+            p.texte.clear()
+        halten(dh)
+        time.sleep(1)
+        check(anderer.texte == [], "Hinweis zu früh")
+        time.sleep(2.5)
+        check(len(anderer.texte) == 1 and anderer.texte[0].endswith("wird gehalten. *8 zum Übernehmen"),
+              f"{anderer.device}: {anderer.texte}")
+        check(halter.texte == [] and app.texte == [] and c.texte == [],
+              f"unerwartet: Halter {halter.texte}, App {app.texte}, Gegenseite {c.texte}")
+        d = anderer.call("*8")
+        check(d.wait_state("up"), f"*8: {d.status}")
+        hoeren_sich(d, dc)
+        d.hangup()
+        time.sleep(0.5)
+
+
+@scenario
+def s27_hinweis_anruf(lab):
+    """Gehalten: Tischtelefone klingeln kurz, Abheben übernimmt. Apps und das haltende Gerät klingeln nicht."""
+    app = lab.phone("LABb", app=";cme-srtp=1")
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+
+    def leeren():
+        for p in lab.phones:
+            while p.incoming.qsize():
+                p.incoming.get()
+
+    def still(*geraete):
+        check(all(p.incoming.empty() for p in geraete), "es klingelt, wo es nicht soll")
+
+    dc, dh = connect(c, a)
+    leeren()
+    halten(dh)
+    check(not b.wait_incoming(1.5), "Hinweis zu früh")
+    r = b.wait_incoming(4)
+    check(r, "Tischtelefon klingelt nicht")
+    von = r.invite.header("from")
+    check("Gehalten: Küche" in von and "*8@" in von.replace("%2A", "*"), f"Anzeige: {von}")
+    still(a, app, c)
+    check(not r.wait_state("ended", 8), "klingelt zu kurz")
+    check(r.wait_state("ended", 4), "klingelt zu lange")
+    check("cause=200" in r.grund or "cause=26" in r.grund, f"gilt als verpasst: {r.grund!r}")
+
+    # Fortsetzen beendet das Klingeln
+    check(dh.resume() == 200, "Fortsetzen abgelehnt")
+    halten(dh)
+    r = b.wait_incoming(5)
+    check(r and dh.resume() == 200 and r.wait_state("ended", 2), "klingelt nach dem Fortsetzen weiter")
+
+    # Abheben übernimmt, in beide Richtungen hintereinander
+    halten(dh)
+    r = b.wait_incoming(5)
+    check(r, "klingelt beim zweiten Halten nicht")
+    r.answer()
+    uebernommen(r, dh, dc)
+    leeren()
+    time.sleep(8)                                  # die Klingelzeit läuft ab, das Gespräch bleibt
+    check(r.state == "up", "Gespräch endet mit der Klingelzeit")
+    halten(r)
+    r2 = a.wait_incoming(5)
+    check(r2, "LABa klingelt nicht, nachdem LABb hält")
+    check("Gehalten: Küche" in r2.invite.header("from"), f"Anzeige danach: {r2.invite.header('from')}")
+    still(b, app)
+    r2.answer()
+    uebernommen(r2, r, dc)
+
+
+@scenario
+def s26_name_im_push(lab):
+    """Der Anrufername kommt auch mit Umlauten im Push an"""
+    lab.phone("LABa", app=f";cme-srtp=1;pn-provider=apns;pn-prid={'ab' * 32}:voip;pn-param=TEAM.app.voip")
+    c = lab.phone("LABc")
+    d = c.call("21")
+    ende, von = time.time() + 15, None            # das Relay schreibt seinen Stand alle 5 s
+    while not von and time.time() < ende:
+        time.sleep(0.5)
+        von = (ruf("GET", "/api/phoneapp")["relay"].get("last_push") or {}).get("from")
+    d.hangup()
+    check(von == "Küche", f"Name im Push: {von!r}")
+
+
+@scenario
+def s21_makeln(lab):
+    """zweimal hin und her: keine Mitteilung, obwohl *8 jederzeit ginge"""
+    a, c, d = lab.phone("LABa"), lab.phone("LABc"), lab.phone("LABd")
+    last = events(0, 0)["last"]
+    da, _ = connect(a, c)
+    halten(da)
+    da2, _ = connect(a, d)
+    for _ in range(2):
+        halten(da2)
+        check(da.resume() == 200, "Fortsetzen abgelehnt")
+        time.sleep(1)
+        halten(da)
+        check(da2.resume() == 200, "Fortsetzen abgelehnt")
+        time.sleep(1)
+    r = events(last, 0)
+    check(r["events"] == [], f"Mitteilung beim Makeln: {r['events']}")
+
+
+@scenario
+def s19_fremde_call_id(lab):
+    """Wer die Call-ID eines fremden Gesprächs noch einmal benutzt, darf es sich damit nicht aneignen"""
+    a, c, d = lab.phone("LABa"), lab.phone("LABc"), lab.phone("LABd")
+    da, _ = connect(a, c)
+    halten(da)
+    x = d.call("22", call_id=da.call_id)
+    check(x.wait_state("ended", 5) and x.status == 403, f"fremde Call-ID: {x.state}, Status {x.status}")
+    y = d.call("22", replaces(da, "rfc"))
+    check(y.wait_state("ended", 5) and y.status == 403, f"danach übernommen: {y.state}, Status {y.status}")
+    check(da.resume() == 200, "LABa kann nicht fortsetzen")
+
+
+@scenario
+def s20_nicht_erreichbar(lab):
+    """allein an der eigenen Nummer, abgemeldeter Anschluss, unbekannte Nummer: kein Klingeln ins Leere"""
+    c = lab.phone("LABc")
+    for ziel in ("22", "23", "99"):
+        x = c.call(ziel)
+        check(x.wait_state("ended", 8), f"{ziel}: kein Ende ({x.state})")
+        check(400 <= x.status < 700 and x.status != 408, f"{ziel}: Status {x.status}")
+    check(not c.wait_incoming(0.1), "LABc klingelt selbst")
+
+
+# ---------- Leitungen nach draußen, gegen das simulierte Amt (amt/) ----------
+
+NR1, NR2 = "+4961871111", "+4961872222"
+ECHO, ANSAGE = "06187999", "06187998"
+
+
+def amt(*aktionen: str) -> str:
+    """AMI-Aktionen an das simulierte Amt, Ergebnis: alles, was es antwortet"""
+    with socket.create_connection((AMT, 5038), 5) as s:
+        s.sendall("".join(a + "\r\n\r\n" for a in (
+            f"Action: Login\r\nUsername: amt\r\nSecret: {os.environ['AMT_KENNWORT']}\r\nEvents: off", *aktionen,
+            "Action: Logoff")).encode())
+        out = b""
+        while data := s.recv(65536):
+            out += data
+    return out.decode("utf-8", "replace")
+
+
+def amt_befehl(b: str) -> str:
+    return amt(f"Action: Command\r\nCommand: {b}")
+
+
+def gesehen() -> list[list[str]]:
+    """Anrufe, die beim Amt ankamen: [gerufene Nummer, From, PAI, Konto]"""
+    zeilen = [z.partition(": /amt/")[2] or z.partition("/amt/")[2] for z in amt_befehl("database show amt").splitlines()]
+    return [w.split("|") for _, w in sorted((int(k), w.strip()) for k, _, w in (z.partition(":") for z in zeilen if z))]
+
+
+def amt_gespraeche() -> int:
+    return sum("PJSIP/" in z for z in amt_befehl("core show channels concise").splitlines())
+
+
+def amt_absender() -> str:
+    """Wen die Anlage dem Amt in ihrer Antwort als Angerufenen nennt"""
+    kanal = next(x.partition(": ")[2] for x in amt("Action: CoreShowChannels").splitlines() if x.startswith("Channel: "))
+    return re.search(r"^Value: (.*?)\r?$", amt(
+        f"Action: Getvar\r\nChannel: {kanal}\r\nVariable: PJSIP_RESPONSE_HEADER(read,P-Asserted-Identity)"), re.M)[1]
+
+
+def amt_ruft(nummer: str = NR1, konto: str = "konto1", von: str = "+491701234567") -> None:
+    amt(f"Action: Originate\r\nChannel: PJSIP/{nummer}@{konto}\r\nApplication: Echo\r\nAsync: true\r\nTimeout: 20000\r\n"
+        f"CallerID: <{von}>")
+
+
+def leitung(nr: int, **w) -> None:
+    ruf("PUT", f"/api/anlage/leitung/{nr}", w)
+
+
+def standort(notruf) -> None:
+    ruf("PUT", "/api/anlage/standort/1", {"name": "Zentrale", "vorwahl": "6187", "notruf_leitung": notruf})
+
+
+def warten(f, text: str, sekunden: float = 20) -> None:
+    ende = time.time() + sekunden
+    while not f():
+        check(time.time() < ende, text)
+        time.sleep(0.2)
+
+
+def zustand(nr: int) -> str:
+    return next(x["zustand"] for x in ruf("GET", "/api/anlage")["leitungen"] if x["id"] == nr)
+
+
+def leitungen_anlegen() -> None:
+    """Grundzustand vor jedem A-Ablauf: 21 ruft über Leitung 1 an, 22 hat keine abgehende Nummer"""
+    da = ruf("GET", "/api/anlage")
+    vorgabe = {"host": AMT, "ausland": 0, "minuten": 120, "gleichzeitig": 2}
+    for nr in (1, 2):
+        if nr in {x["id"] for x in da["leitungen"]}:
+            leitung(nr, **vorgabe)
+        else:
+            ruf("PUT", "/api/anlage/leitung/neu", {"name": f"Amt {nr}", "art": "provider", "standort": 1, **vorgabe,
+                                                   "benutzer": f"konto{nr}", "kennwort": os.environ["AMT_KENNWORT"]})
+    for nummer, nr, ziel in ((NR1, 1, "21"), (NR2, 2, "30")):
+        if nummer not in {x["e164"] for x in da["rufnummern"]}:
+            ruf("PUT", f"/api/anlage/rufnummer/{nummer}", {"neu": True, "leitung": nr, "ziel": ziel})
+    ruf("PUT", "/api/anlage/anschluss/21", {"name": "Thomas", "standort": 1, "abgehend": NR1})
+    standort(None)
+    warten(lambda: zustand(1) == zustand(2) == "angemeldet", "Leitungen melden sich nicht an", 45)
+    warten(lambda: amt_gespraeche() == 0, "beim Amt läuft noch ein Gespräch")
+    amt_befehl("database deltree amt")
+
+
+def amtslauf(f):
+    def lauf(lab):
+        leitungen_anlegen()
+        return f(lab)
+    lauf.__name__ = f.__name__
+    return scenario(lauf)
+
+
+def waehlen(p: Phone, nummer: str) -> "object":
+    d = p.call(nummer)
+    check(d.wait_state("up", 10), f"{p.device} wählt {nummer}: {d.state}, Status {d.status}")
+    return d
+
+
+def abgelehnt(p: Phone, nummer: str, status: int) -> None:
+    vorher = len(gesehen())
+    d = p.call(nummer)
+    check(d.wait_state("ended", 8), f"{nummer} nicht abgelehnt ({d.state})")
+    check(d.status == status, f"{nummer}: Status {d.status} statt {status}")
+    check(len(gesehen()) == vorher, f"{nummer} kam beim Amt an")
+
+
+def echo(d, text: str = "") -> None:
+    """Das Amt schickt den Ton zurück: hört das Gerät sich selbst, geht der Ton in beide Richtungen"""
+    got = d.hears()
+    check(got == {d.phone.tone}, f"{text}{d.phone.device} hört {sorted(got)} statt sich selbst")
+
+
+@amtslauf
+def a1_hinaus(lab):
+    a = lab.phone("LABa")
+    for nummer, erwartet in ((ECHO, "+496187999"), ("999000", "+496187999000"), ("004930123456", "+4930123456"),
+                             ("+4930123456", "+4930123456"), ("116117", "116117")):
+        d = waehlen(a, nummer)
+        g = gesehen()[-1]
+        check(g[0] == erwartet, f"{nummer}: das Amt sieht {g[0]}")
+        check(g[1] == "konto1" and f"sip:{NR1}@" in g[2] and g[3] == "konto1", f"Absender: {g}")
+        echo(d)
+        d.hangup()
+    for unsinn in ("+490336123456", "+49+30123456", "0", "+0301234567", "11999", "0030&PJSIP/21", "06187999)"):
+        abgelehnt(a, unsinn, 404)
+
+
+@amtslauf
+def a2_herein(lab):
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    amt_ruft()
+    ra, rb = a.wait_incoming(), b.wait_incoming()
+    check(ra and rb, "nicht alle Geräte der 21 klingeln")
+    check(c.incoming.empty(), "22 klingelt auch")
+    check("sip:+491701234567@" in ra.invite.header("from"), f"Anrufer: {ra.invite.header('from')}")
+    ra.answer()
+    check(rb.wait_state("ended"), "LABb klingelt weiter")
+    echo(ra)
+    ra.hangup()
+    warten(lambda: amt_gespraeche() == 0, "das Amt hat das Gespräch noch", 3)
+    amt_ruft(NR2, "konto2", "01701234567")
+    ra, rb, rc = a.wait_incoming(), b.wait_incoming(), c.wait_incoming()
+    check(ra and rb and rc, "die Gruppe klingelt nicht")
+    check("sip:+491701234567@" in rc.invite.header("from"), f"Anrufer national gemeldet: {rc.invite.header('from')}")
+    for x in (ra, rb, rc):
+        x.hangup()
+    warten(lambda: amt_gespraeche() == 0, "nach dem Ablehnen klingelt es beim Amt weiter", 5)
+    amt_ruft(von="21")                             # gibt sich als interne Nummer aus
+    ra, rb = a.wait_incoming(), b.wait_incoming()
+    check(ra and rb and "sip:21@" not in ra.invite.header("from"), "Anrufer von draußen erscheint als interne 21")
+    ra.hangup()
+    rb.hangup()
+    warten(lambda: amt_gespraeche() == 0, "nach dem Ablehnen klingelt es beim Amt weiter", 5)
+    leitung(1, gerufen="fest")                     # Provider meldet nur den Namen des Kontos
+    try:
+        amt_ruft("konto1")
+        ra, rb = a.wait_incoming(), b.wait_incoming()
+        check(ra and rb, "Anruf an den Kontonamen klingelt nicht bei der Rufnummer der Leitung")
+        ra.hangup()
+        rb.hangup()
+        warten(lambda: amt_gespraeche() == 0, "nach dem Ablehnen klingelt es beim Amt weiter", 5)
+    finally:
+        leitung(1, gerufen="to")
+    for fremd in ("konto1", "+4961879999", "22", "*8", "+4930123456"):        # nicht unsere Nummern
+        amt_ruft(fremd)
+        time.sleep(1)
+        check(all(p.incoming.empty() for p in lab.phones), f"Anruf an {fremd} klingelt")
+        check(amt_gespraeche() == 0, f"Anruf an {fremd} steht")
+
+
+@amtslauf
+def a3_herein_halten_uebernehmen(lab):
+    a, b = lab.phone("LABa"), lab.phone("LABb")
+    last = events(0, 0)["last"]
+    amt_ruft()
+    da, rb = a.wait_incoming(), b.wait_incoming()
+    da.answer()
+    echo(da)
+    halten(da)
+    e = [x for x in events(last, 5)["events"] if x["type"] == "held"]
+    check(e and e[0]["remoteURI"].startswith("sip:+491701234567@"), f"Mitteilung: {e}")
+    db = b.call(e[0]["remoteURI"][4:].split("@")[0], replaces(da, "rfc"))
+    check(db.wait_state("up") and da.wait_state("ended"), f"Übernehmen: {db.state}, {db.status}")
+    echo(db, "nach dem Übernehmen: ")
+    halten(db)
+    d2 = a.call("*8")
+    check(d2.wait_state("up") and db.wait_state("ended"), f"*8: {d2.state}, {d2.status}")
+    echo(d2, "nach *8: ")
+    check(amt_gespraeche() == 1, "das Amt hat ein anderes Gespräch")
+
+
+@amtslauf
+def a4_ohne_abgehende_nummer(lab):
+    abgelehnt(lab.phone("LABc"), ECHO, 403)
+
+
+@amtslauf
+def a5_ausland(lab):
+    a = lab.phone("LABa")
+    for teuer in ("0033123456789", "+33123456789", "0900123456", "11833"):
+        abgelehnt(a, teuer, 403)
+    leitung(1, ausland=1)
+    waehlen(a, "0033123456789").hangup()
+    check(gesehen()[-1][0] == "+33123456789", f"das Amt sieht {gesehen()[-1]}")
+
+
+@amtslauf
+def a6_minuten(lab):
+    a, b = lab.phone("LABa"), lab.phone("LABb")
+    stand = next(x for x in ruf("GET", "/api/anlage")["leitungen"] if x["id"] == 1).get("verbraucht", 0)
+    grenze = -(-stand // 60) + 1                   # die vorigen Abläufe haben schon telefoniert
+    leitung(1, minuten=grenze)
+    for uebernehmen in (False, True):
+        if uebernehmen:
+            grenze += 1
+            leitung(1, minuten=grenze)
+        stand = next(x for x in ruf("GET", "/api/anlage")["leitungen"] if x["id"] == 1).get("verbraucht", 0)
+        soll = grenze * 60 - stand
+        d = waehlen(a, ECHO)
+        start = time.time()
+        if uebernehmen:
+            time.sleep(20)
+            halten(d)
+            d = b.call("*8")
+            check(d.wait_state("up"), f"*8: {d.status}")
+        check(d.wait_state("ended", soll + 10), "das Gespräch läuft über die Grenze hinaus")
+        dauer = time.time() - start
+        check(abs(dauer - soll) <= 5, f"Ende nach {dauer:.0f} s statt {soll} s (übernommen: {uebernehmen})")
+        time.sleep(0.5)
+        abgelehnt(a, ECHO, 403)
+    neustart(lab, a, None, "NEUANLEGEN")
+    abgelehnt(a, ECHO, 403)                        # ein Deployment hebt die Grenze nicht auf
+
+
+@amtslauf
+def a7_gleichzeitig(lab):
+    a, b = lab.phone("LABa"), lab.phone("LABb")
+    d1, d2 = waehlen(a, ECHO), waehlen(b, ECHO)
+    abgelehnt(a, ECHO, 486)
+    # auch nach einem Übernehmen zählt das Gespräch noch
+    halten(d1)
+    d3 = b.call("*8")
+    check(d3.wait_state("up"), f"*8: {d3.status}")
+    abgelehnt(a, ECHO, 486)
+    d2.hangup()
+    time.sleep(0.5)
+    waehlen(a, ECHO)
+
+
+@amtslauf
+def a8_notruf(lab):
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    standort(2)
+    leitung(1, gleichzeitig=1)
+    leitung(2, gleichzeitig=1)
+    waehlen(a, ECHO)                               # Leitung 1 ist belegt
+    amt_ruft(NR2, "konto2")                        # Leitung 2 auch
+    c.wait_incoming().answer()
+    leitung(2, minuten=1)
+    for nr in ("112", "110"):
+        d = waehlen(b, nr)
+        g = gesehen()[-1]
+        check(g[0] == nr and g[3] == "konto2", f"Notruf kam an als {g}")
+        check(NR2 in g[2], f"Absender des Notrufs: {g[2]}")
+        echo(d)
+        d.hangup()
+
+
+@amtslauf
+def a9_notruf_ohne_notrufleitung(lab):
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    waehlen(a, "112").hangup()
+    check(gesehen()[-1][0] == "112" and gesehen()[-1][3] == "konto1" and NR1 in gesehen()[-1][2], f"21: {gesehen()[-1]}")
+    waehlen(c, "112").hangup()
+    check(gesehen()[-1][0] == "112" and gesehen()[-1][3] == "konto1", f"22: {gesehen()[-1]}")
+    # Nach einem Neustart meldet sich Asterisk erst nach bis zu 10 s an. Die eigene Leitung gilt deshalb nicht als tot.
+    neustart(lab, a, c)
+    ende = time.time() + 15
+    while time.time() < ende:
+        waehlen(a, "112").hangup()
+        check(gesehen()[-1][3] == "konto1", f"21 nach dem Neustart: {gesehen()[-1]}")
+        time.sleep(1)
+    leitung(1, host=f"{AMT.rpartition('.')[0]}.99")                  # da ist niemand
+    try:
+        warten(lambda: zustand(1) == "nicht erreichbar", "Leitung 1 gilt noch als erreichbar", 60)
+        time.sleep(11)                             # cme-web sagt es Asterisk alle 10 s
+        for p in (a, c):
+            start = time.time()
+            waehlen(p, "112").hangup()
+            check(gesehen()[-1][3] == "konto2", f"{p.device}: {gesehen()[-1]}")
+            check(time.time() - start < 4, f"Notruf brauchte {time.time() - start:.0f} s")
+    finally:
+        leitung(1, host=AMT)
+
+
+@amtslauf
+def a10_eigene_nummer_von_innen(lab):
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    for nummer in (NR1, "061871111", "00" + NR1[1:]):
+        dc, da = connect(c, a, nummer)
+        hoeren_sich(dc, da)
+        check("sip:22@" in da.invite.header("from"), f"Anrufer: {da.invite.header('from')}")
+        dc.hangup()
+        check(da.wait_state("ended"), "LABa spricht weiter")
+    check(gesehen() == [], f"beim Amt angekommen: {gesehen()}")
+
+
+@amtslauf
+def a11_fremdes_geraet(lab):
+    """INVITE direkt an Asterisk, an Kamailio vorbei, als angebliche 21"""
+    c = lab.phone("LABc")
+    nummer, kennwort = DEVICES["LABa"]
+    p = Phone("LABa", nummer, kennwort, (FREMD, 5099), DOMAIN, HOST_IP, 0, 0x55)
+    try:
+        for ziel in ("22", ECHO, "112", "*8"):
+            d = p.call(ziel, extra=("X-CME-Geraet: LABa",))
+            check(not d.wait_state("up", 2), f"{ziel} ging durch")
+        check(c.incoming.empty(), "22 klingelt")
+        check(gesehen() == [], f"beim Amt angekommen: {gesehen()}")
+    finally:
+        p.running = False
+        p.sock.close()
+
+
+@amtslauf
+def a12_zwei_leitungen_verbinden(lab):
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    for geholt in (False, True):
+        d1 = waehlen(a, ECHO)
+        halten(d1)
+        wer = a
+        if geholt:
+            d1 = b.call("*8")
+            check(d1.wait_state("up"), f"*8: {d1.status}")
+            halten(d1)
+            wer = b
+        d2 = waehlen(wer, ECHO)
+        check(amt_gespraeche() == 2, "keine zwei Gespräche")
+        check(d2.refer(ECHO, replaces(d1, "rfc")) == 202, "REFER abgelehnt")
+        warten(lambda: amt_gespraeche() == 0, f"zwei Leitungen bleiben verbunden (geholt: {geholt})", 2.5)
+        d2.hangup()
+    # eine Seite intern: bleibt
+    d1 = waehlen(a, ECHO)
+    halten(d1)
+    d2, dc = connect(a, c)
+    halten(d2)
+    check(d2.refer(ECHO, replaces(d1, "rfc")) == 202, "REFER abgelehnt")
+    check(d1.wait_state("ended"), "LABa hat die Leitung noch")
+    d2.hangup()
+    time.sleep(2.5)
+    check(amt_gespraeche() == 1 and dc.state == "up", "Gespräch mit einer internen Seite wurde getrennt")
+    echo(dc, "nach dem Verbinden: ")
+    dc.hangup()
+    # Anruf von draußen ohne Rückfrage weitergeben
+    warten(lambda: amt_gespraeche() == 0, "Gespräch noch da", 3)
+    amt_ruft()
+    da = a.wait_incoming()
+    da.answer()
+    echo(da)                                       # erst wenn Asterisk beide verbunden hat, geht das Weitergeben
+    check(da.refer("22") == 202, "REFER abgelehnt")
+    dc = c.wait_incoming()
+    check(dc, "22 klingelt nach dem Weitergeben nicht")
+    dc.answer()
+    echo(dc, "nach dem Weitergeben: ")
+    check(dc.state == "up", "Gespräch nach dem Weitergeben weg")
+    # von draußen nach draußen nicht
+    check(dc.refer("030123456") in (202, 403), "REFER")
+    warten(lambda: amt_gespraeche() == 0, "Anrufer von draußen hängt noch", 5)
+    check(not any(g[0] == "+4930123456" for g in gesehen()), "Anrufer von draußen telefoniert über die Anlage nach draußen")
+
+
+@amtslauf
+def a13_ansage_vor_dem_annehmen(lab):
+    a = lab.phone("LABa")
+    d = a.call(ANSAGE)
+    got = d.hears(5)
+    check(got == {TON_AMT}, f"Ansage nicht zu hören: {sorted(got)}")
+    check(d.state == "ringing", f"gilt als {d.state}")
+    check(d.wait_state("ended", 8) and d.status == 486, f"danach {d.state}, Status {d.status}")
+
+
+@amtslauf
+def a14_angerufener_bleibt_intern(lab):
+    """Name und Nummer des Anschlusses gehen nicht nach draußen. Ob Asterisk sie mitschickte, war Zufall: viele Anrufe"""
+    c = lab.phone("LABa")
+    falsch = []
+    for _ in range(25):
+        amt_ruft()
+        d = c.wait_incoming()
+        d.answer()
+        warten(lambda: "|Up|" in amt_befehl("core show channels concise").replace("!", "|"), "Amt nicht verbunden", 5)
+        falsch += [x for x in [amt_absender()] if x]
+        d.hangup()
+        warten(lambda: amt_gespraeche() == 0, "das Amt hat das Gespräch noch", 5)
+    check(not falsch, f"{len(falsch)} von 25 Antworten nennen den Anschluss: {falsch[:1]}")
+
+
+@amtslauf
+def a15_nummern_ohne_plus(lab):
+    """49… statt +49…: hinaus nach Einstellung, herein immer, wenn es eine eigene Rufnummer ist"""
+    a, b = lab.phone("LABa"), lab.phone("LABb")
+    try:
+        leitung(1, format="ohneplus")
+        for nummer, erwartet in (("004930123456", "4930123456"), (ECHO, "496187999"), ("116117", "116117")):
+            d = waehlen(a, nummer)
+            g = gesehen()[-1]
+            check(g[0] == erwartet, f"{nummer}: das Amt sieht {g[0]}")
+            check(g[1] == "konto1" and f"sip:{NR1[1:]}@" in g[2], f"Absender: {g}")
+            d.hangup()
+        for schreibweise in ("ohneplus", "e164", "national"):
+            leitung(1, format=schreibweise)
+            warten(lambda: amt_gespraeche() == 0, "beim Amt läuft noch ein Gespräch", 5)
+            amt_ruft(NR1[1:], von="491701234567")
+            ra, rb = a.wait_incoming(), b.wait_incoming()
+            check(ra and rb, f"{schreibweise}: Anruf an {NR1[1:]} klingelt nicht")
+            check("sip:+491701234567@" in ra.invite.header("from"), f"{schreibweise}: Anrufer {ra.invite.header('from')}")
+            ra.hangup()
+            rb.hangup()
+        warten(lambda: amt_gespraeche() == 0, "beim Amt läuft noch ein Gespräch", 5)
+        amt_ruft(NR1, von="999000")                # mit + gerufen: der Anrufer ist eine Ortsnummer
+        ra, rb = a.wait_incoming(), b.wait_incoming()
+        check(ra and rb and "sip:+496187999000@" in ra.invite.header("from"), f"Ortsnummer: {ra and ra.invite.header('from')}")
+        ra.hangup()
+        rb.hangup()
+    finally:
+        leitung(1, format="e164")
+
+
+def anrufen(number: str, dauer: float = 600) -> None:
+    lab = Lab()
+    try:
+        p = lab.phone("LABc")
+        p.hz = 400
+        d = p.call(number)
+        print(f"22 ruft {number} an (60 s) …", flush=True)
+        if not d.wait_state("up", 60):
+            return print(f"nicht angenommen, Status {d.status}")
+        print("angenommen, Ende mit Strg-C oder Auflegen", flush=True)
+        ende = time.time() + dauer
+        while d.state == "up":
+            if time.time() > ende:
+                d.hangup()
+                return print("Anrufer legt auf")
+            time.sleep(2)
+            print("RTP kommt an" if d.packets_recent() else "kein RTP", flush=True)
+        print("beendet")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        lab.close()
+
+
+def annehmen(dauer: float) -> None:
+    """22 (400 Hz) und 23 (800 Hz) nehmen dauer Sekunden lang jeden Anruf an"""
+    lab, gespraeche, start = Lab(), [], time.time()
+    try:
+        phones = [lab.phone("LABc"), lab.phone("LABd")]
+        phones[0].hz, phones[1].hz = 400, 800
+        print("22 und 23 nehmen an", flush=True)
+        while time.time() < start + dauer:
+            for p in phones:
+                if d := p.wait_incoming(0.2):
+                    d.answer()
+                    gespraeche.append([d, None])
+            for g in gespraeche:
+                zustand = (g[0].state, "RTP" if g[0].packets_recent() else "kein RTP")
+                if zustand != g[1]:
+                    g[1] = zustand
+                    print(time.strftime("%T", time.gmtime()), g[0].phone.number, *zustand, flush=True)
+    finally:
+        lab.close()
+
+
+def bereit() -> None:
+    """Kamailio übernimmt neue Geräte binnen 20 s"""
+    lab = Lab()
+    try:
+        for versuch in range(45):
+            try:
+                for name in DEVICES:
+                    lab.phone(name)
+                return
+            except Fehler:
+                if versuch == 44:
+                    raise
+                time.sleep(1)
+    finally:
+        lab.close()
+
+
+def main(args: list[str]) -> int:
+    global KEY
+    KEY, geraete = einrichten()
+    DEVICES.update(geraete)
+    bereit()
+    if args[:1] == ["--anrufen"]:
+        anrufen(args[1], *map(float, args[2:3]))
+        return 0
+    if args[:1] == ["--annehmen"]:
+        annehmen(float(args[1]))
+        return 0
+    failed = 0
+    for name in args or [n for n in SCENARIOS if AMT or n[0] == "S"]:
+        lab, f = Lab(), SCENARIOS[name]
+        try:
+            print(f"{name} {f(lab) or 'ok'}", flush=True)
+        except Fehler as e:
+            failed += 1
+            print(f"{name} FEHLER {e}", flush=True)
+        finally:
+            lab.close()
+            time.sleep(0.5)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

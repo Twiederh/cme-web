@@ -24,17 +24,60 @@ import time
 from pathlib import Path
 
 DATEI = "cme-web.db"
-VERSION = 1
+VERSION = 3                 # höchster Stand, den diese Fassung kennt
+VERSION_CME = 1             # reicht für den Betrieb mit der CME, siehe Db.anlage
 NAMEN = ("cme-acme", "cme-apps", "cme-conf", "cme-jitsi", "cme-phoneapp", "cme-phoneapp-creds",
          "cme-phoneapp-mobile", "cme-queues", "cme-recording", "cme-sharedline", "cme-sharedline-apps",
          "cme-users", "cme-voicemail", "phonebook", "phonecfg")
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS dokument (
-    name   TEXT PRIMARY KEY,
-    inhalt TEXT NOT NULL,
-    stand  TEXT NOT NULL
-)"""
+# Schritte von user_version n nach n+1
+SCHEMA = [
+    ["""CREATE TABLE IF NOT EXISTS dokument (
+        name   TEXT PRIMARY KEY,
+        inhalt TEXT NOT NULL,
+        stand  TEXT NOT NULL
+    )"""],
+    # Betrieb ohne CME (anlage_asterisk.py)
+    ["""CREATE TABLE IF NOT EXISTS standort (
+        id             INTEGER PRIMARY KEY,
+        name           TEXT NOT NULL,
+        vorwahl        TEXT NOT NULL DEFAULT '',      -- ohne führende 0, z. B. 6187
+        notruf_leitung INTEGER
+    )""", """CREATE TABLE IF NOT EXISTS anschluss (
+        nummer   TEXT PRIMARY KEY,
+        name     TEXT NOT NULL,
+        standort INTEGER NOT NULL REFERENCES standort(id),
+        abgehend TEXT                                 -- Rufnummer (e164), unter der er nach draußen anruft
+    )""", """CREATE TABLE IF NOT EXISTS gruppe (
+        nummer     TEXT PRIMARY KEY,
+        name       TEXT NOT NULL,
+        mitglieder TEXT NOT NULL,                     -- JSON-Liste von Anschlüssen
+        sekunden   INTEGER NOT NULL DEFAULT 30
+    )""", """CREATE TABLE IF NOT EXISTS rufnummer (
+        e164    TEXT PRIMARY KEY,
+        leitung INTEGER NOT NULL,
+        ziel    TEXT NOT NULL                         -- Anschluss oder Gruppe
+    )""", "INSERT OR IGNORE INTO standort (id, name) VALUES (1, 'Zentrale')"],
+    # Leitungen nach draußen
+    ["""CREATE TABLE IF NOT EXISTS leitung (
+        id           INTEGER PRIMARY KEY,
+        name         TEXT NOT NULL,
+        art          TEXT NOT NULL,                   -- provider | fritzbox | sip | trunk
+        standort     INTEGER NOT NULL REFERENCES standort(id),
+        host         TEXT NOT NULL,
+        port         INTEGER NOT NULL,
+        transport    TEXT NOT NULL,                   -- udp | tcp | tls
+        benutzer     TEXT NOT NULL DEFAULT '',
+        kennwort     BLOB,                            -- verschlüsselt, siehe geheim.py
+        anmelden     INTEGER NOT NULL DEFAULT 1,      -- 0: feste Adresse
+        format       TEXT NOT NULL,                   -- e164 (+49…) | ohneplus (49…) | national (0…)
+        gerufen      TEXT NOT NULL,                   -- wo die gerufene Nummer steht: ruri | to | fest
+        absender     TEXT NOT NULL,                   -- wo die eigene Nummer steht: from | pai | konto
+        ausland      INTEGER NOT NULL DEFAULT 0,
+        minuten      INTEGER NOT NULL DEFAULT 120,    -- je Tag, abgehend
+        gleichzeitig INTEGER NOT NULL DEFAULT 2
+    )"""],
+]
 
 
 def _now() -> str:
@@ -104,7 +147,7 @@ class Db:
         return False
 
     def _import(self, c: sqlite3.Connection, version: int) -> None:
-        """Tabelle anlegen und fehlende Dokumente übernehmen, ganz oder gar nicht"""
+        """Tabellen anlegen und fehlende Dokumente übernehmen, ganz oder gar nicht"""
         self.import_errors = []
         have = {r["name"] for r in c.execute("SELECT name FROM dokument")} if version else set()
         found = {}
@@ -121,10 +164,12 @@ class Db:
             return
         c.execute("BEGIN IMMEDIATE")
         try:
-            c.execute(SCHEMA)
+            for schritt in SCHEMA[version:VERSION_CME]:
+                for sql in schritt:
+                    c.execute(sql)
             for name, value in found.items():
                 self._insert(c, name, value)
-            c.execute(f"PRAGMA user_version = {VERSION}")
+            c.execute(f"PRAGMA user_version = {max(version, VERSION_CME)}")
             c.execute("COMMIT")
         except BaseException:
             if c.in_transaction:
@@ -164,6 +209,24 @@ class Db:
         if not self._prepare():
             raise OSError(f"Datenbank noch nicht angelegt: {self._later}")
         return self._conn()
+
+    def anlage(self) -> sqlite3.Connection:
+        """Verbindung mit den Tabellen für den Betrieb ohne CME. Sie entstehen erst hier, damit sich die Datenbank einer
+        Anlage mit CME weiter mit der vorigen Fassung von cme-web öffnen lässt."""
+        c = self.connect()
+        if c.execute("PRAGMA user_version").fetchone()[0] < VERSION:
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                for schritt in SCHEMA[c.execute("PRAGMA user_version").fetchone()[0]:]:
+                    for sql in schritt:
+                        c.execute(sql)
+                c.execute(f"PRAGMA user_version = {VERSION}")
+                c.execute("COMMIT")
+            except BaseException:
+                if c.in_transaction:
+                    c.execute("ROLLBACK")
+                raise
+        return c
 
     def get(self, name: str, default, strict: bool = False):
         """Kopie des Dokuments oder der Vorgabe. strict: KaputteDatei statt der Vorgabe, wenn die alte Datei unlesbar

@@ -227,6 +227,17 @@ def voip_payload(call: dict) -> dict:
     }
 
 
+def anrufername(hexa: str) -> str:
+    """Anzeigename aus dem From, von Kamailio hexadezimal übergeben: noch mit Anführungszeichen und \\ davor"""
+    try:
+        name = bytes.fromhex(hexa).decode("utf-8", "replace").strip()
+    except ValueError:
+        return ""
+    if len(name) > 1 and name[0] == name[-1] == '"':
+        name = re.sub(r"\\(.)", r"\1", name[1:-1])
+    return name.strip()
+
+
 def voip_token(raw: str) -> str | None:
     """Extrahiert den VoIP-Token (hex) aus den verschiedenen Formaten.
 
@@ -555,6 +566,8 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs, fcm: "FCMSender | None
                 q.update({k: str(v) for k, v in body.items()})
             except Exception:  # noqa: BLE001
                 pass
+        if hexa := q.pop("from-name-hex", ""):
+            q["from-name"] = anrufername(hexa)
         log.info("push-request: %s", {k: (v[:16] + "…" if k == "token" and len(v) > 16 else v) for k, v in q.items()})
 
         if q.get("pn-provider", "") == "fcm":

@@ -18,13 +18,18 @@ import threading
 import time
 from pathlib import Path
 
-from flask import jsonify, request
+from flask import jsonify, request, send_file
 
 from db import open_db
+
+BASE = Path(__file__).resolve().parent
 
 LEGO = os.environ.get("LEGO_BIN", "/usr/local/bin/lego")
 MASK = "********"
 RENEW_DAYS = 30
+# Sekunden zwischen TXT-Eintrag und Prüfung. lego sieht den Eintrag bei den Nameservern schon nach wenigen Sekunden,
+# Let's Encrypt fragt aber von mehreren Orten und bekam dort bei All-Inkl noch nichts oder den Wert des vorigen Versuchs.
+WAIT, WAIT_MAX = 120, 900
 
 # Häufige Anbieter: lego-Name -> (Anzeige, Variablen). Andere: Name aus der lego-Doku und eigene Variablen.
 PROVIDERS = {
@@ -90,8 +95,15 @@ def check_domains(v) -> list[str]:
     return out
 
 
+def check_wait(v) -> int:
+    if isinstance(v, (int, str)) and not isinstance(v, bool) and re.fullmatch(r"[0-9]{1,3}", str(v).strip()) \
+            and int(v) <= WAIT_MAX:
+        return int(v)
+    raise AcmeError(f"Wartezeit: ganze Sekunden von 0 bis {WAIT_MAX}.")
+
+
 def lego_args(path: str, email: str, provider: str, domains: list[str], resolver: str, staging: bool,
-              renew: bool) -> list[str]:
+              renew: bool, wait: int = WAIT) -> list[str]:
     if not domains or not RE_PROVIDER.match(provider) or not RE_EMAIL.match(email):
         raise AcmeError("Domains, DNS-Anbieter und E-Mail-Adresse für das Konto bei Let's Encrypt angeben.")
     a = [LEGO, "--accept-tos", "--email", email, "--path", path, "--dns", provider, "--key-type", "ec256"]
@@ -99,6 +111,8 @@ def lego_args(path: str, email: str, provider: str, domains: list[str], resolver
         if not RE_RESOLVER.match(resolver):
             raise AcmeError("DNS-Server für die Prüfung: IP oder IP:Port.")
         a += ["--dns.resolvers", resolver]
+    if wait:        # ersetzt legos eigene Prüfung, ob der Eintrag schon da ist
+        a += ["--dns.propagation-wait", f"{wait}s"]
     if staging:
         a += ["--server", "https://acme-staging-v02.api.letsencrypt.org/directory"]
     for d in domains:
@@ -139,7 +153,7 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
 
     def settings() -> dict:
         s = {"domains": default_domains(), "provider": "allinkl", "env": {}, "email": "", "resolver": "1.1.1.1:53",
-             "staging": False, "auto": True}
+             "staging": False, "auto": True, "wait": WAIT}
         s.update(db.get("cme-acme", {}))
         return s
 
@@ -168,15 +182,16 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
             if not shutil.which(LEGO) and not Path(LEGO).exists():
                 raise AcmeError("lego fehlt im Image.")
             args = lego_args(str(acme_dir), s["email"], s["provider"], s["domains"], s.get("resolver", ""),
-                             bool(s.get("staging")), renew)
+                             bool(s.get("staging")), renew, s["wait"])
             have = (acme_dir / "certificates" / f"{lego_file(s['domains'][0])}.crt").exists()
             if renew and not have:
                 args = lego_args(str(acme_dir), s["email"], s["provider"], s["domains"], s.get("resolver", ""),
-                                 bool(s.get("staging")), False)
+                                 bool(s.get("staging")), False, s["wait"])
             acme_dir.mkdir(parents=True, exist_ok=True)
             env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "TZ", "SSL_CERT_FILE")}
             env.update(s.get("env", {}))
-            p = subprocess.run(args, capture_output=True, text=True, timeout=900, env=env)
+            p = subprocess.run(args, capture_output=True, text=True, env=env,
+                               timeout=900 + s["wait"] * len(s["domains"]))     # lego wartet je Name
             log = (p.stdout + p.stderr)[-6000:]
             for v in s.get("env", {}).values():      # Zugangsdaten nie im Protokoll
                 if len(v) >= 4:
@@ -204,13 +219,17 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
     def on_err(e):
         return jsonify(ok=False, error=str(e)), 400
 
+    @app.get("/static/acme.js")
+    def acme_js():
+        return send_file(BASE / "static" / "acme.js", mimetype="text/javascript", max_age=0)
+
     @app.get("/api/acme")
     def acme_status():
         s = settings()
         return jsonify(ok=True, providers={k: {"name": v[0], "vars": v[1]} for k, v in PROVIDERS.items()},
                        settings={"domains": s["domains"], "provider": s["provider"], "email": s["email"],
                                  "resolver": s.get("resolver", ""), "staging": bool(s.get("staging")),
-                                 "auto": bool(s.get("auto", True)),
+                                 "auto": bool(s.get("auto", True)), "wait": s["wait"],
                                  "env": "\n".join(f"{k}={MASK if v else ''}" for k, v in s.get("env", {}).items())},
                        suggest=sorted({*default_domains(), os.environ.get("SIP_PUBLIC_DOMAIN", "").strip().lower()} - {""}),
                        cert=current(), state=state, lego=bool(shutil.which(LEGO) or Path(LEGO).exists()),
@@ -232,6 +251,7 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
             s = settings()
             s.update(domains=check_domains(d.get("domains", "")), provider=provider, email=email, resolver=resolver,
                      staging=bool(d.get("staging")), auto=bool(d.get("auto", True)),
+                     wait=check_wait(d.get("wait", s["wait"])),
                      env=merge_env(parse_env(d.get("env", "")), s.get("env", {})))
             save(s)
         return jsonify(ok=True)

@@ -1,0 +1,114 @@
+# Eigene Telefonanlage ohne Cisco CME: Asterisk hinter Kamailio, verwaltet in cme-web (Tab Anlage).
+# Werte in .env neben dieser Datei: HOST_IP (LAN-Adresse des Docker-Hosts), AMI_SECRET (beliebig, lang),
+# CME_WEB_USER und CME_WEB_PASS (Anmeldung), SIP_DOMAIN. Start: docker compose -f docker-compose.anlage.yml up -d
+# NETZ = erste drei Stellen des internen Netzes, falls 172.30.77 schon belegt ist.
+# Ports auf dem Host: TCP WEB_PORT, 5072 (Local Push); TCP/UDP 5062 (Geräte); UDP 5064, 5066, 5068, 5074, 5080, 40000-40399
+name: anlage
+
+services:
+  anlage-web:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-web:${IMAGE_TAG:-latest}
+    container_name: anlage-web
+    restart: unless-stopped
+    ports:
+      - "${HOST_IP:?HOST_IP = LAN-Adresse des Docker-Hosts}:${WEB_PORT:-8080}:8080"
+      - "${HOST_IP}:5074:5074/udp"      # Kamailio meldet hier die Anmeldungen der Apps
+    environment:
+      ANLAGE: asterisk
+      CME_WEB_USER: ${CME_WEB_USER:?CME_WEB_USER setzen (Anmeldung an der Oberfläche)}
+      CME_WEB_PASS: ${CME_WEB_PASS:?CME_WEB_PASS setzen}
+      CME_PUBLIC_URL: ${CME_PUBLIC_URL:-}
+      CME_SECRET_KEY: ${CME_SECRET_KEY:-}
+      VM_HOST_IP: ${HOST_IP}
+      VM_AMI_HOST: anlage-asterisk
+      VM_AMI_SECRET: ${AMI_SECRET:?AMI_SECRET setzen}
+      PHONEAPP_DATA_DIR: /data/push
+      SIP_DOMAIN: ${SIP_DOMAIN:-anlage.local}
+      APNS_TEAM_ID: ${APNS_TEAM_ID:-}
+      TZ: Europe/Berlin
+    volumes:
+      - config:/data/asterisk
+      - softphone:/data/push
+    networks:
+      - anlage
+    depends_on:
+      - anlage-asterisk
+
+  anlage-asterisk:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-voicemail:${IMAGE_TAG:-latest}
+    container_name: anlage-asterisk
+    cpu_shares: 4096
+    restart: unless-stopped
+    ulimits:
+      nofile: {soft: 65536, hard: 65536}
+    environment:
+      ANLAGE: asterisk
+      HOST_IP: ${HOST_IP}
+      AMI_SECRET: ${AMI_SECRET}
+      TZ: Europe/Berlin
+    ports:
+      # mit Adresse davor: nur im LAN, nicht auf öffentlichen IPv6-Adressen des Hosts
+      - "${HOST_IP}:5080:5080/udp"
+      - "${HOST_IP}:40200-40399:40200-40399/udp"
+    volumes:
+      - config:/etc/asterisk/cme
+      - spool:/var/spool/asterisk/voicemail
+      - asterisk:/var/lib/asterisk          # AstDB: heute verbrauchte Minuten der Leitungen
+    networks:
+      anlage:
+        ipv4_address: ${NETZ:-172.30.77}.10
+
+  anlage-kamailio:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-kamailio:${IMAGE_TAG:-latest}
+    container_name: anlage-kamailio
+    cpu_shares: 2048
+    network_mode: host
+    cap_add: [NET_ADMIN, NET_RAW]
+    restart: unless-stopped
+    environment:
+      ANLAGE: asterisk
+      HOST_IP: ${HOST_IP}
+      CME_IP: ${NETZ:-172.30.77}.10
+      SIP_DOMAIN: ${SIP_DOMAIN:-anlage.local}
+      KAMAILIO_LOG_LEVEL: ${KAMAILIO_LOG_LEVEL:-2}
+      TZ: Europe/Berlin
+    volumes:
+      - kamailio:/data/kamailio
+      - softphone:/data/push:ro
+    depends_on:
+      - anlage-rtpengine
+
+  anlage-rtpengine:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-rtpengine:${IMAGE_TAG:-latest}
+    container_name: anlage-rtpengine
+    cpu_shares: 4096
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      HOST_IP: ${HOST_IP}
+      TZ: Europe/Berlin
+
+  anlage-relay:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-push-relay:${IMAGE_TAG:-latest}
+    container_name: anlage-relay
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      RELAY_HTTP_HOST: 127.0.0.1
+      RELAY_DATA_DIR: /data
+      TZ: Europe/Berlin
+    volumes:
+      - softphone:/data
+
+networks:
+  anlage:
+    ipam:
+      config:
+        - subnet: ${NETZ:-172.30.77}.0/24
+
+volumes:
+  config:
+  asterisk:
+  spool:
+  softphone:
+  kamailio:

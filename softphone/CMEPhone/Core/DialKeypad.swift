@@ -18,6 +18,9 @@ struct DialKeypad: View {
         ("*", ""), ("0", "+"), ("#", ""),
     ]
 
+    /// Höhe des ganzen Felds
+    static func height(key: CGFloat, spacing: CGFloat) -> CGFloat { 4 * key + 3 * spacing }
+
     var body: some View {
         LazyVGrid(columns: Array(repeating: GridItem(.fixed(keySize.width), spacing: spacing), count: 3),
                   spacing: spacing) {
@@ -49,7 +52,7 @@ private struct DialKey: View {
                 .font(.system(size: digitSize, weight: shape == .circle ? .regular : .semibold))
                 .offset(y: digit == "*" ? digitSize * 0.2 : 0)
             if !letters.isEmpty {
-                Text(letters).font(.system(size: shape == .circle ? 10 : 7, weight: .semibold)).tracking(0.5)
+                Text(letters).font(.system(size: shape == .circle ? min(10, size.height * 0.16) : 7, weight: .semibold)).tracking(0.5)
             }
         }
         .foregroundStyle(scheme == .dark ? Color.white : Color.black)
@@ -88,7 +91,7 @@ private struct DialKey: View {
     }
 
     private var digitSize: CGFloat {
-        let base: CGFloat = shape == .circle ? 32 : 24
+        let base: CGFloat = shape == .circle ? min(32, size.height * 0.45) : 24
         return digit == "*" ? base * 1.25 : base
     }
 

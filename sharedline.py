@@ -32,9 +32,11 @@ import threading
 import time
 from pathlib import Path
 
-from flask import jsonify, request
+from flask import jsonify, request, send_file
 
 from db import open_db
+
+BASE = Path(__file__).resolve().parent
 
 EXPIRES = 600
 # Anmeldungen der Apps (iPhone/iPad) bei Flexisip: im Hintergrund erneuert iOS sie nicht – sie müssen bis zum
@@ -542,7 +544,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     db = open_db(cfgdir)
     # Anmeldungen der Mobilgeräte: gelten bis zu 7 Tage, die App erneuert sie im Hintergrund nicht - nach einem
     # Neustart von cme-web sonst bis zum nächsten Öffnen der App unbekannt (Dokument cme-sharedline-apps)
-    cme = os.environ.get("CME_HOST", "").strip()
+    ohne_cme = app.config["ANLAGE"].name != "cme"          # dann nur die Anmeldungen der Apps (x-cme-app)
+    cme = "" if ohne_cme else os.environ.get("CME_HOST", "").strip()
     host = os.environ.get("SHARED_LINE_HOST", "").strip() or os.environ.get("VM_HOST_IP", "").strip()
     port = int(os.environ.get("SHARED_LINE_PORT", "5074") or 5074)
     # Ziel der Mobilgeraete-Pools (Contact beim REGISTER an CME): der B2BUA in Flexisip (B2BUA_PORT). CME ordnet
@@ -590,6 +593,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         return s
 
     def check() -> None:
+        if ohne_cme:
+            return
         dns, pools = parse_voice_register_config(router.show("show running-config | section voice register"))
         brief = parse_pool_brief(router.show("show voice register pool all brief"))
         users = parse_shared_users(router.show("show shared-line details"))
@@ -604,11 +609,12 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     def loop() -> None:
         while True:
             try:
-                if info["agent"] is None and cme and host:
+                if info["agent"] is None and (cme or ohne_cme) and host:
                     a = Agent(cme, host, port, flexisip, credentials, realm)
                     a.app_devices = db.get("cme-sharedline-apps", a.app_devices)
-                    a.on_held = lambda number, d, holder: notify("held", number, d, holder)
-                    a.on_held_end = lambda number, call_id: notify("held_end", number, {"call_id": call_id}, "")
+                    if not ohne_cme:
+                        a.on_held = lambda number, d, holder: notify("held", number, d, holder)
+                        a.on_held_end = lambda number, call_id: notify("held_end", number, {"call_id": call_id}, "")
                     a.on_app_reg = mobile_cfg().get("app_registered")
                     info["agent"] = a
                 check()
@@ -622,10 +628,14 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
             info["last"] = time.time()
             time.sleep(CHECK_EVERY)
 
+    @app.get("/static/sharedline.js")
+    def sharedline_js():
+        return send_file(BASE / "static" / "sharedline.js", mimetype="text/javascript", max_age=0)
+
     @app.get("/api/sharedline")
     def sharedline_status():
         a = info["agent"]
-        missing = "" if (cme and host) else "CME_HOST und VM_HOST_IP (oder SHARED_LINE_HOST) müssen gesetzt sein."
+        missing = "" if ((cme or ohne_cme) and host) else "CME_HOST und VM_HOST_IP (oder SHARED_LINE_HOST) müssen gesetzt sein."
         return jsonify(ok=True, enabled=settings()["enabled"], host=host, port=port, running=a is not None,
                        error=missing or info["error"], last=int(info["last"]),
                        subs=a.status() if a else [], candidates=info["candidates"],

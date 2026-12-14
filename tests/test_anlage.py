@@ -129,4 +129,8 @@ for f in (an.device_number, an.prepare_device):
         check(False, "unbekanntes Ziel")
     except AppError as e:
         check(str(e) == "Unbekannte Rufnummer.", f"{f.__name__}: unbekanntes Ziel")
+for js in ("acme", "sharedline"):
+    check(c.get(f"/static/{js}.js").status_code == 200, f"/static/{js}.js wird ausgeliefert")
+check(c.post("/api/phoneapp/mobiles", json={"name": "MOBtel", "dn": t, "art": "telefon"}).status_code == 400,
+      "mit CME nur Apps")
 print("alles ok")
