@@ -156,6 +156,43 @@ cp .env.example .env     # Werte eintragen
 docker compose up -d --build
 ```
 
+## Betrieb ohne CME
+
+cme-web kann auch ohne Cisco-Router arbeiten: Asterisk ist dann die Telefonanlage, Kamailio nimmt die Geräte an.
+Das ist ein eigener Stack, `docker-compose.anlage.yml`. Am Betrieb mit CME ändert er nichts.
+
+1. Neben `docker-compose.anlage.yml` eine Datei `.env` anlegen:
+
+| Variable | Bedeutung |
+|---|---|
+| `HOST_IP` | LAN-Adresse des Docker-Hosts |
+| `AMI_SECRET` | beliebiges langes Kennwort zwischen cme-web und Asterisk |
+| `CME_WEB_USER`, `CME_WEB_PASS` | Anmeldung an der Oberfläche |
+| `SIP_DOMAIN` | SIP-Domain der Geräte (Vorgabe `anlage.local`) |
+| `APNS_TEAM_ID` | Apple-Team-ID für Push an iOS (optional) |
+| `NETZ` | erste drei Stellen des internen Netzes, falls `172.30.77` belegt ist |
+
+2. `docker compose -f docker-compose.anlage.yml up -d`
+3. `http://<HOST_IP>:8080` öffnen und im Tab **Anlage** einrichten:
+   - **Standort** mit Ortsvorwahl, ohne sie gehen Ortsnummern ohne Vorwahl nicht
+   - **Anschlüsse** (interne Nummern), **Gruppen** und **Geräte**
+   - **Leitung** zum Anbieter, zur Fritz!Box oder zu einer TK-Anlage
+   - **Rufnummern** mit ihrem Ziel und je Anschluss die Nummer, die beim Angerufenen erscheint
+   - **Notrufleitung** je Standort
+
+Oben im Tab stehen Hinweise, solange etwas fehlt, zum Beispiel eine Notrufleitung.
+
+- **Anrufe von draußen kommen nicht an, obwohl die Leitung angemeldet ist:** Manche Anbieter nennen nur den Namen des
+  Kontos statt der gerufenen Nummer. Dann an der Leitung „Gerufene Nummer bei Anrufen von draußen“ auf „Nur der
+  Kontoname“ stellen. Die Leitung kann dann nur eine Rufnummer haben.
+- **Grenzen je Leitung:** Minuten pro Tag, gleichzeitige Gespräche, Ausland und teure Sondernummern nur mit Freigabe.
+  110 und 112 gehen immer.
+- **Halten:** Hält ein Gerät ein Gespräch, können die anderen Geräte der Nummer es übernehmen, Tischtelefone durch
+  Abheben beim kurzen Klingeln oder mit `*8`.
+- **Geprüft** ist bisher ein Anbieter (Deutsche Giganetz). Fritz!Box, TK-Anlage, andere Anbieter und der Notruf liefen nur
+  gegen ein simuliertes Amt, TCP und TLS zum Anbieter noch gar nicht.
+- **Fehlt noch:** Voicemail, Aufzeichnung und Konferenzen ohne CME.
+
 ## Ohne Docker (zum Testen auf dem Mac)
 
 ```
