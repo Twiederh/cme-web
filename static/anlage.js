@@ -1,5 +1,5 @@
 // Startseite im Betrieb ohne CME (ANLAGE=asterisk, static/anlage.html): Helfer für die übrigen Karten, Reiter und
-// der Tab „Anlage“ mit Anschlüssen, Geräten, Gruppen und Standorten. Server: anlage_asterisk.py, Geräte phoneapp.py
+// der Tab „Anlage“ mit Anschlüssen, Geräten, Gruppen, Leitungen, Rufnummern und Standorten. Server: anlage_asterisk.py, Geräte phoneapp.py
 const META = { anlage: "asterisk" };
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -28,7 +28,10 @@ async function api(path, opts = {}) {
       padding: 10px 14px; color: var(--muted); font-weight: 500; }
     nav.tabs button.active { color: var(--accent); border-bottom-color: var(--accent); }
     .geraet { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 4px 0; }
-    .zugang td { padding: 4px 12px 4px 0; border: none; }`;
+    #hinweise-card li { display: flex; gap: 10px; align-items: baseline; padding: 4px 0; }
+    #tab-anlage details { margin: 4px 0 12px; } #tab-anlage summary { cursor: pointer; color: var(--muted); margin-bottom: 10px; }
+    .zugang td { padding: 4px 12px 4px 0; border: none; }
+    @media (max-width: 600px) { #tab-anlage form .row { grid-template-columns: minmax(0, 1fr); } #tab-anlage form { max-width: calc(100vw - 84px); } }`;
   document.head.appendChild(style);
   const panels = [...document.querySelectorAll("section.tab-panel")], nav = $("nav.tabs");
   nav.innerHTML = panels.map(p => `<button type="button" data-tab="${p.id.slice(4)}">${esc(p.dataset.label)}</button>`).join("");
@@ -78,8 +81,8 @@ async function api(path, opts = {}) {
           title="2 bis 5 Ziffern" placeholder="24" value="${esc(a ? a.nummer : "")}" ${a ? "disabled" : ""}></div>
         <div><label>Name (zeigen die anderen Geräte an)</label><input name="name" required maxlength="60" value="${esc(a ? a.name : "")}"></div></div>
       <div class="row"><div><label>Standort</label><select name="standort">${wahl(D.standorte.map(s => [s.id, s.name]), a && a.standort)}</select></div>
-        <div>${D.rufnummern.length ? `<label>Absender nach draußen</label><select name="abgehend">${wahl([["", "wie der Standort"],
-          ...D.rufnummern.map(r => [r.e164, r.e164])], a && a.abgehend)}</select>` : ""}</div></div>
+        <div>${D.rufnummern.length ? `<label>Nummer nach draußen</label><select name="abgehend">${wahl([["", "keine, nur intern und Notruf"],
+          ...D.rufnummern.map(r => [r.e164, `${r.e164} (${leitungName(r.leitung)})`])], a && a.abgehend)}</select>` : ""}</div></div>
       <div class="actions"><button class="primary" type="submit">${a ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
 
   const formGeraet = (a) => `<form data-form="geraet" data-key="${esc(a.nummer)}">
@@ -103,7 +106,59 @@ async function api(path, opts = {}) {
       <div class="row"><div><label>Name</label><input name="name" required maxlength="60" value="${esc(s ? s.name : "")}"></div>
         <div><label>Vorwahl (für Anrufe ohne Vorwahl)</label><input name="vorwahl" inputmode="numeric" placeholder="06187"
           value="${esc(s && s.vorwahl ? "0" + s.vorwahl : "")}"></div></div>
+      ${D.leitungen.length ? `<div class="row"><div><label>Notrufleitung (110 und 112)</label><select name="notruf_leitung">${wahl([["", "nicht gewählt"],
+          ...D.leitungen.map(l => [l.id, l.name])], s && s.notruf_leitung)}</select></div>
+        <div class="hint">Die Leitstelle richtet sich nach dem Anschluss der Leitung. Hier gehört die Leitung hin, die an diesem Standort gemeldet ist.</div></div>` : ""}
       <div class="actions"><button class="primary" type="submit">${s ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
+
+  const ARTEN = [["provider", "Provider (SIP-Anschluss)"], ["fritzbox", "Fritz!Box"], ["sip", "Anderes SIP-Konto"], ["trunk", "TK-Anlage (feste Adresse)"]];
+  const leitungName = (id) => (D.leitungen.find(l => l.id === id) || {}).name || "";
+  const zustandLeitung = (l) => !l.kennwort_lesbar ? badge("bad", "Kennwort neu eingeben")
+    : badge({ angemeldet: "ok", "ohne Anmeldung": "ok", "meldet sich an": "warn", "": "neutral" }[l.zustand] || "bad", l.zustand || "unbekannt");
+
+  // w: Werte der Felder. Bei einer neuen Leitung die Vorgaben der gewählten Art, dazu was schon eingetippt ist.
+  const formLeitung = (l, w = l || { ...D.vorgaben.provider, art: "provider" }) => {
+    const feld = (n, t, extra = "") => `<div><label>${t}</label><input name="${n}" value="${esc(w[n] ?? "")}" ${extra}></div>`;
+    const liste = (n, t, werte) => `<div><label>${t}</label><select name="${n}">${wahl(werte, w[n])}</select></div>`;
+    return `<form data-form="leitung" data-key="${esc(l ? l.id : "neu")}" autocomplete="off">
+      <div class="row">${liste("art", "Art", ARTEN)}${feld("name", "Name", 'required maxlength="60" placeholder="Festnetz"')}</div>
+      <div class="row">${feld("host", w.art === "fritzbox" ? "Adresse der Fritz!Box" : "Server", 'required autocapitalize="none" spellcheck="false"')}
+        ${liste("standort", "Standort", D.standorte.map(s => [s.id, s.name]))}</div>
+      <div class="row">${feld("benutzer", "Benutzername", 'autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="100"')}
+        <div><label>Kennwort</label><input name="kennwort" type="password" autocomplete="new-password" maxlength="128"
+          placeholder="${l && l.kennwort_gesetzt ? (l.kennwort_lesbar ? "gespeichert, leer lassen zum Behalten" : "bitte neu eingeben") : ""}"></div></div>
+      ${w.art === "fritzbox" ? `<div class="hint">In der Fritz!Box ein Telefoniegerät „Telefon (mit und ohne Anrufbeantworter)“ mit Anschluss „LAN/WLAN“
+        anlegen. Dessen Benutzername und Kennwort gehören hierher. Je Leitung geht eine Rufnummer.</div>` : ""}
+      <div class="row"><div><label>Grenzen</label><label class="check"><input type="checkbox" name="ausland" ${w.ausland ? "checked" : ""}>
+          Ausland, 0900 und 118xx erlauben</label></div><div class="row" style="margin:0">
+        ${feld("minuten", "Minuten je Tag", 'type="number" min="1" max="1440" required')}
+        ${feld("gleichzeitig", "Gespräche gleichzeitig", 'type="number" min="1" max="50" required')}</div></div>
+      <details ${w.offen ? "open" : ""}><summary>Weitere Einstellungen</summary>
+        <div class="row">${liste("transport", "Transport", [["udp", "UDP (unverschlüsselt)"], ["tcp", "TCP (unverschlüsselt)"], ["tls", "TLS (verschlüsselt)"]])}
+          ${feld("port", "Port", 'type="number" min="1" max="65535" required')}</div>
+        <div class="row">${liste("format", "Rufnummern wählen als", [["e164", "+49…"], ["ohneplus", "49…"], ["national", "0…"]])}
+          ${liste("absender", "Eigene Nummer melden in", [["pai", "P-Asserted-Identity"], ["from", "From"], ["konto", "gar nicht, das Konto bestimmt sie"]])}</div>
+        <div class="row">${liste("gerufen", "Gerufene Nummer bei Anrufen von draußen", [["to", "aus dem To"], ["ruri", "aus der Zieladresse"],
+            ["fest", "wird nicht gemeldet (eine Rufnummer)"]])}
+          <div><label>Anmeldung</label><label class="check"><input type="checkbox" name="anmelden" ${w.anmelden ? "checked" : ""}>
+            bei der Gegenstelle anmelden</label></div></div></details>
+      <div class="actions"><button class="primary" type="submit">${l ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
+  };
+  const leitungWerte = (f) => ({ ...Object.fromEntries(["art", "name", "host", "standort", "benutzer", "minuten", "gleichzeitig", "transport", "port",
+      "format", "absender", "gerufen"].map(n => [n, f.elements[n].value.trim()])),
+    ausland: f.elements.ausland.checked ? 1 : 0, anmelden: f.elements.anmelden.checked ? 1 : 0, kennwort: f.elements.kennwort.value });
+
+  const formRufnummer = (r) => `<form data-form="rufnummer" data-key="${esc(r ? r.e164 : "")}">
+      <div class="row"><div><label>Rufnummer mit Vorwahl</label><input name="nummer" required inputmode="tel" placeholder="06187 1111"
+          value="${esc(r ? r.e164 : "")}" ${r ? "disabled" : ""}></div>
+        <div><label>Leitung</label><select name="leitung">${wahl(D.leitungen.map(l => [l.id, l.name]), r && r.leitung)}</select></div></div>
+      <div class="row"><div><label>Klingelt bei</label><select name="ziel">${wahl([...D.anschluesse, ...D.gruppen].map(z =>
+          [z.nummer, `${z.nummer} ${z.name}`]), r && r.ziel)}</select></div><div></div></div>
+      <div class="actions"><button class="primary" type="submit">${r ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
+  const e164 = (t) => {
+    const n = t.replace(/[\s/().-]/g, "");
+    return n.startsWith("+") ? n : n.startsWith("00") ? "+" + n.slice(2) : n.startsWith("0") ? "+49" + n.slice(1) : n;
+  };
 
   const knoepfe = (art, key) => `<div class="actions">
       <button class="small" data-act="auf" data-id="${art}/${esc(key)}">${offen === `${art}/${key}` ? "Schließen" : "Bearbeiten"}</button>
@@ -139,11 +194,33 @@ async function api(path, opts = {}) {
         ${offen === `gruppe/${g.nummer}` ? `<tr><td colspan="5">${formGruppe(g)}</td></tr>` : ""}`).join("")
         || `<tr><td colspan="5" class="empty">Noch keine Gruppe.</td></tr>`}</tbody></table>
       ${D.anschluesse.length ? neu("gruppe", "Gruppe anlegen", formGruppe) : ""}`;
+    $("#hinweise-card").hidden = !D.hinweise.length;
+    $("#hinweise-card").innerHTML = `<h2>Hinweise</h2><div class="body"><ul style="margin:0;padding:0">${D.hinweise.map(h =>
+      `<li>${badge(h.stufe === "info" ? "neutral" : h.stufe, { bad: "Fehler", warn: "Achtung", info: "Info" }[h.stufe])} <span>${esc(h.text)}</span></li>`).join("")}</ul></div>`;
+    $("#leitung-card").innerHTML = `<h2>Leitungen <span class="count">(${D.leitungen.length})</span></h2>
+      <div class="body"><div class="hint">Über eine Leitung telefoniert die Anlage nach draußen. 110 und 112 gehen immer, auch wenn die Grenzen erreicht sind.</div></div>
+      <table><thead><tr><th>Name</th><th>Art</th>${mehrere ? "<th>Standort</th>" : ""}<th>Zustand</th><th>Heute</th><th></th></tr></thead><tbody>
+      ${D.leitungen.map(l => `<tr><td>${esc(l.name)}<br><span class="muted mono">${esc(l.host)}</span></td>
+        <td>${esc((ARTEN.find(a => a[0] === l.art) || ["", l.art])[1])}</td>${mehrere ? `<td>${esc(ort[l.standort])}</td>` : ""}
+        <td>${zustandLeitung(l)}</td><td>${Math.ceil(l.verbraucht / 60)} von ${esc(l.minuten)} min</td><td>${knoepfe("leitung", l.id)}</td></tr>
+        ${offen === `leitung/${l.id}` ? `<tr><td colspan="6">${formLeitung(l)}</td></tr>` : ""}`).join("")
+        || `<tr><td colspan="6" class="empty">Noch keine Leitung.</td></tr>`}</tbody></table>
+      ${neu("leitung", "Leitung anlegen", formLeitung)}`;
+    $("#rufnummer-card").innerHTML = `<h2>Rufnummern <span class="count">(${D.rufnummern.length})</span></h2>
+      <div class="body"><div class="hint">Die eigenen Nummern, unter denen man von draußen anruft. Welche Nummer ein Anschluss beim Anrufen zeigt, steht beim Anschluss.</div></div>
+      <table><thead><tr><th>Rufnummer</th><th>Leitung</th><th>Klingelt bei</th><th></th></tr></thead><tbody>
+      ${D.rufnummern.map(r => `<tr><td class="mono">${esc(r.e164)}</td><td>${esc(leitungName(r.leitung))}</td>
+        <td><span class="mono">${esc(r.ziel)}</span> ${esc(name[r.ziel] || (D.gruppen.find(g => g.nummer === r.ziel) || {}).name)}</td>
+        <td>${knoepfe("rufnummer", r.e164)}</td></tr>
+        ${offen === `rufnummer/${r.e164}` ? `<tr><td colspan="4">${formRufnummer(r)}</td></tr>` : ""}`).join("")
+        || `<tr><td colspan="4" class="empty">Noch keine Rufnummer.</td></tr>`}</tbody></table>
+      ${D.leitungen.length && D.anschluesse.length ? neu("rufnummer", "Rufnummer anlegen", formRufnummer)
+        : '<div class="body muted">Zuerst eine Leitung und einen Anschluss anlegen.</div>'}`;
     $("#standort-card").innerHTML = `<h2>Standorte <span class="count">(${D.standorte.length})</span></h2>
-      <table><thead><tr><th>Name</th><th>Vorwahl</th><th></th></tr></thead><tbody>
+      <table><thead><tr><th>Name</th><th>Vorwahl</th><th>Notrufleitung</th><th></th></tr></thead><tbody>
       ${D.standorte.map(s => `<tr><td>${esc(s.name)}</td><td class="mono">${s.vorwahl ? "0" + esc(s.vorwahl) : '<span class="muted">–</span>'}</td>
-        <td>${knoepfe("standort", s.id)}</td></tr>
-        ${offen === `standort/${s.id}` ? `<tr><td colspan="3">${formStandort(s)}</td></tr>` : ""}`).join("")}</tbody></table>
+        <td>${s.notruf_leitung === null ? badge("bad", "fehlt") : esc(leitungName(s.notruf_leitung))}</td><td>${knoepfe("standort", s.id)}</td></tr>
+        ${offen === `standort/${s.id}` ? `<tr><td colspan="4">${formStandort(s)}</td></tr>` : ""}`).join("")}</tbody></table>
       ${neu("standort", "Standort anlegen", formStandort)}`;
   }
 
@@ -198,7 +275,7 @@ async function api(path, opts = {}) {
     let r = { ok: true };
     b.disabled = true;
     if (act === "weg") {
-      if (confirm(`${{ anschluss: "Anschluss", gruppe: "Gruppe", standort: "Standort" }[art]} wirklich löschen?`))
+      if (confirm(`${{ anschluss: "Anschluss", gruppe: "Gruppe", standort: "Standort", leitung: "Leitung", rufnummer: "Rufnummer" }[art]} wirklich löschen?`))
         r = await api(url(art, key), { method: "DELETE" });
     } else if (act === "geraet-weg") {
       if (confirm(`${name} entfernen? Das Gerät kann sich danach nicht mehr anmelden.`)) r = await api(geraetUrl(name), { method: "DELETE" });
@@ -215,6 +292,16 @@ async function api(path, opts = {}) {
   });
 
   $("#tab-anlage").addEventListener("change", async (e) => {
+    const f = e.target.form;
+    if (e.target.name === "art" && f && f.dataset.form === "leitung") {      // Vorgaben der Art einsetzen, Eingetipptes bleibt
+      const l = D.leitungen.find(x => String(x.id) === f.dataset.key), w = leitungWerte(f);
+      const { benutzer, ausland, minuten, gleichzeitig, ...technik } = D.vorgaben[w.art];
+      f.outerHTML = formLeitung(l, { ...w, ...technik, offen: f.querySelector("details").open || !technik.anmelden });
+      const k = $("#leitung-card form").elements;
+      k.kennwort.value = w.kennwort;
+      k.art.focus();
+      return;
+    }
     if (e.target.id !== "hinweis-ruf") return;
     const r = await api("/api/anlage/einstellungen", { method: "PUT", body: JSON.stringify({ hinweis_ruf: e.target.checked }) });
     if (!r.ok) alert(r.error || "Fehler");
@@ -224,17 +311,18 @@ async function api(path, opts = {}) {
   $("#tab-anlage").addEventListener("submit", async (e) => {
     e.preventDefault();
     const f = e.target, art = f.dataset.form, btn = f.querySelector("button[type=submit]"), v = (n) => f[n] ? f[n].value.trim() : "";
-    const key = f.dataset.key || v("nummer");
+    const key = f.dataset.key || (art === "rufnummer" ? e164(v("nummer")) : v("nummer"));
     let r;
     btn.disabled = true;
     if (art === "geraet") {
       r = await api("/api/phoneapp/mobiles", { method: "POST", body: JSON.stringify({ name: v("name"), dn: key, art: v("art") }) });
     } else {
-      const b = { neu: !f.dataset.key, name: f.elements.name.value };
+      const b = art === "leitung" ? leitungWerte(f) : { neu: !f.dataset.key, name: f.elements.name ? f.elements.name.value : "" };
       if (art === "anschluss") Object.assign(b, { standort: v("standort"), abgehend: v("abgehend") });
       if (art === "gruppe") Object.assign(b, { sekunden: v("sekunden"),
         mitglieder: [...f.querySelectorAll("input[name=m]:checked")].map(i => i.value) });
-      if (art === "standort") b.vorwahl = v("vorwahl");
+      if (art === "standort") Object.assign(b, { vorwahl: v("vorwahl"), notruf_leitung: v("notruf_leitung") || null });
+      if (art === "rufnummer") Object.assign(b, { leitung: v("leitung"), ziel: v("ziel") });
       r = await api(url(art, key), { method: "PUT", body: JSON.stringify(b) });
     }
     btn.disabled = false;
@@ -246,6 +334,11 @@ async function api(path, opts = {}) {
   });
 
   load();
-  // Anmeldungen auffrischen, solange niemand ein Formular offen hat
-  setInterval(() => { if (!document.hidden && !offen && !$("#tab-anlage").hidden) load(); }, 15000);
+  // Anmeldungen auffrischen, solange niemand ein Formular offen hat. Meldet sich gerade eine Leitung an, öfter.
+  let takt = 0;
+  setInterval(() => {
+    const bald = D && D.leitungen.some(l => l.zustand === "meldet sich an");
+    if (++takt % 5 && !bald) return;
+    if (!document.hidden && !offen && !$("#tab-anlage").hidden) load();
+  }, 3000);
 })();

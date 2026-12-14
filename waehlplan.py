@@ -148,6 +148,7 @@ def pjsip(d: Daten, host_ip: str) -> str:
             out.append(_abschnitt(
                 n, type="registration", transport=transport, outbound_auth=auth, server_uri=server,
                 client_uri=f"sip:{konto}@{l['host']}", contact_user=konto, line="yes", endpoint=n, expiration=120,
+                max_random_initial_delay=1,       # sonst wartet Asterisk nach Start und Änderung bis zu 10 s
                 retry_interval=WIEDERHOLEN, forbidden_retry_interval=300, fatal_retry_interval=300, max_retries=1000000,
                 auth_rejection_permanent="yes"))
     return "\n".join(out)

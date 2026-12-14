@@ -274,6 +274,62 @@ ami.kaputt = True
 check({x["zustand"] for x in leitungen().values()} == {""}, "ohne Asterisk unbekannt")
 ami.kaputt = False
 
+# --- Hinweise ---
+import waehlplan
+def hinweise(zustand="angemeldet", verbraucht=0, ort=None, leitung=None, anschluss=None, leer=False):
+    """Eine vollständig eingerichtete Anlage, davon abweichend nur das Angegebene"""
+    l = {"id": 1, "name": "Amt", "standort": 1, "transport": "tls", "ausland": 0, "minuten": 120, "gerufen": "to",
+         "kennwort_gesetzt": True, "kennwort_lesbar": True, **(leitung or {})}
+    d_ = waehlplan.Daten([{"id": 1, "name": "Zentrale", "vorwahl": "6187", "notruf_leitung": 1, **(ort or {})}],
+                         [{"nummer": "21", "name": "Thomas", "standort": 1, "abgehend": "+4961871111", **(anschluss or {})}], [],
+                         [] if leer else [{"e164": "+4961871111", "leitung": 1, "ziel": "21"}], [] if leer else [l])
+    return [(h["stufe"], h["text"]) for h in anlage_asterisk.hinweise(d_, {1: zustand}, {1: verbraucht})]
+def meldet(liste, stufe, teil):
+    check(any(s == stufe and teil in t for s, t in liste), f"{stufe}: {teil} {liste}")
+check(hinweise() == [], "alles in Ordnung: keine Hinweise")
+check(hinweise("ohne Anmeldung") == [], "Leitung ohne Anmeldung ist in Ordnung")
+check(hinweise("meldet sich an") == [], "Anmeldung läuft noch")
+meldet(hinweise(ort={"notruf_leitung": None}), "bad", "keine Notrufleitung")
+for z in ("abgelehnt", "nicht erreichbar"):
+    meldet(hinweise(z), "bad", "Zentrale: Die Notrufleitung")
+    meldet(hinweise(z), "bad", f"Amt: {z}")
+meldet(hinweise(""), "warn", "unbekannt")
+h = hinweise(leer=True, ort={"notruf_leitung": None}, anschluss={"abgehend": None})
+check(len(h) == 1 and h[0][0] == "bad" and "110 und 112" in h[0][1], f"ohne Leitung genau ein Hinweis {h}")
+meldet(hinweise(leitung={"transport": "udp"}), "info", "unverschlüsselt")
+meldet(hinweise("", leitung={"kennwort_lesbar": False}), "bad", "Kennwort neu eingeben")
+check(not any("unbekannt" in t for _, t in hinweise("", leitung={"kennwort_lesbar": False})), "Ursache statt „unbekannt“")
+meldet(hinweise(leitung={"ausland": 1}), "info", "Ausland")
+meldet(hinweise(verbraucht=7200), "warn", "Minuten")
+check(hinweise(verbraucht=7199) == [], "Minuten noch nicht verbraucht")
+meldet(hinweise(anschluss={"abgehend": None}), "info", "21 Thomas")
+stufen = [s for s, _ in hinweise("abgelehnt", leitung={"transport": "udp"}, verbraucht=7200)]
+check(stufen == sorted(stufen, key=["bad", "warn", "info"].index), f"Wichtiges zuerst {stufen}")
+d_ = waehlplan.Daten([{"id": 1, "name": "Z", "vorwahl": "", "notruf_leitung": 1}], [], [], [],
+                     [{"id": 1, "name": "Box", "transport": "tls", "ausland": 0, "minuten": 1, "gerufen": "fest", "kennwort_lesbar": True}])
+meldet([(h["stufe"], h["text"]) for h in anlage_asterisk.hinweise(d_, {1: "angemeldet"}, {})], "warn", "noch keine Rufnummer")
+j = c.get("/api/anlage").get_json()
+check(j["hinweise"] and all(set(h) == {"stufe", "text"} for h in j["hinweise"]), "API liefert Hinweise")
+check(j["vorgaben"]["fritzbox"]["format"] == "national", "API liefert die Vorgaben je Art")
+s, j = put("standort", "neu", name="Notrufprobe", vorwahl="", notruf_leitung=3)
+check(s == 200 and [x["notruf_leitung"] for x in c.get("/api/anlage").get_json()["standorte"] if x["id"] == j["id"]] == [3],
+      "neuer Standort gleich mit Notrufleitung")
+nein("standort", "neu", "gibt es nicht", name="x", vorwahl="", notruf_leitung=99)
+check(c.delete(f"/api/anlage/standort/{j['id']}").get_json()["ok"], "wieder weg")
+
+# Asterisk benutzt ein geändertes Kennwort sonst erst beim nächsten Auffrischen, so lange stünde dort „angemeldet“
+ami.befehle.clear()
+ok("leitung", "1", kennwort="neu")
+check(ami.befehle[-1] == "pjsip send register leitung-1" and len(ami.befehle) == 2, f"erst neu laden, dann neu anmelden {ami.befehle}")
+ami.befehle.clear()
+ok("leitung", "1", name="Festnetz", minuten=61, gleichzeitig=3, ausland=1, host=leitungen()[1]["host"], kennwort="")
+check(not any("register" in b for b in ami.befehle), f"sonst bleibt sie angemeldet, sie ist dabei kurz nicht erreichbar {ami.befehle}")
+ok("leitung", "1", port=5070)
+check(ami.befehle[-1] == "pjsip send register leitung-1", "anderer Port")
+ami.befehle.clear()
+ok("leitung", "3", minuten=60)
+check(not any("register" in b for b in ami.befehle), "Leitung ohne Anmeldung")
+
 # --- Schlüsseldatei weg (Umzug) und Neustart ---
 Path(d + "/cfg/anlage.key").unlink()
 an2 = anlage_asterisk.AsteriskAnlage(Path(d + "/cfg"))

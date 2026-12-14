@@ -91,6 +91,51 @@ def _name(d: dict) -> str:
     return name
 
 
+def hinweise(d: waehlplan.Daten, zustand: dict, verbraucht: dict) -> list[dict]:
+    """Was an Leitungen und Notruf nicht stimmt (bad, warn) oder zu wissen ist (info), Wichtiges zuerst"""
+    out = []
+    def melde(stufe, text):
+        out.append({"stufe": stufe, "text": text})
+    kaputt = {}                                   # Leitung -> warum sie nicht geht
+    for l in d.leitungen:
+        i, name = l["id"], l["name"]
+        if not l["kennwort_lesbar"]:
+            kaputt[i] = "Das gespeicherte Kennwort ist nicht mehr lesbar. Bitte das Kennwort neu eingeben."
+        elif zustand.get(i) == "abgelehnt":
+            kaputt[i] = "abgelehnt. Die Gegenstelle nimmt die Anmeldung nicht an, bitte Benutzername und Kennwort prüfen."
+        elif zustand.get(i) == "nicht erreichbar":
+            kaputt[i] = "nicht erreichbar. Bitte Server, Port und Transport prüfen."
+        if i in kaputt:
+            melde("bad", f"Leitung {name}: {kaputt[i]}")
+        if verbraucht.get(i, 0) >= l["minuten"] * 60:
+            melde("warn", f"Leitung {name}: Die {l['minuten']} Minuten für heute sind verbraucht. Anrufe nach draußen gehen erst "
+                          "morgen wieder, Notrufe weiterhin.")
+        if l["gerufen"] == "fest" and not any(r["leitung"] == i for r in d.rufnummern):
+            melde("warn", f"Leitung {name}: noch keine Rufnummer angelegt, Anrufe von draußen kommen nicht an.")
+        if l["transport"] != "tls":
+            melde("info", f"Leitung {name}: unverschlüsselt ({l['transport'].upper()}).")
+        if l["ausland"]:
+            melde("info", f"Leitung {name}: Ausland, 0900 und 118xx sind freigegeben.")
+    if not d.leitungen:
+        melde("bad", "Es gibt keine Leitung nach draußen, auch 110 und 112 sind nicht erreichbar.")
+    else:
+        for s in d.standorte:
+            i = s["notruf_leitung"]
+            name = next((l["name"] for l in d.leitungen if l["id"] == i), "")
+            if i is None:
+                melde("bad", f"Standort {s['name']}: keine Notrufleitung gewählt. 110 und 112 gehen über irgendeine Leitung und können "
+                             "bei der falschen Leitstelle ankommen.")
+            elif i in kaputt:
+                melde("bad", f"Standort {s['name']}: Die Notrufleitung {name} geht nicht. 110 und 112 gehen über eine andere Leitung, "
+                             "falls es eine gibt.")
+            elif not zustand.get(i):
+                melde("warn", f"Standort {s['name']}: Der Zustand der Notrufleitung {name} ist unbekannt.")
+        ohne = [f"{a['nummer']} {a['name']}" for a in d.anschluesse if not a["abgehend"]]
+        if ohne:
+            melde("info", f"Ohne abgehende Nummer, nach draußen geht nur der Notruf: {', '.join(ohne)}.")
+    return sorted(out, key=lambda h: ("bad", "warn", "info").index(h["stufe"]))
+
+
 class AsteriskAnlage:
     """Treiber (anlage.Anlage). Das Ziel im Formular „Mobilgerät“ ist die Nummer des Anschlusses."""
     name = "asterisk"
@@ -173,7 +218,7 @@ class AsteriskAnlage:
                 out[i] = ("angemeldet" if status == "Registered" else
                           "abgelehnt" if status == "Stopped" or (status == "Rejected" and not vorbei
                                                                  and int(rest or 0) > waehlplan.WIEDERHOLEN)
-                          # Nach Start und Änderung wartet Asterisk bis zu 10 s mit dem ersten Versuch. Das ist kein Ausfall.
+                          # Nach Start und Änderung wartet Asterisk kurz mit dem ersten Versuch. Das ist kein Ausfall.
                           else "meldet sich an" if status == "Unregistered" and (not vorbei or int(rest) <= 4)
                           else "nicht erreichbar")
         return out
@@ -229,6 +274,17 @@ class AsteriskAnlage:
                 self.offen = self.offen or {"extensions_anlage.conf"}      # damit nachholen() es wieder versucht
                 self.meldung = f"Asterisk hat die Änderung noch nicht übernommen ({e}). cme-web versucht es weiter."
                 print(f"Anlage: {self.meldung}", flush=True)
+
+    def anmelden(self, key: str) -> None:
+        """Leitung nach geändertem Zugang gleich neu anmelden; sie ist dabei kurz nicht erreichbar. Ein neues Kennwort benutzt Asterisk sonst erst beim nächsten Auffrischen,
+        und ein falsches fiele bis dahin nicht auf."""
+        l = next((l for l in self.daten().leitungen if str(l["id"]) == key), None)
+        if not self.ami or self.offen or not l or not l["anmelden"] or not l["kennwort_lesbar"]:
+            return
+        try:
+            self.ami.command(f"pjsip send register leitung-{l['id']}")
+        except OSError as e:
+            print(f"Anlage: Leitung {key} nicht neu angemeldet ({e})", flush=True)
 
     def nachholen(self) -> None:
         while True:
@@ -306,7 +362,7 @@ class AsteriskAnlage:
                 raise AnlageError(f"Das Kennwort lässt sich nicht speichern: {e}") from None
         if alt:
             c.execute(f"UPDATE leitung SET {', '.join(f'{k} = :{k}' for k in w)} WHERE id = :id", {**w, "id": alt["id"]})
-            return {}
+            return {"zugang": pw != "" or any(w[k] != alt[k] for k in ("host", "port", "transport", "benutzer", "anmelden"))}
         return {"id": c.execute(f"INSERT INTO leitung ({', '.join(w)}) VALUES ({', '.join(':' + k for k in w)})", w).lastrowid}
 
     def _rufnummer(self, c, d: waehlplan.Daten, key: str, b: dict, neu: bool) -> None:
@@ -335,13 +391,13 @@ class AsteriskAnlage:
                 werte = {"name": _name(b), "vorwahl": str(b.get("vorwahl") or "").strip().removeprefix("0")}
                 if not re.fullmatch(r"([1-9][0-9]{1,4})?", werte["vorwahl"]):
                     raise AnlageError("Vorwahl: nur Ziffern, zum Beispiel 06187.")
-                if key == "neu":
-                    cur = c.execute("INSERT INTO standort (name, vorwahl) VALUES (:name, :vorwahl)", werte)
-                    return {"id": cur.lastrowid}
-                alt = self._vorhanden(d.standorte, "id", self._id(key), "Den Standort")
-                notruf = b.get("notruf_leitung", alt["notruf_leitung"])
+                alt = {} if key == "neu" else self._vorhanden(d.standorte, "id", self._id(key), "Den Standort")
+                notruf = b.get("notruf_leitung", alt.get("notruf_leitung"))
                 if notruf is not None:
                     notruf = self._vorhanden(d.leitungen, "id", self._id(notruf), "Die Leitung")["id"]
+                if not alt:
+                    return {"id": c.execute("INSERT INTO standort (name, vorwahl, notruf_leitung) VALUES (:name, :vorwahl, :notruf)",
+                                            {**werte, "notruf": notruf}).lastrowid}
                 c.execute("UPDATE standort SET name = :name, vorwahl = :vorwahl, notruf_leitung = :notruf WHERE id = :id",
                           {**werte, "notruf": notruf, "id": alt["id"]})
             elif art == "anschluss":
@@ -456,6 +512,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         return jsonify(ok=True, standorte=d.standorte, gruppen=d.gruppen, rufnummern=d.rufnummern,
                        leitungen=[{**l, "zustand": zustand.get(l["id"], ""),
                                    "verbraucht": verbraucht.get(l["id"], 0)} for l in d.leitungen],
+                       hinweise=hinweise(d, zustand, verbraucht), vorgaben=LEITUNG_ARTEN,
                        einstellungen=an.einstellungen(), meldung=" ".join([an.meldung, *db.problems()]).strip(),
                        anschluesse=[{**a, "geraete": an.geraete(a["nummer"])} for a in d.anschluesse])
 
@@ -481,7 +538,12 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         if not isinstance(b, dict):
             raise AnlageError("Ungültige Anfrage.")
         try:
-            return geaendert(**an.speichern(art, key, b))
+            mehr = an.speichern(art, key, b)
+            zugang = mehr.pop("zugang", False)           # neue Leitungen melden sich von selbst an
+            antwort = geaendert(**mehr)
+            if zugang:
+                an.anmelden(key)
+            return antwort
         except sqlite3.IntegrityError:
             raise AnlageError("Die Angaben passen nicht zusammen, bitte die Seite neu laden.") from None
 

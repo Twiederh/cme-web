@@ -128,6 +128,7 @@ for i in (1, 2, 3):
     r = x[(f"leitung-{i}", "registration")]
     check(r["line"] == "yes" and r["endpoint"] == r["outbound_auth"] == f"leitung-{i}", f"Anmeldung {i} gehört zu ihrer Leitung")
     check(int(r["fatal_retry_interval"]) == int(r["forbidden_retry_interval"]) == 300 and r["auth_rejection_permanent"] == "yes" and int(r["max_retries"]) > 1000, "gibt nach Ablehnung nicht auf")
+    check(r["max_random_initial_delay"] == "1", "meldet sich nach Start und Änderung sofort an")
 for i in range(1, 5):
     e = x[(f"leitung-{i}", "endpoint")]
     check(e["context"] == f"von-leitung-{i}" and e["trust_id_inbound"] == "yes" and e["direct_media"] == "no" and e["send_connected_line"] == "no"
