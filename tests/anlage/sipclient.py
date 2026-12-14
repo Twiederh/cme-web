@@ -72,7 +72,8 @@ def parse_message(raw: bytes) -> Message:
 
 def build_sdp(ip: str, port: int, hold: bool = False, direction: str = "") -> str:
     return "\r\n".join(["v=0", f"o=- {port} {int(time.time() * 1000)} IN IP4 {ip}", "s=-", f"c=IN IP4 {ip}", "t=0 0",
-                        f"m=audio {port} RTP/AVP 8", "a=rtpmap:8 PCMA/8000", "a=ptime:20",
+                        f"m=audio {port} RTP/AVP 8 101", "a=rtpmap:8 PCMA/8000",
+                        "a=rtpmap:101 telephone-event/8000", "a=fmtp:101 0-16", "a=ptime:20",
                         "a=" + (direction or ("sendonly" if hold else "sendrecv")), ""])
 
 
@@ -121,6 +122,7 @@ class Dialog:
         self.acked = threading.Event()
         self.cond = threading.Condition()
         self.heard: list[tuple[float, int]] = []
+        self.tasten: queue.Queue[tuple[int, int, int]] = queue.Queue()     # Pakete für gedrückte Tasten
         self.last_rtp = 0.0
         self.remote_rtp, self.remote_dir = None, "sendrecv"
         self.rtp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -156,9 +158,16 @@ class Dialog:
         naechstes = time.monotonic()
         while self.state != "ended":
             if self.state == "up" and self.remote_rtp and self.remote_dir in ("sendrecv", "recvonly"):
+                kopf, zeit, daten = 8, seq * 160, payload
+                if not self.tasten.empty():
+                    ziffer, nr, ende = self.tasten.get()
+                    if ziffer >= 0:                # RFC 4733: der Zeitstempel bleibt der vom Anfang der Taste
+                        if nr == 0:
+                            beginn = zeit
+                        kopf, zeit = 101 | (0x80 if nr == 0 else 0), beginn
+                        daten = struct.pack("!BBH", ziffer, 0x8A if ende else 0x0A, (min(nr, 8) + 1) * 160)
                 try:
-                    self.rtp.sendto(struct.pack("!BBHII", 0x80, 8, seq & 0xFFFF, seq * 160, ssrc)
-                                    + payload, self.remote_rtp)
+                    self.rtp.sendto(struct.pack("!BBHII", 0x80, kopf, seq & 0xFFFF, zeit, ssrc) + daten, self.remote_rtp)
                 except OSError:
                     pass
                 seq += 1
@@ -207,6 +216,28 @@ class Dialog:
         threading.Thread(target=send, daemon=True).start()
         self.acked.wait(3)
 
+    def dtmf(self, ziffern: str) -> None:
+        """Tasten drücken (RFC 4733), je 180 ms mit 120 ms Pause; kehrt zurück, wenn alle gesendet sind"""
+        for z in ziffern:
+            for nr in range(11):                   # die letzten drei Pakete melden das Ende
+                self.tasten.put(("0123456789*#".index(z), nr, nr >= 8))
+            for _ in range(6):
+                self.tasten.put((-1, 0, 0))
+        while not self.tasten.empty() and self.state != "ended":
+            time.sleep(0.02)
+
+    def reject(self, code: int, reason: str = "Abgelehnt", contact: str = "") -> None:
+        """Klingelnden Anruf ablehnen"""
+        raw = self.phone.response(self.invite, code, reason, self.local_tag)
+        if contact:
+            raw = raw.replace(f"Contact: {self.phone.contact}".encode(), f"Contact: {contact}".encode())
+        self.phone.sock.sendto(raw, self.invite_addr)
+        self._set("ended")
+
+    def redirect(self, number: str) -> None:
+        """Knopf „Voicemail“ der Apps: 302 mit der Nummer der Voicemail"""
+        self.reject(302, "Moved Temporarily", f"<sip:{number}@{self.phone.domain}>")
+
     def _reinvite(self, hold: bool) -> int:
         r = self.phone.in_dialog(self, "INVITE", self.sdp(hold))
         if r.status == 200:
@@ -247,6 +278,7 @@ class Phone:
         self.domain, self.local_ip, self.port, self.tone = domain, local_ip, port, tone
         self.app = ""                                 # Parameter im Contact, mit denen sich die Apps zu erkennen geben
         self.texte: list[str] = []                    # empfangene SIP-Nachrichten (MESSAGE)
+        self.notifies: list[Message] = []             # Nachrichtenanzeige (Event: message-summary)
         self.hz = 0                                   # > 0: hörbarer Ton für Menschen statt des festen Werts
         self.dialogs: dict[str, Dialog] = {}
         self.incoming: queue.Queue[Dialog] = queue.Queue()
@@ -490,6 +522,8 @@ class Phone:
         else:
             if m.method == "MESSAGE":
                 self.texte.append(m.body)
+            if m.method == "NOTIFY" and m.header("event").startswith("message-summary"):
+                self.notifies.append(m)
             self._reply(m, addr, 200, "OK")
             if m.method == "NOTIFY" and d and (r := re.match(r"SIP/2.0 (\d+)", m.body)):
                 d.refer_status = max(d.refer_status, int(r.group(1)))

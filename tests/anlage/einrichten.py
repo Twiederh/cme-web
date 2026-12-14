@@ -54,4 +54,8 @@ def einrichten() -> tuple[str, dict[str, tuple[str, str]]]:
     for name, nr in GERAETE.items():
         i = ruf("GET", f"/client/v1/info?ext={nr}&device={name}", schluessel=key)
         kennwort[name] = (nr, i["mobile_auth"]["password"])
+    for name, nr in TELEFONE.items():
+        if name in haben:                     # das Kennwort eines Telefons gibt es nur einmal zu sehen
+            ruf("POST", f"/api/phoneapp/mobiles/{name}/password", {})
+        kennwort[name] = (nr, ruf("GET", f"/api/phoneapp/mobiles/{name}/zugang")["password"])
     return key, kennwort

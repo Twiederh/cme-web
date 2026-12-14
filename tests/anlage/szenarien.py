@@ -557,6 +557,53 @@ def s20_nicht_erreichbar(lab):
 # ---------- Leitungen nach draußen, gegen das simulierte Amt (amt/) ----------
 
 NR1, NR2 = "+4961871111", "+4961872222"
+def ami(aktion: str, **felder) -> dict:
+    """Eine AMI-Aktion an die Anlage, Ergebnis: ihre Antwort"""
+    zeilen = [f"Action: {aktion}", "ActionID: lab"] + [f"{k}: {v}" for k, v in felder.items()]
+    with socket.create_connection((os.environ["ASTERISK"], 5038), 5) as s:
+        s.sendall((f"Action: Login\r\nUsername: cmeweb\r\nSecret: {os.environ['AMT_KENNWORT']}\r\nEvents: off\r\n\r\n"
+                   + "\r\n".join(zeilen) + "\r\n\r\nAction: Logoff\r\n\r\n").encode())
+        out = b""
+        while data := s.recv(65536):
+            out += data
+    block = next((b for b in out.decode("utf-8", "replace").split("\r\n\r\n") if "ActionID: lab" in b), "")
+    return {k: v for k, _, v in (z.partition(": ") for z in block.split("\r\n"))}
+
+
+@scenario
+def v1_knopf_voicemail(lab):
+    """302 eines Geräts (Knopf „Voicemail“) beendet das Klingeln überall, Besetzt nicht"""
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    for knopf in (True, False):
+        dc = c.call("21")
+        da, db = a.wait_incoming(), b.wait_incoming()
+        check(da and db, "nicht beide Geräte klingeln")
+        time.sleep(0.3)
+        if knopf:
+            da.redirect("*98")
+            check(db.wait_state("ended", 2), "LABb klingelt nach „Voicemail“ weiter")
+            check(dc.wait_state("ended", 2), f"Anrufer wartet weiter ({dc.state})")
+        else:
+            da.reject(486)
+            check(not db.wait_state("ended", 2), "LABb verstummt, obwohl LABa nur besetzt ist")
+            dc.hangup()
+            check(db.wait_state("ended", 2), "LABb klingelt nach dem Auflegen weiter")
+
+
+@scenario
+def v2_anzeige_nur_telefone(lab):
+    """Nachrichtenanzeige: Tischtelefone bekommen sie, Apps nicht"""
+    app, tel = lab.phone("LABa", app=";cme-srtp=1"), lab.phone("LABgig")
+    r = ami("PJSIPNotify", URI=f"sip:21@{HOST_IP}:5064", Variable="Event=message-summary,"
+            "Content-type=application/simple-message-summary,Content=Messages-Waiting: yes,Content=Voice-Message: 2/5 (0/0)")
+    check(r.get("Response") == "Success", f"Asterisk: {r}")
+    time.sleep(1.5)
+    check(len(tel.notifies) == 1, f"LABgig bekam {len(tel.notifies)} Meldungen")
+    text = tel.notifies[0].body
+    check("Messages-Waiting: yes" in text and "Voice-Message: 2/5 (0/0)" in text, f"Inhalt: {text!r}")
+    check(app.notifies == [], "die App hat die Anzeige auch bekommen")
+
+
 ECHO, ANSAGE = "06187999", "06187998"
 
 

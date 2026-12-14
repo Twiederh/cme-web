@@ -65,6 +65,11 @@ for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}):
     assert "route(REFER_PRUEFEN);" in dlg
     assert "$sht(own=>$ci) = $fU;" in app and "$sht(own=>$ci) = $rU;" in cme
 
+    # Knopf „Voicemail“ (302): für alle Geräte, auch geweckte, die noch nicht angemeldet sind
+    antwort = "\n".join(r["onreply_route[TO_APP]"])
+    assert 'change_reply_status("603", "Decline");' in antwort
+    assert antwort.count("route(PUSH_CANCEL);") == 2
+
     # SIP-Adressen von außen sind abgeschaltet: die erste Anweisung ist die Ablehnung
     for n in ("FROM_EXT", "FROM_EXT_CONF", "TO_EXT_OUT", "CME_TO_EXT") if "WITH_EXT" in gesetzt else ():
         assert r[f"route[{n}]"][0].startswith('sl_send_reply("403"'), n

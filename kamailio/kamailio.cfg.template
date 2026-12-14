@@ -517,7 +517,7 @@ route[REGISTER] {
 # REFER) bestätigen
 route[FROM_CME] {
 #!ifdef WITH_ASTERISK
-	if (is_method("MESSAGE")) {
+	if (is_method("MESSAGE") || (is_method("NOTIFY") && $hdr(Event) =~ "^message-summary")) {
 		route(TO_TELEFON);
 	}
 #!endif
@@ -683,6 +683,16 @@ onreply_route[TO_APP] {
 		} else if ($rs =~ "^1" && $sht(fertig=>$ci) != $null) {
 			xlog("L_INFO", "klingelt erst nach dem Annehmen: $si:$sp\n");
 			usleep("20000");
+		}
+		# Knopf "Voicemail" der Apps (302) und Ablehnen (603) gelten für alle Geräte der Nummer: 6xx beendet bei tm
+		# alle Zweige, geweckte und noch nicht angemeldete Apps brauchen den Abbruch-Push. Das Ziel im Contact zählt
+		# nicht, ins Postfach schickt der Wählplan von Asterisk.
+		if ($rs == 302) {
+			change_reply_status("603", "Decline");
+		}
+		if ($rs == 302 || $rs == 603) {
+			$var(pc_keep) = $si;
+			route(PUSH_CANCEL);
 		}
 	}
 #!endif
@@ -883,7 +893,8 @@ route[REFER_PRUEFEN] {
 	}
 }
 
-# Hinweis auf ein gehaltenes Gespräch (halten.py): nur an Tischtelefone der Nummer, die Apps haben ihre Mitteilung.
+# Hinweis auf ein gehaltenes Gespräch (halten.py) und Nachrichtenanzeige: nur an Tischtelefone der Nummer, die Apps
+# haben ihre eigene Mitteilung.
 # X-CME-Call nennt das Gespräch, das haltende Gerät bekommt nichts.
 route[TO_TELEFON] {
 	$var(halt) = $sht(halt=>$(hdr(X-CME-Call){s.trim}));
@@ -932,7 +943,7 @@ branch_route[TO_TELEFON] {
 	if ($ru =~ "pn-provider=|cme-srtp=1" || $var(za) == $var(halt)) {
 		drop;
 	}
-	xlog("L_INFO", "Hinweis auf *8 an $var(za)\n");
+	xlog("L_INFO", "$rm für Tischtelefone an $var(za)\n");
 }
 
 # $var(selbst) = 1, wenn $var(ziel) (SIP-URI) das Gerät ist, von dem dieser Anruf kommt
