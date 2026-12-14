@@ -1,7 +1,7 @@
 """Wählplan für Asterisk aus den Daten von cme-web (waehlplan.py)"""
 import os, re, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from waehlplan import Daten, e164, extensions, pjsip
+from waehlplan import Daten, e164, extensions, mailboxes, pjsip
 
 
 def check(cond, msg):
@@ -52,6 +52,35 @@ for boese in ("A\nexten => 99,1,System(x)", "A\r\n[neu]", "A;B", "A,B)", "A${SHE
     check(wert.endswith(")") and not re.search(r"[$;,\[\]{}()\"\\#]", wert[:-1]), f"nur Text: {wert}")
 
 check(kontexte(extensions(Daten([], [], [], [], []))).keys() >= {"von-geraet", "anschluss"}, "leere Anlage: Kontexte da")
+
+# --- Postfächer ---
+def mit(*postfaecher, namen=("Thomas", "Küche")):
+    d = daten(namen)
+    return Daten(d.standorte, d.anschluesse, d.gruppen, [], [], [{"eingeschaltet": 1, "sekunden": 25, "email": "", **p} for p in postfaecher])
+
+
+zeilen = lambda d: [z for z in mailboxes(d).splitlines() if not z.startswith(";")]
+check(zeilen(daten()) == [], "ohne Postfach keine Zeile")
+check(zeilen(mit({"nummer": "21", "pin": "0471", "email": "a@example.org"}, namen=('Müller, Büro; "Süd"|x', "Küche")))
+      == ["21 => 0471,Müller Büro Süd x,a@example.org,,attach=yes|delete=no"], "Zeile mit E-Mail, Name ohne Trennzeichen")
+check(zeilen(mit({"nummer": "30", "pin": "12345"})) == ["30 => 12345,Alle,"], "Gruppe ohne E-Mail")
+check(zeilen(mit({"nummer": "21", "pin": "0471", "eingeschaltet": 0})) == [], "abgeschaltet: keine Zeile")
+
+
+def schritte(d, nr):
+    z = kontexte(extensions(d))["von-geraet"]
+    i = z.index(f"exten => {nr},1,Gosub(anrufer,s,1)")
+    return [x for x in z[i + 1:next((j for j in range(i + 1, len(z)) if z[j].startswith("exten")), len(z))]]
+
+
+d = mit({"nummer": "21", "pin": "0471"}, {"nummer": "22", "pin": "0471", "eingeschaltet": 0}, {"nummer": "30", "pin": "1", "sekunden": 99})
+check("Dial(PJSIP/21@kamailio,25," in schritte(d, "21")[0]
+      and schritte(d, "21")[1:] == [" same => n,Set(POSTFACH=21)", " same => n,Goto(aufsprechen,s,1)"], "Anschluss: nach 25 s ins Postfach")
+check("Dial(PJSIP/22@kamailio,60," in schritte(d, "22")[0] and schritte(d, "22")[1:] == [" same => n,Hangup()"], "ohne Postfach wie bisher")
+check("Dial(PJSIP/21@kamailio&PJSIP/22@kamailio,25," in schritte(d, "30")[0]
+      and schritte(d, "30")[1:] == [" same => n,Set(POSTFACH=30)", " same => n,Goto(aufsprechen,s,1)"], "Gruppe: eigene Klingelzeit, eigenes Postfach")
+check(kontexte(extensions(d))["postfach"] == ["exten => 21,1,Return()", "exten => 30,1,Return()"], "eingeschaltete Postfächer")
+check(kontexte(extensions(daten()))["postfach"] == [], "keine Postfächer")
 
 # --- Rufnummern ---
 for gewaehlt, vorwahl, erwartet in (

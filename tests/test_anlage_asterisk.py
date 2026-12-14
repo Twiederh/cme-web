@@ -3,7 +3,7 @@ import contextlib, io, os, sys, tempfile, threading, time
 from pathlib import Path
 d = tempfile.mkdtemp()
 os.environ.update(ANLAGE="asterisk", CME_DEMO="", VM_CONFIG_DIR=d + "/cfg", PHONEAPP_DATA_DIR=d + "/push",
-                  VM_HOST_IP="192.168.1.110", SIP_DOMAIN="anlage.test", VM_AMI_SECRET="probe", SIP_GW_NAME="")
+                  VM_SPOOL_DIR=d + "/spool", VM_HOST_IP="192.168.1.110", SIP_DOMAIN="anlage.test", VM_AMI_SECRET="probe", SIP_GW_NAME="")
 os.environ.pop("CME_HOST", None)
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
@@ -137,6 +137,74 @@ check("21@anlage.test md5:" in pw and "; LABa" in pw and "; LABgig" in pw, "Kama
 ger = {a["nummer"]: [g["name"] for g in a["geraete"]] for a in c.get("/api/anlage").get_json()["anschluesse"]}
 check(ger == {"21": ["LABa", "LABgig"], "22": [], "23": []}, f"Geräte je Anschluss {ger}")
 
+# --- Postfächer ---
+def nachricht(box, ordner, n):
+    o = Path(d + f"/spool/default/{box}/{ordner}")
+    o.mkdir(parents=True, exist_ok=True)
+    (o / f"msg{n:04d}.txt").write_text(f"[message]\ncallerid=<22>\norigtime=1\nmsg_id={box}{ordner}{n}\nduration=2\n")
+
+
+def fach(nr):
+    return next((p for p in c.get("/api/anlage").get_json()["postfaecher"] if p["nummer"] == nr), None)
+
+
+AN = {"eingeschaltet": True}
+nein("postfach", "21", "PIN", **AN)
+for pin in ("123", "12345678901", "12a4", "١٢٣٤", 1234):
+    nein("postfach", "21", "PIN", **AN, pin=pin)
+for sek in (4, 121, "viel", True):
+    nein("postfach", "21", "Klingelzeit", **AN, pin="0471", sekunden=sek)
+for adr in ("a,b@example.org", "a@example.org\nx", "keine", "a|b@example.org"):
+    nein("postfach", "21", "E-Mail", **AN, pin="0471", email=adr)
+nein("postfach", "99", "gibt es nicht", **AN, pin="0471")
+nein("postfach", "21", "ja oder nein", eingeschaltet="x", pin="0471")
+check(c.get("/api/anlage").get_json()["postfaecher"] == [], "nichts davon gespeichert")
+vorher = len(ami.befehle)
+ok("postfach", "21", **AN, pin="0471", sekunden=15, email="a@example.org")
+check(sorted(ami.befehle[vorher:]) == ["dialplan reload", "module reload app_voicemail.so"], f"nur Neuladen {ami.befehle[vorher:]}")
+ok("postfach", "21", **AN, sekunden=15, email="a@example.org")
+check(len(ami.befehle) == vorher + 2, "zweimal dasselbe lädt nichts neu")
+mb = Path(d + "/cfg/mailboxes.conf")
+check("21 => 0471,Thomas,a@example.org,," in mb.read_text() and mb.stat().st_mode & 0o777 == 0o640, "Datei für Asterisk, PIN behalten")
+check(fach("21") == {"nummer": "21", "eingeschaltet": True, "sekunden": 15, "email": "a@example.org", "neu": 0, "alt": 0}, f"{fach('21')}")
+check("0471" not in c.get("/api/anlage").get_data(as_text=True) and '"pin"' not in c.get("/api/anlage").get_data(as_text=True), "PIN nie in der Antwort")
+check(c.get("/api/anlage").get_json()["mail"] is False, "kein Mailserver")
+
+# am Telefon geänderte PIN: gilt weiter, bis hier eine neue gesetzt wird
+geheim = Path(d + "/spool/default/21/secret.conf")
+geheim.parent.mkdir(parents=True, exist_ok=True)
+geheim.write_text("[general]\npassword=9999\n")
+ok("postfach", "21", **AN, sekunden=20)
+check(geheim.exists() and fach("21")["email"] == "a@example.org", "Änderung ohne PIN und E-Mail behält beides")
+vorher = len(ami.befehle)
+ok("postfach", "21", **AN, pin="0471")
+check(not geheim.exists() and "module reload app_voicemail.so" in ami.befehle[vorher:], "neue PIN gilt, auch wenn sie hier schon stand")
+
+for n in range(2):
+    nachricht("21", "INBOX", n)
+nachricht("21", "Old", 0)
+nachricht("22", "INBOX", 0)
+check((fach("21")["neu"], fach("21")["alt"]) == (2, 1), "Zahl der Nachrichten")
+ok("postfach", "21", eingeschaltet=False)
+check("21 =>" not in mb.read_text() and (fach("21")["eingeschaltet"], fach("21")["neu"]) == (False, 2), "abgeschaltet: Nachrichten bleiben")
+ok("postfach", "21", **AN)
+check("21 => 0471," in mb.read_text(), "wieder an: PIN von vorher")
+ok("postfach", "30", **AN, pin="5555")
+check("30 => 5555,Alle," in mb.read_text(), "Postfach einer Gruppe")
+ok("anschluss", "23", name="Flur, neu", standort=1)
+ok("postfach", "23", eingeschaltet=False)
+check(fach("23") is None, "nie eingeschaltet: nichts gespeichert")
+
+ok("postfach", "23", **AN, pin="1234")
+for n in range(2):
+    nachricht("23", "INBOX", n)
+r = c.delete("/api/anlage/anschluss/23")
+check(r.status_code == 400 and "2 Nachrichten" in r.get_json()["error"] and fach("23")["neu"] == 2, "Löschen nennt die Nachrichten")
+check(c.delete("/api/anlage/anschluss/23?nachrichten=1").get_json()["ok"] and fach("23") is None
+      and not Path(d + "/spool/default/23").exists() and Path(d + "/spool/default/22").exists(), "gelöscht samt Nachrichten")
+ok("anschluss", "23", neu=True, name="Flur", standort=1)
+check(c.delete("/api/anlage/postfach/21").status_code == 404, "Postfächer werden abgeschaltet, nicht gelöscht")
+
 # --- Löschen ---
 r = c.delete("/api/anlage/anschluss/21").get_json()
 check(not r["ok"] and all(t in r["error"] for t in ("LABa", "LABgig", "30")), f"Löschen nennt die Hindernisse: {r.get('error')}")
@@ -146,7 +214,7 @@ check(c.delete("/api/anlage/anschluss/23").status_code == 400, "zweimal löschen
 # --- Wählplan ---
 f = Path(d + "/cfg/extensions_anlage.conf")
 check("exten => 21,1," in f.read_text() and "exten => 23,1," not in f.read_text(), "Wählplan geschrieben")
-check(ami.befehle.count("module reload res_pjsip.so") == 1 and set(ami.befehle) == {"dialplan reload", "module reload res_pjsip.so"},
+check(ami.befehle.count("module reload res_pjsip.so") == 1 and set(ami.befehle) == {"dialplan reload", "module reload res_pjsip.so", "module reload app_voicemail.so"},
       "Leitungen nur beim Start geladen, danach nur der Wählplan")
 n = len(ami.befehle)
 ok("anschluss", "22", name="Küche", standort=1)

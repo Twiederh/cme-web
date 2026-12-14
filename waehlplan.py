@@ -1,8 +1,8 @@
 """
 waehlplan.py - Wählplan für Asterisk als eigene Anlage (ANLAGE=asterisk)
 
-Reine Funktionen: Daten aus der Datenbank -> Text der Dateien cme/extensions_anlage.conf und cme/pjsip_anlage.conf. Die festen Kontexte
-(anrufer, zum-geraet, holen, raus, notruf, herein) stehen in asterisk/etc-anlage/extensions.conf.
+Reine Funktionen: Daten aus der Datenbank -> Text der Dateien cme/extensions_anlage.conf, cme/pjsip_anlage.conf und cme/mailboxes.conf.
+Die festen Kontexte (anrufer, zum-geraet, holen, raus, notruf, herein, aufsprechen) stehen in asterisk/etc-anlage/extensions.conf.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from urllib.parse import quote
 
 WIEDERHOLEN = 30    # Sekunden bis zum nächsten Anmeldeversuch, wenn die Gegenstelle nicht antwortet
-KLINGELN = 60       # Sekunden, einzelner Anschluss
+KLINGELN = 60       # Sekunden, einzelner Anschluss ohne Postfach
 KOPF = "; von cme-web erzeugt, Änderungen gehen verloren\n"
 
 
@@ -24,6 +24,7 @@ class Daten:
     gruppen: list
     rufnummern: list
     leitungen: list
+    postfaecher: list | tuple = ()
 
 
 def text(name: str) -> str:
@@ -51,7 +52,26 @@ def _klingeln(nummern: list[str], sekunden: int) -> str:
     return f" same => n(klingeln),Dial({ziele},{int(sekunden)},${{WAHLOPTION}}rb(zum-geraet^s^1(${{GERAET}})))"
 
 
+def _postfaecher(d: Daten) -> dict[str, dict]:
+    return {p["nummer"]: p for p in d.postfaecher if p["eingeschaltet"]}
+
+
+def mailboxes(d: Daten) -> str:
+    """Postfächer für app_voicemail: Nummer => PIN,Name,E-Mail,Pager,Optionen"""
+    namen = {x["nummer"]: text(x["name"]) for x in [*d.anschluesse, *d.gruppen]}
+    out = KOPF
+    for n, p in _postfaecher(d).items():
+        out += f"{n} => {p['pin']},{namen.get(n) or n},{p['email']}" + (",,attach=yes|delete=no" if p["email"] else "") + "\n"
+    return out
+
+
 def extensions(d: Daten) -> str:
+    faecher = _postfaecher(d)
+
+    def danach(nummer: str) -> list[str]:
+        """Niemand hat abgenommen"""
+        return [f" same => n,Set(POSTFACH={nummer})", " same => n,Goto(aufsprechen,s,1)"] if nummer in faecher else [" same => n,Hangup()"]
+
     out = [KOPF + "[von-geraet]",
            "; Übernehmen (INVITE mit Replaces) braucht ein vorhandenes Ziel, der Wählplan läuft dabei nicht",
            "exten => uebernehmen,1,Hangup(21)",
@@ -64,10 +84,11 @@ def extensions(d: Daten) -> str:
                 " same => n,Set(FREMD=$[${LEN(${EXTEN})} - ${LEN(${GEWAEHLT})}])",
                 " same => n,Goto(raus,s,1)"]
     for a in d.anschluesse:
-        out += [f"exten => {a['nummer']},1,Gosub(anrufer,s,1)", _klingeln([a["nummer"]], KLINGELN), " same => n,Hangup()"]
+        out += [f"exten => {a['nummer']},1,Gosub(anrufer,s,1)",
+                _klingeln([a["nummer"]], faecher[a["nummer"]]["sekunden"] if a["nummer"] in faecher else KLINGELN), *danach(a["nummer"])]
     for g in d.gruppen:
-        out += [f"exten => {g['nummer']},1,Gosub(anrufer,s,1)", _klingeln(g["mitglieder"], g["sekunden"]),
-                " same => n,Hangup()"]
+        out += [f"exten => {g['nummer']},1,Gosub(anrufer,s,1)", _klingeln(g["mitglieder"], g["sekunden"]), *danach(g["nummer"])]
+    out += ["", "; eingeschaltete Postfächer", "[postfach]", *(f"exten => {n},1,Return()" for n in faecher)]
     out += ["", "; Nummer und Name am Kanal eines Anschlusses, für den Anrufer und den Angerufenen", "[anschluss]"]
     for a in d.anschluesse:
         n = a["nummer"]

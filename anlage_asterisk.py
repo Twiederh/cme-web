@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sqlite3
 import threading
 import time
@@ -22,6 +23,7 @@ import waehlplan
 from db import open_db
 from halten import Halten
 from geheim import Geheim
+from nachrichten import list_messages
 from phoneapp import AppError
 
 BASE = Path(__file__).resolve().parent
@@ -35,8 +37,11 @@ RE_HOST = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
 RE_E164 = re.compile(r"\+[1-9][0-9]{6,14}")
 RE_ANMELDUNG = re.compile(r"^\s*leitung-(\d+)/.*\s(Registered|Unregistered|Rejected|Stopped)\b(?:\s*\(exp\. (\d+)s( ago)?\))?", re.M)
 RE_CONTACT = re.compile(r"^\s*Contact:\s+leitung-(\d+)/.*\s(Avail|Unavail|NonQual|Unknown|Created|Removed)\b", re.M)
+RE_PIN = re.compile(r"[0-9]{4,10}")
+RE_EMAIL = re.compile(r"[A-Za-z0-9_+][A-Za-z0-9._%+-]{0,63}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
 RE_MINUTEN = re.compile(r"/minuten/(\d+)/(\d{8})\s*:\s*(\d+)")
-NEULADEN = {"extensions_anlage.conf": "dialplan reload", "pjsip_anlage.conf": "module reload res_pjsip.so"}
+# Postfächer vor dem Wählplan, der dorthin verweist
+NEULADEN = {"mailboxes.conf": "module reload app_voicemail.so", "extensions_anlage.conf": "dialplan reload", "pjsip_anlage.conf": "module reload res_pjsip.so"}
 
 _PROVIDER = {"port": 5060, "transport": "udp", "anmelden": 1, "format": "e164", "gerufen": "to", "absender": "pai",
              "ausland": 0, "minuten": 120, "gleichzeitig": 2, "benutzer": ""}
@@ -145,6 +150,7 @@ class AsteriskAnlage:
         self.db = open_db(cfgdir)
         self.dir = Path(cfgdir)
         self.geheim = Geheim(Path(os.environ.get("ANLAGE_KEY_FILE", "").strip() or self.dir / "anlage.key"))
+        self.spool = Path(os.environ.get("VM_SPOOL_DIR", "").strip() or "/data/voicemail")
         self.host_ip = os.environ.get("VM_HOST_IP", "").strip()
         self.ami = None if demo else ami_verbindung()
         self.demo = demo
@@ -176,7 +182,17 @@ class AsteriskAnlage:
             anschluesse=alle("SELECT * FROM anschluss ORDER BY nummer"),
             gruppen=[{**g, "mitglieder": json.loads(g["mitglieder"])} for g in alle("SELECT * FROM gruppe ORDER BY nummer")],
             rufnummern=alle("SELECT * FROM rufnummer ORDER BY e164"),
-            leitungen=leitungen)
+            leitungen=leitungen,
+            postfaecher=alle("SELECT * FROM postfach ORDER BY nummer"))
+
+    def postfaecher(self, d: waehlplan.Daten) -> list[dict]:
+        """Für die Oberfläche: ohne PIN, mit Zahl der Nachrichten"""
+        out = []
+        for p in d.postfaecher:
+            ordner = [m["folder"] for m in list_messages(self.spool, p["nummer"])]
+            out.append({"nummer": p["nummer"], "eingeschaltet": bool(p["eingeschaltet"]), "sekunden": p["sekunden"],
+                        "email": p["email"], "neu": ordner.count("INBOX"), "alt": ordner.count("Old")})
+        return out
 
     def verbraucht(self) -> dict[int, int]:
         """Leitung -> heute abgehend vertelefonierte Sekunden, beendete Gespräche"""
@@ -254,6 +270,7 @@ class AsteriskAnlage:
             try:
                 for name, text, rechte in (
                         ("pjsip_anlage.conf", waehlplan.pjsip(self.daten(klartext=True), self.host_ip), 0o640),
+                        ("mailboxes.conf", waehlplan.mailboxes(self.daten()), 0o640),
                         ("extensions_anlage.conf", waehlplan.extensions(self.daten()), 0o644)):
                     datei = self.dir / name
                     if datei.exists() and datei.read_text(encoding="utf-8") == text:
@@ -380,6 +397,42 @@ class AsteriskAnlage:
         c.execute("INSERT INTO rufnummer (e164, leitung, ziel) VALUES (?, ?, ?) ON CONFLICT (e164) DO UPDATE "
                   "SET leitung = excluded.leitung, ziel = excluded.ziel", (key, l["id"], ziel))
 
+    def _postfach(self, c, d: waehlplan.Daten, key: str, b: dict) -> None:
+        self._vorhanden(d.anschluesse + d.gruppen, "nummer", key, "Die Nummer")
+        alt = next((p for p in d.postfaecher if p["nummer"] == key), {})
+        an = b.get("eingeschaltet", bool(alt.get("eingeschaltet", True)))
+        if not isinstance(an, bool):
+            raise AnlageError("Postfach eingeschaltet: ja oder nein.")
+        pin, neue_pin = alt.get("pin", ""), b.get("pin") or ""        # fehlt oder leer: alte behalten
+        if neue_pin:
+            if not isinstance(neue_pin, str) or not RE_PIN.fullmatch(neue_pin):
+                raise AnlageError("PIN: 4 bis 10 Ziffern.")
+            pin = neue_pin
+        elif not pin:
+            if not an:
+                return                # nie eingeschaltet gewesen
+            raise AnlageError("PIN fehlt, 4 bis 10 Ziffern.")
+        sek = str(b.get("sekunden", alt.get("sekunden", 25)))
+        if not re.fullmatch(r"[0-9]{1,3}", sek) or not 5 <= int(sek) <= 120:
+            raise AnlageError("Klingelzeit: 5 bis 120 Sekunden.")
+        email = b.get("email", alt.get("email", "")) or ""
+        if email and (not isinstance(email, str) or len(email) > 200 or not RE_EMAIL.fullmatch(email)):
+            raise AnlageError("E-Mail: eine einzelne Adresse.")
+        if neue_pin:
+            # Eine am Telefon geänderte PIN steht im Spool und ginge vor. Asterisk liest sie nur neu, wenn sich
+            # mailboxes.conf geändert hat, auch wenn dort dieselbe PIN steht.
+            datei = self.dir / "mailboxes.conf"
+            try:
+                (self.spool / "default" / key / "secret.conf").unlink(missing_ok=True)
+                if datei.exists():
+                    os.utime(datei)
+            except OSError as e:
+                raise AnlageError(f"Die PIN lässt sich nicht ändern: {e}") from None
+            self.offen.add(datei.name)
+        c.execute("INSERT INTO postfach (nummer, eingeschaltet, pin, sekunden, email) VALUES (?, ?, ?, ?, ?) "
+                  "ON CONFLICT (nummer) DO UPDATE SET eingeschaltet = excluded.eingeschaltet, pin = excluded.pin, "
+                  "sekunden = excluded.sekunden, email = excluded.email", (key, int(an), pin, int(sek), email))
+
     def speichern(self, art: str, key: str, b: dict) -> dict:
         with self.lock:
             d, c, neu = self.daten(), self.db.anlage(), b.get("neu") is True
@@ -387,6 +440,8 @@ class AsteriskAnlage:
                 return self._leitung(c, d, key, b)
             if art == "rufnummer":
                 self._rufnummer(c, d, key, b, neu)
+            elif art == "postfach":
+                self._postfach(c, d, key, b)
             elif art == "standort":
                 werte = {"name": _name(b), "vorwahl": str(b.get("vorwahl") or "").strip().removeprefix("0")}
                 if not re.fullmatch(r"([1-9][0-9]{1,4})?", werte["vorwahl"]):
@@ -434,7 +489,8 @@ class AsteriskAnlage:
                           "sekunden = excluded.sekunden", (key, _name(b), json.dumps(wer), int(sek)))
             return {}
 
-    def loeschen(self, art: str, key: str) -> None:
+    def loeschen(self, art: str, key: str, nachrichten: bool = False) -> None:
+        """nachrichten: auch, wenn im Postfach noch welche liegen"""
         with self.lock:
             d, c = self.daten(), self.db.anlage()
             if art == "standort":
@@ -463,7 +519,32 @@ class AsteriskAnlage:
                 sql, wert = f"DELETE FROM {art} WHERE nummer = ?", key
             if stoert:
                 raise AnlageError("Wird noch benutzt: " + ", ".join(stoert) + ".")
-            c.execute(sql, (wert,))
+            if art not in ("anschluss", "gruppe"):
+                c.execute(sql, (wert,))
+                return
+            n = len(list_messages(self.spool, key))
+            if n and not nachrichten:
+                raise AnlageError(f"Im Postfach {'liegt noch 1 Nachricht' if n == 1 else f'liegen noch {n} Nachrichten'}.")
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                c.execute(sql, (wert,))
+                c.execute("DELETE FROM postfach WHERE nummer = ?", (key,))
+                c.execute("COMMIT")
+            except BaseException:
+                if c.in_transaction:
+                    c.execute("ROLLBACK")
+                raise
+
+    def postfach_leeren(self, nummer: str) -> str:
+        """Nachrichten und Ansagen eines gelöschten Postfachs entfernen, sonst bekäme sie der Nächste mit dieser Nummer.
+        Erst, wenn Asterisk das Postfach nicht mehr kennt. Ergebnis: Warnung"""
+        try:
+            shutil.rmtree(self.spool / "default" / nummer)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            return f"Die Nachrichten von {nummer} ließen sich nicht löschen: {e}"
+        return ""
 
 
 def register(app, router, demo: bool, cfgdir: Path) -> None:
@@ -514,6 +595,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                                    "verbraucht": verbraucht.get(l["id"], 0)} for l in d.leitungen],
                        hinweise=hinweise(d, zustand, verbraucht), vorgaben=LEITUNG_ARTEN,
                        einstellungen=an.einstellungen(), meldung=" ".join([an.meldung, *db.problems()]).strip(),
+                       postfaecher=an.postfaecher(d), mail=bool(os.environ.get("VM_SMTP_USER", "").strip()),
                        anschluesse=[{**a, "geraete": an.geraete(a["nummer"])} for a in d.anschluesse])
 
     def geaendert(**mehr):
@@ -532,7 +614,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
 
     @app.put("/api/anlage/<art>/<key>")
     def anlage_put(art, key):
-        if art not in ARTEN:
+        if art not in (*ARTEN, "postfach"):
             abort(404)
         b = request.get_json(force=True, silent=True)
         if not isinstance(b, dict):
@@ -551,8 +633,10 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     def anlage_delete(art, key):
         if art not in ARTEN:
             abort(404)
-        an.loeschen(art, key)
-        return geaendert()
+        an.loeschen(art, key, request.args.get("nachrichten") == "1")
+        an.schreiben()
+        warnung = an.postfach_leeren(key) if art in ("anschluss", "gruppe") else ""
+        return jsonify(ok=True, warnung=" ".join(w for w in (an.meldung, warnung) if w))
 
     an.schreiben()
     if an.ami:

@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 DATEI = "cme-web.db"
-VERSION = 3                 # höchster Stand, den diese Fassung kennt
+VERSION = 4                 # höchster Stand, den diese Fassung kennt
 VERSION_CME = 1             # reicht für den Betrieb mit der CME, siehe Db.anlage
 NAMEN = ("cme-acme", "cme-apps", "cme-conf", "cme-jitsi", "cme-phoneapp", "cme-phoneapp-creds",
          "cme-phoneapp-mobile", "cme-queues", "cme-recording", "cme-sharedline", "cme-sharedline-apps",
@@ -76,6 +76,14 @@ SCHEMA = [
         ausland      INTEGER NOT NULL DEFAULT 0,
         minuten      INTEGER NOT NULL DEFAULT 120,    -- je Tag, abgehend
         gleichzeitig INTEGER NOT NULL DEFAULT 2
+    )"""],
+    # Voicemail
+    ["""CREATE TABLE IF NOT EXISTS postfach (
+        nummer        TEXT PRIMARY KEY,               -- Anschluss oder Gruppe
+        eingeschaltet INTEGER NOT NULL DEFAULT 1,
+        pin           TEXT NOT NULL,                  -- gilt, bis jemand sie am Telefon ändert (secret.conf im Spool)
+        sekunden      INTEGER NOT NULL DEFAULT 25,    -- Klingelzeit, nur Anschluss
+        email         TEXT NOT NULL DEFAULT ''
     )"""],
 ]
 
