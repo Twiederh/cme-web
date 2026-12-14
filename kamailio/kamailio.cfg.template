@@ -1394,7 +1394,7 @@ route[PUSH] {
 				+ "&pn-provider=" + $(var(addr){uri.param,pn-provider})
 				+ "&call-id=" + $(ci{s.escape.param})
 				+ "&from-uri=" + $(fu{s.escape.param})
-				+ "&from-name=" + $(fn{s.escape.param})
+				+ "&from-name-hex=" + $(fn{s.encode.hexa})      # s.escape.param liefert bei Umlauten nichts
 				+ "&uid=" + $(var(inst){s.escape.param})
 				+ "&video=" + $var(video);
 			$var(rc) = http_client_query("$var(url)", "$var(res)");

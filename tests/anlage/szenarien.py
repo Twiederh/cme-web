@@ -38,7 +38,7 @@ class Lab:
     def __init__(self):
         self.phones = []
 
-    def phone(self, name: str, app: bool = False) -> Phone:
+    def phone(self, name: str, app: str = "") -> Phone:
         number, password = DEVICES[name]
         p = Phone(name, number, password, (HOST_IP, 5062), DOMAIN, HOST_IP, 0, TONES[name])
         p.app = app
@@ -413,7 +413,7 @@ def s24_lange_klingeln(lab):
 @scenario
 def s25_hinweis_am_tischtelefon(lab):
     """Gehalten: Tischtelefone der Nummer bekommen den Hinweis auf *8, nicht das haltende Gerät und nicht die Apps"""
-    app = lab.phone("LABb", app=True)
+    app = lab.phone("LABb", app=";cme-srtp=1")
     a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
     for halter, anderer, anruf in ((a, b, lambda: connect(c, a)), (b, a, lambda: connect(b, c)[::-1])):
         dc, dh = anruf()
@@ -432,6 +432,20 @@ def s25_hinweis_am_tischtelefon(lab):
         hoeren_sich(d, dc)
         d.hangup()
         time.sleep(0.5)
+
+
+@scenario
+def s26_name_im_push(lab):
+    """Der Anrufername kommt auch mit Umlauten im Push an"""
+    lab.phone("LABa", app=f";cme-srtp=1;pn-provider=apns;pn-prid={'ab' * 32}:voip;pn-param=TEAM.app.voip")
+    c = lab.phone("LABc")
+    d = c.call("21")
+    ende, von = time.time() + 15, None            # das Relay schreibt seinen Stand alle 5 s
+    while not von and time.time() < ende:
+        time.sleep(0.5)
+        von = (ruf("GET", "/api/phoneapp")["relay"].get("last_push") or {}).get("from")
+    d.hangup()
+    check(von == "Küche", f"Name im Push: {von!r}")
 
 
 @scenario

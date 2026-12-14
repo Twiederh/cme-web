@@ -244,7 +244,7 @@ class Phone:
                  port: int, tone: int):
         self.device, self.number, self.password, self.server = device, number, password, server
         self.domain, self.local_ip, self.port, self.tone = domain, local_ip, port, tone
-        self.app = False                              # meldet sich wie die Apps an (cme-srtp=1)
+        self.app = ""                                 # Parameter im Contact, mit denen sich die Apps zu erkennen geben
         self.texte: list[str] = []                    # empfangene SIP-Nachrichten (MESSAGE)
         self.hz = 0                                   # > 0: hörbarer Ton für Menschen statt des festen Werts
         self.dialogs: dict[str, Dialog] = {}
@@ -261,7 +261,7 @@ class Phone:
     # ---- Nachrichten bauen ----
     @property
     def contact(self) -> str:
-        return f"<sip:{self.number}@{self.local_ip}:{self.port}{';cme-srtp=1' if self.app else ''}>"
+        return f"<sip:{self.number}@{self.local_ip}:{self.port}{self.app}>"
 
     def _build(self, method, uri, frm, to, call_id, cseq, extra=(), body="", branch=None) -> tuple[bytes, str]:
         branch = branch or "z9hG4bK" + secrets.token_hex(8)
