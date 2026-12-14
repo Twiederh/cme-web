@@ -171,6 +171,8 @@ Das ist ein eigener Stack, `docker-compose.anlage.yml`. Am Betrieb mit CME ände
 | `SIP_DOMAIN` | SIP-Domain der Geräte (Vorgabe `anlage.local`) |
 | `APNS_TEAM_ID` | Apple-Team-ID für Push an iOS (optional) |
 | `NETZ` | erste drei Stellen des internen Netzes, falls `172.30.77` belegt ist |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | Mailserver für Sprachnachrichten und QR-Codes (optional, Port 587 = STARTTLS, 465 = TLS) |
+| `WHISPER_URL` | Whisper-Dienst für die Abschrift in der E-Mail, z. B. `http://whisper:9000` (optional) |
 
 2. `docker compose -f docker-compose.anlage.yml up -d`
 3. `http://<HOST_IP>:8080` öffnen und im Tab **Anlage** einrichten:
@@ -189,9 +191,15 @@ Oben im Tab stehen Hinweise, solange etwas fehlt, zum Beispiel eine Notrufleitun
   110 und 112 gehen immer.
 - **Halten:** Hält ein Gerät ein Gespräch, können die anderen Geräte der Nummer es übernehmen, Tischtelefone durch
   Abheben beim kurzen Klingeln oder mit `*8`.
+- **Voicemail:** Beim Anschluss oder bei der Gruppe unter „Bearbeiten“ den Haken **Postfach** setzen und eine PIN vergeben.
+  Anrufe gehen nach der Klingelzeit ins Postfach, sofort bei besetzt, abgelehnt oder wenn kein Gerät angemeldet ist. Abhören
+  in der App, auf der Benutzerseite oder am Telefon: `*98` öffnet das eigene Postfach ohne PIN, `*98<Nummer>` ein anderes
+  mit PIN, etwa `*9830` das der Gruppe 30. Eigene Ansagen nimmt man über `*98` auf. Mitglieder sehen die Nachrichten ihrer
+  Gruppen; was einer löscht, ist für alle weg. Die Nachrichten liegen im Volume `spool`. Höchstens 3 Minuten je Nachricht und
+  100 je Postfach.
 - **Geprüft** ist bisher ein Anbieter (Deutsche Giganetz). Fritz!Box, TK-Anlage, andere Anbieter und der Notruf liefen nur
   gegen ein simuliertes Amt, TCP und TLS zum Anbieter noch gar nicht.
-- **Fehlt noch:** Voicemail, Aufzeichnung und Konferenzen ohne CME.
+- **Fehlt noch:** Aufzeichnung, Ansagemenüs und Konferenzen ohne CME.
 
 ## Ohne Docker (zum Testen auf dem Mac)
 
