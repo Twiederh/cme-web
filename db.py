@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 DATEI = "cme-web.db"
-VERSION = 2                 # höchster Stand, den diese Fassung kennt
+VERSION = 3                 # höchster Stand, den diese Fassung kennt
 VERSION_CME = 1             # reicht für den Betrieb mit der CME, siehe Db.anlage
 NAMEN = ("cme-acme", "cme-apps", "cme-conf", "cme-jitsi", "cme-phoneapp", "cme-phoneapp-creds",
          "cme-phoneapp-mobile", "cme-queues", "cme-recording", "cme-sharedline", "cme-sharedline-apps",
@@ -58,6 +58,25 @@ SCHEMA = [
         leitung INTEGER NOT NULL,
         ziel    TEXT NOT NULL                         -- Anschluss oder Gruppe
     )""", "INSERT OR IGNORE INTO standort (id, name) VALUES (1, 'Zentrale')"],
+    # Leitungen nach draußen
+    ["""CREATE TABLE IF NOT EXISTS leitung (
+        id           INTEGER PRIMARY KEY,
+        name         TEXT NOT NULL,
+        art          TEXT NOT NULL,                   -- provider | fritzbox | sip | trunk
+        standort     INTEGER NOT NULL REFERENCES standort(id),
+        host         TEXT NOT NULL,
+        port         INTEGER NOT NULL,
+        transport    TEXT NOT NULL,                   -- udp | tcp | tls
+        benutzer     TEXT NOT NULL DEFAULT '',
+        kennwort     BLOB,                            -- verschlüsselt, siehe geheim.py
+        anmelden     INTEGER NOT NULL DEFAULT 1,      -- 0: feste Adresse
+        format       TEXT NOT NULL,                   -- e164 (+49…) | ohneplus (49…) | national (0…)
+        gerufen      TEXT NOT NULL,                   -- wo die gerufene Nummer steht: ruri | to | fest
+        absender     TEXT NOT NULL,                   -- wo die eigene Nummer steht: from | pai | konto
+        ausland      INTEGER NOT NULL DEFAULT 0,
+        minuten      INTEGER NOT NULL DEFAULT 120,    -- je Tag, abgehend
+        gleichzeitig INTEGER NOT NULL DEFAULT 2
+    )"""],
 ]
 
 

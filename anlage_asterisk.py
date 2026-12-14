@@ -1,8 +1,8 @@
 """
 anlage_asterisk.py - Asterisk als eigene Telefonanlage (ANLAGE=asterisk), ohne Cisco CME
 
-Standorte, Anschlüsse und Gruppen liegen in den Tabellen von db.py. Daraus entsteht der Wählplan (waehlplan.py) als
-Datei im gemeinsamen Volume mit Asterisk. Geräte verwaltet weiter phoneapp.py, Kamailio prüft ihre Anmeldung.
+Standorte, Anschlüsse, Gruppen, Leitungen und Rufnummern liegen in den Tabellen von db.py. Daraus entstehen Wählplan und
+Leitungen (waehlplan.py) als Dateien im gemeinsamen Volume mit Asterisk. Geräte verwaltet weiter phoneapp.py, Kamailio prüft ihre Anmeldung.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import db
 import waehlplan
 from db import open_db
 from halten import Halten
+from geheim import Geheim
 from phoneapp import AppError
 
 BASE = Path(__file__).resolve().parent
@@ -28,6 +29,31 @@ TABS = ("anlage", "softphone", "users", "phonebook")
 NACHHOLEN = 10          # s, so oft wird ein gescheitertes Neuladen wiederholt
 RE_NUMMER = re.compile(r"[1-9][0-9]{1,4}")
 RE_NOTRUF = re.compile(r"11[0-9]?")       # 110, 112 und die übrigen 11x müssen immer nach draußen gehen
+
+
+RE_HOST = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
+RE_E164 = re.compile(r"\+[1-9][0-9]{6,14}")
+RE_ANMELDUNG = re.compile(r"^\s*leitung-(\d+)/.*\s(Registered|Unregistered|Rejected|Stopped)\b(?:\s*\(exp\. (\d+)s( ago)?\))?", re.M)
+RE_CONTACT = re.compile(r"^\s*Contact:\s+leitung-(\d+)/.*\s(Avail|Unavail|NonQual|Unknown|Created|Removed)\b", re.M)
+NEULADEN = {"extensions_anlage.conf": "dialplan reload", "pjsip_anlage.conf": "module reload res_pjsip.so"}
+
+_PROVIDER = {"port": 5060, "transport": "udp", "anmelden": 1, "format": "e164", "gerufen": "to", "absender": "pai",
+             "ausland": 0, "minuten": 120, "gleichzeitig": 2, "benutzer": ""}
+LEITUNG_ARTEN = {      # Vorgaben je Art, alles änderbar
+    "provider": _PROVIDER,
+    "sip": _PROVIDER,
+    "fritzbox": {**_PROVIDER, "format": "national", "gerufen": "fest", "absender": "konto"},
+    "trunk": {**_PROVIDER, "anmelden": 0, "gerufen": "ruri", "absender": "from"},
+}
+LEITUNG_WAHL = {       # Feld -> (erlaubte Werte, Meldung)
+    "transport": (("udp", "tcp", "tls"), "Transport: udp, tcp oder tls."),
+    "format": (("e164", "ohneplus", "national"), "Format: e164, ohneplus oder national."),
+    "gerufen": (("ruri", "to", "fest"), "Gerufene Rufnummer: ruri, to oder fest."),
+    "absender": (("from", "pai", "konto"), "Absender: from, pai oder konto."),
+}
+LEITUNG_ZAHL = {       # Feld -> (kleinster, größter Wert, Name)
+    "port": (1, 65535, "Port"), "minuten": (1, 1440, "Minuten je Tag"), "gleichzeitig": (1, 50, "Gleichzeitige Gespräche"),
+}
 
 
 class AnlageError(ValueError):
@@ -71,26 +97,64 @@ class AsteriskAnlage:
 
     def __init__(self, cfgdir: Path, demo: bool = False):
         self.db = open_db(cfgdir)
-        self.datei = Path(cfgdir) / "extensions_anlage.conf"
+        self.dir = Path(cfgdir)
+        self.geheim = Geheim(Path(os.environ.get("ANLAGE_KEY_FILE", "").strip() or self.dir / "anlage.key"))
+        self.host_ip = os.environ.get("VM_HOST_IP", "").strip()
         self.ami = None if demo else ami_verbindung()
         self.demo = demo
         self.lock = threading.RLock()
         self.meldung = ""                  # warum Asterisk den Stand noch nicht hat
         self.halten: Halten | None = None  # register()
-        self.offen = not demo              # nach dem Start einmal neu laden: der letzte Versuch kann gescheitert sein
+        # Dateien, die Asterisk noch laden muss. Nach dem Start alle: der letzte Versuch kann gescheitert sein
+        self.offen = set() if demo else set(NEULADEN)
 
     # ---------- Daten ----------
 
-    def daten(self) -> waehlplan.Daten:
+    def daten(self, klartext: bool = False) -> waehlplan.Daten:
+        """klartext: Leitungen mit Kennwort, nur für die Datei an Asterisk; unlesbare fehlen dann. Sonst steht statt des
+        Kennworts nur da, ob es gesetzt und lesbar ist."""
         c = self.db.anlage()
         def alle(sql):
             return [dict(r) for r in c.execute(sql)]
+        leitungen = []
+        for l in alle("SELECT * FROM leitung ORDER BY id"):
+            blob = l.pop("kennwort")
+            pw = self.geheim.auf(blob) if blob else None
+            lesbar = not blob or pw is not None
+            if not klartext:
+                leitungen.append({**l, "kennwort_gesetzt": bool(blob), "kennwort_lesbar": lesbar})
+            elif lesbar:
+                leitungen.append({**l, "kennwort": pw})
         return waehlplan.Daten(
             standorte=alle("SELECT * FROM standort ORDER BY id"),
             anschluesse=alle("SELECT * FROM anschluss ORDER BY nummer"),
             gruppen=[{**g, "mitglieder": json.loads(g["mitglieder"])} for g in alle("SELECT * FROM gruppe ORDER BY nummer")],
             rufnummern=alle("SELECT * FROM rufnummer ORDER BY e164"),
-            leitungen=[])
+            leitungen=leitungen)
+
+    def zustand(self, leitungen: list) -> dict[int, str]:
+        """Leitung -> angemeldet, abgelehnt, nicht erreichbar, ohne Anmeldung oder "" (unbekannt)"""
+        if not leitungen or not self.ami:
+            return {}
+        try:
+            an = {int(m[1]): m for m in RE_ANMELDUNG.finditer(self.ami.command("pjsip show registrations"))}
+            da = {int(m[1]): m[2] for m in RE_CONTACT.finditer(self.ami.command("pjsip show contacts"))}
+        except OSError:
+            return {}
+        out = {}
+        for l in leitungen:
+            i = l["id"]
+            if not l["anmelden"]:
+                out[i] = {None: "", "Avail": "ohne Anmeldung"}.get(da.get(i), "nicht erreichbar")
+            elif i in an:
+                # „Rejected“ zeigt Asterisk auch, wenn niemand antwortet. Nur nach einer echten Ablehnung wartet es
+                # länger als WIEDERHOLEN; kurz vor dem nächsten Versuch steht hier deshalb „nicht erreichbar“.
+                _, status, rest, vorbei = an[i].groups()
+                out[i] = ("angemeldet" if status == "Registered" else
+                          "abgelehnt" if status == "Stopped" or (status == "Rejected" and not vorbei
+                                                                 and int(rest or 0) > waehlplan.WIEDERHOLEN)
+                          else "nicht erreichbar")
+        return out
 
     def einstellungen(self) -> dict:
         return {"hinweis_ruf": self.db.get("cme-anlage", {}).get("hinweis_ruf", True) is not False}
@@ -118,22 +182,29 @@ class AsteriskAnlage:
     # ---------- Asterisk ----------
 
     def schreiben(self) -> None:
-        """Wählplan schreiben. Asterisk lädt ihn nur neu, wenn er sich geändert hat oder das letzte Mal scheiterte."""
+        """Dateien für Asterisk schreiben. Es lädt nur neu, was sich geändert hat oder das letzte Mal scheiterte."""
         with self.lock:
             try:
-                text = waehlplan.extensions(self.daten())
-                if not self.datei.exists() or self.datei.read_text() != text:
-                    tmp = self.datei.with_name("." + self.datei.name + ".tmp")
-                    tmp.write_text(text)
-                    os.chmod(tmp, 0o644)
-                    self.offen = True
-                    tmp.replace(self.datei)
-                if self.offen and self.ami:
-                    self.ami.command("dialplan reload")
-                    self.offen = False
+                for name, text, rechte in (
+                        ("pjsip_anlage.conf", waehlplan.pjsip(self.daten(klartext=True), self.host_ip), 0o640),
+                        ("extensions_anlage.conf", waehlplan.extensions(self.daten()), 0o644)):
+                    datei = self.dir / name
+                    if datei.exists() and datei.read_text(encoding="utf-8") == text:
+                        continue
+                    tmp = self.dir / f".{name}.tmp"
+                    tmp.unlink(missing_ok=True)
+                    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, rechte), "w", encoding="utf-8") as f:
+                        f.write(text)
+                    self.offen.add(name)
+                    tmp.replace(datei)
+                if self.ami:
+                    for name in NEULADEN:
+                        if name in self.offen:
+                            self.ami.command(NEULADEN[name])
+                            self.offen.discard(name)
                 self.meldung = "" if not self.offen or self.ami or self.demo else "VM_AMI_SECRET ist nicht gesetzt, Asterisk lädt Änderungen nicht."
             except OSError as e:
-                self.offen = True
+                self.offen = self.offen or {"extensions_anlage.conf"}      # damit nachholen() es wieder versucht
                 self.meldung = f"Asterisk hat die Änderung noch nicht übernommen ({e}). cme-web versucht es weiter."
                 print(f"Anlage: {self.meldung}", flush=True)
 
@@ -165,19 +236,91 @@ class AsteriskAnlage:
     def _id(key) -> int | str:
         return int(key) if re.fullmatch(r"[0-9]{1,9}", str(key)) else str(key)
 
+    def _leitung(self, c, d: waehlplan.Daten, key: str, b: dict) -> dict:
+        alt = {} if key == "neu" else self._vorhanden(d.leitungen, "id", self._id(key), "Die Leitung")
+        art = b.get("art", alt.get("art"))
+        if art not in LEITUNG_ARTEN:
+            raise AnlageError("Art: provider, fritzbox, sip oder trunk.")
+        roh = {**LEITUNG_ARTEN[art], **alt, **b}
+        w = {"art": art, "name": _name(roh),
+             "standort": self._vorhanden(d.standorte, "id", self._id(roh.get("standort")), "Den Standort")["id"]}
+        w["host"] = str(roh.get("host") or "").strip(" ").lower()
+        if not RE_HOST.fullmatch(w["host"]) or w["host"] in (self.host_ip, "localhost", "127.0.0.1"):
+            raise AnlageError("Server: Name oder IP-Adresse der Gegenstelle, nicht die der eigenen Anlage.")
+        for feld, (erlaubt, meldung) in LEITUNG_WAHL.items():
+            if roh[feld] not in erlaubt:
+                raise AnlageError(meldung)
+            w[feld] = roh[feld]
+        for feld, (von, bis, was) in LEITUNG_ZAHL.items():
+            if not re.fullmatch(r"[0-9]{1,5}", str(roh[feld])) or not von <= int(roh[feld]) <= bis:
+                raise AnlageError(f"{was}: {von} bis {bis}.")
+            w[feld] = int(roh[feld])
+        for feld, was in (("anmelden", "Anmelden"), ("ausland", "Ausland")):
+            if roh[feld] not in (0, 1):          # auch True und False
+                raise AnlageError(f"{was}: ja oder nein.")
+            w[feld] = int(roh[feld])
+        w["benutzer"] = str(roh["benutzer"] or "").strip(" ")
+        if not re.fullmatch(r"[!-~]{0,100}", w["benutzer"]):
+            raise AnlageError("Benutzername: bis 100 Zeichen ohne Leerzeichen und Umlaute.")
+        # fehlt oder leer: altes behalten, null: entfernen
+        pw, gesetzt = b.get("kennwort", ""), alt.get("kennwort_gesetzt", False)
+        if pw is None:
+            gesetzt = False
+        elif pw != "":
+            if not isinstance(pw, str) or len(pw) > 128 or pw != pw.strip() or not pw.isprintable():
+                raise AnlageError("Kennwort: bis 128 Zeichen, keine Leerzeichen am Anfang oder Ende.")
+            gesetzt = True
+        if not w["benutzer"] and (w["anmelden"] or w["absender"] == "konto"):
+            raise AnlageError("Benutzername fehlt.")
+        if w["anmelden"] and not gesetzt:
+            raise AnlageError("Kennwort fehlt.")
+        if w["gerufen"] == "fest" and len([r for r in d.rufnummern if r["leitung"] == alt.get("id")]) > 1:
+            raise AnlageError("„fest“ geht nur, wenn die Leitung höchstens eine Rufnummer hat.")
+        if pw != "":
+            try:
+                w["kennwort"] = self.geheim.zu(pw) if pw else None
+            except OSError as e:
+                raise AnlageError(f"Das Kennwort lässt sich nicht speichern: {e}") from None
+        if alt:
+            c.execute(f"UPDATE leitung SET {', '.join(f'{k} = :{k}' for k in w)} WHERE id = :id", {**w, "id": alt["id"]})
+            return {}
+        return {"id": c.execute(f"INSERT INTO leitung ({', '.join(w)}) VALUES ({', '.join(':' + k for k in w)})", w).lastrowid}
+
+    def _rufnummer(self, c, d: waehlplan.Daten, key: str, b: dict, neu: bool) -> None:
+        if not RE_E164.fullmatch(key):
+            raise AnlageError("Rufnummer: mit Landesvorwahl, zum Beispiel +4961871111.")
+        if not neu:
+            self._vorhanden(d.rufnummern, "e164", key, "Die Rufnummer")
+        elif any(r["e164"] == key for r in d.rufnummern):
+            raise AnlageError(f"Die Rufnummer {key} gibt es schon.")
+        l = self._vorhanden(d.leitungen, "id", self._id(b.get("leitung")), "Die Leitung")
+        ziel = str(b.get("ziel") or "")
+        self._vorhanden(d.anschluesse + d.gruppen, "nummer", ziel, "Das Ziel")
+        if l["gerufen"] == "fest" and any(r["leitung"] == l["id"] and r["e164"] != key for r in d.rufnummern):
+            raise AnlageError(f"Die Leitung {l['name']} meldet die gerufene Nummer nicht, sie kann nur eine Rufnummer haben.")
+        c.execute("INSERT INTO rufnummer (e164, leitung, ziel) VALUES (?, ?, ?) ON CONFLICT (e164) DO UPDATE "
+                  "SET leitung = excluded.leitung, ziel = excluded.ziel", (key, l["id"], ziel))
+
     def speichern(self, art: str, key: str, b: dict) -> dict:
         with self.lock:
             d, c, neu = self.daten(), self.db.anlage(), b.get("neu") is True
-            if art == "standort":
+            if art == "leitung":
+                return self._leitung(c, d, key, b)
+            if art == "rufnummer":
+                self._rufnummer(c, d, key, b, neu)
+            elif art == "standort":
                 werte = {"name": _name(b), "vorwahl": str(b.get("vorwahl") or "").strip().removeprefix("0")}
                 if not re.fullmatch(r"([1-9][0-9]{1,4})?", werte["vorwahl"]):
                     raise AnlageError("Vorwahl: nur Ziffern, zum Beispiel 06187.")
                 if key == "neu":
                     cur = c.execute("INSERT INTO standort (name, vorwahl) VALUES (:name, :vorwahl)", werte)
                     return {"id": cur.lastrowid}
-                self._vorhanden(d.standorte, "id", self._id(key), "Den Standort")
-                c.execute("UPDATE standort SET name = :name, vorwahl = :vorwahl WHERE id = :id",
-                          {**werte, "id": self._id(key)})
+                alt = self._vorhanden(d.standorte, "id", self._id(key), "Den Standort")
+                notruf = b.get("notruf_leitung", alt["notruf_leitung"])
+                if notruf is not None:
+                    notruf = self._vorhanden(d.leitungen, "id", self._id(notruf), "Die Leitung")["id"]
+                c.execute("UPDATE standort SET name = :name, vorwahl = :vorwahl, notruf_leitung = :notruf WHERE id = :id",
+                          {**werte, "notruf": notruf, "id": alt["id"]})
             elif art == "anschluss":
                 if neu:
                     self._frei(d, key)
@@ -217,10 +360,20 @@ class AsteriskAnlage:
             d, c = self.daten(), self.db.anlage()
             if art == "standort":
                 s = self._vorhanden(d.standorte, "id", self._id(key), "Den Standort")
-                stoert = [f"Anschluss {a['nummer']}" for a in d.anschluesse if a["standort"] == s["id"]]
+                stoert = ([f"Anschluss {a['nummer']}" for a in d.anschluesse if a["standort"] == s["id"]]
+                          + [f"Leitung {l['name']}" for l in d.leitungen if l["standort"] == s["id"]])
                 if not stoert and len(d.standorte) == 1:
                     raise AnlageError("Der letzte Standort bleibt.")
                 sql, wert = "DELETE FROM standort WHERE id = ?", s["id"]
+            elif art == "leitung":
+                l = self._vorhanden(d.leitungen, "id", self._id(key), "Die Leitung")
+                stoert = ([f"Rufnummer {r['e164']}" for r in d.rufnummern if r["leitung"] == l["id"]]
+                          + [f"Notruf am Standort {s['name']}" for s in d.standorte if s["notruf_leitung"] == l["id"]])
+                sql, wert = "DELETE FROM leitung WHERE id = ?", l["id"]
+            elif art == "rufnummer":
+                self._vorhanden(d.rufnummern, "e164", key, "Die Rufnummer")
+                stoert = [f"Anschluss {a['nummer']}" for a in d.anschluesse if a["abgehend"] == key]
+                sql, wert = "DELETE FROM rufnummer WHERE e164 = ?", key
             else:
                 liste, was = (d.anschluesse, "Den Anschluss") if art == "anschluss" else (d.gruppen, "Die Gruppe")
                 self._vorhanden(liste, "nummer", key, was)
@@ -276,15 +429,17 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     @app.get("/api/anlage")
     def anlage_get():
         d = an.daten()
+        zustand = an.zustand(d.leitungen)
         return jsonify(ok=True, standorte=d.standorte, gruppen=d.gruppen, rufnummern=d.rufnummern,
-                       leitungen=d.leitungen, einstellungen=an.einstellungen(), meldung=" ".join([an.meldung, *db.problems()]).strip(),
+                       leitungen=[{**l, "zustand": zustand.get(l["id"], "")} for l in d.leitungen],
+                       einstellungen=an.einstellungen(), meldung=" ".join([an.meldung, *db.problems()]).strip(),
                        anschluesse=[{**a, "geraete": an.geraete(a["nummer"])} for a in d.anschluesse])
 
     def geaendert(**mehr):
         an.schreiben()
         return jsonify(ok=True, warnung=an.meldung, **mehr)
 
-    ARTEN = ("standort", "anschluss", "gruppe")
+    ARTEN = ("standort", "anschluss", "gruppe", "leitung", "rufnummer")
 
     @app.put("/api/anlage/einstellungen")
     def anlage_einstellungen():

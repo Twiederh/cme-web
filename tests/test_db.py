@@ -84,7 +84,7 @@ v1.close()
 a1 = db.Db(alt)
 check(a1.get("cme-users", {}) == {"users": {"a": {}}}, "Stand 1: Einstellungen bleiben")
 check([tuple(r) for r in a1.anlage().execute("SELECT id, name FROM standort")] == [(1, "Zentrale")]
-      and a1.anlage().execute("PRAGMA user_version").fetchone()[0] == 2, "Stand 1 → 2: Tabellen und erster Standort")
+      and a1.anlage().execute("PRAGMA user_version").fetchone()[0] == 3, "Stand 1 → 3: Tabellen und erster Standort")
 a1.anlage().execute("UPDATE standort SET name = 'Büro'"); a1.anlage().commit()
 check(db.Db(alt).anlage().execute("SELECT name FROM standort").fetchone()[0] == "Büro", "zweiter Start ändert nichts")
 
@@ -161,9 +161,9 @@ alt = Path(tempfile.mkdtemp())
 x = db.Db(alt)
 stand = lambda: x.connect().execute("PRAGMA user_version").fetchone()[0]
 check(stand() == 1, "Betrieb mit CME: Stand bleibt 1")
-check(x.anlage().execute("SELECT name FROM standort").fetchone()[0] == "Zentrale" and stand() == 2, "Betrieb ohne CME: Tabellen da")
+check(x.anlage().execute("SELECT name FROM standort").fetchone()[0] == "Zentrale" and stand() == 3, "Betrieb ohne CME: Tabellen da")
 x.put("cme-conf", {"a": 1})
 y = db.Db(alt)
-check(y.get("cme-conf", {}) == {"a": 1} and y.anlage().execute("SELECT count(*) FROM standort").fetchone()[0] == 1 and stand() == 2,
+check(y.get("cme-conf", {}) == {"a": 1} and y.anlage().execute("SELECT count(*) FROM standort").fetchone()[0] == 1 and stand() == 3,
       "erneutes Öffnen ändert nichts")
 print("alles ok")

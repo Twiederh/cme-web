@@ -1,5 +1,5 @@
 """Betrieb ohne CME: Anschlüsse, Gruppen, Standorte und Geräte (anlage_asterisk.py)"""
-import os, sys, tempfile, threading
+import contextlib, io, os, sys, tempfile, threading
 from pathlib import Path
 d = tempfile.mkdtemp()
 os.environ.update(ANLAGE="asterisk", CME_DEMO="", VM_CONFIG_DIR=d + "/cfg", PHONEAPP_DATA_DIR=d + "/push",
@@ -19,11 +19,13 @@ def check(cond, msg):
 class Ami:
     """Asterisk-Attrappe: zählt das Neuladen"""
     def __init__(self):
-        self.befehle, self.kaputt = [], False
+        self.befehle, self.kaputt, self.ausgabe = [], False, {}
 
     def command(self, cmd):
         if self.kaputt:
             raise ConnectionError("Asterisk startet noch")
+        if cmd.startswith("pjsip show"):
+            return self.ausgabe.get(cmd, "")
         self.befehle.append(cmd)
         return ""
 
@@ -44,17 +46,17 @@ c = app.test_client()
 an = app.config["ANLAGE"]
 
 
-def put(art, key, **w):
+def put(art, key, /, **w):
     r = c.put(f"/api/anlage/{art}/{key}", json=w)
     return r.status_code, r.get_json()
 
 
-def ok(art, key, **w):
+def ok(art, key, /, **w):
     s, j = put(art, key, **w)
     check(s == 200 and j["ok"], f"{art} {key} gespeichert {j.get('error', '')}")
 
 
-def nein(art, key, teil, **w):
+def nein(art, key, teil, /, **w):
     s, j = put(art, key, **w)
     check(s == 400 and teil in j["error"], f"abgelehnt: {art} {key} {w} -> {j.get('error')}")
 
@@ -144,7 +146,8 @@ check(c.delete("/api/anlage/anschluss/23").status_code == 400, "zweimal löschen
 # --- Wählplan ---
 f = Path(d + "/cfg/extensions_anlage.conf")
 check("exten => 21,1," in f.read_text() and "exten => 23,1," not in f.read_text(), "Wählplan geschrieben")
-check(set(ami.befehle) == {"dialplan reload"}, "nur der Wählplan wird neu geladen")
+check(ami.befehle.count("module reload res_pjsip.so") == 1 and set(ami.befehle) == {"dialplan reload", "module reload res_pjsip.so"},
+      "Leitungen nur beim Start geladen, danach nur der Wählplan")
 n = len(ami.befehle)
 ok("anschluss", "22", name="Küche", standort=1)
 ok("anschluss", "22", name="Küche", standort=1)
@@ -156,6 +159,119 @@ check("Asterisk" in c.get("/api/anlage").get_json()["meldung"], "Meldung in der 
 ami.kaputt = False
 an.schreiben()
 check(len(ami.befehle) == n + 2 and not c.get("/api/anlage").get_json()["meldung"], "Neuladen wird nachgeholt")
+
+# --- Leitungen ---
+PW = "Streng;Geheim-4711"
+pj = Path(d + "/cfg/pjsip_anlage.conf")
+def leitungen():
+    return {x["id"]: x for x in c.get("/api/anlage").get_json()["leitungen"]}
+protokoll = io.StringIO()
+with contextlib.redirect_stdout(protokoll), contextlib.redirect_stderr(protokoll):
+    s, j = put("leitung", "neu", name="Amt", art="provider", standort=1, host="sip.example.net", benutzer="konto1", kennwort=PW)
+    antwort = c.get("/api/anlage").get_data(as_text=True)
+check(s == 200 and j["id"] == 1, f"Leitung angelegt {j}")
+l = leitungen()[1]
+check({k: l[k] for k in ("port", "transport", "anmelden", "format", "gerufen", "absender", "ausland", "minuten", "gleichzeitig")}
+      == {"port": 5060, "transport": "udp", "anmelden": 1, "format": "e164", "gerufen": "to", "absender": "pai", "ausland": 0,
+          "minuten": 120, "gleichzeitig": 2}, "Vorgaben für Provider")
+check(l["kennwort_gesetzt"] and l["kennwort_lesbar"] and "kennwort" not in l, "Kennwort nur als Zustand")
+check(ami.befehle[-1] == "module reload res_pjsip.so", "Leitungen neu geladen")
+s, j = put("leitung", "neu", name="Box", art="fritzbox", standort=1, host="192.168.1.1", benutzer="620", kennwort=PW + "2")
+l = leitungen()[2]
+check((l["format"], l["gerufen"], l["absender"]) == ("national", "fest", "konto"), "Vorgaben für Fritz!Box")
+s, j = put("leitung", "neu", name="TK", art="trunk", standort=1, host="10.0.0.5")
+check(s == 200 and leitungen()[3]["anmelden"] == 0 and not leitungen()[3]["kennwort_gesetzt"], "TK-Anlage ohne Anmeldung")
+def klartext():
+    for f in Path(d).rglob("*"):
+        if f.is_file() and f != pj and "Geheim-4711".encode() in f.read_bytes():
+            yield f.name
+check(list(klartext()) == [] and "Geheim-4711" not in antwort + protokoll.getvalue(), "Klartext nirgends außer in der Datei für Asterisk")
+check("password = Streng\\;Geheim-4711\n" in pj.read_text() and pj.stat().st_mode & 0o777 == 0o640, "Datei für Asterisk, 0640")
+ok("leitung", "1", name="Amt 2", minuten=60)
+l = leitungen()[1]
+check(l["name"] == "Amt 2" and l["minuten"] == 60 and l["host"] == "sip.example.net" and "Geheim-4711\n" in pj.read_text(),
+      "Speichern ohne Kennwort und andere Felder behält sie")
+ok("leitung", "1", kennwort="")
+check(leitungen()[1]["kennwort_gesetzt"], "leeres Feld ändert das Kennwort nicht")
+basis = dict(name="x", art="sip", standort=1, host="h.example", benutzer="u", kennwort="p")
+for feld, wert, teil in (("host", "", "Server"), ("host", "a b", "Server"), ("host", "192.168.1.110", "Server"), ("port", 0, "Port"), ("port", "x", "Port"),
+                         ("transport", "ws", "Transport"), ("art", "isdn", "Art"), ("standort", 9, "Standort"), ("format", "x", "Format"),
+                         ("gerufen", "x", "Rufnummer"), ("absender", "x", "Absender"), ("minuten", 0, "Minuten"), ("gleichzeitig", 0, "Gespräche"),
+                         ("benutzer", "", "Benutzer"), ("kennwort", "", "Kennwort"), ("ausland", "ja", "Ausland"), ("anmelden", "ja", "Anmelden"),
+                         ("name", "", "Name")):
+    nein("leitung", "neu", teil, **{**basis, feld: wert})
+for feld in ("host", "benutzer", "kennwort", "transport", "format", "port"):
+    check(put("leitung", "neu", **{**basis, feld: "a\nb=c"})[0] == 400, f"Zeilenumbruch in {feld}")
+s, j = put("leitung", "neu", **{**basis, "kennwort": "Sehr\nGeheim"})
+check("Geheim" not in j["error"], "Fehlermeldung nennt das Kennwort nicht")
+nein("leitung", "9", "gibt es nicht", name="x")
+
+# --- Rufnummern ---
+ok("rufnummer", "+4961871111", neu=True, leitung=1, ziel="21")
+ok("rufnummer", "+4961872222", neu=True, leitung=2, ziel="30")
+nein("rufnummer", "+4961871111", "schon", neu=True, leitung=1, ziel="21")
+nein("rufnummer", "061871111", "+49", neu=True, leitung=1, ziel="21")
+nein("rufnummer", "+4961873333", "Leitung", neu=True, leitung=9, ziel="21")
+nein("rufnummer", "+4961873333", "99", neu=True, leitung=1, ziel="99")
+nein("rufnummer", "+4961873333", "gibt es nicht", leitung=1, ziel="21")
+nein("rufnummer", "+4961873333", "eine Rufnummer", neu=True, leitung=2, ziel="21")
+ok("rufnummer", "+4961873333", neu=True, leitung=1, ziel="22")
+nein("leitung", "1", "höchstens eine Rufnummer", gerufen="fest")
+ok("rufnummer", "+4961871111", leitung=1, ziel="30")
+ok("anschluss", "21", name="Thomas", standort=1, abgehend="+4961871111")
+for pfad, teil in (("rufnummer/+4961871111", "21"), ("leitung/1", "+4961871111"), ("gruppe/30", "+4961871111")):
+    r = c.delete("/api/anlage/" + pfad)
+    check(r.status_code == 400 and teil in r.get_json()["error"], f"{pfad} wird noch benutzt: {r.get_json()['error']}")
+ok("standort", "1", name="Zentrale", vorwahl="6187", notruf_leitung=3)
+check(put("standort", "1", name="Zentrale", notruf_leitung=9)[0] == 400, "Notrufleitung muss es geben")
+ok("standort", "1", name="Zentrale", vorwahl="6187")
+check(c.get("/api/anlage").get_json()["standorte"][0]["notruf_leitung"] == 3, "Notrufleitung bleibt ohne Angabe")
+check("Zentrale" in c.delete("/api/anlage/leitung/3").get_json()["error"], "Notrufleitung wird noch benutzt")
+ok("standort", "1", name="Zentrale", vorwahl="6187", notruf_leitung=None)
+
+# --- Zustand ---
+# Ausgabe von Asterisk 20 (14.12.); „Rejected“ steht dort auch, wenn niemand antwortet
+def asterisk(an1, an2, tk):
+    ami.ausgabe = {"pjsip show registrations": f"""
+ <Registration/ServerURI..............................>  <Auth....................>  <Status.......>
+==========================================================================================
+
+ leitung-1/sip:sip.example.net:5060                      leitung-1                   {an1}
+ leitung-2/sip:192.168.1.1:5060                          leitung-2                   {an2}
+
+Objects found: 2
+""", "pjsip show contacts": f"""
+  Contact:  kamailio/sip:172.30.78.20:5064                 31a8900a00 NonQual         nan
+  Contact:  leitung-1/sip:sip.example.net:5060             57a69b0910 NonQual         nan
+  Contact:  leitung-3/sip:10.0.0.5:5060                    57a69b0910 {tk}
+"""}
+    return {i: x["zustand"] for i, x in leitungen().items()}
+check(asterisk("Registered        (exp. 77s)", "Rejected          (exp. 264s)", "Avail         0.874")
+      == {1: "angemeldet", 2: "abgelehnt", 3: "ohne Anmeldung"}, "Zustand aus Asterisk")
+check(asterisk("Unregistered      (exp. 30s ago)", "Rejected          (exp. 30s)", "Unavail         nan")
+      == {1: "nicht erreichbar", 2: "nicht erreichbar", 3: "nicht erreichbar"}, "nicht erreichbar")
+check(asterisk("Unregistered", "Stopped", "NonQual         nan")
+      == {1: "nicht erreichbar", 2: "abgelehnt", 3: "nicht erreichbar"}, "ohne Zeitangabe")
+ami.kaputt = True
+check({x["zustand"] for x in leitungen().values()} == {""}, "ohne Asterisk unbekannt")
+ami.kaputt = False
+
+# --- Schlüsseldatei weg (Umzug) und Neustart ---
+Path(d + "/cfg/anlage.key").unlink()
+an2 = anlage_asterisk.AsteriskAnlage(Path(d + "/cfg"))
+an2.schreiben()
+l = leitungen()
+check([l[i]["kennwort_lesbar"] for i in (1, 2, 3)] == [False, False, True] and l[1]["kennwort_gesetzt"], "Kennwort neu eingeben")
+t = pj.read_text()
+check("leitung-1]" not in t and "leitung-2]" not in t and "[leitung-3]" in t, "nur die unlesbaren Leitungen fehlen")
+ok("leitung", "1", kennwort=PW)
+check(leitungen()[1]["kennwort_lesbar"] and "[leitung-1]" in pj.read_text(), "neu eingegeben, Leitung wieder da")
+
+# --- wegräumen ---
+ok("anschluss", "21", name="Thomas", standort=1)
+for x in ("rufnummer/+4961871111", "rufnummer/+4961872222", "rufnummer/+4961873333", "leitung/1", "leitung/2", "leitung/3"):
+    check(c.delete("/api/anlage/" + x).get_json()["ok"], f"{x} gelöscht")
+check("leitung-" not in pj.read_text(), "keine Leitung mehr in der Datei")
 
 # --- übrige Teile ohne CME ---
 check(an.numbers() == [{"number": "21", "name": "Thomas"}, {"number": "22", "name": "Keller"}], "Nummern für den Tab Benutzer")
