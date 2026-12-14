@@ -24,6 +24,11 @@ services:
       VM_AMI_SECRET: ${AMI_SECRET:?AMI_SECRET setzen}
       PHONEAPP_DATA_DIR: /data/push
       VM_SPOOL_DIR: /data/voicemail
+      VM_SMTP_HOST: ${SMTP_HOST:-}         # Mailserver: Sprachnachrichten und QR-Code per E-Mail
+      VM_SMTP_PORT: ${SMTP_PORT:-587}
+      VM_SMTP_USER: ${SMTP_USER:-}
+      VM_SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      VM_SMTP_FROM: ${SMTP_FROM:-}
       SIP_DOMAIN: ${SIP_DOMAIN:-anlage.local}
       APNS_TEAM_ID: ${APNS_TEAM_ID:-}
       TZ: Europe/Berlin
@@ -47,6 +52,12 @@ services:
       ANLAGE: asterisk
       HOST_IP: ${HOST_IP}
       AMI_SECRET: ${AMI_SECRET}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      WHISPER_URL: ${WHISPER_URL:-}        # Abschrift in der E-Mail, z. B. http://whisper:9000; leer = ohne
       TZ: Europe/Berlin
     ports:
       # mit Adresse davor: nur im LAN, nicht auf öffentlichen IPv6-Adressen des Hosts

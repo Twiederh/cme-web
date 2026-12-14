@@ -597,7 +597,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                                    "verbraucht": verbraucht.get(l["id"], 0)} for l in d.leitungen],
                        hinweise=hinweise(d, zustand, verbraucht), vorgaben=LEITUNG_ARTEN,
                        einstellungen=an.einstellungen(), meldung=" ".join([an.meldung, *db.problems()]).strip(),
-                       postfaecher=an.postfaecher(d), mail=bool(os.environ.get("VM_SMTP_USER", "").strip()),
+                       postfaecher=an.postfaecher(d), mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),
                        anschluesse=[{**a, "geraete": an.geraete(a["nummer"])} for a in d.anschluesse])
 
     def geaendert(**mehr):
