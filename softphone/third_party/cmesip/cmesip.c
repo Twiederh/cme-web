@@ -718,6 +718,11 @@ struct dial_args {
 	size_t cid_size;
 };
 
+static bool conn_lost(int err)
+{
+	return err == EPIPE || err == ENOTCONN || err == ECONNRESET || err == ECONNABORTED || err == EBADF;
+}
+
 static int do_dial(void *p)
 {
 	const struct dial_args *a = p;
@@ -733,6 +738,15 @@ static int do_dial(void *p)
 		err = re_sdprintf(&target, "%s", a->uri);
 	if (!err)
 		err = ua_connect(g.ua, &call, a->from_uri, target, a->video ? VIDMODE_ON : VIDMODE_OFF);
+	if (conn_lost(err)) {
+		/* Nach dem Ruhezustand ist die Verbindung der Anmeldung tot, ohne dass baresip es merkt: erst das
+		   Senden scheitert, der Anruf wäre sofort weg. Verbindungen neu aufbauen, einmal wiederholen. */
+		info("cmesip: Verbindung war tot (%m), Wahl ueber eine neue\n", err);
+		call = NULL;
+		err = do_network_changed(NULL);
+		if (!err)
+			err = ua_connect(g.ua, &call, a->from_uri, target, a->video ? VIDMODE_ON : VIDMODE_OFF);
+	}
 	if (!err && call && a->cid_out && a->cid_size)
 		str_ncpy(a->cid_out, call_id(call), a->cid_size);
 	mem_deref(target);
