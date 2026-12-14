@@ -31,8 +31,10 @@ def bekannt(wert: str) -> str:
 
 
 class Halten:
-    def __init__(self, ami, melden: Callable, domain: str, warten: float = WARTEN, uhr: Callable = time.monotonic):
+    def __init__(self, ami, melden: Callable, domain: str, host: str, warten: float = WARTEN,
+                 uhr: Callable = time.monotonic):
         self.ami, self.melden, self.domain, self.warten, self.uhr = ami, melden, domain, warten, uhr
+        self.kamailio = f"{host}:5064"
         self.lock = threading.RLock()
         self.liste: list[Gehalten] = []             # das zuletzt gehaltene am Ende
         self.geraet: dict[str, str] = {}            # Call-ID -> Gerät, das laut eigener Meldung hält
@@ -92,6 +94,17 @@ class Halten:
         for g in weg:
             self._ende(g)
 
+    # ---------- Tischtelefone ----------
+
+    def _hinweis(self, g: Gehalten) -> None:
+        """SIP-Nachricht: Kamailio gibt sie an die Tischtelefone der Nummer weiter, nicht an die Apps und nicht an das
+        Gerät, das laut X-CME-Call selbst hält. Ob ein Telefon sie anzeigt, entscheidet es selbst."""
+        nummer = g.dlg["remote_uri"].removeprefix("sip:").partition("@")[0]
+        wer = g.dlg["remote_name"] or (nummer if nummer != "anonymous" else "Gespräch")
+        self.ami.action("MessageSend", Destination=f"pjsip:kamailio/sip:{g.nummer}@{self.kamailio}",
+                        From=f"sip:*8@{self.domain}", Variable=f"X-CME-Call={g.dlg['call_id']}",
+                        Body=f"{wer} wird gehalten. *8 zum Übernehmen")
+
     # ---------- von außen ----------
 
     def holder(self, call_id: str, device: str, held: bool) -> None:
@@ -113,6 +126,8 @@ class Halten:
                 g.gemeldet = True
                 device = self.geraet.get(g.dlg["call_id"], "")
                 self.melden("held", g.nummer, g.dlg, device, exclude=device)
+        for g in dran:
+            self._hinweis(g)
 
     def start(self) -> None:
         def takt():

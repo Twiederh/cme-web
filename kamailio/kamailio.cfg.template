@@ -133,6 +133,8 @@ modparam("htable", "htable", "adr=>size=8;autoexpire=700000;")
 modparam("htable", "htable", "von=>size=8;autoexpire=120;")
 # Angenommene Anrufe, gegen verspätetes Klingeln anderer Geräte (onreply_route[TO_APP])
 modparam("htable", "htable", "fertig=>size=8;autoexpire=120;")
+# Call-ID -> Adresse ip:port des Geräts, das zuletzt gehalten oder fortgesetzt hat (route TO_TELEFON)
+modparam("htable", "htable", "halt=>size=8;autoexpire=120;")
 #!endif
 
 modparam("usrloc", "db_url", "text://${DBDIR}")
@@ -339,6 +341,9 @@ route[WITHINDLG] {
 			if (is_method("REFER")) {
 				route(REFER_PRUEFEN);
 			}
+			if (is_method("INVITE")) {
+				$sht(halt=>$ci) = $si + ":" + $sp;
+			}
 		}
 #!endif
 		if (is_method("BYE")) {
@@ -509,6 +514,11 @@ route[REGISTER] {
 # Neue Anfragen der CME: Anrufe an den Pool MOB<Nummer> -> Apps; sonst (NOTIFY service-control, OPTIONS,
 # REFER) bestätigen
 route[FROM_CME] {
+#!ifdef WITH_ASTERISK
+	if (is_method("MESSAGE")) {
+		route(TO_TELEFON);
+	}
+#!endif
 	if (!is_method("INVITE")) {
 		if (is_method("REFER")) {
 			sl_send_reply("202", "Accepted");
@@ -860,6 +870,35 @@ route[REFER_PRUEFEN] {
 		sl_send_reply("403", "Nicht das eigene Gespraech");
 		exit;
 	}
+}
+
+# Hinweis auf ein gehaltenes Gespräch (halten.py): nur an Tischtelefone der Nummer, die Apps haben ihre Mitteilung.
+# X-CME-Call nennt das Gespräch, das haltende Gerät bekommt nichts.
+route[TO_TELEFON] {
+	$var(halt) = $sht(halt=>$(hdr(X-CME-Call){s.trim}));
+	remove_hf("X-CME-Call");
+	record_route();              # ohne verstümmelt topos die Antwort, und Asterisk wiederholt die Nachricht
+	$ru = "sip:" + $rU + "@${SIP_DOMAIN}";
+	if (!lookup("location")) {
+		sl_send_reply("480", "Temporarily Unavailable");
+		exit;
+	}
+	t_on_branch("TO_TELEFON");
+	if (!t_relay()) {
+		sl_send_reply("480", "Temporarily Unavailable");
+	}
+	exit;
+}
+
+branch_route[TO_TELEFON] {
+	$var(za) = $dd + ":" + $dp;
+	if ($du == $null || $du == "") {
+		$var(za) = $rd + ":" + $rp;
+	}
+	if ($ru =~ "pn-provider=|cme-srtp=1" || $var(za) == $var(halt)) {
+		drop;
+	}
+	xlog("L_INFO", "Hinweis auf *8 an $var(za)\n");
 }
 
 # $var(selbst) = 1, wenn $var(ziel) (SIP-URI) das Gerät ist, von dem dieser Anruf kommt

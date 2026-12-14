@@ -38,9 +38,10 @@ class Lab:
     def __init__(self):
         self.phones = []
 
-    def phone(self, name: str) -> Phone:
+    def phone(self, name: str, app: bool = False) -> Phone:
         number, password = DEVICES[name]
         p = Phone(name, number, password, (HOST_IP, 5062), DOMAIN, HOST_IP, 0, TONES[name])
+        p.app = app
         self.phones.append(p)
         status = p.register()
         check(status == 200, f"{name} nicht angemeldet ({status})")
@@ -407,6 +408,30 @@ def s24_lange_klingeln(lab):
     dc.answer()
     check(dd.wait_state("up"), "nach 35 s nicht mehr annehmbar")
     hoeren_sich(dd, dc)
+
+
+@scenario
+def s25_hinweis_am_tischtelefon(lab):
+    """Gehalten: Tischtelefone der Nummer bekommen den Hinweis auf *8, nicht das haltende Gerät und nicht die Apps"""
+    app = lab.phone("LABb", app=True)
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    for halter, anderer, anruf in ((a, b, lambda: connect(c, a)), (b, a, lambda: connect(b, c)[::-1])):
+        dc, dh = anruf()
+        for p in lab.phones:
+            p.texte.clear()
+        halten(dh)
+        time.sleep(1)
+        check(anderer.texte == [], "Hinweis zu früh")
+        time.sleep(2.5)
+        check(len(anderer.texte) == 1 and anderer.texte[0].endswith("wird gehalten. *8 zum Übernehmen"),
+              f"{anderer.device}: {anderer.texte}")
+        check(halter.texte == [] and app.texte == [] and c.texte == [],
+              f"unerwartet: Halter {halter.texte}, App {app.texte}, Gegenseite {c.texte}")
+        d = anderer.call("*8")
+        check(d.wait_state("up"), f"*8: {d.status}")
+        hoeren_sich(d, dc)
+        d.hangup()
+        time.sleep(0.5)
 
 
 @scenario

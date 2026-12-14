@@ -204,6 +204,7 @@ class Ereignisse:
         return {"ANLAGE_NR": "21", "BRIDGEPEER": "x", "CHANNEL(pjsip,call-id)": "c1", "CHANNEL(pjsip,local_tag)": "ast",
                 "CHANNEL(pjsip,remote_tag)": "dev"}.get(name, "")
 
+    def action(self, *a, **f): pass
     def dbput(self, *a): pass
     dbdel = dbdeltree = dbput
 

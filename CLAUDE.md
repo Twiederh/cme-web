@@ -41,6 +41,7 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 - Kamailio prüft Anmeldung und Berechtigung (Nummer, `X-CME-Geraet`, fremde Replaces/REFER/Call-ID → 403) und steht vor Asterisk (UDP 5080) wie sonst vor der CME. Asterisk nimmt nur Anfragen von `HOST_IP` an.
 - cme-web schreibt nur `[von-geraet]` und `[anschluss]` in den Wählplan, die festen Kontexte stehen in `asterisk/etc-anlage/extensions.conf`.
 - Halten: `halten.py` hört über AMI mit, setzt sofort `held/<nummer>` (haltender Kanal, für `*8`) und meldet erst nach 3 s „Übernehmen“. `localTag` ist dabei das Tag von Asterisk.
+- Hinweis auf `*8` (14.12.): Mit der Meldung nach 3 s schickt `halten.py` über AMI `MessageSend` eine SIP-Nachricht; Kamailio (`route TO_TELEFON`) gibt sie nur an Tischtelefone der Nummer weiter. Das Gigaset N610 antwortet 200 OK, laut Versionshinweisen des Herstellers zeigt es SIP-Nachrichten aber nicht an (nur N670/N870 mit Lizenz).
 - tm schickt einem Gerät kein CANCEL, wenn sein 180 im selben Augenblick wie das 200 eines anderen eintrifft. Deshalb wartet `onreply_route[TO_APP]` dort 20 ms.
 - Module lädt Asterisk einzeln (`modules.conf`, `autoload=no`). Fehlt eine Funktion, scheitert der Wählplan leise; `los.sh` sucht deshalb im Protokoll danach.
 
@@ -174,6 +175,7 @@ tests/run.sh test_jitsi   # nur eine Datei
 **baresip (`softphone/third_party/`):** `fetch.sh` lädt re, baresip, libg722, opus und OpenSSL 3.5.9 (statisch, für TLS) mit festen Commits und spielt `patches/` ein. `build.sh` baut daraus `build/CMESIP.xcframework`. `build.command` startet beides selbst, wenn das Framework fehlt oder `cmesip/` bzw. `patches/` neuer sind. Test der C-Schicht: `zsh third_party/tests/run_call_test.sh`. Mit TCP steht im Contact der Port der Verbindung, nicht 5060. CME stellt Anrufe trotzdem zu, über die bestehende Verbindung (getestet 27.11.).
 
 **iOS-Eigenheiten mit baresip:**
+- Wählen nach dem Ruhezustand: Die Verbindung der Anmeldung ist tot, `ua_connect` scheitert sofort mit EPIPE, der Anruf war gleich weg. `do_dial` baut die Verbindungen dann neu auf und wählt einmal erneut (14.12.). Test: `zsh third_party/tests/run_dead_conn_test.sh`.
 - CallKit gibt die Audio-Sitzung erst nach dem Annehmen frei. baresip startet den Ton vorher, iOS lehnt das ab (`'!pri'`). Bei didActivate baut `cmesip_audio_session(true)` den Ton per `audio_update` neu auf.
 - Jede Anmeldung lässt Kamailio (tsilo) das INVITE erneut zustellen. Ein zweites INVITE mit bekannter Call-ID lehnt cmesip mit 482 ab, ein zweiter Push zum selben Anruf meldet nicht erneut an.
 - Feste `+sip.instance` (UserDefaults `sipInstanceUUID`), damit Kamailio die Anmeldung des Geräts ersetzt.

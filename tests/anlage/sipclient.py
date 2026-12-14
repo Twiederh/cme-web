@@ -244,6 +244,8 @@ class Phone:
                  port: int, tone: int):
         self.device, self.number, self.password, self.server = device, number, password, server
         self.domain, self.local_ip, self.port, self.tone = domain, local_ip, port, tone
+        self.app = False                              # meldet sich wie die Apps an (cme-srtp=1)
+        self.texte: list[str] = []                    # empfangene SIP-Nachrichten (MESSAGE)
         self.hz = 0                                   # > 0: hörbarer Ton für Menschen statt des festen Werts
         self.dialogs: dict[str, Dialog] = {}
         self.incoming: queue.Queue[Dialog] = queue.Queue()
@@ -259,7 +261,7 @@ class Phone:
     # ---- Nachrichten bauen ----
     @property
     def contact(self) -> str:
-        return f"<sip:{self.number}@{self.local_ip}:{self.port}>"
+        return f"<sip:{self.number}@{self.local_ip}:{self.port}{';cme-srtp=1' if self.app else ''}>"
 
     def _build(self, method, uri, frm, to, call_id, cseq, extra=(), body="", branch=None) -> tuple[bytes, str]:
         branch = branch or "z9hG4bK" + secrets.token_hex(8)
@@ -484,6 +486,8 @@ class Phone:
             if d:
                 d._set("ended")
         else:
+            if m.method == "MESSAGE":
+                self.texte.append(m.body)
             self._reply(m, addr, 200, "OK")
             if m.method == "NOTIFY" and d and (r := re.match(r"SIP/2.0 (\d+)", m.body)):
                 d.refer_status = max(d.refer_status, int(r.group(1)))

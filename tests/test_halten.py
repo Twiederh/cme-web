@@ -15,7 +15,7 @@ K = "PJSIP/kamailio-"
 
 class Ami:
     def __init__(self):
-        self.db, self.vars = {}, {}
+        self.db, self.vars, self.gesendet = {}, {}, []
 
     def kanal(self, n, nr="21", peer="x"):
         self.vars[K + n] = {"ANLAGE_NR": nr, "BRIDGEPEER": peer, "CHANNEL(pjsip,call-id)": "call-" + n,
@@ -23,6 +23,10 @@ class Ami:
 
     def getvar(self, ch, name):
         return self.vars.get(ch, {}).get(name, "")
+
+    def action(self, name, **f):
+        self.gesendet.append((name, f))
+        return {}
 
     def dbput(self, f, k, v):
         self.db[f"{f}/{k}"] = v
@@ -41,7 +45,7 @@ def neu():
     t.ami, t.log = Ami(), []
     t.ami.kanal("1")
     t.h = Halten(t.ami, lambda kind, nr, dlg, holder, exclude="": t.log.append((kind, nr, dlg, holder, exclude)),
-                 "anlage.test", warten=3.0, uhr=lambda: t.jetzt)
+                 "anlage.test", "192.0.2.1", warten=3.0, uhr=lambda: t.jetzt)
 
     def ev(art, n, num="21", other="22", name="Carla", vor=0.0):
         t.h.handle({"Event": art, "Channel": K + n if "/" not in n else n, "CallerIDNum": num,
@@ -57,11 +61,15 @@ t.ev("Hold", "1")
 check(t.ami.db == {"held/21": K + "1"}, "*8 geht sofort: held/21 = haltender Kanal")
 check(t.log == [], "noch keine Meldung")
 t.jetzt += 2.9; t.h.faellig()
-check(t.log == [], "nach 2,9 s noch nicht")
+check(t.log == [] and t.ami.gesendet == [], "nach 2,9 s noch nicht")
 t.jetzt += 0.2; t.h.faellig(); t.h.faellig()
 check(t.log == [("held", "21", {"call_id": "call-1", "local_tag": "ast-1", "remote_tag": "dev-1",
                                 "remote_uri": "sip:22@anlage.test", "remote_name": "Carla"}, "", "")],
       f"nach 3 s genau eine Meldung: {t.log}")
+check(t.ami.gesendet == [("MessageSend", {"Destination": "pjsip:kamailio/sip:21@192.0.2.1:5064", "From": "sip:*8@anlage.test",
+                                          "Variable": "X-CME-Call=call-1",
+                                          "Body": "Carla wird gehalten. *8 zum Übernehmen"})],
+      f"ein Hinweis für die Tischtelefone: {t.ami.gesendet}")
 t.ev("Hangup", "1")
 check(t.log[1:] == [("end", "21", {"call_id": "call-1"}, "", "")] and t.ami.db == {}, "Auflegen: Ende gemeldet, Eintrag weg")
 
@@ -71,7 +79,7 @@ for _ in range(4):
     check(t.ami.db == {"held/21": K + "1"}, "beim Makeln sofort holbar")
     t.ev("Unhold", "1", vor=1)
 t.jetzt += 10; t.h.faellig()
-check(t.log == [] and t.ami.db == {}, "Makeln: keine Meldung")
+check(t.log == [] and t.ami.db == {} and t.ami.gesendet == [], "Makeln: keine Meldung")
 
 for zuerst in (True, False):
     t = neu()
@@ -106,6 +114,7 @@ t.ami.kanal("5", nr="")
 t.ev("Hold", "5", num="23", name="<unknown>", other="<unknown>", vor=4)
 check(t.ami.db == {"held/23": K + "5"}, "nach dem Übernehmen zählt CallerIDNum")
 check(t.log[0][2]["remote_name"] == "" and t.log[0][2]["remote_uri"] == "sip:anonymous@anlage.test", "unbekannter Anrufer")
+check(t.ami.gesendet[0][1]["Body"] == "Gespräch wird gehalten. *8 zum Übernehmen", "Hinweis ohne Namen")
 t = neu()
 t.ami.kanal("6", peer="")
 t.ev("Hold", "6", vor=4); t.ev("Hold", "PJSIP/leitung1-1", vor=4); t.ev("Hangup", "9")

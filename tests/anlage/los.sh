@@ -27,6 +27,8 @@ done 3>&1
 rc=$(cat "$rcdatei"); rm -f "$rcdatei"
 # Fehler im Wählplan (fehlende Funktion, fehlendes Ziel) fallen in den Abläufen nicht immer auf
 if dc logs --no-color --no-log-prefix anlage-asterisk 2>&1 | grep -E "not registered|non-existent|No such function|No application"; then rc=1; fi
+# Antworten, die topos verstümmelt: Asterisk wiederholt seine Anfrage dann
+if dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep "mandatory headers missing" | head -3 | grep .; then rc=1; fi
 if [ "$rc" -ne 0 ]; then
   dc logs --no-color --timestamps > /tmp/anlagetest.log 2>&1
   echo "Protokoll der Dienste: /tmp/anlagetest.log"

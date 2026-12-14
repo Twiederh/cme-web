@@ -304,7 +304,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
 
     an.schreiben()
     if an.ami:
-        an.halten = Halten(ereignisse(), app.config["PHONEAPP_MOBILE"]["notify_held"], os.environ.get("SIP_DOMAIN", "").strip())
+        an.halten = Halten(ereignisse(), app.config["PHONEAPP_MOBILE"]["notify_held"], os.environ.get("SIP_DOMAIN", "").strip(),
+                           os.environ.get("VM_HOST_IP", "").strip())
         an.halten.start()
     if not demo:
         threading.Thread(target=an.nachholen, daemon=True, name="anlage").start()
