@@ -122,7 +122,12 @@ class AMI:
                     self._sock = None
 
     def _block(self, block: str) -> None:
-        m = {k: v.lstrip(" ") for k, _, v in (z.partition(":") for z in block.split("\r\n")) if k}
+        m: dict[str, str] = {}
+        for k, _, v in (z.partition(":") for z in block.split("\r\n")):
+            if k == "Output" and k in m:            # Action Command: eine Zeile der Ausgabe je Output
+                m[k] += "\n" + v
+            elif k:
+                m[k] = v.lstrip(" ")
         if "Event" in m:
             self._events.put(m)
         elif q := self._waiting.get(m.get("ActionID", "")):

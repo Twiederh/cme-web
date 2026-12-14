@@ -35,6 +35,7 @@ RE_HOST = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
 RE_E164 = re.compile(r"\+[1-9][0-9]{6,14}")
 RE_ANMELDUNG = re.compile(r"^\s*leitung-(\d+)/.*\s(Registered|Unregistered|Rejected|Stopped)\b(?:\s*\(exp\. (\d+)s( ago)?\))?", re.M)
 RE_CONTACT = re.compile(r"^\s*Contact:\s+leitung-(\d+)/.*\s(Avail|Unavail|NonQual|Unknown|Created|Removed)\b", re.M)
+RE_MINUTEN = re.compile(r"/minuten/(\d+)/(\d{8})\s*:\s*(\d+)")
 NEULADEN = {"extensions_anlage.conf": "dialplan reload", "pjsip_anlage.conf": "module reload res_pjsip.so"}
 
 _PROVIDER = {"port": 5060, "transport": "udp", "anmelden": 1, "format": "e164", "gerufen": "to", "absender": "pai",
@@ -132,20 +133,39 @@ class AsteriskAnlage:
             rufnummern=alle("SELECT * FROM rufnummer ORDER BY e164"),
             leitungen=leitungen)
 
-    def zustand(self, leitungen: list) -> dict[int, str]:
-        """Leitung -> angemeldet, abgelehnt, nicht erreichbar, ohne Anmeldung oder "" (unbekannt)"""
+    def verbraucht(self) -> dict[int, int]:
+        """Leitung -> heute abgehend vertelefonierte Sekunden, beendete Gespräche"""
+        try:
+            text = self.ami.command("database show minuten") if self.ami else ""
+        except OSError:
+            return {}
+        return {int(m[1]): int(m[3]) for m in RE_MINUTEN.finditer(text) if m[2] == time.strftime("%Y%m%d")}
+
+    def stand_melden(self) -> None:
+        """Asterisk sagen, welche Leitungen nicht gehen: Der Notruf versucht sie zuletzt (Kontext notruf)"""
+        if not self.halten or not (leitungen := self.daten().leitungen):
+            return
+        ami = self.halten.ami
+        stand = self.zustand(leitungen, lambda b: ami.action("Command", Command=b).get("Output", ""))
+        for i, z in stand.items():
+            if z and z != "meldet sich an":
+                ami.dbput("leitung-weg", str(i), "1" if z in ("nicht erreichbar", "abgelehnt") else "0")
+
+    def zustand(self, leitungen: list, befehl=None) -> dict[int, str]:
+        """Leitung -> angemeldet, meldet sich an, abgelehnt, nicht erreichbar, ohne Anmeldung oder "" (unbekannt)"""
         if not leitungen or not self.ami:
             return {}
+        befehl = befehl or self.ami.command
         try:
-            an = {int(m[1]): m for m in RE_ANMELDUNG.finditer(self.ami.command("pjsip show registrations"))}
-            da = {int(m[1]): m[2] for m in RE_CONTACT.finditer(self.ami.command("pjsip show contacts"))}
+            an = {int(m[1]): m for m in RE_ANMELDUNG.finditer(befehl("pjsip show registrations"))}
+            da = {int(m[1]): m[2] for m in RE_CONTACT.finditer(befehl("pjsip show contacts"))}
         except OSError:
             return {}
         out = {}
         for l in leitungen:
             i = l["id"]
             if not l["anmelden"]:
-                out[i] = {None: "", "Avail": "ohne Anmeldung"}.get(da.get(i), "nicht erreichbar")
+                out[i] = {"Avail": "ohne Anmeldung", "Unavail": "nicht erreichbar"}.get(da.get(i), "")      # sonst: noch nicht geprüft
             elif i in an:
                 # „Rejected“ zeigt Asterisk auch, wenn niemand antwortet. Nur nach einer echten Ablehnung wartet es
                 # länger als WIEDERHOLEN; kurz vor dem nächsten Versuch steht hier deshalb „nicht erreichbar“.
@@ -153,6 +173,8 @@ class AsteriskAnlage:
                 out[i] = ("angemeldet" if status == "Registered" else
                           "abgelehnt" if status == "Stopped" or (status == "Rejected" and not vorbei
                                                                  and int(rest or 0) > waehlplan.WIEDERHOLEN)
+                          # Nach Start und Änderung wartet Asterisk bis zu 10 s mit dem ersten Versuch. Das ist kein Ausfall.
+                          else "meldet sich an" if status == "Unregistered" and (not vorbei or int(rest) <= 4)
                           else "nicht erreichbar")
         return out
 
@@ -211,11 +233,12 @@ class AsteriskAnlage:
     def nachholen(self) -> None:
         while True:
             time.sleep(NACHHOLEN)
-            if self.offen and self.ami:
-                try:
+            try:
+                if self.offen and self.ami:
                     self.schreiben()
-                except Exception as e:  # noqa: BLE001
-                    print(f"Anlage: {type(e).__name__}: {e}", flush=True)
+                self.stand_melden()
+            except Exception as e:  # noqa: BLE001
+                print(f"Anlage: {type(e).__name__}: {e}", flush=True)
 
     # ---------- Ändern ----------
 
@@ -429,9 +452,10 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     @app.get("/api/anlage")
     def anlage_get():
         d = an.daten()
-        zustand = an.zustand(d.leitungen)
+        zustand, verbraucht = an.zustand(d.leitungen), an.verbraucht() if d.leitungen else {}
         return jsonify(ok=True, standorte=d.standorte, gruppen=d.gruppen, rufnummern=d.rufnummern,
-                       leitungen=[{**l, "zustand": zustand.get(l["id"], "")} for l in d.leitungen],
+                       leitungen=[{**l, "zustand": zustand.get(l["id"], ""),
+                                   "verbraucht": verbraucht.get(l["id"], 0)} for l in d.leitungen],
                        einstellungen=an.einstellungen(), meldung=" ".join([an.meldung, *db.problems()]).strip(),
                        anschluesse=[{**a, "geraete": an.geraete(a["nummer"])} for a in d.anschluesse])
 

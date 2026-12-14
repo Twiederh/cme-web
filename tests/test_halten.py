@@ -222,4 +222,24 @@ check(warten(lambda: werte), "Ereignis kommt an")
 check(werte[0] == ("Hold", "Küche", "a: b") and verbunden == [1], f"Getvar im Empfänger geht: {werte}")
 a.dbdel("held", "21")
 check(warten(lambda: len(verbunden) == 2 and len(werte) == 2), "nach einem Abbruch verbindet es sich neu, auch nach einem Fehler")
+# --- AmtSperre: zwei Leitungen allein in einer Brücke ---
+from halten import AmtSperre
+def sperre(*schritte):
+    a = Ami()
+    sp = AmtSperre(a)
+    for art, kanal, *br in schritte:
+        sp.handle({"Event": art, "Channel": kanal, "BridgeUniqueid": br[0] if br else ""})
+    return sorted(f["Channel"] for n, f in a.gesendet if n == "Hangup")
+L1, L2, G = "PJSIP/leitung-1-a", "PJSIP/leitung-2-b", K + "1"
+check(sperre(("BridgeEnter", L1, "x"), ("BridgeEnter", L2, "x")) == [L1, L2], "zwei Leitungen: beide aufgelegt")
+check(sperre(("BridgeEnter", L1, "x"), ("BridgeEnter", G, "x")) == [], "Leitung und Gerät: bleibt")
+check(sperre(("BridgeEnter", L1, "x"), ("BridgeEnter", G, "x"), ("BridgeEnter", L2, "x"), ("BridgeLeave", G, "x")) == [L1, L2], "das Gerät geht")
+check(sperre(("BridgeEnter", L1, "x"), ("BridgeEnter", G, "x"), ("BridgeEnter", L2, "x"), ("Hangup", G)) == [L1, L2], "das Gerät legt auf")
+check(sperre(("BridgeEnter", L1, "x"), ("BridgeEnter", L2, "y")) == [], "verschiedene Brücken")
+check(sperre(("BridgeEnter", L1, "x"), ("BridgeLeave", L1, "x"), ("BridgeEnter", L2, "x")) == [], "nacheinander")
+check(sperre(("BridgeEnter", L1, "x"), ("Hangup", L1), ("BridgeEnter", L2, "x")) == [], "aufgelegt")
+t = neu()
+for c_ in (L1, L2):
+    t.h.handle({"Event": "BridgeEnter", "Channel": c_, "BridgeUniqueid": "x"})
+check([n for n, _ in t.ami.gesendet] == ["Hangup"] * 2, "Halten reicht die Ereignisse weiter")
 print("ok")

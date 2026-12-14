@@ -46,12 +46,43 @@ def bekannt(wert: str) -> str:
     return "" if wert == "<unknown>" else wert
 
 
+class AmtSperre:
+    """Sind zwei Leitungen allein miteinander verbunden, telefoniert niemand mehr von hier, aber es kostet weiter (Verbinden
+    per REFER, Übernehmen oder *8). Dann werden beide aufgelegt."""
+    LEITUNG = "PJSIP/leitung-"
+
+    def __init__(self, ami):
+        self.ami = ami
+        self.bruecken: dict[str, set[str]] = {}
+
+    def handle(self, event: dict) -> None:
+        art, kanal, br = event.get("Event"), event.get("Channel", ""), event.get("BridgeUniqueid", "")
+        if art == "BridgeEnter":
+            self.bruecken.setdefault(br, set()).add(kanal)
+            betroffen = [br]
+        elif art in ("BridgeLeave", "Hangup"):
+            betroffen = [b for b, wer in self.bruecken.items() if kanal in wer]
+            for b in betroffen:
+                self.bruecken[b].discard(kanal)
+                if not self.bruecken[b]:
+                    del self.bruecken[b]
+        else:
+            return
+        for b in betroffen:
+            wer = self.bruecken.get(b, set())
+            if len(wer) > 1 and all(k.startswith(self.LEITUNG) for k in wer):
+                print(f"Anlage: zwei Leitungen ohne eigenen Teilnehmer getrennt ({', '.join(sorted(wer))})", flush=True)
+                for k in sorted(wer):
+                    self.ami.action("Hangup", Channel=k, Cause="16")
+
+
 class Halten:
     def __init__(self, ami, melden: Callable, domain: str, host: str, warten: float = WARTEN,
                  uhr: Callable = time.monotonic, klingeln: Callable[[], bool] = lambda: True):
         self.ami, self.melden, self.domain, self.warten, self.uhr = ami, melden, domain, warten, uhr
         self.klingeln = klingeln                    # sollen die Tischtelefone klingeln? (Tab Anlage)
         self.kamailio = f"{host}:5064"
+        self.sperre = AmtSperre(ami)
         self.rufe: dict[str, Ruf] = {}              # Uniqueid des Kanals -> laufender Hinweis-Anruf
         self.lock = threading.RLock()
         self.liste: list[Gehalten] = []             # das zuletzt gehaltene am Ende
@@ -60,6 +91,7 @@ class Halten:
     # ---------- Ereignisse ----------
 
     def handle(self, event: dict) -> None:
+        self.sperre.handle(event)
         art, kanal = event.get("Event"), event.get("Channel", "")
         if not kanal.startswith(KANAL):
             return
@@ -111,6 +143,7 @@ class Halten:
         with self.lock:
             weg, self.liste = self.liste, []
             self.rufe.clear()
+        self.sperre.bruecken.clear()
         self.ami.dbdeltree("held")
         for g in weg:
             self._ende(g)

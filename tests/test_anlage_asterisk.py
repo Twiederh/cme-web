@@ -1,5 +1,5 @@
 """Betrieb ohne CME: Anschlüsse, Gruppen, Standorte und Geräte (anlage_asterisk.py)"""
-import contextlib, io, os, sys, tempfile, threading
+import contextlib, io, os, sys, tempfile, threading, time
 from pathlib import Path
 d = tempfile.mkdtemp()
 os.environ.update(ANLAGE="asterisk", CME_DEMO="", VM_CONFIG_DIR=d + "/cfg", PHONEAPP_DATA_DIR=d + "/push",
@@ -24,7 +24,7 @@ class Ami:
     def command(self, cmd):
         if self.kaputt:
             raise ConnectionError("Asterisk startet noch")
-        if cmd.startswith("pjsip show"):
+        if " show " in cmd:
             return self.ausgabe.get(cmd, "")
         self.befehle.append(cmd)
         return ""
@@ -248,10 +248,28 @@ Objects found: 2
     return {i: x["zustand"] for i, x in leitungen().items()}
 check(asterisk("Registered        (exp. 77s)", "Rejected          (exp. 264s)", "Avail         0.874")
       == {1: "angemeldet", 2: "abgelehnt", 3: "ohne Anmeldung"}, "Zustand aus Asterisk")
+ami.ausgabe["database show minuten"] = f"/minuten/1/{time.strftime('%Y%m%d')}                : 95\n/minuten/1/20200101      : 7\n2 results found.\n"
+check({i: x["verbraucht"] for i, x in leitungen().items()} == {1: 95, 2: 0, 3: 0}, "verbrauchte Sekunden von heute")
+gemeldet = []
+class Melder:
+    def action(self, name, Command): return {"Output": ami.ausgabe.get(Command, "")}
+    def dbput(self, *x): gemeldet.append(x)
+    def dbdel(self, *x): gemeldet.append(x)
+alt, an.halten.ami = an.halten.ami, Melder()
+an.stand_melden()
+an.halten.ami = alt
+check(gemeldet == [("leitung-weg", "1", "0"), ("leitung-weg", "2", "1"), ("leitung-weg", "3", "0")], f"Notruf meidet tote Leitungen {gemeldet}")
 check(asterisk("Unregistered      (exp. 30s ago)", "Rejected          (exp. 30s)", "Unavail         nan")
       == {1: "nicht erreichbar", 2: "nicht erreichbar", 3: "nicht erreichbar"}, "nicht erreichbar")
 check(asterisk("Unregistered", "Stopped", "NonQual         nan")
-      == {1: "nicht erreichbar", 2: "abgelehnt", 3: "nicht erreichbar"}, "ohne Zeitangabe")
+      == {1: "meldet sich an", 2: "abgelehnt", 3: ""}, "noch nicht versucht")
+check(asterisk("Unregistered      (exp. 9s)", "Unregistered      (exp. 3s ago)", "Unknown         nan")
+      == {1: "meldet sich an", 2: "meldet sich an", 3: ""}, "kurz nach dem Start von Asterisk")
+gemeldet.clear()
+an.halten.ami = Melder()
+an.stand_melden()
+an.halten.ami = alt
+check(gemeldet == [], f"noch nicht versucht heißt nicht tot {gemeldet}")
 ami.kaputt = True
 check({x["zustand"] for x in leitungen().values()} == {""}, "ohne Asterisk unbekannt")
 ami.kaputt = False

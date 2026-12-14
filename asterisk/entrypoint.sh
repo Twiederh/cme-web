@@ -46,11 +46,19 @@ mkdir -p /etc/asterisk/cme/sounds /etc/asterisk/cme/moh /var/spool/asterisk/voic
 
 sources=(/opt/cme-asterisk/*.conf)
 if [ "$ANLAGE" = asterisk ]; then
-  # AstDB: enthaelt nur gehaltene Gespraeche (held/...). Nach einem Neustart zeigten sie auf fremde Kanaele.
-  rm -f /var/lib/asterisk/astdb.sqlite3*
+  # AstDB: gehaltene Gespraeche (held/...) zeigten nach einem Neustart auf fremde Kanaele. Von den verbrauchten Minuten
+  # der Leitungen bleibt der heutige Tag, sonst hebt ein Neustart die Grenze auf.
+  python3 - <<'PY' || rm -f /var/lib/asterisk/astdb.sqlite3*
+import os, sqlite3, time
+p = "/var/lib/asterisk/astdb.sqlite3"
+if os.path.exists(p):
+    c = sqlite3.connect(p)
+    c.execute("DELETE FROM astdb WHERE key NOT LIKE '/minuten/%/' || ?", (time.strftime("%Y%m%d"),))
+    c.commit()
+PY
   sources+=(/opt/cme-anlage/*.conf)   # danach: ueberschreibt gleichnamige
   [ -e /etc/asterisk/cme/pjsip_anlage.conf ] || : > /etc/asterisk/cme/pjsip_anlage.conf
-  [ -e /etc/asterisk/cme/extensions_anlage.conf ] || printf '[von-geraet]\n[anschluss]\n' > /etc/asterisk/cme/extensions_anlage.conf
+  [ -e /etc/asterisk/cme/extensions_anlage.conf ] || printf '[von-geraet]\n[anschluss]\n[abgehend]\n[leitung]\n[eigene]\n' > /etc/asterisk/cme/extensions_anlage.conf
 fi
 for src in "${sources[@]}"; do
   sed -e "s|@HOST_IP@|${HOST_IP}|g" -e "s|@CME_IP@|${CME_IP:-}|g" \

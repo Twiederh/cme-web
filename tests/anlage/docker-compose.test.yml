@@ -42,6 +42,32 @@ services:
     container_name: !reset null
     network_mode: !override service:netz
 
+  amt:                          # simuliertes Amt
+    image: anlagetest-asterisk
+    entrypoint: ["sh", "/amt/start.sh"]
+    environment:
+      AMI_SECRET: ${AMI_SECRET}
+      TZ: Europe/Berlin
+    volumes:
+      - ./tests/anlage/amt:/amt:ro
+    ulimits:
+      nofile: {soft: 65536, hard: 65536}
+    depends_on: [anlage-asterisk]
+    networks:
+      anlage:
+        ipv4_address: ${NETZ:-172.30.77}.30
+  fremd:                        # fremdes Gerät im selben Netz
+    image: python:3.12-slim
+    init: true
+    command: python -u /anlage/fremd.py
+    environment:
+      ZIEL: ${NETZ:-172.30.77}.10
+    volumes:
+      - ./tests/anlage:/anlage:ro
+    networks:
+      anlage:
+        ipv4_address: ${NETZ:-172.30.77}.31
+
   test:
     image: python:3.12-slim
     network_mode: service:netz
@@ -50,6 +76,9 @@ services:
     environment:
       HOST_IP: ${HOST_IP}
       SIP_DOMAIN: ${SIP_DOMAIN}
+      AMT: ${NETZ:-172.30.77}.30
+      FREMD: ${NETZ:-172.30.77}.31
+      AMT_KENNWORT: ${AMI_SECRET}
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
       - ./tests/anlage:/anlage:ro

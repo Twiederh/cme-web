@@ -1,7 +1,7 @@
 """Wählplan für Asterisk aus den Daten von cme-web (waehlplan.py)"""
 import os, re, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from waehlplan import Daten, extensions, pjsip
+from waehlplan import Daten, e164, extensions, pjsip
 
 
 def check(cond, msg):
@@ -31,7 +31,7 @@ def kontexte(text):
 
 k = kontexte(extensions(daten()))
 nummern = [m.group(1) for z in k["von-geraet"] if (m := re.match(r"exten => ([^,]+),1,", z))]
-check(sorted(nummern) == sorted(["21", "22", "30", "*8", "uebernehmen"]), f"je Nummer ein Eintrag: {nummern}")
+check(sorted(nummern) == sorted(["21", "22", "30", "*8", "uebernehmen", "110", "112", "_+X.", "_0X.", "_[1-9]XXXX!", "_11X"]), f"je Nummer ein Eintrag: {nummern}")
 t = "\n".join(k["von-geraet"])
 check("Dial(PJSIP/21@kamailio,60," in t, "Anschluss klingelt an allen Geräten über Kamailio")
 check("Dial(PJSIP/21@kamailio&PJSIP/22@kamailio,25," in t, "Gruppe klingelt gemeinsam, eigene Dauer")
@@ -52,6 +52,46 @@ for boese in ("A\nexten => 99,1,System(x)", "A\r\n[neu]", "A;B", "A,B)", "A${SHE
     check(wert.endswith(")") and not re.search(r"[$;,\[\]{}()\"\\#]", wert[:-1]), f"nur Text: {wert}")
 
 check(kontexte(extensions(Daten([], [], [], [], []))).keys() >= {"von-geraet", "anschluss"}, "leere Anlage: Kontexte da")
+
+# --- Rufnummern ---
+for gewaehlt, vorwahl, erwartet in (
+        ("+4930123", "6187", "+4930123"), ("004930123", "6187", "+4930123"), ("030123", "6187", "+4930123"),
+        ("98765", "6187", "+49618798765"), ("0033123", "6187", "+33123"), ("98765", "", ""), ("+490123456", "6187", ""),
+        ("+0123456", "", ""), ("", "6187", ""), ("12a", "6187", "")):
+    check(e164(gewaehlt, vorwahl) == erwartet, f"e164({gewaehlt!r}, {vorwahl!r}) = {e164(gewaehlt, vorwahl)!r}")
+
+# --- Leitungen im Wählplan ---
+def anlage(notruf=None):
+    d = daten()
+    d.standorte[0]["notruf_leitung"] = notruf
+    d.standorte.append({"id": 2, "name": "Lager", "vorwahl": "", "notruf_leitung": None})
+    d.anschluesse[0]["abgehend"] = "+4961871111"
+    l = dict(format="e164", gerufen="to", ausland=0, minuten=120, gleichzeitig=2)
+    d.leitungen.extend([{**l, "id": 1, "standort": 2}, {**l, "id": 2, "standort": 1, "format": "national", "gerufen": "fest"},
+                        {**l, "id": 3, "standort": 1, "format": "ohneplus", "gerufen": "ruri", "ausland": 1}])
+    d.rufnummern.extend([{"e164": "+4961871111", "leitung": 1, "ziel": "21"}, {"e164": "+4961872222", "leitung": 2, "ziel": "30"}])
+    return kontexte(extensions(d))
+
+
+k = anlage()
+check("exten => 112,1,Goto(notruf,112,1)" in k["von-geraet"] and "exten => 110,1,Goto(notruf,110,1)" in k["von-geraet"],
+      "110 und 112 sind feste Einträge")
+def abgehend(k, nr):
+    i = k["abgehend"].index(next(z for z in k["abgehend"] if z.startswith(f"exten => {nr},1,")))
+    return k["abgehend"][i:i + 5]
+check(any("ABGEHEND=+4961871111" in z for z in abgehend(k, "21")) and any("LEITUNG=1" in z for z in abgehend(k, "21")), "21 ruft über Leitung 1 an")
+check(not any("ABGEHEND" in z for z in abgehend(k, "22")[:4]), "22 hat keine abgehende Nummer")
+reihe = lambda k, nr: next(z for z in abgehend(k, nr) if "NOTRUF=" in z).split("NOTRUF=")[1].rstrip(")")
+check((reihe(k, "21"), reihe(k, "22")) == ("1-2-3-", "2-3-1-"), f"Notruf ohne Notrufleitung: eigene, Standort, übrige {reihe(k, '21')} {reihe(k, '22')}")
+k = anlage(3)
+check((reihe(k, "21"), reihe(k, "22")) == ("3-1-2-", "3-2-1-"), "Notrufleitung des Standorts zuerst")
+check({"von-leitung-1", "von-leitung-2", "von-leitung-3"} <= k.keys(), "je Leitung ein Kontext für Anrufe von draußen")
+check("exten => +4961871111,1,Goto(von-geraet,21,klingeln)" in k["eigene"] and "exten => +4961872222,1,Goto(von-geraet,30,klingeln)" in k["eigene"],
+      "eigene Nummern klingeln intern, ohne den Anrufer als Gerät zu prüfen")
+check(any("GERUFEN=+4961872222" in z for z in k["von-leitung-2"]), "fest: die einzige Nummer der Leitung")
+fest = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../asterisk/etc-anlage/extensions.conf")).read()
+n = fest.split("[notruf]")[1].split("\n[")[0]
+check(not any(w in n for w in ("L_MINUTEN", "GROUP", "L_AUSLAND", "REST", "amt-kanal")), "Notruf ohne Prüfung von Minuten, Anzahl und Ausland")
 
 # --- Leitungen (pjsip_anlage.conf) ---
 def leitung(id, **w):
@@ -90,7 +130,8 @@ for i in (1, 2, 3):
     check(int(r["fatal_retry_interval"]) == int(r["forbidden_retry_interval"]) == 300 and r["auth_rejection_permanent"] == "yes" and int(r["max_retries"]) > 1000, "gibt nach Ablehnung nicht auf")
 for i in range(1, 5):
     e = x[(f"leitung-{i}", "endpoint")]
-    check(e["context"] == f"von-leitung-{i}" and e["trust_id_inbound"] == "yes" and e["direct_media"] == "no", f"Endpunkt {i}")
+    check(e["context"] == f"von-leitung-{i}" and e["trust_id_inbound"] == "yes" and e["direct_media"] == "no" and e["send_connected_line"] == "no"
+          and e["allow_transfer"] == "no", f"Endpunkt {i}")
 check([x[(f"leitung-{i}", "endpoint")].get("media_encryption") for i in range(1, 5)] == [None, None, "sdes", None], "SRTP nur mit TLS")
 check([x[(f"leitung-{i}", "endpoint")]["transport"] for i in range(1, 5)]
       == ["transport-udp", "transport-tcp", "transport-tls", "transport-udp"], "Transport")

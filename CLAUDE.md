@@ -43,6 +43,10 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 - Halten: `halten.py` hört über AMI mit, setzt sofort `held/<nummer>` (haltender Kanal, für `*8`) und meldet erst nach 3 s „Übernehmen“. `localTag` ist dabei das Tag von Asterisk.
 - Hinweis-Anruf an die Tischtelefone (14.12.): Mit der Meldung nach 3 s ruft `halten.py` über AMI `Originate` die Nummer an (`Gehalten: <Name>` von `*8`, 10 s). Kamailio (`route HINWEIS_RUF`, Kopfzeile `X-CME-Call`) lässt Apps und das haltende Gerät aus. Wer abhebt, bekommt das Gespräch (Kontext `hinweis-ruf` → `holen`). Fortsetzen, Übernehmen oder ein neueres gehaltenes Gespräch beenden das Klingeln, immer mit Ursache 26 („woanders angenommen“), damit es nicht als verpasst zählt. Geprüft auf der Testanlage (S27) und am Gigaset N610 (14.12., SE ruft 21 an, Mac hält, Gigaset klingelt und nimmt an). Abschaltbar im Tab Anlage; dann geht stattdessen wie vorher eine SIP-Nachricht hinaus (`MessageSend`, `route TO_TELEFON`). Die beantwortet das N610 mit 200 OK, zeigt sie aber nicht an (getestet 14.12.; laut Hersteller nur N670/N870 mit Lizenz).
 - tm schickt einem Gerät kein CANCEL, wenn sein 180 im selben Augenblick wie das 200 eines anderen eintrifft. Deshalb wartet `onreply_route[TO_APP]` dort 20 ms.
+- Leitungen nach draußen (14.12., bisher nur gegen das simulierte Amt geprüft, nie gegen einen echten Provider): Endpunkt `leitung-<id>`, Kontexte `raus`, `herein`, `notruf`, `amt-kanal` in `extensions.conf`, Daten je Leitung von cme-web (`abgehend`, `leitung`, `eigene`, `von-leitung-<id>`). Die Regeln für Rufnummern stehen doppelt: `e164()` in `waehlplan.py` und Kontext `e164`.
+  - Grenzen je Leitung: Minuten pro Tag (nur abgehend, AstDB `minuten/<id>/<Tag>`, Volume `asterisk`), Gespräche gleichzeitig (auch eingehende), Ausland samt 0900 und 118xx nur mit Freigabe. Laufende Gespräche zählen erst am Ende, bei mehreren gleichzeitig kann die Summe also über die Grenze gehen.
+  - 110/112 gehen an allen Grenzen vorbei: Notrufleitung des Standorts, eigene Leitung, Leitungen am Standort, übrige. Tote Leitungen (`leitung-weg`, meldet cme-web alle 10 s) kommen zuletzt; „meldet sich an“ (bis 10 s nach Start oder Änderung) gilt nicht als tot. Nie an einer echten Leitung testen.
+  - `AmtSperre` in `halten.py` legt auf, wenn zwei Leitungen allein verbunden sind.
 - Module lädt Asterisk einzeln (`modules.conf`, `autoload=no`). Fehlt eine Funktion, scheitert der Wählplan leise; `los.sh` sucht deshalb im Protokoll danach.
 
 **Kommunikation cme-web → push-relay:**
@@ -156,7 +160,7 @@ tests/run.sh              # alle
 tests/run.sh test_jitsi   # nur eine Datei
 ```
 
-**Testanlage ohne CME:** `tests/anlage/los.sh` baut Kamailio, Asterisk und cme-web lokal, fährt 26 Abläufe mit Test-Telefonen (Klingeln, Halten, Übernehmen, `*8`, Missbrauch, Neustart) und räumt auf. Einzelne: `tests/anlage/los.sh S4 S12`.
+**Testanlage ohne CME:** `tests/anlage/los.sh` baut Kamailio, Asterisk und cme-web lokal, fährt 39 Abläufe mit Test-Telefonen (S: Klingeln, Halten, Übernehmen, `*8`, Missbrauch, Neustart; A: Leitungen gegen ein simuliertes Amt, `tests/anlage/amt/`) und räumt auf. Einzelne: `tests/anlage/los.sh S4 S12`.
 
 **Apps:** `softphone/build.command`
 - `ONLY=ios` oder `ONLY=mac` baut nur eine Plattform.

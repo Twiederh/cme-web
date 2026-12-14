@@ -53,6 +53,7 @@ services:
     volumes:
       - config:/etc/asterisk/cme
       - spool:/var/spool/asterisk/voicemail
+      - asterisk:/var/lib/asterisk          # AstDB: heute verbrauchte Minuten der Leitungen
     networks:
       anlage:
         ipv4_address: ${NETZ:-172.30.77}.10
@@ -107,6 +108,7 @@ networks:
 
 volumes:
   config:
+  asterisk:
   spool:
   softphone:
   kamailio:
