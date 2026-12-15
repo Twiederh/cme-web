@@ -84,7 +84,7 @@ v1.close()
 a1 = db.Db(alt)
 check(a1.get("cme-users", {}) == {"users": {"a": {}}}, "Stand 1: Einstellungen bleiben")
 check([tuple(r) for r in a1.anlage().execute("SELECT id, name FROM standort")] == [(1, "Zentrale")]
-      and a1.anlage().execute("PRAGMA user_version").fetchone()[0] == 4, "Stand 1 → 4: Tabellen und erster Standort")
+      and a1.anlage().execute("PRAGMA user_version").fetchone()[0] == 5, "Stand 1 → 5: Tabellen und erster Standort")
 a1.anlage().execute("UPDATE standort SET name = 'Büro'"); a1.anlage().commit()
 check(db.Db(alt).anlage().execute("SELECT name FROM standort").fetchone()[0] == "Büro", "zweiter Start ändert nichts")
 # Anlage ohne CME auf dem Stand vor den Postfächern
@@ -93,10 +93,23 @@ x3.execute("INSERT INTO anschluss (nummer, name, standort) VALUES ('21', 'Flur',
 x3.execute("DROP TABLE postfach")
 x3.execute("PRAGMA user_version = 3")
 x3 = db.Db(alt).anlage()
-check(x3.execute("PRAGMA user_version").fetchone()[0] == 4 and x3.execute("SELECT count(*) FROM postfach").fetchone()[0] == 0
-      and x3.execute("SELECT name FROM anschluss").fetchone()[0] == "Flur", "Stand 3 → 4: Postfächer dazu, Daten bleiben")
+check(x3.execute("PRAGMA user_version").fetchone()[0] == 5 and x3.execute("SELECT count(*) FROM postfach").fetchone()[0] == 0
+      and x3.execute("SELECT name FROM anschluss").fetchone()[0] == "Flur", "Stand 3 → 5: Postfächer dazu, Daten bleiben")
 x3.execute("INSERT INTO postfach (nummer, pin) VALUES ('21', '0471')")
 check(tuple(x3.execute("SELECT * FROM postfach").fetchone()) == ("21", 1, "0471", 25, ""), "Vorgaben eines Postfachs")
+# Stand 4 (vor den Ansagemenüs): Tabelle menue kommt dazu, Daten bleiben
+x3.execute("DROP TABLE menue")
+x3.execute("PRAGMA user_version = 4")
+x4 = db.Db(alt).anlage()
+check(x4.execute("PRAGMA user_version").fetchone()[0] == 5 and x4.execute("SELECT count(*) FROM menue").fetchone()[0] == 0
+      and x4.execute("SELECT pin FROM postfach").fetchone()[0] == "0471" and x4.execute("SELECT name FROM anschluss").fetchone()[0] == "Flur",
+      "Stand 4 → 5: Menüs dazu, Daten bleiben")
+x4.execute("INSERT INTO menue (nummer, name, inhalt) VALUES ('200', 'Haupt', '{}')")
+try:
+    x4.execute("INSERT INTO menue (nummer, name, inhalt) VALUES ('200', 'Doppelt', '{}')")
+    check(False, "Menü-Nummer doppelt")
+except sqlite3.IntegrityError:
+    check([tuple(r) for r in x4.execute("SELECT id, nummer FROM menue")] == [(1, "200")], "Menü-Nummer eindeutig, ID fortlaufend")
 
 # Datenbank einer neueren Fassung nicht anfassen
 neu = Path(tempfile.mkdtemp())
@@ -171,9 +184,9 @@ alt = Path(tempfile.mkdtemp())
 x = db.Db(alt)
 stand = lambda: x.connect().execute("PRAGMA user_version").fetchone()[0]
 check(stand() == 1, "Betrieb mit CME: Stand bleibt 1")
-check(x.anlage().execute("SELECT name FROM standort").fetchone()[0] == "Zentrale" and stand() == 4, "Betrieb ohne CME: Tabellen da")
+check(x.anlage().execute("SELECT name FROM standort").fetchone()[0] == "Zentrale" and stand() == 5, "Betrieb ohne CME: Tabellen da")
 x.put("cme-conf", {"a": 1})
 y = db.Db(alt)
-check(y.get("cme-conf", {}) == {"a": 1} and y.anlage().execute("SELECT count(*) FROM standort").fetchone()[0] == 1 and stand() == 4,
+check(y.get("cme-conf", {}) == {"a": 1} and y.anlage().execute("SELECT count(*) FROM standort").fetchone()[0] == 1 and stand() == 5,
       "erneutes Öffnen ändert nichts")
 print("alles ok")

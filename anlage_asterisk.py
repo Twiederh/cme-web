@@ -19,6 +19,7 @@ from pathlib import Path
 from flask import abort, jsonify, request, send_file
 
 import db
+import menue
 import waehlplan
 from db import open_db
 from geheim import Geheim
@@ -153,6 +154,8 @@ class AsteriskAnlage:
         self.geheim = Geheim(Path(os.environ.get("ANLAGE_KEY_FILE", "").strip() or self.dir / "anlage.key"))
         self.spool = Path(os.environ.get("VM_SPOOL_DIR", "").strip() or "/data/voicemail")
         self.host_ip = os.environ.get("VM_HOST_IP", "").strip()
+        self.sounds = self.dir / "sounds"   # Ansagen der Menüs, für Asterisk /etc/asterisk/cme/sounds
+        self.sprache = menue.Sprache(self.dir / "tts-voices")
         self.ami = None if demo else ami_verbindung()
         self.demo = demo
         self.lock = threading.RLock()
@@ -185,7 +188,16 @@ class AsteriskAnlage:
             gruppen=[{**g, "mitglieder": json.loads(g["mitglieder"])} for g in alle("SELECT * FROM gruppe ORDER BY nummer")],
             rufnummern=alle("SELECT * FROM rufnummer ORDER BY e164"),
             leitungen=leitungen,
-            postfaecher=alle("SELECT * FROM postfach ORDER BY nummer"))
+            postfaecher=alle("SELECT * FROM postfach ORDER BY nummer"),
+            menues=[{**json.loads(m["inhalt"]), "id": m["id"], "name": m["name"], "number": m["nummer"],
+                     "ansage": (self.sounds / f"ivr-{m['id']}.wav").exists()} for m in alle("SELECT * FROM menue ORDER BY id")])
+
+    @staticmethod
+    def menue_nutzer(d: waehlplan.Daten, ziel: str, arten=("dial", "voicemail")) -> list[str]:
+        """Menüs, die zu dieser Nummer durchstellen oder auf ihr Postfach zeigen"""
+        return [f"Menü {m['name']}" for m in d.menues
+                if any(a.get("action") in arten and a.get("target") == ziel
+                       for a in [*m["keys"].values(), m.get("on_timeout") or {}, m.get("on_invalid") or {}])]
 
     def postfaecher(self, d: waehlplan.Daten) -> list[dict]:
         """Für die Oberfläche: ohne PIN, mit Zahl der Nachrichten"""
@@ -329,7 +341,8 @@ class AsteriskAnlage:
     def _frei(self, d: waehlplan.Daten, nummer: str) -> None:
         if not RE_NUMMER.fullmatch(nummer) or RE_NOTRUF.fullmatch(nummer):
             raise AnlageError("Nummer: 2 bis 5 Ziffern, nicht mit 0 am Anfang und keine Notrufnummer (11x).")
-        for art, liste in (("Anschluss", d.anschluesse), ("Gruppe", d.gruppen)):
+        for art, liste in (("Anschluss", d.anschluesse), ("Gruppe", d.gruppen),
+                           ("Menü", [{"nummer": m["number"]} for m in d.menues])):
             if any(x["nummer"] == nummer for x in liste):
                 raise AnlageError(f"Die Nummer {nummer} gibt es schon ({art}).")
 
@@ -402,7 +415,7 @@ class AsteriskAnlage:
             raise AnlageError(f"Die Rufnummer {key} gibt es schon.")
         l = self._vorhanden(d.leitungen, "id", self._id(b.get("leitung")), "Die Leitung")
         ziel = str(b.get("ziel") or "")
-        self._vorhanden(d.anschluesse + d.gruppen, "nummer", ziel, "Das Ziel")
+        self._vorhanden(d.anschluesse + d.gruppen + [{"nummer": m["number"]} for m in d.menues], "nummer", ziel, "Das Ziel")
         if l["gerufen"] == "fest" and any(r["leitung"] == l["id"] and r["e164"] != key for r in d.rufnummern):
             raise AnlageError(f"Die Leitung {l['name']} meldet die gerufene Nummer nicht, sie kann nur eine Rufnummer haben.")
         c.execute("INSERT INTO rufnummer (e164, leitung, ziel) VALUES (?, ?, ?) ON CONFLICT (e164) DO UPDATE "
@@ -414,6 +427,8 @@ class AsteriskAnlage:
         an = b.get("eingeschaltet", bool(alt.get("eingeschaltet", True)))
         if not isinstance(an, bool):
             raise AnlageError("Postfach eingeschaltet: ja oder nein.")
+        if not an and (stoert := self.menue_nutzer(d, key, ("voicemail",))):
+            raise AnlageError("Wird noch benutzt: " + ", ".join(stoert) + ".")
         pin, neue_pin = alt.get("pin", ""), b.get("pin") or ""        # fehlt oder leer: alte behalten
         if neue_pin:
             if not isinstance(neue_pin, str) or not RE_PIN.fullmatch(neue_pin):
@@ -444,11 +459,71 @@ class AsteriskAnlage:
                   "ON CONFLICT (nummer) DO UPDATE SET eingeschaltet = excluded.eingeschaltet, pin = excluded.pin, "
                   "sekunden = excluded.sekunden, email = excluded.email", (key, int(an), pin, int(sek), email))
 
+    def _menue(self, c, d: waehlplan.Daten, key: str, b: dict) -> dict:
+        """Ergebnis: id, vorlesen = die Ansage muss (neu) entstehen"""
+        alt = None if key == "neu" else self._vorhanden(d.menues, "id", self._id(key), "Das Menü")
+        # Tasten und Aktionen kommen roh in den Wählplan: nur die bekannten, nur als Objekt
+        tasten = b.get("keys") or {}
+        if not isinstance(tasten, dict) or not all(isinstance(a, dict) or a is None for a in tasten.values()):
+            raise menue.MenueFehler("Tasten: ungültige Angabe.")
+        if fremd := [k for k in tasten if k not in menue.TASTEN]:
+            raise menue.MenueFehler(f"Taste {fremd[0]!r} gibt es nicht, nur {''.join(menue.TASTEN)}.")
+        if not all(isinstance(b.get(f), dict) or b.get(f) is None for f in ("on_timeout", "on_invalid")):
+            raise menue.MenueFehler("Keine oder falsche Eingabe: ungültige Angabe.")
+        ziele = {"dial": (lambda t: t in {x["nummer"] for x in [*d.anschluesse, *d.gruppen]},
+                          "Durchstellen: Anschluss oder Gruppe auswählen."),
+                 "voicemail": (lambda t: t in {p["nummer"] for p in d.postfaecher if p["eingeschaltet"]}, "Postfach auswählen.")}
+
+        def frei(nummer: str) -> None:
+            if not alt or nummer != alt["number"]:
+                self._frei(d, nummer)
+        m = menue.pruefen(b, d.menues, alt, ziele, frei, nummer_pflicht=True)
+        if alt and m["number"] != alt["number"] and (stoert := [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == alt["number"]]):
+            raise AnlageError("Wird noch benutzt: " + ", ".join(stoert) + ".")
+        text, voice, speed = self.sprache.eingabe(b["tts"] if isinstance(b.get("tts"), dict) else {})
+        tts = {"text": text, "voice": voice, "speed": speed}
+        werte = {"nummer": m["number"], "name": m["name"], "inhalt": json.dumps(
+            {**{k: m[k] for k in ("timeout", "repeats", "direct", "keys", "on_timeout", "on_invalid")}, "tts": tts})}
+        if not alt:
+            return {"id": c.execute("INSERT INTO menue (nummer, name, inhalt) VALUES (:nummer, :name, :inhalt)", werte).lastrowid,
+                    "vorlesen": True}
+        c.execute("UPDATE menue SET nummer = :nummer, name = :name, inhalt = :inhalt WHERE id = :id", {**werte, "id": alt["id"]})
+        return {"id": alt["id"], "vorlesen": alt.get("tts") != tts or not alt["ansage"]}
+
+    def ansage(self, mid: int) -> str:
+        """sounds/ivr-<id>.wav aus dem Text des Menüs vorlesen. Ergebnis: "" oder warum es nicht ging; die alte Datei
+        bleibt dann. Ohne die Sperre: Das erste Laden einer Stimme dauert lange."""
+        m = next((m for m in self.daten().menues if m["id"] == mid), None)
+        if m is None:
+            return f"Das Menü {mid} gibt es nicht."
+        tmp = self.sounds / f".ivr-{mid}-{os.getpid()}-{threading.get_ident()}.tmp"
+        try:
+            text, voice, speed = self.sprache.eingabe(m.get("tts") or {})
+            audio = self.sprache.fuer_telefon(self.sprache.vorlesen(text, voice, speed))
+            self.sounds.mkdir(parents=True, exist_ok=True)
+            tmp.unlink(missing_ok=True)
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "wb") as f:
+                f.write(audio)
+            with self.lock:
+                if not any(x["id"] == mid for x in self.daten().menues):
+                    return "Das Menü wurde inzwischen gelöscht."
+                tmp.replace(self.sounds / f"ivr-{mid}.wav")
+        except menue.MenueFehler as e:
+            return str(e)
+        except Exception as e:  # noqa: BLE001 – Piper und ffmpeg: das Menü bleibt trotzdem gespeichert
+            print(f"Anlage: Ansage für Menü {mid} nicht erzeugt ({type(e).__name__}: {e})", flush=True)
+            return f"Die Ansage ließ sich nicht erzeugen: {type(e).__name__}: {e}"
+        finally:
+            tmp.unlink(missing_ok=True)
+        return ""
+
     def speichern(self, art: str, key: str, b: dict) -> dict:
         with self.lock:
             d, c, neu = self.daten(), self.db.anlage(), b.get("neu") is True
             if art == "leitung":
                 return self._leitung(c, d, key, b)
+            if art == "menue":
+                return self._menue(c, d, key, b)
             if art == "rufnummer":
                 self._rufnummer(c, d, key, b, neu)
             elif art == "postfach":
@@ -516,6 +591,11 @@ class AsteriskAnlage:
                 stoert = ([f"Rufnummer {r['e164']}" for r in d.rufnummern if r["leitung"] == l["id"]]
                           + [f"Notruf am Standort {s['name']}" for s in d.standorte if s["notruf_leitung"] == l["id"]])
                 sql, wert = "DELETE FROM leitung WHERE id = ?", l["id"]
+            elif art == "menue":
+                m = self._vorhanden(d.menues, "id", self._id(key), "Das Menü")
+                stoert = ([f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == m["number"]]
+                          + [f"Menü {x['name']}" for x in d.menues if x["id"] != m["id"] and str(m["id"]) in menue.ivr_ziele(x)])
+                sql, wert = "DELETE FROM menue WHERE id = ?", m["id"]
             elif art == "rufnummer":
                 self._vorhanden(d.rufnummern, "e164", key, "Die Rufnummer")
                 stoert = [f"Anschluss {a['nummer']}" for a in d.anschluesse if a["abgehend"] == key]
@@ -523,7 +603,7 @@ class AsteriskAnlage:
             else:
                 liste, was = (d.anschluesse, "Den Anschluss") if art == "anschluss" else (d.gruppen, "Die Gruppe")
                 self._vorhanden(liste, "nummer", key, was)
-                stoert = [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == key]
+                stoert = [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == key] + self.menue_nutzer(d, key)
                 if art == "anschluss":
                     stoert = ([f"Gerät {g['name']}" for g in self.geraete(key)]
                               + [f"Gruppe {g['nummer']}" for g in d.gruppen if key in g["mitglieder"]] + stoert)
@@ -532,6 +612,9 @@ class AsteriskAnlage:
                 raise AnlageError("Wird noch benutzt: " + ", ".join(stoert) + ".")
             if art not in ("anschluss", "gruppe"):
                 c.execute(sql, (wert,))
+                if art == "menue":
+                    # sonst bekäme ein neues Menü mit derselben ID diese Ansage
+                    (self.sounds / f"ivr-{wert}.wav").unlink(missing_ok=True)
                 return
             n = len(list_messages(self.spool, key))
             if n and not nachrichten:
@@ -592,6 +675,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         return jsonify(ok=False, error="Nicht gefunden."), 404
 
     @app.errorhandler(AnlageError)
+    @app.errorhandler(menue.MenueFehler)
     def on_err(e):
         return jsonify(ok=False, error=str(e)), 400
 
@@ -616,7 +700,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                                    "verbraucht": verbraucht.get(l["id"], 0)} for l in d.leitungen],
                        hinweise=hinweise(d, zustand, verbraucht), vorgaben=LEITUNG_ARTEN,
                        einstellungen=an.einstellungen(), meldung=" ".join([an.meldung, *db.problems()]).strip(),
-                       postfaecher=an.postfaecher(d), mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),
+                       postfaecher=an.postfaecher(d), menues=d.menues, sprache=an.sprache.info(), mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),
                        anschluesse=[{**a, "geraete": an.geraete(a["nummer"])} for a in d.anschluesse])
 
     def schreiben() -> None:
@@ -628,7 +712,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         schreiben()
         return jsonify(ok=True, warnung=an.meldung, **mehr)
 
-    ARTEN = ("standort", "anschluss", "gruppe", "leitung", "rufnummer")
+    ARTEN = ("standort", "anschluss", "gruppe", "leitung", "rufnummer", "menue")
 
     @app.put("/api/anlage/einstellungen")
     def anlage_einstellungen():
@@ -647,6 +731,14 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
             raise AnlageError("Ungültige Anfrage.")
         try:
             mehr = an.speichern(art, key, b)
+            if art == "menue":
+                # Erst Menü und Wählplan, dann die Ansage. Scheitert sie, bleibt das Menü mit der alten Ansage oder dem Piepton.
+                vorlesen = mehr.pop("vorlesen")
+                schreiben()
+                fehler = an.ansage(mehr["id"]) if vorlesen else ""
+                if vorlesen and not fehler:
+                    schreiben()                          # der Wählplan nennt jetzt die Datei statt beep
+                return jsonify(ok=True, warnung=an.meldung, ansage_fehler=fehler, **mehr)
             zugang = mehr.pop("zugang", False)           # neue Leitungen melden sich von selbst an
             antwort = geaendert(**mehr)
             if zugang:
@@ -663,6 +755,26 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         schreiben()
         warnung = an.postfach_leeren(key) if art in ("anschluss", "gruppe") else ""
         return jsonify(ok=True, warnung=" ".join(w for w in (an.meldung, warnung) if w))
+
+    @app.post("/api/anlage/menue/<int:mid>/ansage")
+    def menue_ansage_neu(mid):
+        if fehler := an.ansage(mid):
+            raise AnlageError(fehler)
+        return geaendert()
+
+    @app.get("/api/anlage/menue/<int:mid>/ansage")
+    def menue_ansage(mid):
+        datei = an.sounds / f"ivr-{mid}.wav"
+        if not any(m["id"] == mid for m in an.daten().menues) or not datei.exists():
+            abort(404)
+        return send_file(datei, mimetype="audio/wav", max_age=0)
+
+    @app.post("/api/anlage/sprache/probe")
+    def sprache_probe():
+        b = request.get_json(force=True, silent=True)
+        text, voice, speed = an.sprache.eingabe(b if isinstance(b, dict) else {})
+        return an.sprache.fuer_telefon(an.sprache.vorlesen(text, voice, speed)), 200, {
+            "Content-Type": "audio/wav", "Cache-Control": "no-store"}
 
     an.schreiben()
     if an.ami:

@@ -5,6 +5,7 @@ d = tempfile.mkdtemp()
 os.environ.update(ANLAGE="asterisk", CME_DEMO="", VM_CONFIG_DIR=d + "/cfg", PHONEAPP_DATA_DIR=d + "/push",
                   VM_SPOOL_DIR=d + "/spool", VM_HOST_IP="192.168.1.110", SIP_DOMAIN="anlage.test", VM_AMI_SECRET="probe", SIP_GW_NAME="")
 os.environ.pop("CME_HOST", None)
+os.environ["MENUE_SPRACHE_ERSATZ"] = "1"           # Sprachausgabe: 1 s Stille statt Piper
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 import anlage_asterisk
@@ -296,6 +297,152 @@ ok("standort", "1", name="Zentrale", vorwahl="6187")
 check(c.get("/api/anlage").get_json()["standorte"][0]["notruf_leitung"] == 3, "Notrufleitung bleibt ohne Angabe")
 check("Zentrale" in c.delete("/api/anlage/leitung/3").get_json()["error"], "Notrufleitung wird noch benutzt")
 ok("standort", "1", name="Zentrale", vorwahl="6187", notruf_leitung=None)
+
+# --- Ansagemenüs ---
+import json, sqlite3
+import menue
+wav, ext = Path(d + "/cfg/sounds"), Path(d + "/cfg/extensions_anlage.conf")
+TTS = {"text": "Willkommen. Für die Küche drücken Sie die 1.", "voice": "de_DE-thorsten-medium", "speed": 1.0}
+def menues():
+    return {m["id"]: m for m in c.get("/api/anlage").get_json()["menues"]}
+def zeilen():
+    return sqlite3.connect(d + "/cfg/cme-web.db").execute("SELECT count(*) FROM menue").fetchone()[0]
+def mput(key, /, **w):
+    w = {"name": "Hauptmenü", "number": "200", "keys": {"1": {"action": "dial", "target": "22"}}, "tts": TTS, **w}
+    return put("menue", key, **w)
+def mnein(key, teil, /, **w):
+    n, befehle, vorher = zeilen(), len(ami.befehle), ext.read_text()
+    s, j = mput(key, **w)
+    check(s == 400 and not j["ok"] and teil in j["error"] and zeilen() == n and len(ami.befehle) == befehle and ext.read_text() == vorher,
+          f"Menü abgelehnt ({teil}): {j.get('error')}")
+
+s, j = mput("neu")
+check(s == 200 and j["ok"] and j["id"] == 1 and j["ansage_fehler"] == "", f"Menü angelegt {j}")
+check((wav / "ivr-1.wav").read_bytes()[:4] == b"RIFF", "Ansage vorgelesen")
+check("[ivr-1]" in ext.read_text() and "Background(/etc/asterisk/cme/sounds/ivr-1)" in ext.read_text()
+      and "exten => 200,1,Goto(ivr-1,s,1)" in ext.read_text(), "Menü im Wählplan, mit Ansage")
+m1 = menues()[1]
+check({k: m1[k] for k in ("name", "number", "timeout", "repeats", "direct", "ansage", "tts")}
+      == {"name": "Hauptmenü", "number": "200", "timeout": 5, "repeats": 2, "direct": False, "ansage": True, "tts": TTS}
+      and m1["keys"] == {"1": {"action": "dial", "target": "22"}} and m1["on_timeout"] == {"action": "hangup"}, f"Menü in /api/anlage {m1}")
+sp = c.get("/api/anlage").get_json()["sprache"]
+check(sp["available"] and any(v["id"] == "de_DE-thorsten-medium" for v in sp["voices"]), "Sprachausgabe in /api/anlage")
+inhalt = json.loads(sqlite3.connect(d + "/cfg/cme-web.db").execute("SELECT inhalt FROM menue").fetchone()[0])
+check(set(inhalt) == {"timeout", "repeats", "direct", "keys", "on_timeout", "on_invalid", "tts"}, f"Inhalt als JSON {set(inhalt)}")
+
+# Nummer: Pflicht, Regeln wie für Anschlüsse, frei unter Anschlüssen, Gruppen, Menüs
+mnein("neu", "schon", number="21")
+mnein("neu", "schon", number="30")
+mnein("neu", "schon", number="200")
+for falsch in ("110", "112", "7", "021", "2a", "20\n0", "200,1", "_X."):
+    mnein("neu", "Nummer", number=falsch)
+mnein("neu", "fehlt", number="")
+nein("anschluss", "200", "schon", neu=True, name="x", standort=1)
+nein("gruppe", "200", "schon", neu=True, name="x", mitglieder=["21"])
+# was roh in den Wählplan käme: Name, Tasten
+mnein("neu", "Name", number="201", name="Haupt\n[von-geraet]")
+mnein("neu", "Name", number="201", name="")
+for taste in ("_X.", "1,2", "11", "a"):
+    mnein("neu", "Taste", number="201", keys={taste: {"action": "dial", "target": "22"}})
+# Ziele
+for ziel in ("+4961871111", "99", "200", "*98", "110"):
+    mnein("neu", "Durchstellen", number="201", keys={"1": {"action": "dial", "target": ziel}})
+mnein("neu", "ungueltige Aktion", number="201", keys={"1": {"action": "queue", "target": "1"}})
+mnein("neu", "ungueltige Aktion", number="201", keys={"1": {"action": "conf", "target": "1"}})
+ok("postfach", "22", eingeschaltet=True, pin="1234")
+ok("postfach", "22", eingeschaltet=False)
+mnein("neu", "Postfach", number="201", keys={"1": {"action": "voicemail", "target": "22"}})
+mnein("neu", "Postfach", number="201", keys={"1": {"action": "voicemail", "target": "99"}})
+mnein("neu", "Untermenue", number="201", keys={"1": {"action": "ivr", "target": "9"}})
+# Ansagetext Pflicht (MenueFehler aus Sprache.eingabe wird 400)
+mnein("neu", "Text fehlt", number="201", tts={"text": "  "})
+mnein("neu", "Text fehlt", number="201", tts=None)
+mnein("neu", "1500", number="201", tts={"text": "x" * 1501})
+mnein("neu", "Tempo", number="201", tts={**TTS, "speed": 2})
+mnein("neu", "Stimme", number="201", tts={**TTS, "voice": "../x"})
+mnein("1", "Wartezeit", timeout=31)
+check(put("menue", "9", name="x", number="209", tts=TTS)[0] == 400, "Menü, das es nicht gibt")
+
+# Rufnummer zeigt auf ein Menü
+ok("rufnummer", "+4961874444", neu=True, leitung=1, ziel="200")
+check("exten => +4961874444,1,Goto(ivr-1,s,1)" in ext.read_text(), "Rufnummer → Menü")
+r = c.delete("/api/anlage/menue/1")
+check(r.status_code == 400 and "Wird noch benutzt: Rufnummer +4961874444" in r.get_json()["error"], f"Menü mit Rufnummer bleibt {r.get_json()}")
+mnein("1", "Wird noch benutzt: Rufnummer +4961874444", number="201")
+
+# Untermenüs: Kreis erlaubt, auf sich selbst nicht
+s, j = mput("neu", name="Service", number="201", keys={"1": {"action": "ivr", "target": "1"}, "9": {"action": "repeat"}})
+check(s == 200 and j["id"] == 2, f"Untermenü angelegt {j}")
+ok("menue", "1", name="Hauptmenü", number="200", tts=TTS,
+   keys={"1": {"action": "dial", "target": "22"}, "2": {"action": "voicemail", "target": "21"}, "3": {"action": "dial", "target": "30"},
+         "4": {"action": "ivr", "target": "2"}})
+check("exten => 4,1,Goto(ivr-2,s,1)" in ext.read_text() and "exten => 1,1,Goto(ivr-1,s,1)" in ext.read_text(), "Kreis 1 → 2 → 1")
+mnein("1", "wiederholen", keys={"5": {"action": "ivr", "target": "1"}})
+r = c.delete("/api/anlage/menue/2")
+check(r.status_code == 400 and "Wird noch benutzt: Menü Hauptmenü" in r.get_json()["error"], f"Untermenü bleibt {r.get_json()}")
+
+# Ziele eines Menüs bleiben, solange es darauf zeigt
+for pfad in ("anschluss/22", "gruppe/30"):
+    r = c.delete("/api/anlage/" + pfad)
+    check(r.status_code == 400 and "Menü Hauptmenü" in r.get_json()["error"], f"{pfad} wird vom Menü benutzt: {r.get_json()['error']}")
+nein("postfach", "21", "Wird noch benutzt: Menü Hauptmenü", eingeschaltet=False)
+check(fach("21")["eingeschaltet"], "Postfach bleibt an")
+
+# Ansage nur neu, wenn sich der Text ändert oder sie fehlt
+gelesen, echt = [], an.sprache.vorlesen
+def zaehlen(*a):
+    gelesen.append(a)
+    return echt(*a)
+an.sprache.vorlesen = zaehlen
+ok("menue", "2", name="Service", number="201", tts=TTS, keys={"1": {"action": "ivr", "target": "1"}}, timeout=7)
+check(gelesen == [], "gleicher Text: nicht noch einmal vorgelesen")
+(wav / "ivr-2.wav").unlink()
+ok("menue", "2", name="Service", number="201", tts=TTS, keys={"1": {"action": "ivr", "target": "1"}}, timeout=7)
+check(len(gelesen) == 1 and (wav / "ivr-2.wav").exists(), "fehlende Ansage neu vorgelesen")
+ok("menue", "2", name="Service", number="201", tts={**TTS, "speed": 1.2}, keys={"1": {"action": "ivr", "target": "1"}})
+check(len(gelesen) == 2 and gelesen[-1][2] == 1.2, "anderes Tempo: neu vorgelesen")
+
+# Sprachausgabe scheitert: Menü bleibt gespeichert, alte Ansage oder Piepton
+def kaputt(*a):
+    raise menue.MenueFehler("Die Sprachausgabe (piper-tts) ist auf dem Server nicht installiert.")
+an.sprache.vorlesen = kaputt
+vorher = (wav / "ivr-1.wav").read_bytes()
+s, j = mput("1", tts={**TTS, "text": "Neuer Text"},
+            keys={"1": {"action": "dial", "target": "22"}, "2": {"action": "voicemail", "target": "21"},
+                  "3": {"action": "dial", "target": "30"}, "4": {"action": "ivr", "target": "2"}})
+check(s == 200 and j["ok"] and "piper" in j["ansage_fehler"], f"gespeichert trotz Fehler {j}")
+check(menues()[1]["tts"]["text"] == "Neuer Text" and (wav / "ivr-1.wav").read_bytes() == vorher
+      and "Background(/etc/asterisk/cme/sounds/ivr-1)" in ext.read_text(), "alte Ansage bleibt")
+s, j = mput("neu", name="Ohne Ansage", number="202", keys={})
+check(s == 200 and j["id"] == 3 and j["ansage_fehler"] and 3 in menues() and not menues()[3]["ansage"], f"neues Menü ohne Ansage {j}")
+k3 = ext.read_text().split("[ivr-3]")[1]
+check("Background(beep)" in k3 and not (wav / "ivr-3.wav").exists(), "Wählplan: Piepton")
+r = c.post("/api/anlage/menue/3/ansage")
+check(r.status_code == 400 and "piper" in r.get_json()["error"], "erneut erzeugen scheitert ebenso")
+an.sprache.vorlesen = echt
+r = c.post("/api/anlage/menue/3/ansage")
+check(r.status_code == 200 and r.get_json()["ok"] and (wav / "ivr-3.wav").exists()
+      and "Background(/etc/asterisk/cme/sounds/ivr-3)" in ext.read_text(), "erneut erzeugt, Wählplan nennt die Datei")
+check(c.post("/api/anlage/menue/9/ansage").status_code == 400, "erneut erzeugen: Menü gibt es nicht")
+
+# Anhören und Probehören
+r = c.get("/api/anlage/menue/3/ansage")
+check(r.status_code == 200 and r.mimetype == "audio/wav" and r.data[:4] == b"RIFF", "Ansage anhören")
+check(c.get("/api/anlage/menue/9/ansage").status_code == 404, "Ansage, die es nicht gibt")
+r = c.post("/api/anlage/sprache/probe", json=TTS)
+check(r.status_code == 200 and r.mimetype == "audio/wav" and r.data[:4] == b"RIFF", "Probehören")
+r = c.post("/api/anlage/sprache/probe", json={"text": ""})
+check(r.status_code == 400 and r.get_json()["error"] == "Text fehlt.", "Probehören ohne Text")
+
+# Löschen entfernt die Ansage
+check(c.delete("/api/anlage/menue/3").get_json()["ok"] and not (wav / "ivr-3.wav").exists() and "[ivr-3]" not in ext.read_text(),
+      "Menü gelöscht samt Ansage")
+check(c.delete("/api/anlage/rufnummer/+4961874444").get_json()["ok"], "Rufnummer zum Menü gelöscht")
+ok("menue", "1", name="Hauptmenü", number="200", tts={**TTS, "text": "Neuer Text"}, keys={"1": {"action": "dial", "target": "22"}})
+for i in (2, 1):
+    check(c.delete(f"/api/anlage/menue/{i}").get_json()["ok"], f"Menü {i} gelöscht")
+check(menues() == {} and list(wav.glob("*.wav")) == [] and "[ivr-" not in ext.read_text(), "keine Menüs mehr")
+ok("postfach", "21", eingeschaltet=True)
 
 # --- Zustand ---
 # Ausgabe von Asterisk 20 (14.12.); „Rejected“ steht dort auch, wenn niemand antwortet
