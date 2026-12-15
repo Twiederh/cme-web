@@ -2,6 +2,7 @@
 # Werte in .env neben dieser Datei: HOST_IP (LAN-Adresse des Docker-Hosts), AMI_SECRET (beliebig, lang),
 # CME_WEB_USER und CME_WEB_PASS (Anmeldung), SIP_DOMAIN. Start: docker compose -f docker-compose.anlage.yml up -d
 # NETZ = erste drei Stellen des internen Netzes, falls 172.30.77 schon belegt ist.
+# Spracherkennung (Dienst sprache) braucht keinen Port auf dem Host.
 # Ports auf dem Host: TCP WEB_PORT, 5072 (Local Push); TCP/UDP 5062 (Geräte); UDP 5064, 5066, 5068, 5074, 5080, 40000-40399
 name: anlage
 
@@ -31,6 +32,8 @@ services:
       VM_SMTP_FROM: ${SMTP_FROM:-}
       SIP_DOMAIN: ${SIP_DOMAIN:-anlage.local}
       APNS_TEAM_ID: ${APNS_TEAM_ID:-}
+      # Spracherkennung der Ansagemenüs: feste Adresse, ist der Dienst aus, scheitert die Prüfung sofort
+      SPRACHE_HOST: ${NETZ:-172.30.77}.12
       TZ: Europe/Berlin
     volumes:
       - config:/data/asterisk
@@ -58,6 +61,7 @@ services:
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_FROM: ${SMTP_FROM:-}
       WHISPER_URL: ${WHISPER_URL:-}        # Abschrift in der E-Mail, z. B. http://whisper:9000; leer = ohne
+      SPRACHE_URL: ws://${NETZ:-172.30.77}.12:9091   # Spracherkennung der Ansagemenüs (Dienst sprache)
       TZ: Europe/Berlin
     ports:
       # mit Adresse davor: nur im LAN, nicht auf öffentlichen IPv6-Adressen des Hosts
@@ -70,6 +74,23 @@ services:
     networks:
       anlage:
         ipv4_address: ${NETZ:-172.30.77}.10
+
+  # Spracherkennung der Ansagemenüs (sprache_dienst.py, Vosk, Modell im Image), nur im internen Netz.
+  # Keine Aufnahme, im Protokoll nur Menü, Wort, Bewertung.
+  sprache:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-web:${IMAGE_TAG:-latest}
+    container_name: anlage-sprache
+    command: ["python3", "sprache_dienst.py"]
+    healthcheck:
+      disable: true                        # der HEALTHCHECK des Images prüft cme-web (Port 8080)
+    cpu_shares: 128                        # Asterisk behält Vorrang
+    cpus: "1.0"
+    restart: unless-stopped
+    environment:
+      TZ: Europe/Berlin
+    networks:
+      anlage:
+        ipv4_address: ${NETZ:-172.30.77}.12
 
   anlage-kamailio:
     image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-kamailio:${IMAGE_TAG:-latest}

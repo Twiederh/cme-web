@@ -104,9 +104,14 @@ check(m["request"] == "set" and m["id"] and m["params"]["results"] == [
     {"text": "21", "score": 800, "grammar": "sprache", "best": 0}], f"Ergebnis: {m}")
 check(s.letzte == [{"text": "21", "score": 800, "grammar": "sprache", "best": 0}], "Ergebnis gemerkt")
 n = len(gesendet)
-s.ergebnis({"text": "bananenbrot", "result": [{"word": "bananenbrot", "conf": 0.9}]})
 s.ergebnis({"text": "", "result": []})
-check(len(gesendet) == n, "kein Treffer: nichts an Asterisk")
+check(len(gesendet) == n, "nichts gehört: nichts an Asterisk")
+# gesprochen, aber kein Wort der Liste: Ergebnis ohne Text (Wählplan: keine Zeile → ungültig wie eine falsche Taste)
+s.ergebnis({"text": "[unk]", "result": [{"word": "[unk]", "conf": 0.9}]})
+m = json.loads(gesendet[-1])
+check(len(gesendet) == n + 1 and m["request"] == "set" and m["params"]["results"] == [
+    {"text": "", "score": 0, "grammar": "sprache", "best": 0}], f"kein Treffer: leeres Ergebnis {m}")
+check(s.letzte == m["params"]["results"], "kein Treffer gemerkt")
 
 # --- hochrechnen 8 → 16 kHz
 import array
@@ -201,4 +206,5 @@ check((r["text"], r["score"]) == ("23", sd.UNSICHER_HOECHSTENS), f"Gegenprobe an
 z.rec.text = "[unk]"
 z.ton(b"\0" * 640)
 z.stille()
-check(z.letzte == [], "neues Ergebnis ohne Treffer: letzte leer")
+check(z.letzte == [{"text": "", "score": 0, "grammar": "sprache", "best": 0}],
+      f"neues Ergebnis ohne Treffer: letzte ohne Ziel {z.letzte}")

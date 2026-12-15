@@ -68,9 +68,16 @@ for src in "${sources[@]}"; do
   chmod 640 "/etc/asterisk/$(basename "$src")"
 done
 
+# Spracherkennung im Ansagemenue: Dienst sprache (sprache_dienst.py) per AEAP. Der Abschnitt heisst wie die Engine in
+# SpeechCreate(sprache). codecs=slin16: Asterisk schickt immer 16 kHz (der Codec heisst bei 8 und 16 kHz "slin").
+# Ist der Dienst nicht da, scheitert nur SpeechCreate, das Menue spielt dann wie ohne Erkennung.
+printf '[sprache]\ntype=client\nurl=%s\nprotocol=speech_to_text\ncodecs=slin16\n' \
+  "${SPRACHE_URL:-ws://sprache:9091}" > /etc/asterisk/aeap.conf
+chmod 640 /etc/asterisk/aeap.conf
+
 mkdir -p /var/spool/asterisk/voicemail/default /run/asterisk
 chown -R asterisk:asterisk /etc/asterisk /var/spool/asterisk /var/lib/asterisk /var/log/asterisk /run/asterisk
 chmod -R g+rwX,u+rwX /etc/asterisk/cme /var/spool/asterisk/voicemail
 
-echo "Asterisk (Betrieb ${ANLAGE}): HOST_IP=${HOST_IP} CME_IP=${CME_IP:-} LOCAL_NET=${LOCAL_NET} RTP ${RTP_START}-${RTP_END}"
+echo "Asterisk (Betrieb ${ANLAGE}): HOST_IP=${HOST_IP} CME_IP=${CME_IP:-} LOCAL_NET=${LOCAL_NET} RTP ${RTP_START}-${RTP_END} Sprache ${SPRACHE_URL:-ws://sprache:9091}"
 exec asterisk -f -U asterisk -G asterisk -vv

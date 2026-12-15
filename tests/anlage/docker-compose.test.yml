@@ -21,7 +21,8 @@ services:
     ports: !reset []
     environment:
       CME_WEB_USER: ""
-      MENUE_SPRACHE_ERSATZ: "1"   # kein Internet für die Stimmen: 1 s Stille statt Piper
+      MENUE_SPRACHE_ERSATZ: "6"   # kein Internet für die Stimmen: 6 s Stille statt Piper (Sätze 1 s), Sprechen
+                                  # während der Ansage bricht sie hörbar früher ab (Ablauf M10)
   anlage-asterisk:
     build: ./asterisk
     image: anlagetest-asterisk
@@ -50,7 +51,7 @@ services:
     environment:
       AMI_SECRET: ${AMI_SECRET}
       TZ: Europe/Berlin
-      SPRACHE: ${NETZ:-172.30.77}.32:9091
+      SPRACHE: ${NETZ:-172.30.77}.12:9091
     volumes:
       - ./tests/anlage/amt:/amt:ro
       - ./tests/anlage/worte:/worte:ro     # gesprochene Testwörter (Piper, Thorsten), Ablauf M8
@@ -60,16 +61,10 @@ services:
     networks:
       anlage:
         ipv4_address: ${NETZ:-172.30.77}.30
-  sprache:                      # Spracherkennung (Vosk), aus dem cme-web-Image
+  sprache:                      # Spracherkennung (Vosk), aus dem cme-web-Image, Adresse wie im Stack (.12)
     image: anlagetest-web
-    command: ["python3", "sprache_dienst.py"]
-    healthcheck: {disable: true}
-    cpu_shares: 128               # Asterisk behält Vorrang
-    cpus: "1.0"
+    container_name: !reset null
     depends_on: [anlage-web]
-    networks:
-      anlage:
-        ipv4_address: ${NETZ:-172.30.77}.32
   fremd:                        # fremdes Gerät im selben Netz
     image: python:3.12-slim
     init: true
@@ -93,7 +88,7 @@ services:
       ASTERISK: ${NETZ:-172.30.77}.10
       AMT: ${NETZ:-172.30.77}.30
       FREMD: ${NETZ:-172.30.77}.31
-      SPRACHE: ${NETZ:-172.30.77}.32:9091
+      SPRACHE: ${NETZ:-172.30.77}.12:9091
       AMT_KENNWORT: ${AMI_SECRET}
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:

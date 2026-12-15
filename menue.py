@@ -351,9 +351,10 @@ def _hoeren(ivr: dict, ziele: dict[str, str], ansage: str, satz: Callable[[dict,
             for z in zeilen]
 
 
-def _stille_wav() -> bytes:
-    """1 s Stille, 16 bit mono 22050 Hz (Ersatz für die Sprachausgabe in Tests)."""
-    rate, n = 22050, 22050
+def _stille_wav(sekunden: float = 1.0) -> bytes:
+    """Stille, 16 bit mono 22050 Hz (Ersatz für die Sprachausgabe in Tests)."""
+    rate = 22050
+    n = int(rate * sekunden)
     daten = b"\x00\x00" * n
     return (b"RIFF" + struct.pack("<I", 36 + len(daten)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16)
             + b"data" + struct.pack("<I", len(daten)) + daten)
@@ -368,8 +369,13 @@ class Sprache:
         self._cache: dict = {}
 
     @staticmethod
-    def _ersatz() -> bool:
-        return os.environ.get("MENUE_SPRACHE_ERSATZ") == "1"
+    def _ersatz() -> float:
+        """MENUE_SPRACHE_ERSATZ = Sekunden Stille statt Piper (Tests ohne Internet), sonst 0. Die Testanlage nimmt
+        mehr als 1 s, damit Sprechen während der Ansage sie hörbar früher abbricht."""
+        try:
+            return max(0.0, float(os.environ.get("MENUE_SPRACHE_ERSATZ") or 0))
+        except ValueError:
+            return 0.0
 
     def _verfuegbar(self) -> bool:
         if self._ersatz():
@@ -408,7 +414,10 @@ class Sprache:
         for datei, t in texte.items():
             st = satz_stempel(t, tts)
             text, voice, speed = self.eingabe(st)
-            out[datei] = self.fuer_telefon(self.vorlesen(text, voice, speed))
+            wav = self.vorlesen(text, voice, speed)
+            if self._ersatz():
+                wav = _stille_wav()          # Sätze sind kurz: 1 s, auch wenn die Ansage länger still ist
+            out[datei] = self.fuer_telefon(wav)
         return out
 
     def fuer_telefon(self, raw: bytes) -> bytes:
@@ -429,8 +438,8 @@ class Sprache:
 
     def vorlesen(self, text: str, voice: str, speed: float) -> bytes:
         """Text mit Piper vorlesen; die Stimme wird beim ersten Mal heruntergeladen (60-110 MB)."""
-        if self._ersatz():
-            return _stille_wav()
+        if sekunden := self._ersatz():
+            return _stille_wav(sekunden)
         try:
             import wave
             from piper import PiperVoice, SynthesisConfig

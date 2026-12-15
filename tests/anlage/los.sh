@@ -23,6 +23,9 @@ rcdatei=$(mktemp)
     SPOOLLEER) dc exec -T anlage-asterisk sh -c 'rm -rf /var/spool/asterisk/voicemail/default/*' ;;
     WEBAUS) dc kill anlage-web ;;
     WEBAN) dc start anlage-web ;;
+    SPRACHEAUS) dc stop sprache ;;
+    SPRACHEKILL) dc kill sprache ;;
+    SPRACHEAN) dc start sprache ;;
     *) echo "$zeile" >&3 ;;
   esac >/dev/null 2>&1 </dev/null
 done 3>&1

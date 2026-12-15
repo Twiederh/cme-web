@@ -2,9 +2,7 @@
 # Zweites Asterisk aus demselben Image, mit eigener Konfiguration und demselben Satz Module
 cp /opt/cme-anlage/modules.conf /etc/asterisk/modules.conf
 printf 'load => res_pjsip_registrar.so\nload => app_echo.so\nload => app_senddtmf.so\n' >> /etc/asterisk/modules.conf
-# Probelauf Spracherkennung (Ablauf M8): AEAP-Verbindung zum Dienst sprache
-printf 'load => %s\n' res_http_websocket.so res_aeap.so res_speech.so res_speech_aeap.so app_speech_utils.so \
-  >> /etc/asterisk/modules.conf
+# Probelauf Spracherkennung (Ablauf M8): Module für AEAP stehen schon in modules.conf der Anlage
 # Die Probe läuft in Kanälen aus AMI-Originate, dort sperrt Asterisk Set(DB(…)) ("Dangerous function"). Nur im Amt.
 sed -i 's/^\[options\]$/[options]\nlive_dangerously = yes/' /etc/asterisk/asterisk.conf
 # codecs=slin16: Asterisk schickt immer 16 kHz (der Codec heißt bei 8 und 16 kHz "slin", der Dienst sieht die Rate nicht)

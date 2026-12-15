@@ -1439,9 +1439,11 @@ def menues_weg() -> None:
         ruf("DELETE", f"/api/anlage/menue/{m['id']}")
 
 
-def mit_menue(direct: bool = False, tasten: str = "123"):
+def mit_menue(direct: bool = False, tasten: str = "123", sprache: bool = False, namen: bool = False,
+              stichworte: dict | None = None, keys: dict | None = None):
     """Ablauf mit Leitungen, Postfach 21, Untermenü 201 (1 → Gruppe 30) und Menü 200 an NR1:
-    1 → Anschluss 21, 2 → Postfach 21, 3 → Untermenü. Danach ist alles wieder weg."""
+    1 → Anschluss 21, 2 → Postfach 21, 3 → Untermenü (oder keys). sprache/namen/stichworte (Taste → Liste):
+    Spracherkennung im Menü 200. Danach ist alles wieder weg."""
     def huelle(f):
         def lauf(lab):
             leitungen_anlegen()
@@ -1452,7 +1454,10 @@ def mit_menue(direct: bool = False, tasten: str = "123"):
                 unter = menue_anlegen(name="Untermenü", number="201", keys={"1": {"action": "dial", "target": "30"}})
                 alle = {"1": {"action": "dial", "target": "21"}, "2": {"action": "voicemail", "target": "21"},
                         "3": {"action": "ivr", "target": str(unter)}}
-                menue_anlegen(direct=direct, keys={k: v for k, v in alle.items() if k in tasten})
+                k = keys or {k: dict(v) for k, v in alle.items() if k in tasten}
+                for taste, worte in (stichworte or {}).items():
+                    k[taste]["stichworte"] = worte
+                menue_anlegen(direct=direct, keys=k, sprache=sprache, namen=namen)
                 ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "200"})
                 return f(lab)
             finally:
@@ -1529,12 +1534,12 @@ def m4_keine_eingabe(lab):
     amt_tippt("")
     warten(lambda: amt_gespraeche() == 1, "das Amt ruft nicht an", 5)
     start = time.time()
-    while amt_gespraeche() and time.time() < start + 30:
+    while amt_gespraeche() and time.time() < start + 40:
         niemand_klingelt(a, b, c, sekunden=0.5)
     dauer = time.time() - start
     check(amt_gespraeche() == 0, "Asterisk legt nicht auf")
-    # 2 × (0,5 s + 1 s Ansage + 5 s Wartezeit) und „Auf Wiederhören“
-    check(11 < dauer < 20, f"aufgelegt nach {dauer:.1f} s")
+    # 0,5 s + 2 × (6 s Ansage + 5 s Wartezeit) und „Auf Wiederhören“
+    check(20 < dauer < 29, f"aufgelegt nach {dauer:.1f} s")
     check(len(gesehen()) == 0, f"beim Amt kam ein Anruf an: {gesehen()}")
     return f"ok, aufgelegt nach {dauer:.0f} s"
 
@@ -1608,6 +1613,16 @@ def sprachprobe(n: int, was: str, kontext: str = "sprachprobe-sprecher") -> tupl
     raise Fehler(f"{was}: kein Ergebnis der Probe")
 
 
+def probe_setzen(nummern) -> list[int]:
+    """ms für Set(SPEECH_ENGINE(ziele)) in den Proben (AstDB probeset/<n>)"""
+    out = []
+    for n in nummern:
+        m = re.search(r"^(?:Output: )?Value: (\d+)\s*$", amt_befehl(f"database get probeset {n}"), re.M)
+        check(m, f"Probe {n}: keine Zeit für Set(ziele)")
+        out.append(int(m[1]))
+    return out
+
+
 def sprache_http(pfad: str) -> dict:
     import json
     with urllib.request.urlopen(f"http://{os.environ['SPRACHE']}{pfad}", timeout=5) as r:
@@ -1641,9 +1656,9 @@ def m8_sprachprobe(lab):
         befund.append(f"{wort}={text}/{punkte}/{dauer}ms")
     text, punkte, _, dauer = sprachprobe(13, "tomas")   # klingt wie Thomas
     befund.append(f"tomas={text}/{punkte}/{dauer}ms")
-    text, _, _, dauer = sprachprobe(14, "bananenbrot")
-    check(text == "-", f"bananenbrot erkannt als {text}")
-    befund.append(f"bananenbrot=-/{dauer}ms")
+    text, _, _, dauer = sprachprobe(14, "bananenbrot")      # kein Wort der Liste: Ergebnis ohne Text (ungültig)
+    check(text == "" and dauer < 8000, f"bananenbrot erkannt als {text!r} nach {dauer} ms")
+    befund.append(f"bananenbrot=''/{dauer}ms")
     text, punkte, _, dauer = sprachprobe(15, "thomas", "sprachprobe-ohne-stille")
     check(text == "21" and dauer < 5000, f"ohne Stille nach dem Wort: {text} nach {dauer} ms")
     befund.append(f"thomas ohne Stille={text}/{punkte}/{dauer}ms")
@@ -1651,7 +1666,327 @@ def m8_sprachprobe(lab):
         text, punkte, grammatik, dauer = sprachprobe(n, tasten, "sprachprobe-tasten")
         check((text, grammatik) == (tasten, "dtmf"), f"Tasten {tasten}: {text} ({grammatik})")
         befund.append(f"Taste {tasten}={text}/{grammatik}/{punkte}/{dauer}ms")
+    setzen = probe_setzen(range(1, 18))
+    check(max(setzen) < 1000, f"Set(SPEECH_ENGINE(ziele)) braucht {max(setzen)} ms (Asterisk wartet höchstens 1 s)")
+    return "ok, " + ", ".join(befund) + f", Set(ziele) {min(setzen)}–{max(setzen)} ms"
+
+
+# ---------- Spracherkennung im Ansagemenü (Menü 200 an NR1, Dienst sprache) ----------
+
+ANSAGE_S = 6.0                    # s Stille statt Ansage (MENUE_SPRACHE_ERSATZ in docker-compose.test.yml)
+RUF = [0]
+
+
+def amt_sagt(wort, nummer: str = NR1, tasten: str = "", pause: float = 1, danach: str = "echo") -> int:
+    """Amt ruft an und spricht pause s nach dem Annehmen die Wörter aus tests/anlage/worte (je danach 3 s Stille),
+    dann tippt es tasten. danach: echo, ton, still (siehe amt/extensions.conf [tippen]). Ergebnis: Nummer des Rufs
+    für angenommen()"""
+    worte = [wort] if isinstance(wort, str) else list(wort)
+    RUF[0] += 1
+    amt_befehl(f"database del tippen {RUF[0]}")
+    amt(f"Action: Originate\r\nChannel: PJSIP/{nummer}@konto1\r\nContext: tippen\r\nExten: s\r\nPriority: 1\r\n"
+        f"Async: true\r\nTimeout: 20000\r\nCallerID: <+491701234567>\r\n"
+        f"Variable: WORTE={'&'.join(f'/worte/{w}&/tmp/stille' for w in worte)}\r\nVariable: TASTEN={tasten}\r\n"
+        f"Variable: PAUSE={pause}\r\nVariable: DANACH={danach}\r\nVariable: RUF={RUF[0]}")
+    return RUF[0]
+
+
+def angenommen(ruf: int) -> float:
+    """Zeitpunkt, zu dem die Anlage den Ruf des Amts angenommen hat (Uhr des Amts = Uhr des Testrechners)"""
+    ende = time.time() + 20
+    while not (m := re.search(r"^(?:Output: )?Value: (\d+)\s*$", amt_befehl(f"database get tippen {ruf}"), re.M)):
+        check(time.time() < ende, f"Ruf {ruf}: die Anlage nimmt nicht an")
+        time.sleep(0.1)
+    return int(m[1]) / 1000
+
+
+def anlage_befehl(b: str) -> str:
+    with socket.create_connection((os.environ["ASTERISK"], 5038), 5) as s:
+        s.sendall((f"Action: Login\r\nUsername: cmeweb\r\nSecret: {os.environ['AMT_KENNWORT']}\r\nEvents: off\r\n\r\n"
+                   f"Action: Command\r\nCommand: {b}\r\n\r\nAction: Logoff\r\n\r\n").encode())
+        out = b""
+        while data := s.recv(65536):
+            out += data
+    return out.decode("utf-8", "replace")
+
+
+def menue_kanal() -> list[str]:
+    """Kanal des Anrufs vom Amt in der Anlage: [Kanal, Kontext, Extension, Priorität, Zustand, App, Daten] oder []"""
+    for z in anlage_befehl("core show channels concise").splitlines():
+        z = z.removeprefix("Output: ")
+        if z.startswith("PJSIP/leitung-"):
+            return z.split("!")[:7]
+    return []
+
+
+def ivr_try() -> int:
+    """IVR_TRY des Menü-Anrufs (wie oft keine/falsche Eingabe), -1 ohne Anruf"""
+    k = menue_kanal()
+    if not k:
+        return -1
+    v = ami("Getvar", Channel=k[0], Variable="IVR_TRY").get("Value", "")
+    return int(v) if v.isdigit() else 0
+
+
+def sprache_steuern(befehl: str, an: bool) -> None:
+    """Dienst sprache über los.sh stoppen/starten (SPRACHEAUS, SPRACHEKILL, SPRACHEAN), warten bis es wirkt"""
+    print(befehl, flush=True)
+
+    def erreichbar() -> bool:
+        try:
+            return sprache_http("/") == {"ok": True}
+        except OSError:
+            return False
+    warten(lambda: erreichbar() == an, f"{befehl}: Dienst {'nicht da' if an else 'noch da'}", 60)
+
+
+def klingelt(ruf: int, *geraete: Phone, sekunden: float = 20) -> tuple[list, float]:
+    """Alle geraete klingeln; Ergebnis: (Anrufe, s vom Annehmen beim Amt bis zum ersten Klingeln)"""
+    t0 = angenommen(ruf)
+    erster = geraete[0].wait_incoming(sekunden)
+    t = time.time() - t0
+    check(erster, f"{geraete[0].device} klingelt nicht")
+    return [erster] + [p.wait_incoming(2) for p in geraete[1:]], t
+
+
+def gespraech_mit(d, text: str) -> None:
+    d.answer()
+    echo(d, text)
+    d.hangup()
+    warten(lambda: amt_gespraeche() == 0, "das Amt hat das Gespräch noch", 5)
+    check(len(gesehen()) == 0, f"beim Amt kam ein Anruf an: {gesehen()}")
+
+
+@mit_menue(sprache=True, stichworte={"3": ["Verkauf"]})
+def m9_stichwort(lab):
+    """„Verkauf“ (Stichwort der Taste 3) führt ins Untermenü, dort Taste 1 → Gruppe 30"""
+    a, b, c, d = (lab.phone(x) for x in ("LABa", "LABb", "LABc", "LABd"))
+    anruf = amt_sagt("verkauf", tasten="1")         # Taste nach Wort und 3 s Stille: schon im Untermenü
+    (ra, rc), t = klingelt(anruf, a, c)
+    check(rc, "Gruppe 30 klingelt nicht bei LABc")
+    niemand_klingelt(d)
+    rc.answer()
+    check(ra.wait_state("ended", 2), "21 klingelt nach dem Annehmen weiter")
+    echo(rc, "nach Verkauf, 1: ")
+    rc.hangup()
+    warten(lambda: amt_gespraeche() == 0, "das Amt hat das Gespräch noch", 5)
+    check(len(gesehen()) == 0, f"beim Amt kam ein Anruf an: {gesehen()}")
+    return f"ok, Gruppe klingelt {t:.1f} s nach dem Annehmen"
+
+
+@mit_menue(sprache=True, namen=True)
+def m10_name(lab):
+    """„Thomas“ (Name des Anschlusses 21) während der Ansage: 21 klingelt, bevor die Ansage zu Ende wäre"""
+    a, b, c, d = (lab.phone(x) for x in ("LABa", "LABb", "LABc", "LABd"))
+    anruf = amt_sagt("thomas")
+    h = hoeren_ende(anruf)
+    # Ansage beginnt 0,5 s nach dem Annehmen; ohne Abbruch endete SpeechBackground frühestens mit ihr
+    check(h < ANSAGE_S, f"Erkennung erst {h:.1f} s nach dem Annehmen fertig (Ansage {ANSAGE_S:.0f} s)")
+    (ra, rb), t = klingelt(anruf, a, b)
+    check(rb, "LABb (auch 21) klingelt nicht")
+    niemand_klingelt(c, d)
+    gespraech_mit(ra, "nach Thomas: ")
+    return (f"ok, Ansage nach {h:.1f} s abgebrochen (Wort ab 1 s, Ansage {ANSAGE_S:.0f} s), 21 klingelt nach {t:.1f} s "
+            "(Satz 1 s und „transfer“)")
+
+
+def hoeren_ende(ruf: int) -> float:
+    """s vom Annehmen beim Amt, bis der Kanal SpeechBackground verlässt"""
+    t0 = angenommen(ruf)
+    warten(lambda: (k := menue_kanal()) and k[5] == "SpeechBackground", "SpeechBackground läuft nicht", 5)
+    warten(lambda: not ((k := menue_kanal()) and k[5] == "SpeechBackground"), "SpeechBackground endet nicht", 20)
+    return time.time() - t0
+
+
+def kanal_var(name: str) -> str:
+    k = menue_kanal()
+    return ami("Getvar", Channel=k[0], Variable=name).get("Value", "") if k else ""
+
+
+def ungueltig_gehoert(sekunden: float) -> float:
+    """Wartet, bis die Anlage „ungültig“ spielt (IVR_TRY 1 mit Playback invalid); Ergebnis: s bis dahin"""
+    start = time.time()
+    while time.time() < start + sekunden:
+        k = menue_kanal()
+        if k and k[5] == "Playback" and "invalid" in k[6]:
+            return time.time() - start
+        time.sleep(0.1)
+    raise Fehler(f"kein „ungültig“ binnen {sekunden:.0f} s (Kanal {menue_kanal()})")
+
+
+@mit_menue(sprache=True, namen=True)
+def m11_unbekanntes_wort(lab):
+    """„Bananenbrot“: ungültig, Menü wiederholt, keiner klingelt, nichts nach draußen"""
+    a, b, c, d = (lab.phone(x) for x in ("LABa", "LABb", "LABc", "LABd"))
+    anruf = amt_sagt("bananenbrot", danach="still")
+    t0 = angenommen(anruf)
+    ungueltig_gehoert(10)
+    t = time.time() - t0
+    check(t < ANSAGE_S + 0.5, f"„ungültig“ erst nach {t:.1f} s: Ansage nicht abgebrochen")
+    # „invalid“ dauert 5,6 s
+    warten(lambda: (k := menue_kanal()) and k[5] == "SpeechBackground", "Menü wird nicht wiederholt", 10)
+    while amt_gespraeche() and time.time() < t0 + 40:
+        niemand_klingelt(a, b, c, d, sekunden=0.5)
+    check(amt_gespraeche() == 0, "Asterisk legt nicht auf")
+    check(len(gesehen()) == 0, f"beim Amt kam ein Anruf an: {gesehen()}")
+    return f"ok, ungültig {t:.1f} s nach dem Annehmen, aufgelegt nach {time.time() - t0:.0f} s"
+
+
+@mit_menue(sprache=True, namen=True)
+def m12_nachfrage(lab):
+    """„Doris“ klingt nach Thomas (Bewertung unter SICHER): Nachfrage „Thomas, richtig?“, „ja“ bzw. Taste 1 → 21;
+    „nein“ → ungültig"""
+    a, b, c, d = (lab.phone(x) for x in ("LABa", "LABb", "LABc", "LABd"))
+    befund = []
+    for antwort, tasten in ((["doris", "ja"], ""), (["doris"], "1")):
+        anruf = amt_sagt(antwort, tasten=tasten)
+        (ra, rb), t = klingelt(anruf, a, b)
+        niemand_klingelt(c, d)
+        frage = kanal_var("IVR_FRAGE")
+        check(frage.endswith("-f-n21"), f"{antwort} {tasten}: ohne Nachfrage durchgestellt (IVR_FRAGE {frage!r})")
+        gespraech_mit(ra, f"nach {antwort} {tasten}: ")
+        befund.append(f"{'+'.join(antwort)}{'+' + tasten if tasten else ''} {t:.1f} s")
+    anruf = amt_sagt(["doris", "nein"], danach="still")
+    t0 = angenommen(anruf)
+    ungueltig_gehoert(15)
+    befund.append(f"doris+nein ungültig {time.time() - t0:.1f} s")
+    niemand_klingelt(a, b, c, d)
+    amt_legt_auf()
+    check(len(gesehen()) == 0, f"beim Amt kam ein Anruf an: {gesehen()}")
     return "ok, " + ", ".join(befund)
+
+
+@mit_menue(direct=True, sprache=True, namen=True)
+def m13_tasten_mit_erkennung(lab):
+    """Durchwahl 21 und 22# per Taste in einem Menü mit Erkennung"""
+    a, b, c, d = (lab.phone(x) for x in ("LABa", "LABb", "LABc", "LABd"))
+    befund = []
+    for tasten, p, andere in (("21", a, (c, d)), ("22#", c, (a, d))):
+        anruf = amt_sagt([], tasten=tasten, pause=2)
+        (r,), t = klingelt(anruf, p)
+        niemand_klingelt(*andere)
+        gespraech_mit(r, f"Durchwahl {tasten}: ")
+        befund.append(f"{tasten} {t:.1f} s")
+    return "ok, " + ", ".join(befund)
+
+
+@mit_menue(sprache=True, namen=True, keys={"*": {"action": "dial", "target": "22"},
+                                           "#": {"action": "dial", "target": "23"}})
+def m14_stern_raute(lab):
+    """Tasten * und # in einem Menü mit Erkennung (# ist Taste: Ende der Eingabe ist dann A)"""
+    a, c, d = lab.phone("LABa"), lab.phone("LABc"), lab.phone("LABd")
+    befund = []
+    for tasten, p, andere in (("*", c, (a, d)), ("#", d, (a, c))):
+        anruf = amt_sagt([], tasten=tasten, pause=2)
+        (r,), t = klingelt(anruf, p)
+        niemand_klingelt(*andere)
+        gespraech_mit(r, f"Taste {tasten}: ")
+        befund.append(f"{tasten} {t:.1f} s")
+    return "ok, " + ", ".join(befund)
+
+
+@mit_menue(sprache=True, namen=True)
+def m15_dienst_aus(lab):
+    """Dienst gestoppt: Menü spielt wie ohne Erkennung, Taste 1 → 21; wieder an: Erkennung geht"""
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    sprache_steuern("SPRACHEAUS", False)
+    try:
+        anruf = amt_sagt("thomas", tasten="1")          # Sprechen wirkt nicht, die Taste schon
+        (ra,), t = klingelt(anruf, a)
+        check(t > 1 + 3, f"21 klingelt schon nach {t:.1f} s: hat da jemand zugehört?")
+        niemand_klingelt(c)
+        gespraech_mit(ra, "ohne Dienst, Taste 1: ")
+    finally:
+        sprache_steuern("SPRACHEAN", True)
+    anruf = amt_sagt("thomas")
+    (ra,), t2 = klingelt(anruf, a)
+    gespraech_mit(ra, "Dienst wieder an: ")
+    return f"ok, ohne Dienst Taste 1 nach {t:.1f} s, danach Thomas nach {t2:.1f} s"
+
+
+@mit_menue(sprache=True, namen=True)
+def m16_dienst_weg_im_gespraech(lab):
+    """Dienst fällt während der Ansage weg: der Anrufer hängt nicht, Taste 1 stellt durch"""
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    anruf = amt_sagt([], tasten="wwwwwwwwwwww1", pause=1)   # Taste 1 nach 7 s
+    t0 = angenommen(anruf)
+    warten(lambda: (k := menue_kanal()) and k[5] == "SpeechBackground", "keine Erkennung im Menü", 5)
+    try:
+        print("SPRACHEKILL", flush=True)
+        warten(lambda: not sprache_erreichbar(), "Dienst läuft noch", 10)
+        weg = time.time() - t0
+        ra = a.wait_incoming(30)
+        verlauf = f"Dienst weg nach {weg:.1f} s, Kanal danach {menue_kanal()[:7]}"
+        check(ra, f"21 klingelt nicht nach Taste 1 ({verlauf})")
+        t = time.time() - t0
+        niemand_klingelt(c)
+        gespraech_mit(ra, "Dienst weg, Taste 1: ")
+    finally:
+        sprache_steuern("SPRACHEAN", True)
+    return f"ok, {verlauf}, 21 klingelt {t:.1f} s nach dem Annehmen"
+
+
+def sprache_erreichbar() -> bool:
+    try:
+        return sprache_http("/") == {"ok": True}
+    except OSError:
+        return False
+
+
+@scenario
+def m17_geloeschter_anschluss(lab):
+    """Anschluss 24 „Tobias“ steht in der Wortliste, wird gelöscht: „Tobias“ führt nirgendwohin (ungültig)"""
+    leitungen_anlegen()
+    menues_weg()
+    a, b, c, d = (lab.phone(x) for x in ("LABa", "LABb", "LABc", "LABd"))
+    ruf("PUT", "/api/anlage/anschluss/24", {"neu": True, "name": "Tobias", "standort": 1})
+    try:
+        menue_anlegen(sprache=True, namen=True, keys={"1": {"action": "dial", "target": "21"}})
+        ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "200"})
+        da = anlage_befehl("dialplan show ivr-" + str(ruf("GET", "/api/anlage")["menues"][0]["id"]))
+        check("tobias:n24" in da, "tobias fehlt in der Wortliste")
+        ruf("DELETE", "/api/anlage/anschluss/24")
+        warten(lambda: "tobias" not in anlage_befehl("dialplan show ivr-" +
+                                                     str(ruf("GET", "/api/anlage")["menues"][0]["id"])),
+               "Wählplan behält tobias", 10)
+        anruf = amt_sagt("tobias", danach="still")
+        t0 = angenommen(anruf)
+        ungueltig_gehoert(15)
+        t = time.time() - t0
+        niemand_klingelt(a, b, c, d)
+        amt_legt_auf()
+        check(len(gesehen()) == 0, f"beim Amt kam ein Anruf an: {gesehen()}")
+    finally:
+        menues_weg()
+        try:
+            ruf("DELETE", "/api/anlage/anschluss/24")
+        except RuntimeError:
+            pass
+    return f"ok, ungültig nach {t:.1f} s"
+
+
+@scenario
+def m18_last(lab):
+    """Mehrere Anrufe zugleich (Probe im Amt): jede Erkennung richtig, Set(ziele) bleibt unter 1 s"""
+    amt_befehl("database deltree probe")
+    amt_befehl("database deltree probeset")
+    worte = ["thomas", "kueche", "verkauf", "tobias", "thomas", "kueche"]
+    soll = {"thomas": "21", "kueche": "22", "verkauf": "2", "tobias": "23"}
+    for n, wort in enumerate(worte, 101):
+        amt(f"Action: Originate\r\nChannel: Local/{wort}@sprachprobe-sprecher\r\nContext: sprachprobe\r\nExten: s\r\n"
+            f"Priority: 1\r\nAsync: true\r\nTimeout: 10000\r\nVariable: PROBE={n}")
+    befund, ende = [], time.time() + 30
+    for n, wort in enumerate(worte, 101):
+        while not (m := re.search(r"^(?:Output: )?Value: (.*?)\s*$", amt_befehl(f"database get probe {n}"), re.M)):
+            check(time.time() < ende, f"{wort} ({n}): kein Ergebnis")
+            time.sleep(0.3)
+        check(m[1] != "fehler", f"{wort} ({n}): SpeechCreate scheitert")
+        text, punkte, _, dauer = m[1].split("|")
+        check(text == soll[wort], f"{wort} ({n}): {text!r} statt {soll[wort]}")
+        befund.append(f"{wort}={text}/{punkte}/{int(float(dauer))}ms")
+    setzen = probe_setzen(range(101, 101 + len(worte)))
+    check(max(setzen) < 1000, f"Set(ziele) unter Last: {setzen} ms")
+    return f"ok, {len(worte)} zugleich: " + ", ".join(befund) + f", Set(ziele) {setzen} ms"
 
 
 def anrufen(number: str, dauer: float = 600) -> None:

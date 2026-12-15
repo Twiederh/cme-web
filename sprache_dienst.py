@@ -12,7 +12,8 @@ von Asterisk 20.6, res/res_speech_aeap.c):
   get    {"request":"get","params":["results"]} → {"response":"get","params":{"results":[…]}}
 Ergebnis: Der Dienst schickt selbst {"request":"set","params":{"results":[{"text","score","grammar","best"}]}};
 Asterisk setzt den Zustand auf DONE, SpeechBackground bricht die Ansage ab.
-Text = Extension aus ziele, Bewertung 0–1000, Grammatik "sprache". Kein Treffer: nichts.
+Text = Extension aus ziele, Bewertung 0–1000, Grammatik "sprache". Gesprochen, aber kein Wort der Liste: Text leer
+(Wählplan: ungültig). Nichts gehört: kein Ergebnis.
 
 Bewertung: Mit Grammatik nennt Vosk jedes erkannte Wort mit conf 1,0. Deshalb zählt der Abstand der besten zur
 zweitbesten Alternative (SetMaxAlternatives), und ein zweiter Erkenner ohne Grammatik hört denselben Ton mit:
@@ -250,9 +251,9 @@ class Sitzung:
         t = treffer(self.ziele, text, punkte)
         menue = f"Menü {self.menue}: " if self.menue else ""
         log.info("Sprache: %sWort %s Bewertung %d -> %s", menue, text, punkte, t[0] if t else "-")
-        if not t:
-            return
-        self.letzte = [{"text": t[0], "score": t[1], "grammar": GRAMMATIK, "best": 0}]
+        # Gesprochen, aber kein Wort der Liste ([unk]): Ergebnis ohne Text. Der Wählplan hat dafür keine Zeile und
+        # behandelt es wie eine falsche Taste ("ungültig", Wiederholung); ohne Ergebnis liefe die Ansage weiter.
+        self.letzte = [{"text": t[0] if t else "", "score": t[1] if t else 0, "grammar": GRAMMATIK, "best": 0}]
         self._schicke(request="set", id=str(uuid.uuid4()), params={"results": self.letzte})
 
 

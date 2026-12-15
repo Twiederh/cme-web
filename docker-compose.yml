@@ -74,6 +74,8 @@ services:
       RELAY_LOCALPUSH_PORT: ${RELAY_LOCALPUSH_PORT:-5072}
       APNS_TEAM_ID: ${APNS_TEAM_ID:-}
       APNS_BUNDLE_ID: ${APNS_BUNDLE_ID:-de.wiederhol.cmephone}
+      # Spracherkennung der Ansagemenüs (Dienst sprache): Status und Wortprüfung im Editor
+      SPRACHE_HOST: sprache
     volumes:
       - vm-config:/data/asterisk
       - vm-spool:/data/voicemail
@@ -108,6 +110,8 @@ services:
       SMTP_PASSWORD: ${VM_SMTP_PASSWORD:-}
       SMTP_FROM: ${VM_SMTP_FROM:-}
       WHISPER_URL: http://whisper:9000
+      # Spracherkennung der Ansagemenüs (aeap.conf, Dienst sprache)
+      SPRACHE_URL: ws://sprache:9091
     ports:
       - "5060:5060/udp"
       - "10000-10049:10000-10049/udp"
@@ -161,6 +165,25 @@ services:
       ASR_MODEL: ${VM_WHISPER_MODEL:-small}
     volumes:
       - whisper-cache:/root/.cache
+
+  # Spracherkennung der Ansagemenüs (sprache_dienst.py, Vosk, Modell im Image): Asterisk verbindet sich je Anruf
+  # per WebSocket (AEAP, Port 9091), nur im Docker-Netz. Keine Aufnahme, im Protokoll nur Menü, Wort, Bewertung.
+  sprache:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-web:${IMAGE_TAG:-latest}
+    labels:
+      # Updates über Portainer (Pull and redeploy), nicht über Watchtower – kein Neustart mitten im Gespräch
+      - "com.centurylinklabs.watchtower.enable=false"
+    container_name: cme-sprache
+    command: ["python3", "sprache_dienst.py"]
+    # Der HEALTHCHECK des Images prüft cme-web auf Port 8080, den gibt es hier nicht
+    healthcheck:
+      disable: true
+    # Erkennung ist leicht (wenige Prozent eines Kerns je Anruf), Asterisk behält aber Vorrang
+    cpu_shares: 128
+    cpus: "1.0"
+    restart: unless-stopped
+    environment:
+      TZ: Europe/Berlin
 
 
   # ---------------- CME Phone (Softphone, Ordner softphone/) ----------------
