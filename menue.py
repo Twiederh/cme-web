@@ -17,6 +17,12 @@ from typing import Callable, Sequence
 
 RE_NAME = re.compile(r"^[A-Za-z0-9 äöüÄÖÜß_.,()/+\-]{1,40}$")
 TASTEN = [*"1234567890", "*", "#"]
+# Spracherkennung: Bewertung des Dienstes (0-1000), ab der ohne Nachfrage verbunden wird
+SICHER = 700
+RE_STICHWORT = re.compile(r"^[A-Za-zÄÖÜäöüß \-]{2,30}$")
+STICHWORTE_HOECHSTENS = 5
+VERBINDEN = "Ich verbinde mit {}."
+FRAGE = "{}, richtig? Sagen Sie Ja oder drücken Sie die 1."
 # Stimmen fuer die Sprachausgabe (Piper, laeuft lokal; Modelle werden beim ersten Gebrauch geladen)
 STIMMEN = {
     "de_DE-thorsten-medium": "Thorsten (männlich)",
@@ -33,8 +39,10 @@ class MenueFehler(ValueError):
 
 def pruefen(body: dict, menues: list[dict], eigenes: dict | None,
             ziele: dict[str, tuple[Callable[[str], bool], str]],
-            nummer_frei: Callable[[str], None], nummer_pflicht: bool = False) -> dict:
-    """Eingabe eines Menüs prüfen. Ergebnis ohne `id`. `ziele`: Aktion -> (gültig?, Fehlertext)."""
+            nummer_frei: Callable[[str], None], nummer_pflicht: bool = False,
+            namen: dict[str, str] = {}) -> dict:
+    """Eingabe eines Menüs prüfen. Ergebnis ohne `id`. `ziele`: Aktion -> (gültig?, Fehlertext).
+    `namen`: Nummer -> Name der per Durchwahl erreichbaren Ziele (für den Abgleich mit Stichworten)."""
     name = str(body.get("name") or "").strip()
     if not RE_NAME.match(name):
         raise MenueFehler("Name fehlt oder enthaelt unzulaessige Zeichen.")
@@ -76,13 +84,103 @@ def pruefen(body: dict, menues: list[dict], eigenes: dict | None,
 
     keys = {}
     for k in TASTEN:
-        a = act((body.get("keys") or {}).get(k), f"Taste {k}")
+        roh = (body.get("keys") or {}).get(k)
+        a = act(roh, f"Taste {k}")
         if a:
+            if worte := _stichworte((roh or {}).get("stichworte"), f"Taste {k}"):
+                a["stichworte"] = worte
             keys[k] = a
+    mit_namen = bool(body.get("namen"))
+    _stichworte_abgleichen(keys, namen if mit_namen else {})
     return {"name": name, "number": number, "timeout": timeout, "repeats": repeats,
-            "direct": bool(body.get("direct")), "keys": keys,
+            "direct": bool(body.get("direct")), "sprache": bool(body.get("sprache")), "namen": mit_namen, "keys": keys,
             "on_timeout": act(body.get("on_timeout"), "Keine Eingabe", False) or {"action": "hangup"},
             "on_invalid": act(body.get("on_invalid"), "Falsche Eingabe", False) or {"action": "hangup"}}
+
+
+def _stichworte(roh, where: str) -> list[str]:
+    """Stichworte einer Taste: Liste oder Text mit Komma; bereinigt, je Wort (ohne Groß/Klein) einmal."""
+    if roh is None or roh == "":
+        return []
+    if isinstance(roh, str):
+        roh = roh.split(",")
+    if not isinstance(roh, list) or not all(isinstance(w, str) for w in roh):
+        raise MenueFehler(f"{where}: Stichworte ungültig.")
+    out: list[str] = []
+    for w in roh:
+        w = " ".join(w.split())
+        if not w:
+            continue
+        if not RE_STICHWORT.match(w) or wort(w) is None:
+            raise MenueFehler(f"{where}: Stichwort \"{w}\" ungültig (2-30 Buchstaben, Leerzeichen, Bindestrich).")
+        if wort(w) not in {wort(x) for x in out}:
+            out.append(w)
+    if len(out) > STICHWORTE_HOECHSTENS:
+        raise MenueFehler(f"{where}: höchstens {STICHWORTE_HOECHSTENS} Stichworte.")
+    return out
+
+
+def _stichworte_abgleichen(keys: dict, namen: dict[str, str]) -> None:
+    """Ein Stichwort darf nur ein Ziel haben: nicht an zwei Tasten, nicht gleich dem Namen eines anderen Ziels."""
+    gesehen: dict[str, str] = {}
+    for k, a in keys.items():
+        for w in a.get("stichworte", []):
+            if (frueher := gesehen.get(wort(w))) is not None:
+                raise MenueFehler(f"Stichwort \"{w}\" doppelt (Taste {frueher} und Taste {k}).")
+            gesehen[wort(w)] = k
+            eigenes = a.get("target") if a.get("action") == "dial" else None
+            for nr, n in namen.items():
+                if nr != eigenes and wort(n) == wort(w):
+                    raise MenueFehler(f"Taste {k}: Stichwort \"{w}\" ist schon der Name von {n} ({nr}).")
+
+
+def wort(s: str) -> str | None:
+    """Name oder Stichwort für die Wortliste der Erkennung: klein, Umlaute und ß bleiben, nur Buchstaben,
+    Leerzeichen und Bindestrich. Weniger als 2 Buchstaben: None (lässt sich nicht sprechen)."""
+    t = "".join(c if c.isalpha() or c == "-" else " " for c in str(s or "").lower())
+    t = re.sub(r"-+", "-", re.sub(r"\s*-\s*", "-", " ".join(t.split())))
+    t = " ".join(x.strip("-") for x in t.split() if x.strip("-"))
+    return t if sum(c.isalpha() for c in t) >= 2 else None
+
+
+def treffer(m: dict, namen: dict[str, str]) -> dict[str, str]:
+    """Wortliste eines Menüs: Wort -> Extension. Stichworte -> ihre Taste; bei m["namen"] Name -> Nummer.
+    Stichworte haben Vorrang. Namen, die zwei Nummern hätten oder sich nicht sprechen lassen, fallen heraus."""
+    out: dict[str, str] = {}
+    if m.get("namen"):
+        nummern: dict[str, set[str]] = {}
+        for nr, n in namen.items():
+            if (w := wort(n)) is not None:
+                nummern.setdefault(w, set()).add(nr)
+        out = {w: next(iter(nrs)) for w, nrs in nummern.items() if len(nrs) == 1}
+    for k, a in m.get("keys", {}).items():
+        if a.get("action"):
+            for s in a.get("stichworte", []):
+                if (w := wort(s)) is not None:
+                    out[w] = k
+    return out
+
+
+def saetze(m: dict, namen: dict[str, str]) -> dict[str, dict]:
+    """Je Extension der Wortliste: "verbinden" (nur beim Durchstellen, sonst None) und "frage" (Nachfrage)."""
+    out: dict[str, dict] = {}
+    for ext in sorted(set(treffer(m, namen).values())):
+        a = m.get("keys", {}).get(ext)
+        if a and a.get("action"):
+            dial = a["action"] == "dial"
+            erstes = (a.get("stichworte") or [None])[0]
+            name = (namen.get(a.get("target", "")) if dial else None) or erstes or namen.get(ext) or ext
+        else:
+            dial, name = True, namen.get(ext) or ext
+        out[ext] = {"verbinden": VERBINDEN.format(name) if dial else None, "frage": FRAGE.format(name)}
+    return out
+
+
+def satz_datei(prefix: str, mid: int, art: str, ext: str) -> str:
+    """Dateiname (ohne Endung) eines Satzes: art "v" = Ich verbinde mit …, "f" = Nachfrage."""
+    if art not in ("v", "f"):
+        raise ValueError(f"art {art!r}")
+    return f"{prefix}-{mid}-{art}-{ext.replace('*', 'stern').replace('#', 'raute')}"
 
 
 def ivr_ziele(m: dict) -> set[str]:
@@ -92,30 +190,38 @@ def ivr_ziele(m: dict) -> set[str]:
 
 
 def kontexte(menues: list[dict], durchwahl: list[str], aktion: Callable[[dict], list[str]],
-             ansage: Callable[[dict], str], vorspann: Sequence[str] = ()) -> list[str]:
-    """Wählplan-Zeilen: je Menü ein Kontext [ivr-<id>]. `aktion` liefert die Befehle je Aktion."""
+             ansage: Callable[[dict], str], vorspann: Sequence[str] = (), namen: dict[str, str] = {},
+             satz: Callable[[dict, str, str], str | None] = lambda m, art, ext: None) -> list[str]:
+    """Wählplan-Zeilen: je Menü ein Kontext [ivr-<id>]. `aktion` liefert die Befehle je Aktion.
+    Mit Spracherkennung: `namen` = Nummer -> Name der per Durchwahl erreichbaren Ziele, `satz(m, art, ext)` =
+    Pfad des Satzes ("v" verbinden, "f" Nachfrage) oder None, wenn er fehlt."""
     out: list[str] = []
     for ivr in menues:
+        ziele = treffer(ivr, {n: namen[n] for n in durchwahl if n in namen}) if ivr.get("sprache") else {}
         out += ["", f"; {ivr['name']}", f"[ivr-{ivr['id']}]",
                 "exten => s,1,Answer()",
                 *[f" same => n,{v}" for v in vorspann],
                 " same => n,Wait(0.5)",
                 f" same => n,Set(TIMEOUT(digit)={2 if ivr.get('direct') else 1})",
-                " same => n,Set(IVR_TRY=0)",
-                f" same => n(menu),Background({ansage(ivr)})",
-                f" same => n,WaitExten({int(ivr.get('timeout', 5))})"]
+                " same => n,Set(IVR_TRY=0)"]
+        if ziele:
+            out += _hoeren(ivr, ziele, ansage(ivr), satz)
+        else:
+            out += [f" same => n(menu),Background({ansage(ivr)})",
+                    f" same => n,WaitExten({int(ivr.get('timeout', 5))})"]
         for key, a in ivr["keys"].items():
             if a.get("action"):
                 lines = aktion(a)
                 out.append(f"exten => {key},1,{lines[0]}")
                 out += [f" same => n,{l}" for l in lines[1:]]
-        if ivr.get("direct"):
-            # Durchwahl: nur die internen Rufnummern, keine beliebigen Ziele
-            for num in durchwahl:
-                if num not in ivr["keys"] or not ivr["keys"][num].get("action"):
-                    lines = aktion({"action": "dial", "target": num})
-                    out.append(f"exten => {num},1,{lines[0]}")
-                    out += [f" same => n,{l}" for l in lines[1:]]
+        # Durchwahl: nur die internen Rufnummern, keine beliebigen Ziele. Ein erkannter Name springt auf dieselbe
+        # Zeile, deshalb gibt es sie für Namen auch ohne Durchwahl per Taste.
+        nummern = durchwahl if ivr.get("direct") else [n for n in durchwahl if n in ziele.values()]
+        for num in nummern:
+            if num not in ivr["keys"] or not ivr["keys"][num].get("action"):
+                lines = aktion({"action": "dial", "target": num})
+                out.append(f"exten => {num},1,{lines[0]}")
+                out += [f" same => n,{l}" for l in lines[1:]]
         repeats = int(ivr.get("repeats", 2))
         for ex, act, pre in (("t", ivr.get("on_timeout") or {}, None),
                              ("i", ivr.get("on_invalid") or {}, "Playback(invalid)")):
@@ -123,8 +229,56 @@ def kontexte(menues: list[dict], durchwahl: list[str], aktion: Callable[[dict], 
             if pre:
                 out.append(f" same => n,{pre}")
             out.append(f" same => n,GotoIf($[${{IVR_TRY}} < {repeats}]?s,menu)")
+            if ziele:
+                out += [' same => n,ExecIf($["${IVR_SPRACHE}" = "1"]?SpeechDestroy())', " same => n,Set(IVR_SPRACHE=)"]
             out += [f" same => n,{l}" for l in aktion(act)]
     return out
+
+
+def _hoeren(ivr: dict, ziele: dict[str, str], ansage: str, satz: Callable[[dict, str, str], str | None]) -> list[str]:
+    """Ablauf von s ab der Marke menu mit Spracherkennung (Asterisk SpeechBackground, Dienst über AEAP).
+    IVR_SPRACHE: leer = keine Sitzung, 1 = Sitzung offen, 0 = Dienst nicht erreichbar (Tasten wie ohne Erkennung).
+    Tasten sammelt SpeechBackground selbst (Grammatik dtmf). Jedes Ergebnis springt nur auf eine vorhandene
+    Zeile des Kontexts, sonst i."""
+    ctx, timeout = f"ivr-{ivr['id']}", int(ivr.get("timeout", 5))
+    exts = sorted(set(ziele.values()))
+    # "Ich verbinde mit …" nur beim Durchstellen (Taste mit dial oder Name ohne eigene Taste), wie saetze()
+    tasten = {k: a for k, a in ivr["keys"].items() if a.get("action")}
+    v = [(e, p) for e in exts if (e not in tasten or tasten[e]["action"] == "dial") and (p := satz(ivr, "v", e))]
+    f = [(e, p) for e in exts if (p := satz(ivr, "f", e))]
+    zeilen = [
+        f"Set(SPEECH_DTMF_MAXLEN={'' if ivr.get('direct') else 1})",
+        f"Set(SPEECH_DTMF_TERMINATOR={'A' if '#' in ivr['keys'] else ''})",
+        "Set(IVR_SPRACHE=)",
+        '(menu)GotoIf($["${IVR_SPRACHE}" = "1"]?hoeren)',
+        'GotoIf($["${IVR_SPRACHE}" = "0"]?ohne)',
+        "SpeechCreate(sprache)",
+        'GotoIf($["${ERROR}" = "1"]?aus)',
+        "Set(IVR_SPRACHE=1)",
+        "(hoeren)Set(SPEECH_ENGINE(ziele)=" + "|".join(f"{w}:{e}" for w, e in sorted(ziele.items())) + ")",
+        f"SpeechBackground({ansage},{timeout})",
+        "GotoIf($[0${SPEECH(results)} = 0]?t,1)",
+        "Set(IVR_WAHL=${SPEECH_TEXT(0)})",
+        f"GotoIf(${{DIALPLAN_EXISTS({ctx},${{IVR_WAHL}},1)}}?:i,1)",
+        'GotoIf($["${SPEECH_GRAMMAR(0)}" = "dtmf"]?gehe)',
+        f"GotoIf($[0${{SPEECH_SCORE(0)}} >= {SICHER}]?sicher)",
+        "Set(IVR_FRAGE=)",
+        *[f'ExecIf($["${{IVR_WAHL}}" = "{e}"]?Set(IVR_FRAGE={p}))' for e, p in f],
+        'GotoIf($["${IVR_FRAGE}" = ""]?i,1)',
+        "Set(SPEECH_ENGINE(ziele)=ja:1|nein:0)",
+        f"SpeechBackground(${{IVR_FRAGE}},{timeout})",
+        'GotoIf($["${SPEECH_TEXT(0)}" = "1"]?gehe:i,1)',
+        "(sicher)NoOp(sicher)",
+        *[f'ExecIf($["${{IVR_WAHL}}" = "{e}"]?Playback({p}))' for e, p in v],
+        "(gehe)SpeechDestroy()",
+        "Set(IVR_SPRACHE=)",
+        "Goto(${IVR_WAHL},1)",
+        "(aus)Set(IVR_SPRACHE=0)",
+        f"(ohne)Background({ansage})",
+        f"WaitExten({timeout})"]
+    # "(marke)Befehl" -> " same => n(marke),Befehl"
+    return [re.sub(r"^(?:\((\w+)\))?", lambda x: f" same => n({x[1]})," if x[1] else " same => n,", z, count=1)
+            for z in zeilen]
 
 
 def _stille_wav() -> bytes:
