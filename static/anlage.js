@@ -172,7 +172,8 @@ async function api(path, opts = {}) {
           value="${esc(r ? r.e164 : "")}" ${r ? "disabled" : ""}></div>
         <div><label>Leitung</label><select name="leitung">${wahl(D.leitungen.map(l => [l.id, l.name]), r && r.leitung)}</select></div></div>
       <div class="row"><div><label>Klingelt bei</label><select name="ziel">${[["Anschlüsse", D.anschluesse], ["Gruppen", D.gruppen],
-          ["Ansagemenüs", D.menues.map(m => ({ nummer: m.number, name: m.name }))]].filter(([, l]) => l.length).map(([t, l]) =>
+          ["Ansagemenüs", D.menues.map(m => ({ nummer: m.number, name: m.name }))],
+          ["Konferenzräume", D.konferenzen.map(k => ({ nummer: k.number, name: k.name }))]].filter(([, l]) => l.length).map(([t, l]) =>
           `<optgroup label="${t}">${wahl(l.map(z => [z.nummer, `${z.nummer} ${z.name}`]), r && r.ziel)}</optgroup>`).join("")}</select></div><div></div></div>
       <div class="actions"><button class="primary" type="submit">${r ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
   const e164 = (t) => {
@@ -227,12 +228,14 @@ async function api(path, opts = {}) {
         || `<tr><td colspan="6" class="empty">Noch keine Leitung.</td></tr>`}</tbody></table>
       ${neu("leitung", "Leitung anlegen", formLeitung)}`;
     renderMenues();
+    renderKonferenzen();
     $("#rufnummer-card").innerHTML = `<h2>Rufnummern <span class="count">(${D.rufnummern.length})</span></h2>
       <div class="body"><div class="hint">Die eigenen Nummern, unter denen man von draußen anruft. Welche Nummer ein Anschluss beim Anrufen zeigt, steht beim Anschluss.</div></div>
       <table><thead><tr><th>Rufnummer</th><th>Leitung</th><th>Klingelt bei</th><th></th></tr></thead><tbody>
       ${D.rufnummern.map(r => `<tr><td class="mono">${esc(r.e164)}</td><td>${esc(leitungName(r.leitung))}</td>
         <td><span class="mono">${esc(r.ziel)}</span> ${esc(name[r.ziel] || (D.gruppen.find(g => g.nummer === r.ziel) || {}).name
-          || ((D.menues.find(m => m.number === r.ziel) || {}).name || "") && `Menü ${D.menues.find(m => m.number === r.ziel).name}`)}</td>
+          || ((D.menues.find(m => m.number === r.ziel) || {}).name || "") && `Menü ${D.menues.find(m => m.number === r.ziel).name}`
+          || ((D.konferenzen.find(k => k.number === r.ziel) || {}).name || "") && `Konferenz ${D.konferenzen.find(k => k.number === r.ziel).name}`)}</td>
         <td>${knoepfe("rufnummer", r.e164)}</td></tr>
         ${offen === `rufnummer/${r.e164}` ? `<tr><td colspan="4">${formRufnummer(r)}</td></tr>` : ""}`).join("")
         || `<tr><td colspan="4" class="empty">Noch keine Rufnummer.</td></tr>`}</tbody></table>
@@ -268,9 +271,9 @@ async function api(path, opts = {}) {
     MenueEditor.oeffnen($("#menue-editor"), {
       menue: m,
       menues: D.menues.map(x => ({ id: x.id, name: x.name })),
-      ziele: { dial: nr([...D.anschluesse, ...D.gruppen]), voicemail: D.postfaecher.filter(p => p.eingeschaltet).map(p => ({ number: p.nummer })) },
+      ziele: { dial: nr([...D.anschluesse, ...D.gruppen]), conf: D.konferenzen.map(r => ({ id: String(r.id), name: r.name, number: r.number })), voicemail: D.postfaecher.filter(p => p.eingeschaltet).map(p => ({ number: p.nummer })) },
       neuMethode: "PUT", titelNeu: "Neues Ansagemenü", nummerPlatzhalter: "200", freieNummer: false, tasten: [..."1234567890*#"], sprache: D.sprache, hochladen: false, nummerPflicht: true, textImMenue: true,
-      aktionen: ["dial", "ivr", "voicemail", "repeat", "hangup"],
+      aktionen: ["dial", "ivr", "conf", "voicemail", "repeat", "hangup"],
       urls: {
         speichern: (id) => `/api/anlage/menue/${id ?? "neu"}`,
         ansageNeu: (id) => `/api/anlage/menue/${id}/ansage`,
@@ -280,6 +283,35 @@ async function api(path, opts = {}) {
       nachSpeichern: async (id) => { offen = `menue/${id}`; await load(); },
       nachSchliessen: () => { offen = ""; render(); },
     });
+  }
+
+  const formKonferenz = (k) => `<form data-form="konferenz" data-key="${esc(k ? k.id : "neu")}" autocomplete="off">
+      <div class="row"><div><label>Name</label><input name="name" required maxlength="60" value="${esc(k ? k.name : "")}"></div>
+        <div><label>Nummer</label><input name="nummer" required inputmode="numeric" pattern="[1-9][0-9]{1,4}" title="2 bis 5 Ziffern"
+          placeholder="500" value="${esc(k ? k.number : "")}"></div></div>
+      <div class="row"><div><label>PIN (3–8 Ziffern, leer = ohne)</label><input name="pin" inputmode="numeric" pattern="[0-9]{3,8}" maxlength="8"
+          autocomplete="off" value="${esc(k ? k.pin : "")}"></div>
+        <div><label>Moderator-PIN (3–8 Ziffern, leer = ohne)</label><input name="mpin" inputmode="numeric" pattern="[0-9]{3,8}" maxlength="8"
+          autocomplete="off" value="${esc(k ? k.mpin : "")}"></div></div>
+      <div class="row"><div><label>Höchstzahl Teilnehmer (2–50, leer = unbegrenzt)</label><input name="max" type="number" min="2" max="50"
+          value="${esc(k && k.max ? k.max : "")}"></div>
+        <div><label class="check"><input type="checkbox" name="music" ${k && !k.music ? "" : "checked"}> Wartemusik, solange man allein im Raum ist</label>
+          <label class="check"><input type="checkbox" name="announce" ${k && !k.announce ? "" : "checked"}> Teilnehmerzahl ansagen</label></div></div>
+      <div class="actions"><button class="primary" type="submit">${k ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
+
+  function renderKonferenzen() {
+    const ziel = (k) => D.rufnummern.filter(r => r.ziel === k.number).map(r => `<span class="mono">${esc(r.e164)}</span>`).join("<br>")
+      || '<span class="muted">keine</span>';
+    $("#konferenz-card").innerHTML = `<h2>Konferenzräume <span class="count">(${D.konferenzen.length})</span></h2>
+      <div class="body"><div class="hint">Wer die Nummer eines Raums wählt, kommt in die Konferenz, auch von draußen, wenn eine Rufnummer darauf zeigt oder ein Ansagemenü
+        den Raum als Ziel hat. Mit Moderator-PIN beginnt die Konferenz erst, wenn ein Moderator da ist.</div></div>
+      <table><thead><tr><th>Name</th><th>Nummer</th><th>PIN</th><th>Jetzt drin</th><th>Rufnummern</th><th></th></tr></thead><tbody>
+      ${D.konferenzen.map(k => `<tr><td>${esc(k.name)}</td><td class="mono">${esc(k.number)}</td>
+        <td>${k.pin ? "gesetzt" : '<span class="muted">keine</span>'}${k.mpin ? ", Moderator" : ""}</td><td>${esc(k.aktiv)}</td>
+        <td>${ziel(k)}</td><td>${knoepfe("konferenz", k.id)}</td></tr>
+        ${offen === `konferenz/${k.id}` ? `<tr><td colspan="6">${formKonferenz(k)}</td></tr>` : ""}`).join("")
+        || `<tr><td colspan="6" class="empty">Noch kein Konferenzraum.</td></tr>`}</tbody></table>
+      ${neu("konferenz", "Konferenzraum anlegen", formKonferenz)}`;
   }
 
   function hinweis(text) {
@@ -335,7 +367,7 @@ async function api(path, opts = {}) {
     b.disabled = true;
     if (act === "weg") {
       const p = art === "anschluss" || art === "gruppe" ? postfach(key) : null, n = p ? p.neu + p.alt : 0;
-      if (confirm(`${{ anschluss: "Anschluss", gruppe: "Gruppe", standort: "Standort", leitung: "Leitung", rufnummer: "Rufnummer", menue: "Ansagemenü" }[art]} wirklich löschen?`
+      if (confirm(`${{ anschluss: "Anschluss", gruppe: "Gruppe", standort: "Standort", leitung: "Leitung", rufnummer: "Rufnummer", menue: "Ansagemenü", konferenz: "Konferenzraum" }[art]} wirklich löschen?`
                   + (n ? ` Auch ${n} Nachricht${n === 1 ? " wird" : "en werden"} gelöscht.` : "")))
         r = await api(url(art, key) + (n ? "?nachrichten=1" : ""), { method: "DELETE" });
     } else if (act === "geraet-weg") {
@@ -392,6 +424,8 @@ async function api(path, opts = {}) {
       if (art === "standort") Object.assign(b, { vorwahl: v("vorwahl"), notruf_leitung: v("notruf_leitung") || null });
       if (art === "postfach") Object.assign(b, { eingeschaltet: f.elements.eingeschaltet.checked, pin: v("pin"), email: v("email"),
         ...(f.elements.sekunden ? { sekunden: v("sekunden") } : {}) });
+      if (art === "konferenz") Object.assign(b, { number: v("nummer"), pin: v("pin"), mpin: v("mpin"), max: v("max"),
+        music: f.elements.music.checked ? "default" : "", announce: f.elements.announce.checked });
       if (art === "rufnummer") Object.assign(b, { leitung: v("leitung"), ziel: v("ziel") });
       r = await api(url(art, key), { method: "PUT", body: JSON.stringify(b) });
     }
