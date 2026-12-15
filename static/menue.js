@@ -1,6 +1,6 @@
 // Editor eines Ansagemenüs (Sprachmenü/IVR), gemeinsam für den Tab mit CME (static/vmapps.js) und ohne CME (static/anlage.js).
 // window.MenueEditor.oeffnen(el, opt) zeichnet den Editor in el, MenueEditor.lesen(form) liefert den Rumpf für PUT/POST.
-// opt: { menue, menues:[{id,name}], ziele:{dial,voicemail,queue?,conf?}, freieNummer, tasten, sprache:{available,voices},
+// opt: { menue, menues:[{id,name}], ziele:{dial,voicemail,queue?,conf?}, freieNummer, tasten, sprache:{available,voices,erkennung},
 //        hochladen, nummerPflicht, aktionen, urls:{speichern(id), ansageText(id), ansageDatei(id), anhoeren(id), probe, ansageLoeschen(id)},
 //        textImMenue (Ansagetext steht im Formular des Menüs und wird mit ihm gespeichert, Feld tts im Rumpf; urls.ansageNeu(id) = POST „erneut erzeugen“),
 //        neuMethode (HTTP-Verb für ein neues Menü, Vorgabe "POST"; ein bestehendes immer PUT), titelNeu (Überschrift eines neuen Menüs,
@@ -60,12 +60,14 @@
     return `<span class="muted">–</span>`;
   }
 
-  function actionRow(opt, label, name, a, ownId, allowRepeat = true) {
+  function actionRow(opt, label, name, a, ownId, allowRepeat = true, sprache = false) {
     const acts = Object.keys(ACTION_LABEL).filter(k => (k === "" || (opt.aktionen || []).includes(k)) && (allowRepeat || k !== "repeat"));
     const cur = a?.action || "";
     return `<div class="ln" data-act="${esc(name)}"><span style="width:130px">${label}</span>
       <select name="action" style="width:auto">${acts.map(k => `<option value="${k}" ${k === cur ? "selected" : ""}>${esc(ACTION_LABEL[k])}</option>`).join("")}</select>
-      <span class="tgt" style="width:auto;flex:1">${targetField(opt, cur, a?.target || "", ownId)}</span></div>`;
+      <span class="tgt" style="width:auto;flex:1">${targetField(opt, cur, a?.target || "", ownId)}</span>
+      ${name.startsWith("key:") ? `<input name="stichworte" class="stw" value="${esc((a?.stichworte || []).join(", "))}" maxlength="170" placeholder="Stichworte, z. B. Vertrieb, Verkauf"
+        title="Wörter, bei denen der Anrufer zu dieser Taste kommt (höchstens 5, durch Komma getrennt)" style="width:200px"${sprache ? "" : " hidden"}>` : ""}</div>`;
   }
 
   const ttsBody = (f) => ({ text: f.text.value, voice: f.voice.value, speed: f.speed.value });
@@ -73,11 +75,14 @@
   function lesen(f) {
     const act = (ln) => ({ action: ln.querySelector("[name=action]").value, target: ln.querySelector("[name=target]")?.value || "" });
     const body = { name: f.name.value, number: f.number.value, timeout: f.timeout.value, repeats: f.repeats.value,
-                   direct: f.direct.checked, keys: {} };
+                   direct: f.direct.checked, sprache: !!f.sprache?.checked, namen: !!f.namen?.checked, keys: {} };
     if (f.elements.text) body.tts = ttsBody(f);   // nur mit opt.textImMenue
     f.querySelectorAll(".ln[data-act]").forEach(ln => {
       const n = ln.dataset.act;
-      if (n.startsWith("key:")) body.keys[n.slice(4)] = act(ln);
+      if (n.startsWith("key:")) {
+        body.keys[n.slice(4)] = act(ln);
+        body.keys[n.slice(4)].stichworte = ln.querySelector("[name=stichworte]")?.value || "";
+      }
       else body[n] = act(ln);
     });
     return body;
@@ -115,6 +120,16 @@
     </div>`;
   }
 
+  // Hinweise zur Spracherkennung: Dienst nicht erreichbar, Stichworte ohne Wortschatz
+  function erkennungHinweise(A, v) {
+    const aus = v.sprache && A.tts && A.tts.erkennung === false;
+    const unb = Array.isArray(v.unbekannt) ? v.unbekannt : [];
+    return `<div id="erkennung-hinweis">
+      ${aus ? '<div class="hint">Spracherkennung nicht erreichbar – Tasten gehen weiter.</div>' : ""}
+      ${v.sprache && unb.length ? `<div class="hint">Diese Wörter kennt die Erkennung nicht: ${esc(unb.join(", "))} – bitte ein anderes Wort wählen.</div>` : ""}
+    </div>`;
+  }
+
   function oeffnen(ed, opt) {
     ed._menueOpt = opt;
     const ivr = opt.menue;
@@ -137,8 +152,15 @@
           <div><label class="check" style="margin-top:18px"><input type="checkbox" name="direct" ${v.direct ? "checked" : ""}>
             Durchwahl: Anrufer darf interne Rufnummern direkt wählen</label></div>
         </div>
+        <div class="row">
+          <div><label class="check"><input type="checkbox" name="sprache" ${v.sprache ? "checked" : ""}>
+            Spracherkennung: Anrufer darf schon während der Ansage ein Stichwort sagen</label></div>
+          <div><label class="check"><input type="checkbox" name="namen" ${v.namen ? "checked" : ""} ${v.sprache ? "" : "disabled"}>
+            Namen erkennen: Anrufer darf den Namen eines Anschlusses oder einer Gruppe sagen</label></div>
+        </div>
+        ${erkennungHinweise(A, v)}
         <label>Tasten</label>
-        <div class="lines">${(opt.tasten || []).map(k => actionRow(opt, `Taste ${keyLabel(k)}`, `key:${k}`, v.keys[k], id)).join("")}</div>
+        <div class="lines">${(opt.tasten || []).map(k => actionRow(opt, `Taste ${keyLabel(k)}`, `key:${k}`, v.keys[k], id, true, !!v.sprache)).join("")}</div>
         <label>Wenn nach den Wiederholungen …</label>
         <div class="lines">${actionRow(opt, "keine Eingabe", "on_timeout", v.on_timeout, id, false)}
           ${actionRow(opt, "falsche Eingabe", "on_invalid", v.on_invalid?.action === "repeat" ? { action: "hangup" } : v.on_invalid, id, false)}</div>
@@ -170,6 +192,12 @@
     ed.hidden = false;
     const sp = ed.querySelector("[name=speed]");
     if (sp) sp.addEventListener("input", () => { ed.querySelector("#tts-speed-v").textContent = `${Math.round(sp.value * 100)} %`; });
+    const spr = ed.querySelector("[name=sprache]"), nam = ed.querySelector("[name=namen]");
+    if (spr) spr.addEventListener("change", () => {   // Stichwort-Felder und „Namen erkennen“ nur mit Spracherkennung
+      ed.querySelectorAll(".stw").forEach(i => { i.hidden = !spr.checked; });
+      nam.disabled = !spr.checked;
+      if (!spr.checked) nam.checked = false;
+    });
     ed.querySelectorAll(".ln[data-act] select[name=action]").forEach(sel => sel.addEventListener("change", () => {
       sel.closest(".ln").querySelector(".tgt").innerHTML = targetField(opt, sel.value, "", id);
     }));
@@ -193,10 +221,11 @@
         await opt.nachSpeichern(j.id);
         const neu = aktuell();
         if (j.ansage_fehler) {
-          showMsg(neu.querySelector("#m-ivr"), false, `Menü gespeichert, aber die Ansage ließ sich nicht erzeugen: ${j.ansage_fehler}\nMit „Ansage erneut erzeugen“ noch einmal versuchen.`);
+          showMsg(neu.querySelector("#m-ivr"), false, `Menü gespeichert, aber die Ansage ließ sich nicht erzeugen: ${j.ansage_fehler}${(j.unbekannt || []).length ? `\nDiese Wörter kennt die Erkennung nicht: ${j.unbekannt.join(", ")} – bitte ein anderes Wort wählen.` : ""}\nMit „Ansage erneut erzeugen“ noch einmal versuchen.`);
           return;
         }
-        showMsg(neu.querySelector("#m-ivr"), true, "Gespeichert." + (j.config?.length ? `\n\n${j.config.join("\n")}` : "") +
+        const unb = (j.unbekannt || []).length ? `\n\nDiese Wörter kennt die Erkennung nicht: ${j.unbekannt.join(", ")} – bitte ein anderes Wort wählen.` : "";
+        showMsg(neu.querySelector("#m-ivr"), true, "Gespeichert." + unb + (j.config?.length ? `\n\n${j.config.join("\n")}` : "") +
           (j.warnung ? `\n\n${j.warnung}` : "") + (id || !opt.hochladen ? "" : "\n\nJetzt kannst du unten die Ansage hochladen."));
       } else if (f.id === "f-ivr-tts") {
         const m = q("#m-ivr-tts"), id = +q("#f-ivr").dataset.id, btn = q("#tts-save");
