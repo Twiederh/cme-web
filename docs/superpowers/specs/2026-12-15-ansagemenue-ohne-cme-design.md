@@ -132,6 +132,18 @@ Mit CME:
   die Leitung eine andere DTMF-Einstellung in `pjsip`.
 - Umbau von `vmapps.py` trifft die laufende Anlage. Abhilfe: Vergleichstest des Wählplans, Test mit CME vor dem Merge.
 
+## Danach: Spracherkennung (eigener Schritt, eigener Entwurf)
+
+Mit Thomas besprochen am 15.12., nicht Teil dieses Entwurfs:
+- Der Anrufer kann statt einer Taste auch sprechen: die Stichworte eines Menüpunkts oder den Namen eines Anschlusses
+  oder einer Gruppe (Durchwahl per Name, ohne dass jemand Namen pflegt). Tasten gehen immer weiter.
+- Erkennung lokal mit Vosk (deutsches Modell, etwa 50 MB) und einer Wortliste je Menü: schnell und genau genug.
+  Whisper ist dafür zu langsam (absichtlich gedrosselt), Cloud-Dienste schicken Stimmen nach draußen.
+- Weil der Kern gemeinsam ist, bekäme auch das Menü mit CME die Erkennung.
+
+Für diesen Schritt heißt das nur: Die Daten eines Menüpunkts müssen später Stichworte aufnehmen können, ohne dass sich
+Ablage oder Wählplan grundlegend ändern. Keine Oberfläche und kein Code dafür jetzt.
+
 ## Dem Builder überlassen
 
 Schema der Tabelle, Name und Schnittstelle des Kernmoduls, wie der Editor zwischen den Betriebsarten umschaltet,
