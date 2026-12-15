@@ -265,3 +265,34 @@ z.ton(b"\0" * 640)
 z.stille()
 check(z.letzte == [{"text": "", "score": 0, "grammar": "sprache", "best": 0}],
       f"neues Ergebnis ohne Treffer: letzte ohne Ziel {z.letzte}")
+
+
+# --- freier Erkenner schließt den Satz selbst ab (AcceptWaveform True): sein Ergebnis zählt in der Gegenprobe
+class FreiFertig(Falsch):
+    """schließt mit dem ersten Stück ab; FinalResult danach leer, wie Vosk nach Result()"""
+    def AcceptWaveform(self, daten):
+        self.stuecke += 1
+        return self.stuecke == 1
+
+    def Result(self):
+        return json.dumps({"text": "thomas", "result": [{"word": "thomas", "start": 0.1, "end": 0.6}]})
+
+    def FinalResult(self):
+        return json.dumps({"text": ""})
+
+
+class MitFreiFertig(MitFalsch):
+    def frei_erkenner(self):
+        return FreiFertig("thomas")
+
+
+raus = []
+z = MitFreiFertig(raus.append, "thomas", "thomas")
+z.text(json.dumps({"request": "set", "id": "z", "params": {"ziele": "thomas:21|tobias:23"}}))
+raus.clear()
+z.ton(b"\0" * 640)
+z.stille()
+r = json.loads(raus[-1])["params"]["results"][0]
+check((r["text"], r["score"]) == ("21", 1000), f"freier Erkenner schon fertig: Gegenprobe zählt, nicht auf 500 gedeckelt {r}")
+check(z.frei_teile == [], "Teile nach dem Ergebnis zurückgesetzt")
+check(sd.frei_zusammen([{"text": "a", "result": [1]}, {"text": ""}, {"text": "b"}]) == {"text": "a b", "result": [1]}, "frei_zusammen")

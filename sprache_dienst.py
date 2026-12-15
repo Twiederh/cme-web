@@ -112,6 +112,12 @@ def gesprochen(frei_erg: dict | None) -> float:
         return 0.0
 
 
+def frei_zusammen(teile: list[dict]) -> dict:
+    """Ergebnisse des freien Erkenners (abgeschlossene Teile und der Rest) zu einem: Text und Wörter hintereinander"""
+    return {"text": " ".join(t["text"] for t in teile if t.get("text")),
+            "result": [w for t in teile for w in (t.get("result") or [])]}
+
+
 def hochrechnen(daten: bytes, faktor: int, vorher: int = 0) -> tuple[bytes, int]:
     """slin um einen ganzzahligen Faktor hochrechnen (linear), vorher = letzter Wert des vorigen Stücks"""
     ein, aus = array.array("h", daten[:len(daten) // 2 * 2]), array.array("h")
@@ -160,6 +166,7 @@ class Sitzung:
         self.letzte: list = []
         self.rec = None
         self.frei = None
+        self.frei_teile: list = []    # was der freie Erkenner schon abgeschlossen hat (AcceptWaveform war True)
         self.offen = False            # ein Wort hat angefangen, Vosk hat es noch nicht abgeschlossen
         self.tasten = False           # Asterisk meldete eine Taste: bis zum nächsten "set ziele" kein Ergebnis
         self._vorher = 0
@@ -240,8 +247,9 @@ class Sitzung:
             return
         if self.rate != MODELL_RATE:
             daten, self._vorher = hochrechnen(daten, MODELL_RATE // self.rate, self._vorher)
-        if self.frei is not None:
-            self.frei.AcceptWaveform(daten)
+        if self.frei is not None and self.frei.AcceptWaveform(daten):
+            # Der freie Erkenner hat den Satz schon abgeschlossen; FinalResult() lieferte später nichts mehr
+            self.frei_teile.append(json.loads(self.frei.Result()))
         if self.rec.AcceptWaveform(daten):
             self.offen = False
             self.ergebnis(json.loads(self.rec.Result()))
@@ -258,13 +266,14 @@ class Sitzung:
         self.ergebnis(json.loads(self.rec.FinalResult()))
 
     def _zuruecksetzen(self) -> None:
+        self.frei_teile = []
         for r in (self.rec, self.frei):
             if r is not None:
                 r.Reset()
 
     def ergebnis(self, erg: dict) -> None:
         text = text_von(erg)
-        frei_erg = json.loads(self.frei.FinalResult()) if self.frei is not None else None
+        frei_erg = frei_zusammen([*self.frei_teile, json.loads(self.frei.FinalResult())]) if self.frei is not None else None
         frei = frei_erg.get("text", "") if frei_erg is not None else None
         self.letzte = []
         self._zuruecksetzen()
