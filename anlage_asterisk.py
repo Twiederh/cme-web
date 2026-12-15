@@ -20,6 +20,7 @@ from pathlib import Path
 from flask import abort, jsonify, request, send_file
 
 import db
+import konferenz
 import menue
 import waehlplan
 from db import open_db
@@ -44,7 +45,7 @@ RE_PIN = re.compile(r"[0-9]{4,10}")
 RE_EMAIL = re.compile(r"[A-Za-z0-9_+][A-Za-z0-9._%+-]{0,63}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
 RE_MINUTEN = re.compile(r"/minuten/(\d+)/(\d{8})\s*:\s*(\d+)")
 # Postfächer vor dem Wählplan, der dorthin verweist
-NEULADEN = {"mailboxes.conf": "module reload app_voicemail.so", "extensions_anlage.conf": "dialplan reload", "pjsip_anlage.conf": "module reload res_pjsip.so"}
+NEULADEN = {"mailboxes.conf": "module reload app_voicemail.so", "confbridge_anlage.conf": "module reload app_confbridge.so", "extensions_anlage.conf": "dialplan reload", "pjsip_anlage.conf": "module reload res_pjsip.so"}
 
 _PROVIDER = {"port": 5060, "transport": "udp", "anmelden": 1, "format": "e164", "gerufen": "to", "absender": "pai",
              "ausland": 0, "minuten": 120, "gleichzeitig": 2, "benutzer": ""}
@@ -191,7 +192,10 @@ class AsteriskAnlage:
             leitungen=leitungen,
             postfaecher=alle("SELECT * FROM postfach ORDER BY nummer"))
         namen = waehlplan.namen(d)
-        return dataclasses.replace(d, menues=[self._menue_zeile(m, namen) for m in alle("SELECT * FROM menue ORDER BY id")])
+        raeume = [{**json.loads(z["inhalt"]), "id": z["id"], "name": z["name"], "number": z["nummer"]}
+                  for z in alle("SELECT * FROM konferenz ORDER BY id")]
+        return dataclasses.replace(d, konferenzen=raeume,
+                                   menues=[self._menue_zeile(m, namen) for m in alle("SELECT * FROM menue ORDER BY id")])
 
     def ansage_datei(self, mid: int) -> Path:
         """Mit CME heißen die Ansagen im selben Ordner ivr-<id>.wav (vmapps), deshalb ein eigener Name"""
@@ -314,6 +318,7 @@ class AsteriskAnlage:
                 for name, text, rechte in (
                         ("pjsip_anlage.conf", waehlplan.pjsip(self.daten(klartext=True), self.host_ip), 0o640),
                         ("mailboxes.conf", waehlplan.mailboxes(self.daten()), 0o640),
+                        ("confbridge_anlage.conf", waehlplan.confbridge(self.daten()), 0o644),
                         ("extensions_anlage.conf", waehlplan.extensions(self.daten()), 0o644)):
                     datei = self.dir / name
                     if datei.exists() and datei.read_text(encoding="utf-8") == text:
@@ -362,7 +367,8 @@ class AsteriskAnlage:
         if not RE_NUMMER.fullmatch(nummer) or RE_NOTRUF.fullmatch(nummer):
             raise AnlageError("Nummer: 2 bis 5 Ziffern, nicht mit 0 am Anfang und keine Notrufnummer (11x).")
         for art, liste in (("Anschluss", d.anschluesse), ("Gruppe", d.gruppen),
-                           ("Menü", [{"nummer": m["number"]} for m in d.menues])):
+                           ("Menü", [{"nummer": m["number"]} for m in d.menues]),
+                           ("Konferenzraum", [{"nummer": r["number"]} for r in d.konferenzen])):
             if any(x["nummer"] == nummer for x in liste):
                 raise AnlageError(f"Die Nummer {nummer} gibt es schon ({art}).")
 
@@ -435,7 +441,8 @@ class AsteriskAnlage:
             raise AnlageError(f"Die Rufnummer {key} gibt es schon.")
         l = self._vorhanden(d.leitungen, "id", self._id(b.get("leitung")), "Die Leitung")
         ziel = str(b.get("ziel") or "")
-        self._vorhanden(d.anschluesse + d.gruppen + [{"nummer": m["number"]} for m in d.menues], "nummer", ziel, "Das Ziel")
+        self._vorhanden(d.anschluesse + d.gruppen + [{"nummer": m["number"]} for m in d.menues + list(d.konferenzen)],
+                        "nummer", ziel, "Das Ziel")
         if l["gerufen"] == "fest" and any(r["leitung"] == l["id"] and r["e164"] != key for r in d.rufnummern):
             raise AnlageError(f"Die Leitung {l['name']} meldet die gerufene Nummer nicht, sie kann nur eine Rufnummer haben.")
         c.execute("INSERT INTO rufnummer (e164, leitung, ziel) VALUES (?, ?, ?) ON CONFLICT (e164) DO UPDATE "
@@ -492,7 +499,8 @@ class AsteriskAnlage:
             raise menue.MenueFehler("Keine oder falsche Eingabe: ungültige Angabe.")
         ziele = {"dial": (lambda t: t in {x["nummer"] for x in [*d.anschluesse, *d.gruppen]},
                           "Durchstellen: Anschluss oder Gruppe auswählen."),
-                 "voicemail": (lambda t: t in {p["nummer"] for p in d.postfaecher if p["eingeschaltet"]}, "Postfach auswählen.")}
+                 "voicemail": (lambda t: t in {p["nummer"] for p in d.postfaecher if p["eingeschaltet"]}, "Postfach auswählen."),
+                 "conf": (lambda t: t in {str(r["id"]) for r in d.konferenzen}, "Konferenzraum auswählen.")}
 
         def frei(nummer: str) -> None:
             if not alt or nummer != alt["number"]:
@@ -513,6 +521,44 @@ class AsteriskAnlage:
         c.execute("UPDATE menue SET nummer = :nummer, name = :name, inhalt = :inhalt WHERE id = :id", {**werte, "id": alt["id"]})
         # nicht alt["tts"]: Der steht nach gescheiterter Sprachausgabe schon auf dem neuen Text, die WAV nicht
         return {"id": alt["id"], "vorlesen": alt.get("erzeugt") != tts or not alt["ansage"]}
+
+    def _konferenz(self, c, d: waehlplan.Daten, key: str, b: dict) -> dict:
+        alt = None if key == "neu" else self._vorhanden(d.konferenzen, "id", self._id(key), "Der Konferenzraum")
+        name, nummer = _name(b), str(b.get("number") or "")
+        if not alt or nummer != alt["number"]:
+            self._frei(d, nummer)
+        if alt and nummer != alt["number"] and (stoert := self.raum_nutzer(d, alt)):
+            raise AnlageError("Wird noch benutzt: " + ", ".join(stoert) + ".")
+        try:
+            inhalt = konferenz.einstellungen(b, {"default"})
+        except konferenz.KonferenzFehler as e:
+            raise AnlageError(str(e)) from None
+        werte = {"nummer": nummer, "name": name, "inhalt": json.dumps(inhalt)}
+        if not alt:
+            return {"id": c.execute("INSERT INTO konferenz (nummer, name, inhalt) VALUES (:nummer, :name, :inhalt)", werte).lastrowid}
+        c.execute("UPDATE konferenz SET nummer = :nummer, name = :name, inhalt = :inhalt WHERE id = :id", {**werte, "id": alt["id"]})
+        return {"id": alt["id"]}
+
+    @classmethod
+    def raum_nutzer(cls, d: waehlplan.Daten, r: dict) -> list[str]:
+        """Rufnummern, die auf die Nummer des Raums zeigen, und Menüs mit Aktion conf auf ihn"""
+        return ([f"Rufnummer {x['e164']}" for x in d.rufnummern if x["ziel"] == r["number"]]
+                + cls.menue_nutzer(d, str(r["id"]), ("conf",)))
+
+    def konferenzen_aussen(self, d: waehlplan.Daten) -> list[dict]:
+        """Räume für die Oberfläche, dazu aktiv = Teilnehmer jetzt"""
+        aktiv = self.konferenz_aktiv()
+        return [{k: r[k] for k in ("id", "name", "number", "pin", "mpin", "max", "music", "announce")}
+                | {"aktiv": aktiv.get(f"cme-{r['id']}", 0)} for r in d.konferenzen]
+
+    def konferenz_aktiv(self) -> dict[str, int]:
+        """Teilnehmer je Raum (cme-<id>); ohne AMI oder bei Fehler leer"""
+        if not self.ami:
+            return {}
+        try:
+            return konferenz.teilnehmer(self.ami.command("confbridge list"))
+        except OSError:
+            return {}
 
     def ansage(self, mid: int) -> str:
         """Ansage erneut erzeugen (Knopf im Editor), dazu fehlende oder veraltete Sätze. Ergebnis: "" oder warum nicht"""
@@ -600,6 +646,8 @@ class AsteriskAnlage:
                 return self._leitung(c, d, key, b)
             if art == "menue":
                 return self._menue(c, d, key, b)
+            if art == "konferenz":
+                return self._konferenz(c, d, key, b)
             if art == "rufnummer":
                 self._rufnummer(c, d, key, b, neu)
             elif art == "postfach":
@@ -672,6 +720,10 @@ class AsteriskAnlage:
                 stoert = ([f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == m["number"]]
                           + [f"Menü {x['name']}" for x in d.menues if x["id"] != m["id"] and str(m["id"]) in menue.ivr_ziele(x)])
                 sql, wert = "DELETE FROM menue WHERE id = ?", m["id"]
+            elif art == "konferenz":
+                r = self._vorhanden(d.konferenzen, "id", self._id(key), "Der Konferenzraum")
+                stoert = self.raum_nutzer(d, r)
+                sql, wert = "DELETE FROM konferenz WHERE id = ?", r["id"]
             elif art == "rufnummer":
                 self._vorhanden(d.rufnummern, "e164", key, "Die Rufnummer")
                 stoert = [f"Anschluss {a['nummer']}" for a in d.anschluesse if a["abgehend"] == key]
@@ -784,7 +836,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                                    "verbraucht": verbraucht.get(l["id"], 0)} for l in d.leitungen],
                        hinweise=hinweise(d, zustand, verbraucht), vorgaben=LEITUNG_ARTEN,
                        einstellungen=an.einstellungen(), meldung=" ".join([an.meldung, *db.problems()]).strip(),
-                       postfaecher=an.postfaecher(d), menues=[menue_aussen(m, unbekannt.get(m["id"], [])) for m in d.menues],
+                       postfaecher=an.postfaecher(d), konferenzen=an.konferenzen_aussen(d), menues=[menue_aussen(m, unbekannt.get(m["id"], [])) for m in d.menues],
                        sprache={**an.sprache.info(), "erkennung": erkennung}, mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),
                        anschluesse=[{**a, "geraete": an.geraete(a["nummer"])} for a in d.anschluesse])
 
@@ -802,7 +854,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         schreiben()
         return jsonify(ok=True, warnung=an.meldung, **mehr)
 
-    ARTEN = ("standort", "anschluss", "gruppe", "leitung", "rufnummer", "menue")
+    ARTEN = ("standort", "anschluss", "gruppe", "leitung", "rufnummer", "menue", "konferenz")
 
     @app.put("/api/anlage/einstellungen")
     def anlage_einstellungen():
