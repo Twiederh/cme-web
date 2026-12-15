@@ -171,8 +171,9 @@ async function api(path, opts = {}) {
       <div class="row"><div><label>Rufnummer mit Vorwahl</label><input name="nummer" required inputmode="tel" placeholder="06187 1111"
           value="${esc(r ? r.e164 : "")}" ${r ? "disabled" : ""}></div>
         <div><label>Leitung</label><select name="leitung">${wahl(D.leitungen.map(l => [l.id, l.name]), r && r.leitung)}</select></div></div>
-      <div class="row"><div><label>Klingelt bei</label><select name="ziel">${wahl([...D.anschluesse, ...D.gruppen].map(z =>
-          [z.nummer, `${z.nummer} ${z.name}`]), r && r.ziel)}</select></div><div></div></div>
+      <div class="row"><div><label>Klingelt bei</label><select name="ziel">${[["Anschlüsse", D.anschluesse], ["Gruppen", D.gruppen],
+          ["Ansagemenüs", D.menues.map(m => ({ nummer: m.number, name: m.name }))]].filter(([, l]) => l.length).map(([t, l]) =>
+          `<optgroup label="${t}">${wahl(l.map(z => [z.nummer, `${z.nummer} ${z.name}`]), r && r.ziel)}</optgroup>`).join("")}</select></div><div></div></div>
       <div class="actions"><button class="primary" type="submit">${r ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
   const e164 = (t) => {
     const n = t.replace(/[\s/().-]/g, "");
@@ -225,11 +226,13 @@ async function api(path, opts = {}) {
         ${offen === `leitung/${l.id}` ? `<tr><td colspan="6">${formLeitung(l)}</td></tr>` : ""}`).join("")
         || `<tr><td colspan="6" class="empty">Noch keine Leitung.</td></tr>`}</tbody></table>
       ${neu("leitung", "Leitung anlegen", formLeitung)}`;
+    renderMenues();
     $("#rufnummer-card").innerHTML = `<h2>Rufnummern <span class="count">(${D.rufnummern.length})</span></h2>
       <div class="body"><div class="hint">Die eigenen Nummern, unter denen man von draußen anruft. Welche Nummer ein Anschluss beim Anrufen zeigt, steht beim Anschluss.</div></div>
       <table><thead><tr><th>Rufnummer</th><th>Leitung</th><th>Klingelt bei</th><th></th></tr></thead><tbody>
       ${D.rufnummern.map(r => `<tr><td class="mono">${esc(r.e164)}</td><td>${esc(leitungName(r.leitung))}</td>
-        <td><span class="mono">${esc(r.ziel)}</span> ${esc(name[r.ziel] || (D.gruppen.find(g => g.nummer === r.ziel) || {}).name)}</td>
+        <td><span class="mono">${esc(r.ziel)}</span> ${esc(name[r.ziel] || (D.gruppen.find(g => g.nummer === r.ziel) || {}).name
+          || ((D.menues.find(m => m.number === r.ziel) || {}).name || "") && `Menü ${D.menues.find(m => m.number === r.ziel).name}`)}</td>
         <td>${knoepfe("rufnummer", r.e164)}</td></tr>
         ${offen === `rufnummer/${r.e164}` ? `<tr><td colspan="4">${formRufnummer(r)}</td></tr>` : ""}`).join("")
         || `<tr><td colspan="4" class="empty">Noch keine Rufnummer.</td></tr>`}</tbody></table>
@@ -241,6 +244,41 @@ async function api(path, opts = {}) {
         <td>${s.notruf_leitung === null ? badge("bad", "fehlt") : esc(leitungName(s.notruf_leitung))}</td><td>${knoepfe("standort", s.id)}</td></tr>
         ${offen === `standort/${s.id}` ? `<tr><td colspan="4">${formStandort(s)}</td></tr>` : ""}`).join("")}</tbody></table>
       ${neu("standort", "Standort anlegen", formStandort)}`;
+  }
+
+  // Karte „Ansagemenüs“; der Editor (static/menue.js) lebt in #menue-editor und wird mit jedem Zeichnen wieder geöffnet, solange offen = "menue/…"
+  function renderMenues() {
+    const ziel = (m) => D.rufnummern.filter(r => r.ziel === m.number).map(r => `<span class="mono">${esc(r.e164)}</span>`).join("<br>")
+      || '<span class="muted">keine</span>';
+    $("#menue-card").innerHTML = `<h2>Ansagemenüs <span class="count">(${D.menues.length})</span></h2>
+      <div class="body"><div class="hint">Ein Anrufer hört eine vorgelesene Ansage und kommt mit einer Taste zu einem Anschluss, einer Gruppe, einem Postfach oder einem
+        weiteren Menü. Eine Rufnummer führt zu einem Menü, indem man sie dort als Ziel wählt. Ein Menü hat eine eigene interne Nummer.</div></div>
+      <table><thead><tr><th>Name</th><th>Nummer</th><th>Ansage</th><th>Rufnummern</th><th></th></tr></thead><tbody>
+      ${D.menues.map(m => `<tr><td>${esc(m.name)}</td><td class="mono">${esc(m.number)}</td>
+        <td>${m.ansage ? `<button class="small" data-act="menue-hoeren" data-id="${m.id}">▶ Anhören</button>` : '<span class="muted">keine Ansage</span>'}</td>
+        <td>${ziel(m)}</td><td>${knoepfe("menue", m.id)}</td></tr>`).join("")
+        || `<tr><td colspan="5" class="empty">Noch kein Ansagemenü.</td></tr>`}</tbody></table>
+      <div class="body" style="border-top:1px solid var(--line)">${offen === "menue/neu" ? "" : `<button class="primary" data-act="auf" data-id="menue/neu">+ Neues Menü</button>`}
+        <div id="menue-editor" hidden></div></div>`;
+    if (!offen.startsWith("menue/")) return;
+    const m = offen === "menue/neu" ? null : D.menues.find(x => String(x.id) === offen.slice(6));
+    if (offen !== "menue/neu" && !m) { offen = ""; return; }
+    const nr = (l) => l.map(x => ({ number: x.nummer, name: x.name }));
+    MenueEditor.oeffnen($("#menue-editor"), {
+      menue: m,
+      menues: D.menues.map(x => ({ id: x.id, name: x.name })),
+      ziele: { dial: nr([...D.anschluesse, ...D.gruppen]), voicemail: D.postfaecher.filter(p => p.eingeschaltet).map(p => ({ number: p.nummer })) },
+      freieNummer: false, tasten: [..."1234567890*#"], sprache: D.sprache, hochladen: false, nummerPflicht: true, textImMenue: true,
+      aktionen: ["dial", "ivr", "voicemail", "repeat", "hangup"],
+      urls: {
+        speichern: (id) => `/api/anlage/menue/${id ?? "neu"}`,
+        ansageNeu: (id) => `/api/anlage/menue/${id}/ansage`,
+        anhoeren: (id) => `/api/anlage/menue/${id}/ansage`,
+        probe: "/api/anlage/sprache/probe",
+      },
+      nachSpeichern: async (id) => { offen = `menue/${id}`; await load(); },
+      nachSchliessen: () => { offen = ""; render(); },
+    });
   }
 
   function hinweis(text) {
@@ -291,11 +329,12 @@ async function api(path, opts = {}) {
     if (!b) return;
     const { act, name, art, key } = b.dataset;
     if (act === "auf") { offen = offen === b.dataset.id ? "" : b.dataset.id; return render(); }
+    if (act === "menue-hoeren") { MenueEditor.abspielen(`/api/anlage/menue/${b.dataset.id}/ansage?t=${Date.now()}`).catch(() => alert("Abspielen nicht möglich.")); return; }
     let r = { ok: true };
     b.disabled = true;
     if (act === "weg") {
       const p = art === "anschluss" || art === "gruppe" ? postfach(key) : null, n = p ? p.neu + p.alt : 0;
-      if (confirm(`${{ anschluss: "Anschluss", gruppe: "Gruppe", standort: "Standort", leitung: "Leitung", rufnummer: "Rufnummer" }[art]} wirklich löschen?`
+      if (confirm(`${{ anschluss: "Anschluss", gruppe: "Gruppe", standort: "Standort", leitung: "Leitung", rufnummer: "Rufnummer", menue: "Ansagemenü" }[art]} wirklich löschen?`
                   + (n ? ` Auch ${n} Nachricht${n === 1 ? " wird" : "en werden"} gelöscht.` : "")))
         r = await api(url(art, key) + (n ? "?nachrichten=1" : ""), { method: "DELETE" });
     } else if (act === "geraet-weg") {
@@ -332,6 +371,7 @@ async function api(path, opts = {}) {
 
   $("#tab-anlage").addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (!e.target.dataset.form) return;      // Formulare des Menü-Editors (static/menue.js) behandelt dieser selbst
     const f = e.target, art = f.dataset.form, btn = f.querySelector("button[type=submit]"), v = (n) => f[n] ? f[n].value.trim() : "";
     const key = f.dataset.key || (art === "rufnummer" ? e164(v("nummer")) : v("nummer"));
     let r;

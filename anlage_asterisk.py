@@ -683,6 +683,10 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     def anlage_js():
         return send_file(BASE / "static" / "anlage.js", mimetype="text/javascript", max_age=0)
 
+    @app.get("/static/menue.js")
+    def anlage_menue_js():      # Editor der Ansagemenüs; mit CME liefert ihn vmapps aus
+        return send_file(BASE / "static" / "menue.js", mimetype="text/javascript", max_age=0)
+
     @app.get("/")
     def index():
         # eigene Startseite, nur Kopf und Stile aus der Oberfläche der CME

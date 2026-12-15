@@ -2,7 +2,8 @@
 // window.MenueEditor.oeffnen(el, opt) zeichnet den Editor in el, MenueEditor.lesen(form) liefert den Rumpf für PUT/POST.
 // opt: { menue, menues:[{id,name}], ziele:{dial,voicemail,queue?,conf?}, freieNummer, tasten, sprache:{available,voices},
 //        hochladen, nummerPflicht, aktionen, urls:{speichern(id), ansageText(id), ansageDatei(id), anhoeren(id), probe, ansageLoeschen(id)},
-//        nachSpeichern(id) }   (urls.* mit (id) sind Funktionen; speichern(id) ohne id = POST, mit id = PUT)
+//        textImMenue (Ansagetext steht im Formular des Menüs und wird mit ihm gespeichert, Feld tts im Rumpf; urls.ansageNeu(id) = POST „erneut erzeugen“),
+//        nachSpeichern(id), nachSchliessen() }   (urls.* mit (id) sind Funktionen; speichern(id) ohne id = POST, mit id = PUT)
 (() => {
   const ACTION_LABEL = { "": "–", dial: "Durchstellen zu", ivr: "Untermenü", queue: "Warteschlange", conf: "Konferenzraum", voicemail: "Voicemail", repeat: "Ansage wiederholen", hangup: "Auflegen" };
   const keyLabel = (k) => k === "*" ? "✱" : k;
@@ -71,12 +72,44 @@
     const act = (ln) => ({ action: ln.querySelector("[name=action]").value, target: ln.querySelector("[name=target]")?.value || "" });
     const body = { name: f.name.value, number: f.number.value, timeout: f.timeout.value, repeats: f.repeats.value,
                    direct: f.direct.checked, keys: {} };
+    if (f.elements.text) body.tts = ttsBody(f);   // nur mit opt.textImMenue
     f.querySelectorAll(".ln[data-act]").forEach(ln => {
       const n = ln.dataset.act;
       if (n.startsWith("key:")) body.keys[n.slice(4)] = act(ln);
       else body[n] = act(ln);
     });
     return body;
+  }
+
+  function ttsFelder(A, t) {
+    t = t || {};
+    return `
+        <label>Text vorlesen lassen</label>
+        <textarea name="text" rows="4" maxlength="1500" style="width:100%;font:inherit;padding:8px;border:1px solid var(--line);border-radius:7px;background:var(--bg2, transparent);color:inherit"
+          placeholder="Willkommen bei … Für … drücken Sie die 1. Für … drücken Sie die 2.">${esc(t.text || "")}</textarea>
+        <div class="row" style="margin-top:8px">
+          <div><label>Stimme</label><select name="voice">${A.tts.voices.map(v =>
+            `<option value="${esc(v.id)}" ${v.id === (t.voice || "de_DE-thorsten-medium") ? "selected" : ""}>${esc(v.label)}${v.installed ? "" : " – wird beim ersten Mal geladen"}</option>`).join("")}</select></div>
+          <div><label>Tempo: <span id="tts-speed-v">${Math.round((t.speed || 1) * 100)} %</span></label>
+            <input name="speed" type="range" min="0.7" max="1.4" step="0.05" value="${t.speed || 1}" style="width:100%"></div>
+        </div>
+        <div class="hint">Satzzeichen steuern die Pausen. Zahlen und Abkürzungen am besten ausschreiben („eins“, „zum Beispiel“).
+          Beim ersten Gebrauch einer Stimme lädt der Server sie einmalig herunter (60–110 MB), das dauert etwas.</div>
+`;
+  }
+
+  // Ansagetext im Formular des Menüs (opt.textImMenue): Text, Stimme, Tempo, Anhören, erneut erzeugen
+  function textBlock(opt, A, v, ivr) {
+    if (!A.tts?.available) return '<div class="hint" style="margin-top:12px">Die Sprachausgabe ist auf dem Server nicht installiert (piper-tts). Ohne sie lässt sich keine Ansage erzeugen.</div>';
+    return `<div style="margin-top:14px;border-top:1px solid var(--line);padding-top:12px">
+      <label style="font-weight:600;color:var(--text);font-size:13px;margin-bottom:8px">Ansage</label>
+      ${ttsFelder(A, v.tts)}
+      <div class="actions"><button type="button" id="tts-preview">▶ Probehören</button>
+        ${ivr && (ivr.ansage || ivr.greeting) ? '<button type="button" id="ivr-greet-play">▶ Gespeicherte Ansage anhören</button>' : ""}
+        ${ivr && opt.urls.ansageNeu ? '<button type="button" id="ivr-ansage-neu">Ansage erneut erzeugen</button>' : ""}</div>
+      <div class="msg" id="m-ivr-tts"></div>
+      ${ivr && !ivr.ansage ? '<div class="hint">Noch keine Ansage erzeugt – der Anrufer hört nur einen Piepton.</div>' : ""}
+    </div>`;
   }
 
   function oeffnen(ed, opt) {
@@ -107,27 +140,18 @@
         <div class="lines">${actionRow(opt, "keine Eingabe", "on_timeout", v.on_timeout, id, false)}
           ${actionRow(opt, "falsche Eingabe", "on_invalid", v.on_invalid?.action === "repeat" ? { action: "hangup" } : v.on_invalid, id, false)}</div>
         <div class="hint">Bei falscher Eingabe sagt Asterisk „ungültig“ und spielt die Ansage noch einmal, bis die Höchstzahl erreicht ist.</div>
-        <div class="actions"><button class="primary" type="submit">${ivr ? "Änderungen speichern" : "Anlegen"}</button>
+        ${opt.textImMenue ? textBlock(opt, A, v, ivr) : ""}
+        <div class="actions"><button class="primary" type="submit" id="ivr-save">${ivr ? (opt.textImMenue ? "Speichern" : "Änderungen speichern") : "Anlegen"}</button>
           <button type="button" class="small" id="ivr-close">Schließen</button></div>
         <div class="msg" id="m-ivr"></div>
       </form>
-      ${ivr ? `<div style="margin-top:14px;border-top:1px solid var(--line);padding-top:12px">
+      ${opt.textImMenue ? "" : ivr ? `<div style="margin-top:14px;border-top:1px solid var(--line);padding-top:12px">
         <label style="font-weight:600;color:var(--text);font-size:13px;margin-bottom:8px">Ansage</label>
-        <div class="actions" style="margin-bottom:10px">${ivr.greeting ? `<button type="button" class="small" id="ivr-greet-play">▶ Aktuelle Ansage anhören</button>
+        <div class="actions" style="margin-bottom:10px">${ivr.greeting || ivr.ansage ? `<button type="button" class="small" id="ivr-greet-play">▶ Aktuelle Ansage anhören</button>
           ${opt.hochladen ? '<button type="button" class="small danger" id="ivr-greet-del">Ansage löschen</button>' : ""}` : '<span class="muted">Noch keine Ansage – es ertönt nur ein Piepton.</span>'}</div>
       </div>
       ${A.tts?.available ? `<form id="f-ivr-tts">
-        <label>Text vorlesen lassen</label>
-        <textarea name="text" rows="4" maxlength="1500" style="width:100%;font:inherit;padding:8px;border:1px solid var(--line);border-radius:7px;background:var(--bg2, transparent);color:inherit"
-          placeholder="Willkommen bei … Für … drücken Sie die 1. Für … drücken Sie die 2.">${esc(ivr.tts?.text || "")}</textarea>
-        <div class="row" style="margin-top:8px">
-          <div><label>Stimme</label><select name="voice">${A.tts.voices.map(v =>
-            `<option value="${esc(v.id)}" ${v.id === (ivr.tts?.voice || "de_DE-thorsten-medium") ? "selected" : ""}>${esc(v.label)}${v.installed ? "" : " – wird beim ersten Mal geladen"}</option>`).join("")}</select></div>
-          <div><label>Tempo: <span id="tts-speed-v">${Math.round((ivr.tts?.speed || 1) * 100)} %</span></label>
-            <input name="speed" type="range" min="0.7" max="1.4" step="0.05" value="${ivr.tts?.speed || 1}" style="width:100%"></div>
-        </div>
-        <div class="hint">Satzzeichen steuern die Pausen. Zahlen und Abkürzungen am besten ausschreiben („eins“, „zum Beispiel“).
-          Beim ersten Gebrauch einer Stimme lädt der Server sie einmalig herunter (60–110 MB), das dauert etwas.</div>
+        ${ttsFelder(A, v.tts)}
         <div class="actions"><button type="button" id="tts-preview">▶ Probehören</button>
           <button type="submit" class="primary" id="tts-save">Als Ansage speichern</button></div>
         <div class="msg" id="m-ivr-tts"></div>
@@ -141,7 +165,7 @@
         <div class="msg" id="m-ivr-greet"></div>
       </form>` : ""}` : `<div class="hint" style="margin-top:12px">Die Ansage kannst du nach dem Anlegen ${opt.hochladen ? "hochladen" : "erzeugen"}.</div>`}`;
     ed.hidden = false;
-    const sp = ed.querySelector("#f-ivr-tts [name=speed]");
+    const sp = ed.querySelector("[name=speed]");
     if (sp) sp.addEventListener("input", () => { ed.querySelector("#tts-speed-v").textContent = `${Math.round(sp.value * 100)} %`; });
     ed.querySelectorAll(".ln[data-act] select[name=action]").forEach(sel => sel.addEventListener("change", () => {
       sel.closest(".ln").querySelector(".tgt").innerHTML = targetField(opt, sel.value, "", id);
@@ -158,12 +182,19 @@
       e.preventDefault();
       const opt = ed._menueOpt, f = e.target, q = (s) => ed.querySelector(s);
       if (f.id === "f-ivr") {
-        const m = q("#m-ivr"), id = f.dataset.id;
+        const m = q("#m-ivr"), id = f.dataset.id, btn = q("#ivr-save"), label = btn.textContent;
+        if (opt.textImMenue) { btn.disabled = true; btn.textContent = "Ansage wird erzeugt …"; showMsg(m, true, "Wird gespeichert und vorgelesen …"); }
         const j = await api(opt.urls.speichern(id ? +id : null), { method: id ? "PUT" : "POST", body: JSON.stringify(lesen(f)) });
+        btn.disabled = false; btn.textContent = label;
         if (!j.ok) { showMsg(m, false, j.error || "Fehler"); return; }
         await opt.nachSpeichern(j.id);
-        showMsg(aktuell().querySelector("#m-ivr"), true, "Gespeichert." + (j.config?.length ? `\n\n${j.config.join("\n")}` : "") +
-          (id || !opt.hochladen ? "" : "\n\nJetzt kannst du unten die Ansage hochladen."));
+        const neu = aktuell();
+        if (j.ansage_fehler) {
+          showMsg(neu.querySelector("#m-ivr"), false, `Menü gespeichert, aber die Ansage ließ sich nicht erzeugen: ${j.ansage_fehler}\nMit „Ansage erneut erzeugen“ noch einmal versuchen.`);
+          return;
+        }
+        showMsg(neu.querySelector("#m-ivr"), true, "Gespeichert." + (j.config?.length ? `\n\n${j.config.join("\n")}` : "") +
+          (j.warnung ? `\n\n${j.warnung}` : "") + (id || !opt.hochladen ? "" : "\n\nJetzt kannst du unten die Ansage hochladen."));
       } else if (f.id === "f-ivr-tts") {
         const m = q("#m-ivr-tts"), id = +q("#f-ivr").dataset.id, btn = q("#tts-save");
         btn.disabled = true;
@@ -192,7 +223,7 @@
     ed.addEventListener("click", async (e) => {
       const opt = ed._menueOpt, q = (s) => ed.querySelector(s);
       if (e.target.id === "tts-preview") {
-        const f = q("#f-ivr-tts"), m = q("#m-ivr-tts");
+        const f = q("#f-ivr-tts") || q("#f-ivr"), m = q("#m-ivr-tts");
         e.target.disabled = true;
         showMsg(m, true, "Wird gesprochen …");
         try {
@@ -206,8 +237,18 @@
           await player.play();
         } catch (err) { showMsg(m, false, err.message); }
         e.target.disabled = false;
+      } else if (e.target.id === "ivr-ansage-neu") {
+        const id = +q("#f-ivr").dataset.id, btn = e.target, m = q("#m-ivr-tts");
+        btn.disabled = true;
+        showMsg(m, true, "Ansage wird erzeugt …");
+        const j = await api(opt.urls.ansageNeu(id), { method: "POST", body: "{}" });
+        btn.disabled = false;
+        if (!j.ok) { showMsg(m, false, j.error || "Fehler"); return; }
+        await opt.nachSpeichern(id);
+        showMsg(aktuell().querySelector("#m-ivr-tts"), true, "Ansage erzeugt." + (j.warnung ? `\n\n${j.warnung}` : ""));
       } else if (e.target.id === "ivr-close") {
         ed.hidden = true;
+        if (opt.nachSchliessen) opt.nachSchliessen();
       } else if (e.target.id === "ivr-greet-play") {
         const id = +q("#f-ivr").dataset.id;
         abspielen(`${opt.urls.anhoeren(id)}${opt.urls.anhoeren(id).includes("?") ? "&" : "?"}t=${Date.now()}`).catch(() => alert("Abspielen nicht möglich."));
