@@ -236,6 +236,11 @@ def register(app, router, apply, demo: bool, ctx: dict) -> dict:
         return send_file(Path(__file__).resolve().parent / "static" / "vmapps.js",
                          mimetype="text/javascript", max_age=0)
 
+    @app.get("/static/menue.js")
+    def menue_js():
+        return send_file(Path(__file__).resolve().parent / "static" / "menue.js",
+                         mimetype="text/javascript", max_age=0)
+
     @app.get("/api/vmapps")
     def get_apps():
         if not ctx["enabled"]:
