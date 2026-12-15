@@ -19,7 +19,7 @@ Auf Branch `konferenzen-ohne-cme`, noch nicht in `main`. Das Zusammenführen sta
 | Prüfung | Ergebnis |
 |---|---|
 | Python-Tests `tests/run.sh` | alle ok |
-| Testanlage `tests/anlage/los.sh` | 84 Abläufe ok (vorher 78, neu K1 bis K7) |
+| Testanlage `tests/anlage/los.sh` | voller Lauf ohne Fehler, rc=0 (85 Abläufe auf dem Branch: 78 auf main, neu K1 bis K7) |
 | CME-Ausgabe vorher/nachher | identisch (Test gegen die aufgenommene Fixture) |
 | Oberfläche im Browser (Testanlage) | ok, siehe unten |
 
@@ -51,7 +51,7 @@ Oberfläche (Browser-Pane, Testanlage, 15.12.): Raum anlegen; Nummer 21 → „g
 
 ## Bekannte Grenzen
 - **Nummernänderung strenger als nötig:** Sie wird auch abgelehnt, wenn nur ein Menü den Raum per ID benutzt (die Nummer spielt dort keine Rolle). Gewollt zurückgestellt.
-- **K2** prüft nicht, dass erst die dritte falsche PIN auflegt (DTMF während einer Ansage kann verloren gehen). **K3** unterscheidet Wartemusik nicht sicher von Stille-Paketen. **K4 bis K7** räumen bei einem Fehler nicht in `finally` auf. **K7**: `110` schaltet im Raum stumm und wieder laut, das ist nicht ausdrücklich getestet, `*8` ebenfalls nicht.
+- **K2** prüft nicht, dass erst die dritte falsche PIN auflegt (DTMF während einer Ansage kann verloren gehen). **K3** unterscheidet Wartemusik nicht sicher von Stille-Paketen. **K4 bis K7** räumen bei einem Fehler nicht in `finally` auf. **K7**: Die Ziffern 1, 1, 0 im Raum schalten über das Menü stumm und wieder laut; das ist harmlos und wird nicht einzeln geprüft. `*8` ist nicht getestet.
 - **`los.sh`-Muster** `Unable to find` und `Unable to open` sind breit.
 - **`Failed to playback file`** von `app_confbridge` steht nicht in der Suche (erscheint, wenn ein Raum während einer Ansage gelöscht wird).
 - **Im Testclient** erscheint im Protokoll ein Traceback („Bad file descriptor“), schon vorher vorhanden, harmlos.
