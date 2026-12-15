@@ -186,7 +186,7 @@ tests/run.sh              # alle
 tests/run.sh test_jitsi   # nur eine Datei
 ```
 
-**Testanlage ohne CME:** `tests/anlage/los.sh` baut Kamailio, Asterisk und cme-web lokal, fährt 77 Abläufe mit Test-Telefonen (S: Klingeln, Halten, Übernehmen, `*8`, Missbrauch, Neustart; A: Leitungen gegen ein simuliertes Amt, `tests/anlage/amt/`; V: Voicemail; M1–M7: Ansagemenüs mit Tasten vom Amt, M8–M21: Spracherkennung mit gesprochenen Testwörtern `tests/anlage/worte/`, Dienst aus/getötet, Rauschen, sechs Anrufe gleichzeitig; der Dienst `sprache` läuft dafür mit) und räumt auf. Einzelne: `tests/anlage/los.sh S4 S12`.
+**Testanlage ohne CME:** `tests/anlage/los.sh` baut Kamailio, Asterisk und cme-web lokal, fährt 78 Abläufe mit Test-Telefonen (S: Klingeln, Halten, Übernehmen, `*8`, Missbrauch, Neustart; A: Leitungen gegen ein simuliertes Amt, `tests/anlage/amt/`; V: Voicemail; M1–M7: Ansagemenüs mit Tasten vom Amt, M8–M21 und M16b: Spracherkennung mit gesprochenen Testwörtern `tests/anlage/worte/`, Dienst aus/getötet, Rauschen, sechs Anrufe gleichzeitig; der Dienst `sprache` läuft dafür mit) und räumt auf. Einzelne: `tests/anlage/los.sh S4 S12`.
 
 **Apps:** `softphone/build.command`
 - `ONLY=ios` oder `ONLY=mac` baut nur eine Plattform.
