@@ -29,6 +29,7 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 - Auf docker01 (192.168.1.110) wird per Portainer gepullt und neu gestartet.
 - Portainer deployt den Stack nach jedem Push auf `main` automatisch neu. Laufende Gespräche brechen dabei ab, also nicht während eines Tests pushen.
 - Watchtower ist für alle Stack-Dienste per Label `com.centurylinklabs.watchtower.enable=false` ausgeschlossen (inzwischen ganz gelöscht).
+- Der Stack `cmeconfig` läuft mit `docker-compose.traefik.yml`, nicht mit `docker-compose.yml`. Neue Dienste und Variablen in beide eintragen (15.12.: `sprache` fehlte dort, kein `cme-sprache` nach dem Ausrollen).
 - Portainer-GitOps für Stack `cmeconfig`: „Force redeployment“ muss aus sein. Sonst baut Portainer den Stack alle 5 min neu auf.
 - Keine Testcontainer von Hand unter den Namen des Stacks (`cme-kamailio` …) starten: Dann scheitert „Pull and redeploy“, und die übrigen Container bleiben auf „Created“.
 - Die CME ist für `show`-Befehle per `ssh thomas@192.168.1.4` erreichbar.
