@@ -380,6 +380,14 @@ check("exten => 4,1,Goto(ivr-2,s,1)" in ext.read_text() and "exten => 1,1,Goto(i
 mnein("1", "wiederholen", keys={"5": {"action": "ivr", "target": "1"}})
 r = c.delete("/api/anlage/menue/2")
 check(r.status_code == 400 and "Wird noch benutzt: Menü Hauptmenü" in r.get_json()["error"], f"Untermenü bleibt {r.get_json()}")
+# Untermenü als "02": gespeichert als 2, Wählplan und Löschprüfung passen
+ok("menue", "1", name="Hauptmenü", number="200", tts=TTS,
+   keys={"1": {"action": "dial", "target": "22"}, "2": {"action": "voicemail", "target": "21"}, "3": {"action": "dial", "target": "30"},
+         "4": {"action": "ivr", "target": "02"}})
+check(menues()[1]["keys"]["4"] == {"action": "ivr", "target": "2"} and "Goto(ivr-02" not in ext.read_text(), "Untermenü 02 als 2 gespeichert")
+r = c.delete("/api/anlage/menue/2")
+check(r.status_code == 400 and "Menü Hauptmenü" in r.get_json()["error"], "Untermenü 02 bleibt")
+mnein("1", "Untermenue", keys={"4": {"action": "ivr", "target": "\u0662"}})
 
 # Ziele eines Menüs bleiben, solange es darauf zeigt
 for pfad in ("anschluss/22", "gruppe/30"):

@@ -60,8 +60,10 @@ def pruefen(body: dict, menues: list[dict], eigenes: dict | None,
         if kind not in erlaubt or (kind == "repeat" and not allow_repeat):
             raise MenueFehler(f"{where}: ungueltige Aktion.")
         if kind == "ivr":
-            if not target.isdigit() or int(target) not in ivr_ids:
+            # nur ASCII-Ziffern, gespeichert ohne führende Null: sonst Goto(ivr-01) ins Leere und Bezüge unerkannt
+            if not (target.isascii() and target.isdigit()) or int(target) not in ivr_ids:
                 raise MenueFehler(f"{where}: Untermenue auswaehlen.")
+            target = str(int(target))
             if eigenes and int(target) == eigenes["id"]:
                 raise MenueFehler(f"{where}: Fuer dasselbe Menue \"wiederholen\" nehmen.")
         elif kind in ziele:

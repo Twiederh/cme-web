@@ -51,6 +51,11 @@ check(fehler(lambda: p({"keys": {"1": {"action": "ivr", "target": "9"}}}), "Unte
       "unbekanntes Untermenü abgelehnt")
 check(p({"keys": {"1": {"action": "ivr", "target": "2"}}}, MENUES[0])["keys"]["1"] == {"action": "ivr", "target": "2"},
       "Untermenü erlaubt")
+check(p({"keys": {"1": {"action": "ivr", "target": "02"}}}, MENUES[0])["keys"]["1"] == {"action": "ivr", "target": "2"},
+      "Untermenü 02 wird zu 2")
+for t in ("١", "٢", "²", "+2", "-2"):
+    check(fehler(lambda: p({"keys": {"1": {"action": "ivr", "target": t}}}, MENUES[0]), "Untermenue auswaehlen"), f"Untermenü {t!r} abgelehnt")
+check(fehler(lambda: p({"keys": {"1": {"action": "ivr", "target": "01"}}}, MENUES[0]), "wiederholen"), "01 ist dasselbe Menü")
 check(fehler(lambda: p({"timeout": "0"}), "Wartezeit"), "Wartezeit 0 abgelehnt")
 check(fehler(lambda: p({"timeout": 31}), "Wartezeit"), "Wartezeit 31 abgelehnt")
 check(fehler(lambda: p({"repeats": 6}), "Wiederholungen"), "Wiederholungen 6 abgelehnt")
