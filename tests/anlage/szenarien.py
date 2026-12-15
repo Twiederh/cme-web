@@ -1590,6 +1590,46 @@ def m7_intern(lab):
     hoeren_sich(da, db, "nach Taste 1: ")
 
 
+# ---------- Spracherkennung: Probelauf im Amt (amt/extensions.conf [sprachprobe], Dienst sprache) ----------
+
+def sprachprobe(n: int, was: str, tasten: bool = False) -> tuple[str, str, str, int]:
+    """Amt hört mit SpeechBackground zu und spielt 6 s Ansage, die Gegenseite spricht nach 1 s das Wort aus
+    tests/anlage/worte (oder tippt). Ergebnis: (Text, Bewertung, Grammatik, ms bis SpeechBackground endet)"""
+    kontext = "sprachprobe-tasten" if tasten else "sprachprobe-sprecher"
+    amt(f"Action: Originate\r\nChannel: Local/{was}@{kontext}\r\nContext: sprachprobe\r\nExten: s\r\nPriority: 1\r\n"
+        f"Async: true\r\nTimeout: 10000\r\nVariable: PROBE={n}")
+    ende = time.time() + 25
+    while time.time() < ende:
+        if m := re.search(r"^(?:Output: )?Value: (.*?)\s*$", amt_befehl(f"database get probe {n}"), re.M):
+            check(m[1] != "fehler", f"{was}: SpeechCreate scheitert (Dienst nicht erreichbar?)")
+            text, punkte, grammatik, dauer = m[1].split("|")
+            return text, punkte, grammatik, int(float(dauer))
+        time.sleep(0.3)
+    raise Fehler(f"{was}: kein Ergebnis der Probe")
+
+
+@scenario
+def m8_sprachprobe(lab):
+    """Probe für die Spracherkennung: 10 Wörter richtig, Ansage bricht ab, unbekanntes Wort ohne Treffer, Tasten"""
+    amt_befehl("database deltree probe")
+    soll = {"thomas": "21", "kueche": "22", "verkauf": "2"}
+    worte = ["thomas", "kueche", "verkauf", "thomas", "verkauf", "kueche", "kueche", "thomas", "verkauf", "thomas"]
+    befund = []
+    for n, wort in enumerate(worte, 1):
+        text, punkte, grammatik, dauer = sprachprobe(n, wort)
+        check((text, grammatik) == (soll[wort], "sprache"), f"{wort}: {text} ({grammatik}) statt {soll[wort]}")
+        check(dauer < 5000, f"{wort}: Ansage läuft weiter, Ergebnis nach {dauer} ms")
+        befund.append(f"{wort}={text}/{punkte}/{dauer}ms")
+    text, _, _, dauer = sprachprobe(11, "bananenbrot")
+    check(text == "-", f"bananenbrot erkannt als {text}")
+    befund.append(f"bananenbrot=-/{dauer}ms")
+    for n, tasten in ((12, "2"), (13, "21")):
+        text, punkte, grammatik, dauer = sprachprobe(n, tasten, tasten=True)
+        check((text, grammatik) == (tasten, "dtmf"), f"Tasten {tasten}: {text} ({grammatik})")
+        befund.append(f"Taste {tasten}={text}/{grammatik}/{punkte}/{dauer}ms")
+    return "ok, " + ", ".join(befund)
+
+
 def anrufen(number: str, dauer: float = 600) -> None:
     lab = Lab()
     try:

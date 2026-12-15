@@ -50,14 +50,26 @@ services:
     environment:
       AMI_SECRET: ${AMI_SECRET}
       TZ: Europe/Berlin
+      SPRACHE: ${NETZ:-172.30.77}.32:9091
     volumes:
       - ./tests/anlage/amt:/amt:ro
+      - ./tests/anlage/worte:/worte:ro     # gesprochene Testwörter (Piper, Thorsten), Ablauf M8
     ulimits:
       nofile: {soft: 65536, hard: 65536}
     depends_on: [anlage-asterisk]
     networks:
       anlage:
         ipv4_address: ${NETZ:-172.30.77}.30
+  sprache:                      # Spracherkennung (Vosk), aus dem cme-web-Image
+    image: anlagetest-web
+    command: ["python3", "sprache_dienst.py"]
+    healthcheck: {disable: true}
+    cpu_shares: 128               # Asterisk behält Vorrang
+    cpus: "1.0"
+    depends_on: [anlage-web]
+    networks:
+      anlage:
+        ipv4_address: ${NETZ:-172.30.77}.32
   fremd:                        # fremdes Gerät im selben Netz
     image: python:3.12-slim
     init: true
