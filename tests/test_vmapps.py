@@ -98,7 +98,8 @@ def kaputt(self, *a):
 menue.Sprache.vorlesen = kaputt
 r = c.put(f"/api/vmapps/ivr/{mid}", json={**SP, "keys": {**SP["keys"], "2": {"action": "hangup", "stichworte": ["Ende"]}}})
 j = r.get_json()
-check(r.status_code == 200 and j["ok"] and "piper" in j["ansage_fehler"] and j["ansage_veraltet"] and ivr(mid)["ansage_veraltet"]
+check(r.status_code == 200 and j["ok"] and j["ansage_fehler"].startswith("Die Sätze ließen sich nicht erzeugen: Die Sprachausgabe (piper")
+      and j["ansage_veraltet"] and ivr(mid)["ansage_veraltet"]
       and "ende:2" in kontext(mid), f"Satz nicht erzeugt: Menü gespeichert, Fehler, veraltet {j}")
 menue.Sprache.vorlesen = zaehlen
 r = c.put(f"/api/vmapps/ivr/{mid}", json=SP)
@@ -140,6 +141,40 @@ r = c.put(f"/api/vmapps/ivr/{mid}", json={**SP, "sprache": False})
 check(r.status_code == 200 and saetze_da(mid) == [] and "Speech" not in ext.read_text(), "aus: keine Sätze, kein Speech")
 c.put(f"/api/vmapps/ivr/{mid}", json=SP)
 check(len(saetze_da(mid)) == len(soll), "wieder an: Sätze da")
+
+# Änderung während der Sprachausgabe geht nicht verloren, gelöschtes Menü bleibt gelöscht
+import db
+D = db.open_db(cfg)
+def aendern(f):
+    def vorlesen(self, *a):
+        if not getattr(vorlesen, "fertig", False):
+            vorlesen.fertig = True
+            apps_ = D.get("cme-apps", {})
+            f(apps_)
+            D.put("cme-apps", apps_)
+        return echt(self, *a)
+    return vorlesen
+def stichwort_ende(apps_):
+    next(i for i in apps_["ivrs"] if i["id"] == mid)["keys"]["2"]["stichworte"] = ["Ende"]
+menue.Sprache.vorlesen = aendern(stichwort_ende)
+r = c.put(f"/api/vmapps/ivr/{mid}", json={**SP, "keys": {**SP["keys"], "2": {"action": "hangup", "stichworte": ["Servus"]}}})
+menue.Sprache.vorlesen = zaehlen
+j = r.get_json()
+check(r.status_code == 200 and ivr(mid)["keys"]["2"]["stichworte"] == ["Ende"] and j["ansage_veraltet"] and ivr(mid)["ansage_veraltet"],
+      f"Änderung während der Sprachausgabe bleibt, Satz zum alten Stichwort verworfen {j}")
+c.put(f"/api/vmapps/ivr/{mid}", json=SP)
+check(not ivr(mid)["ansage_veraltet"], "danach wieder aktuell")
+r = c.post("/api/vmapps/ivr", json={**SP, "name": "Weg", "number": "8303", "keys": {"1": {"action": "hangup", "stichworte": ["Weg"]}}})
+weg_id = r.get_json()["id"]
+def loeschen(apps_):
+    apps_["ivrs"] = [i for i in apps_["ivrs"] if i["id"] != weg_id]
+    for p in sounds.glob(f"ivr-{weg_id}*.wav"):
+        p.unlink()
+menue.Sprache.vorlesen = aendern(loeschen)
+r = c.put(f"/api/vmapps/ivr/{weg_id}", json={**SP, "name": "Weg", "number": "8303", "keys": {"1": {"action": "hangup", "stichworte": ["Fort"]}}})
+menue.Sprache.vorlesen = zaehlen
+check(r.status_code == 200 and all(i["id"] != weg_id for i in apps()["ivrs"]) and saetze_da(weg_id) == [],
+      f"während der Sprachausgabe gelöscht: bleibt gelöscht, keine Sätze {r.get_json()}")
 
 # Löschen entfernt Ansage und Sätze
 r = c.delete(f"/api/vmapps/ivr/{mid}")

@@ -540,7 +540,8 @@ check(saetze_da() == [x for x in SOLL if "n24" not in x], f"Sätze zum gelöscht
 # Sprachausgabe scheitert: Menü gespeichert, Fehler gemeldet, veraltet
 an.sprache.vorlesen = kaputt
 s, j = mput(str(mid), **{**SP, "keys": {**SP["keys"], "2": {"action": "hangup", "stichworte": ["Ende"]}}})
-check(s == 200 and "piper" in j["ansage_fehler"] and j["ansage_veraltet"] and menues()[mid]["keys"]["2"]["stichworte"] == ["Ende"]
+check(s == 200 and j["ansage_fehler"].startswith("Die Sätze ließen sich nicht erzeugen: Die Sprachausgabe (piper") and j["ansage_veraltet"]
+      and menues()[mid]["keys"]["2"]["stichworte"] == ["Ende"]
       and "ende:2" in ext.read_text(), f"Satz nicht erzeugt: gespeichert, Fehler, veraltet {j}")
 an.sprache.vorlesen = echt
 # Spracherkennung aus: Sätze gehen, Stichworte bleiben

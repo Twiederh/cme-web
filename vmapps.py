@@ -14,10 +14,12 @@ Router-Seite: je Fax- und IVR-Nummer ein Dial-Peer zu Asterisk.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import struct
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -537,26 +539,36 @@ def register(app, router, apply, demo: bool, ctx: dict) -> dict:
         ivr = next((i for i in d["ivrs"] if i["id"] == iid), None)
         if ivr is None:
             return {"ansage_fehler": "", "ansage_veraltet": False, "unbekannt": []}
-        offen, soll = saetze_offen(ivr, namen), menue.satz_texte("ivr", ivr, namen)
+        offen, tts = saetze_offen(ivr, namen), ivr.get("tts")
+        fehler, audio = "", {}
+        try:
+            for datei, t in offen.items():      # einzeln: was gelang, bleibt
+                audio.update(sprache.saetze({datei: t}, tts))
+        except Exception as e:  # noqa: BLE001 – Piper und ffmpeg: das Menue bleibt trotzdem gespeichert
+            print(f"vmapps: Saetze fuer Menue {iid} nicht erzeugt ({type(e).__name__}: {e})", flush=True)
+            fehler = "Die Sätze ließen sich nicht erzeugen: " + (
+                str(e) if isinstance(e, menue.MenueFehler) else f"{type(e).__name__}: {e}")
+        # Piper brauchte Sekunden: neu lesen, nur ablegen, was das Menue jetzt noch so braucht
+        d, namen = data(), dn_namen()
+        ivr = next((i for i in d["ivrs"] if i["id"] == iid), None)
+        if ivr is None:                     # inzwischen geloescht: nichts ablegen, nichts zurueckschreiben
+            return {"ansage_fehler": "", "ansage_veraltet": False, "unbekannt": []}
+        soll = menue.satz_texte("ivr", ivr, namen)
+        neu = {datei: wav for datei, wav in audio.items() if ivr.get("tts") == tts and soll.get(datei) == offen[datei]}
         weg = [p for p in sounds.glob(f"ivr-{iid}-*.wav") if p.stem not in soll]
-        fehler, neu = "", {}
-        if offen or weg:
-            try:
-                for datei, t in offen.items():      # einzeln: was gelang, bleibt
-                    audio = sprache.saetze({datei: t}, ivr.get("tts"))[datei]
-                    sounds.mkdir(parents=True, exist_ok=True)
-                    tmp = sounds / f".{datei}.tmp"
-                    tmp.write_bytes(audio)
+        if neu or weg:
+            sounds.mkdir(parents=True, exist_ok=True)
+            for datei, wav in neu.items():
+                tmp = sounds / f".{datei}-{os.getpid()}-{threading.get_ident()}.tmp"
+                try:
+                    tmp.write_bytes(wav)
                     tmp.replace(sounds / f"{datei}.wav")
-                    neu[datei] = menue.satz_stempel(t, ivr.get("tts"))
-            except menue.MenueFehler as e:
-                fehler = str(e)
-            except Exception as e:  # noqa: BLE001 – Piper und ffmpeg: das Menue bleibt trotzdem gespeichert
-                print(f"vmapps: Saetze fuer Menue {iid} nicht erzeugt ({type(e).__name__}: {e})", flush=True)
-                fehler = f"Die Saetze liessen sich nicht erzeugen: {type(e).__name__}: {e}"
+                finally:
+                    tmp.unlink(missing_ok=True)
             for p in weg:
                 p.unlink(missing_ok=True)
-            stempel = {k: v for k, v in (ivr.get("erzeugt_saetze") or {}).items() if k in soll} | neu
+            stempel = {k: v for k, v in (ivr.get("erzeugt_saetze") or {}).items() if k in soll}
+            stempel |= {datei: menue.satz_stempel(offen[datei], tts) for datei in neu}
             if stempel:
                 ivr["erzeugt_saetze"] = stempel
             else:

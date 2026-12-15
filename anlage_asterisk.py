@@ -541,8 +541,6 @@ class AsteriskAnlage:
             if ansage:
                 text, voice, speed = self.sprache.eingabe(tts or {})
                 neu[f"menue-{mid}"] = self.sprache.fuer_telefon(self.sprache.vorlesen(text, voice, speed))
-            for datei, t in offen.items():      # einzeln: was gelang, bleibt
-                neu.update(self.sprache.saetze({datei: t}, tts))
         except menue.MenueFehler as e:
             fehler = str(e)
         except Exception as e:  # noqa: BLE001 – Piper und ffmpeg: das Menü bleibt trotzdem gespeichert
@@ -550,6 +548,13 @@ class AsteriskAnlage:
             fehler = f"Die Ansage ließ sich nicht erzeugen: {type(e).__name__}: {e}"
         if ansage and f"menue-{mid}" not in neu:
             return fehler, False        # ohne die Ansage auch keine Sätze: sie gehören zu ihrer Stimme
+        try:
+            for datei, t in offen.items():      # einzeln: was gelang, bleibt
+                neu.update(self.sprache.saetze({datei: t}, tts))
+        except Exception as e:  # noqa: BLE001 – wie oben
+            print(f"Anlage: Sätze für Menü {mid} nicht erzeugt ({type(e).__name__}: {e})", flush=True)
+            fehler = "Die Sätze ließen sich nicht erzeugen: " + (
+                str(e) if isinstance(e, menue.MenueFehler) else f"{type(e).__name__}: {e}")
         try:
             self.sounds.mkdir(parents=True, exist_ok=True)
             for name, audio in neu.items():
