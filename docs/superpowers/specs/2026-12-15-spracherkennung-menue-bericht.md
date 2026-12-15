@@ -78,4 +78,3 @@ Sprache führt nur dorthin, wo Taste oder Durchwahl hinkäme:
 - **Umbenennen** eines Anschlusses liest die Sätze nicht neu vor, der alte Satz spielt bis zum nächsten Speichern. Verwaiste Sätze bleiben bis dahin liegen.
 - **Die Tastensperre** hängt an `set ziele` vor jedem `SpeechBackground`; die Zeitreserve von M21 (3,2 s gegen 4 s) ist knapp. Im ERSATZ-Modus sind die Sätze weiter 1 s Stille (nicht trivial zu ändern).
 - **`repeat`** bei „keine/falsche Eingabe“ läuft weiter endlos (von der CME geerbt).
-- **Ein Anrufer** kann bei laufendem Dienst bis zu ~3 s länger auf die Ansage warten, wenn der Dienst nicht antwortet (Zeitlimit).
