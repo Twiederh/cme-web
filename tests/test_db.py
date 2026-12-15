@@ -110,6 +110,9 @@ try:
     check(False, "Menü-Nummer doppelt")
 except sqlite3.IntegrityError:
     check([tuple(r) for r in x4.execute("SELECT id, nummer FROM menue")] == [(1, "200")], "Menü-Nummer eindeutig, ID fortlaufend")
+x4.execute("DELETE FROM menue")
+x4.execute("INSERT INTO menue (nummer, name, inhalt) VALUES ('201', 'Neu', '{}')")
+check(x4.execute("SELECT id FROM menue").fetchone()[0] == 2, "ID eines gelöschten Menüs wird nicht wieder vergeben")
 
 # Datenbank einer neueren Fassung nicht anfassen
 neu = Path(tempfile.mkdtemp())

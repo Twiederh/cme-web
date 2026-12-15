@@ -1562,12 +1562,14 @@ def m6_ungueltig(lab):
     """Notruf, Postfach, nach draußen, unbekannte Nummer: nichts davon aus dem Menü, das Amt sieht keinen Anruf.
     Ohne Taste 1: sonst wäre 110 die Taste 1 (Anschluss 21)."""
     a, b, c, d = (lab.phone(x) for x in ("LABa", "LABb", "LABc", "LABd"))
+    amt_legt_auf()           # M5 endet, während das Amt noch ins Postfach spricht: sonst zählte dieses Gespräch mit
+    warten(lambda: amt_gespraeche() == 0, "das Amt hat noch ein Gespräch aus dem vorigen Ablauf", 5)
     for tasten in ("110", "*98", "00491701234567", "99"):
         amt_tippt(tasten)
         warten(lambda: amt_gespraeche() == 1, f"{tasten}: das Amt ruft nicht an", 5)
         start = time.time()
         while amt_gespraeche() and time.time() < start + 40:
-            check(amt_gespraeche() == 1, f"{tasten}: zweiter Kanal am Amt")
+            check(amt_gespraeche() <= 1, f"{tasten}: zweiter Kanal am Amt")   # 0: gerade aufgelegt
             niemand_klingelt(a, b, c, d, sekunden=0.3)
         check(amt_gespraeche() == 0, f"{tasten}: Anruf endet nicht")
         check(len(gesehen()) == 0, f"{tasten}: beim Amt kam ein Anruf an: {gesehen()}")

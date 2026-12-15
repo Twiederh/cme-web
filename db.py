@@ -87,10 +87,11 @@ SCHEMA = [
     )"""],
     # Ansagemenüs
     ["""CREATE TABLE IF NOT EXISTS menue (
-        id     INTEGER PRIMARY KEY,
+        id     INTEGER PRIMARY KEY AUTOINCREMENT,     -- nie wieder vergeben: sounds/menue-<id>.wav gehört zu genau einem Menü
         nummer TEXT NOT NULL UNIQUE,
         name   TEXT NOT NULL,
-        inhalt TEXT NOT NULL                          -- JSON: timeout, repeats, direct, keys, on_timeout, on_invalid, tts
+        inhalt TEXT NOT NULL                          -- JSON: timeout, repeats, direct, keys, on_timeout, on_invalid, tts,
+                                                      -- erzeugt (tts, aus dem die Ansage entstand)
     )"""],
 ]
 

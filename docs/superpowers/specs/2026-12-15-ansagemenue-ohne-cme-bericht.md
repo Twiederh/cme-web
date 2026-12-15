@@ -42,16 +42,20 @@ Ein Anrufer von draußen kommt über ein Menü nie nach draußen. Bewiesen durch
 - **Neues Menü ging nicht:** Die Oberfläche schickte POST an `/api/anlage/menue/neu`, der Server kennt nur PUT (405). Behoben, die Oberfläche nimmt PUT.
 - **Untermenü-Ziel nicht normalisiert:** siehe oben.
 - **Testanlage:** Die Module lädt Asterisk einzeln, für `SendDTMF` im simulierten Amt musste `app_senddtmf.so` in `tests/anlage/amt/start.sh` dazu.
+- **Abschlussprüfung (15.12.), behoben:**
+  - Nach gescheiterter Sprachausgabe stand der neue Text schon in der Datenbank, die WAV gehörte noch zum alten. Die Oberfläche zeigte „Anhören“ wie aktuell, erneutes Speichern tat nichts, Anrufer hörten die alte Ansage zu den neuen Tasten. Jetzt merkt sich das Menü in `inhalt.erzeugt`, aus welchem Text die WAV entstand (gesetzt mit dem Ablegen der Datei, unter der Sperre). Weicht er ab, wird beim Speichern neu vorgelesen, und GET und die Antwort des Speicherns melden `ansage_veraltet`; Karte und Editor zeigen „Ansage veraltet – erneut erzeugen“.
+  - Zwei überlappende Speichern: Hat ein anderes den Text inzwischen geändert, verfällt das ältere Ergebnis, statt die neuere WAV zu überschreiben.
+  - Die Ansage heißt `sounds/menue-<id>.wav`: Mit CME liegen im selben Ordner `ivr-<id>.wav` (vmapps). Die Tabelle `menue` vergibt IDs mit `AUTOINCREMENT` nie wieder, eine alte Datei passt so nie zu einem neuen Menü.
+  - Taste → Voicemail setzt `DIALSTATUS` zurück: Ein Anrufer, der nach einem angenommenen Gespräch ins Menü zurückkam, trug noch `ANSWER`, und `[aufsprechen]` legte auf.
+  - `/api/anlage/sprache/probe` meldet Fehler von Piper und ffmpeg als 400 mit Text statt 500; Wartezeit oder Wiederholungen als Liste/Objekt ergeben 400 statt 500.
+  - Editor ohne CME: Überschrift „Neues Ansagemenü“, Platzhalter der Nummer 200; M6 prüft `<= 1` Gespräche am Amt (0, wenn es gerade auflegt) und legt vorher das Gespräch aus M5 auf, das noch ins Postfach sprach (sonst einmal „zweiter Kanal am Amt“ bei `110`). Danach `tests/run.sh` 26/26 ok, `tests/anlage/los.sh M1 … M7` 7/7 ok.
 - **M6 ohne Taste 1:** Mit Taste 1 → 21 gälte `110` sofort als Taste 1 (Anruf an 21). Es käme auch dann nichts nach draußen, aber die Prüfung „kein Anruf am Amt“ wäre nicht mehr aussagekräftig.
 
 ## Bekannte Grenzen
 - **`repeat` als „keine Eingabe“ oder „falsche Eingabe“ läuft endlos** (von der CME geerbt). Ein Anrufer, der nichts tippt, kann so einen Leitungsplatz belegen, bis er auflegt.
-- **Nach gescheiterter Sprachausgabe** ist der gespeicherte Text neuer als die WAV-Datei, und GET meldet trotzdem `ansage=true`. Der Editor zeigt den Fehler mit „Ansage erneut erzeugen“.
-- **Zwei Speichern gleichzeitig** können die ältere WAV-Datei hinterlassen. Erneut speichern behebt es.
-- **`/api/anlage/sprache/probe`** macht aus anderen Fehlern als `MenueFehler` einen 500 ohne Meldung.
+- **Die erste Nutzung einer Stimme** lädt sie aus dem Internet (60 bis 110 MB) und hält dabei einen Thread von waitress minutenlang fest (Speichern, „erneut erzeugen“ und Probehören warten darauf), wie mit CME.
 - **`anlage_asterisk.py`** hat rund 790 Zeilen. Die Menüteile ließen sich in ein eigenes Modul auslagern.
-- **Tests:** M6 prüft `amt_gespraeche() == 1` (besser `<= 1`, kleiner Wettlauf), die Eingabe `0049…1234567` enthält die Tasten 2 und 3 (zeitabhängig), M2 und M5 warten nicht auf das Ende der Amt-Ansage.
-- **Platzhalter der Menünummer:** Ohne CME zeigt das Feld eine E.164-Nummer (4961874191280) statt einer internen wie 200. Nur Schönheitsfehler.
+- **Tests:** Die Eingabe `0049…1234567` enthält die Tasten 2 und 3 (zeitabhängig), M2 und M5 warten nicht auf das Ende der Amt-Ansage.
 - **Kein Hochladen** einer Ansage ohne CME, nur Text. Mit CME bleibt das Hochladen.
 - **Ohne Zeitpläne, Warteschlange, Konferenz und Spracherkennung** (eigener Schritt, siehe Entwurf).
 - **Zurück auf eine ältere Fassung** geht bei einer Anlage ohne CME nur mit der Sicherung der Datenbank: Das Schema steht jetzt auf Stand 5, ältere Images lehnen es ab. Anlagen mit CME sind nicht betroffen (Stand 1 genügt).

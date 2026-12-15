@@ -318,8 +318,8 @@ def mnein(key, teil, /, **w):
 
 s, j = mput("neu")
 check(s == 200 and j["ok"] and j["id"] == 1 and j["ansage_fehler"] == "", f"Menü angelegt {j}")
-check((wav / "ivr-1.wav").read_bytes()[:4] == b"RIFF", "Ansage vorgelesen")
-check("[ivr-1]" in ext.read_text() and "Background(/etc/asterisk/cme/sounds/ivr-1)" in ext.read_text()
+check((wav / "menue-1.wav").read_bytes()[:4] == b"RIFF", "Ansage vorgelesen")
+check("[ivr-1]" in ext.read_text() and "Background(/etc/asterisk/cme/sounds/menue-1)" in ext.read_text()
       and "exten => 200,1,Goto(ivr-1,s,1)" in ext.read_text(), "Menü im Wählplan, mit Ansage")
 m1 = menues()[1]
 check({k: m1[k] for k in ("name", "number", "timeout", "repeats", "direct", "ansage", "tts")}
@@ -328,7 +328,10 @@ check({k: m1[k] for k in ("name", "number", "timeout", "repeats", "direct", "ans
 sp = c.get("/api/anlage").get_json()["sprache"]
 check(sp["available"] and any(v["id"] == "de_DE-thorsten-medium" for v in sp["voices"]), "Sprachausgabe in /api/anlage")
 inhalt = json.loads(sqlite3.connect(d + "/cfg/cme-web.db").execute("SELECT inhalt FROM menue").fetchone()[0])
-check(set(inhalt) == {"timeout", "repeats", "direct", "keys", "on_timeout", "on_invalid", "tts"}, f"Inhalt als JSON {set(inhalt)}")
+check(set(inhalt) == {"timeout", "repeats", "direct", "keys", "on_timeout", "on_invalid", "tts", "erzeugt"} and inhalt["erzeugt"] == TTS,
+      f"Inhalt als JSON {set(inhalt)}")
+check(not m1["ansage_veraltet"] and "erzeugt" not in m1, "Ansage aktuell, erzeugt nur intern")
+check(not list(wav.glob("ivr-*")), "Datei heißt menue-<id>.wav, nicht wie mit CME")
 
 # Nummer: Pflicht, Regeln wie für Anschlüsse, frei unter Anschlüssen, Gruppen, Menüs
 mnein("neu", "schon", number="21")
@@ -404,9 +407,9 @@ def zaehlen(*a):
 an.sprache.vorlesen = zaehlen
 ok("menue", "2", name="Service", number="201", tts=TTS, keys={"1": {"action": "ivr", "target": "1"}}, timeout=7)
 check(gelesen == [], "gleicher Text: nicht noch einmal vorgelesen")
-(wav / "ivr-2.wav").unlink()
+(wav / "menue-2.wav").unlink()
 ok("menue", "2", name="Service", number="201", tts=TTS, keys={"1": {"action": "ivr", "target": "1"}}, timeout=7)
-check(len(gelesen) == 1 and (wav / "ivr-2.wav").exists(), "fehlende Ansage neu vorgelesen")
+check(len(gelesen) == 1 and (wav / "menue-2.wav").exists(), "fehlende Ansage neu vorgelesen")
 ok("menue", "2", name="Service", number="201", tts={**TTS, "speed": 1.2}, keys={"1": {"action": "ivr", "target": "1"}})
 check(len(gelesen) == 2 and gelesen[-1][2] == 1.2, "anderes Tempo: neu vorgelesen")
 
@@ -414,24 +417,44 @@ check(len(gelesen) == 2 and gelesen[-1][2] == 1.2, "anderes Tempo: neu vorgelese
 def kaputt(*a):
     raise menue.MenueFehler("Die Sprachausgabe (piper-tts) ist auf dem Server nicht installiert.")
 an.sprache.vorlesen = kaputt
-vorher = (wav / "ivr-1.wav").read_bytes()
+vorher = (wav / "menue-1.wav").read_bytes()
 s, j = mput("1", tts={**TTS, "text": "Neuer Text"},
             keys={"1": {"action": "dial", "target": "22"}, "2": {"action": "voicemail", "target": "21"},
                   "3": {"action": "dial", "target": "30"}, "4": {"action": "ivr", "target": "2"}})
 check(s == 200 and j["ok"] and "piper" in j["ansage_fehler"], f"gespeichert trotz Fehler {j}")
-check(menues()[1]["tts"]["text"] == "Neuer Text" and (wav / "ivr-1.wav").read_bytes() == vorher
-      and "Background(/etc/asterisk/cme/sounds/ivr-1)" in ext.read_text(), "alte Ansage bleibt")
+check(menues()[1]["tts"]["text"] == "Neuer Text" and (wav / "menue-1.wav").read_bytes() == vorher
+      and "Background(/etc/asterisk/cme/sounds/menue-1)" in ext.read_text(), "alte Ansage bleibt")
+check(j["ansage_veraltet"] and menues()[1]["ansage_veraltet"], "alte Ansage als veraltet gemeldet")
 s, j = mput("neu", name="Ohne Ansage", number="202", keys={})
 check(s == 200 and j["id"] == 3 and j["ansage_fehler"] and 3 in menues() and not menues()[3]["ansage"], f"neues Menü ohne Ansage {j}")
 k3 = ext.read_text().split("[ivr-3]")[1]
-check("Background(beep)" in k3 and not (wav / "ivr-3.wav").exists(), "Wählplan: Piepton")
+check("Background(beep)" in k3 and not (wav / "menue-3.wav").exists(), "Wählplan: Piepton")
 r = c.post("/api/anlage/menue/3/ansage")
 check(r.status_code == 400 and "piper" in r.get_json()["error"], "erneut erzeugen scheitert ebenso")
 an.sprache.vorlesen = echt
 r = c.post("/api/anlage/menue/3/ansage")
-check(r.status_code == 200 and r.get_json()["ok"] and (wav / "ivr-3.wav").exists()
-      and "Background(/etc/asterisk/cme/sounds/ivr-3)" in ext.read_text(), "erneut erzeugt, Wählplan nennt die Datei")
+check(r.status_code == 200 and r.get_json()["ok"] and (wav / "menue-3.wav").exists()
+      and "Background(/etc/asterisk/cme/sounds/menue-3)" in ext.read_text(), "erneut erzeugt, Wählplan nennt die Datei")
 check(c.post("/api/anlage/menue/9/ansage").status_code == 400, "erneut erzeugen: Menü gibt es nicht")
+# Nach gescheiterter Sprachausgabe: dasselbe noch einmal speichern erzeugt die Ansage
+TASTEN1 = {"1": {"action": "dial", "target": "22"}, "2": {"action": "voicemail", "target": "21"},
+           "3": {"action": "dial", "target": "30"}, "4": {"action": "ivr", "target": "2"}}
+an.sprache.vorlesen, n = zaehlen, len(gelesen)
+s, j = mput("1", tts={**TTS, "text": "Neuer Text"}, keys=TASTEN1)
+check(s == 200 and j["ansage_fehler"] == "" and not j["ansage_veraltet"] and len(gelesen) == n + 1 and gelesen[-1][0] == "Neuer Text"
+      and not menues()[1]["ansage_veraltet"], f"unveränderter Text nach Fehler: neu vorgelesen {j}")
+# Zwei Speichern überlappen: Das ältere Ergebnis verfällt, die Ansage bleibt als veraltet gemeldet
+def dazwischen(*a):
+    an.speichern("menue", "1", {"name": "Hauptmenü", "number": "200", "keys": TASTEN1, "tts": {**TTS, "text": "Noch neuer"}})
+    return echt(*a)
+an.sprache.vorlesen, vorher = dazwischen, (wav / "menue-1.wav").read_bytes()
+s, j = mput("1", tts={**TTS, "text": "Zwischendurch"}, keys=TASTEN1)
+inhalt = json.loads(sqlite3.connect(d + "/cfg/cme-web.db").execute("SELECT inhalt FROM menue WHERE id = 1").fetchone()[0])
+check(s == 200 and j["ansage_fehler"] == "" and j["ansage_veraltet"] and (wav / "menue-1.wav").read_bytes() == vorher
+      and inhalt["tts"]["text"] == "Noch neuer" and inhalt["erzeugt"]["text"] == "Neuer Text", f"überholtes Ergebnis verworfen {j}")
+an.sprache.vorlesen = echt
+s, j = mput("1", tts={**TTS, "text": "Neuer Text"}, keys=TASTEN1)
+check(s == 200 and not j["ansage_veraltet"] and not menues()[1]["ansage_veraltet"], f"wieder aktuell {j}")
 
 # Anhören und Probehören
 r = c.get("/api/anlage/menue/3/ansage")
@@ -441,9 +464,15 @@ r = c.post("/api/anlage/sprache/probe", json=TTS)
 check(r.status_code == 200 and r.mimetype == "audio/wav" and r.data[:4] == b"RIFF", "Probehören")
 r = c.post("/api/anlage/sprache/probe", json={"text": ""})
 check(r.status_code == 400 and r.get_json()["error"] == "Text fehlt.", "Probehören ohne Text")
+def platzt(*a):
+    raise RuntimeError("ffmpeg kaputt")
+an.sprache.vorlesen = platzt
+r = c.post("/api/anlage/sprache/probe", json=TTS)
+check(r.status_code == 400 and "ffmpeg kaputt" in r.get_json()["error"], f"Probehören: Fehler der Sprachausgabe als 400 {r.status_code}")
+an.sprache.vorlesen = echt
 
 # Löschen entfernt die Ansage
-check(c.delete("/api/anlage/menue/3").get_json()["ok"] and not (wav / "ivr-3.wav").exists() and "[ivr-3]" not in ext.read_text(),
+check(c.delete("/api/anlage/menue/3").get_json()["ok"] and not (wav / "menue-3.wav").exists() and "[ivr-3]" not in ext.read_text(),
       "Menü gelöscht samt Ansage")
 check(c.delete("/api/anlage/rufnummer/+4961874444").get_json()["ok"], "Rufnummer zum Menü gelöscht")
 ok("menue", "1", name="Hauptmenü", number="200", tts={**TTS, "text": "Neuer Text"}, keys={"1": {"action": "dial", "target": "22"}})

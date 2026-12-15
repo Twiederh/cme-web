@@ -78,7 +78,9 @@ def aktion_anlage(a: dict, d: Daten) -> list[str]:
     if kind == "dial" and ziel in {x["nummer"] for x in [*d.anschluesse, *d.gruppen]}:
         return ["Playback(transfer)", f"Goto(von-geraet,{ziel},1)"]
     if kind == "voicemail" and ziel in _postfaecher(d):
-        return [f"Set(POSTFACH={ziel})", "Goto(aufsprechen,s,1)"]
+        # DIALSTATUS leeren: Ein Anrufer, der nach einem angenommenen Gespräch zurück ins Menü kam, trägt noch ANSWER,
+        # und [aufsprechen] legte dann auf
+        return ["Set(DIALSTATUS=)", f"Set(POSTFACH={ziel})", "Goto(aufsprechen,s,1)"]
     if kind == "ivr" and ziel in {str(m["id"]) for m in d.menues}:
         return [f"Goto(ivr-{ziel},s,1)"]
     if kind == "repeat":
@@ -145,7 +147,7 @@ def extensions(d: Daten) -> str:
                                           else f"Goto(von-geraet,{r['ziel']},klingeln)") for r in d.rufnummern]
     out += menue.kontexte(
         list(d.menues), [x["nummer"] for x in [*d.anschluesse, *d.gruppen]], lambda a: aktion_anlage(a, d),
-        lambda m: f"/etc/asterisk/cme/sounds/ivr-{m['id']}" if m.get("ansage") else "beep",
+        lambda m: f"/etc/asterisk/cme/sounds/menue-{m['id']}" if m.get("ansage") else "beep",
         vorspann=["Set(CHANNEL(language)=de)"])
     for l in d.leitungen:
         out += ["", f"[von-leitung-{l['id']}]"]

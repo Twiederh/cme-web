@@ -255,7 +255,8 @@ async function api(path, opts = {}) {
         weiteren Menü. Eine Rufnummer führt zu einem Menü, indem man sie dort als Ziel wählt. Ein Menü hat eine eigene interne Nummer.</div></div>
       <table><thead><tr><th>Name</th><th>Nummer</th><th>Ansage</th><th>Rufnummern</th><th></th></tr></thead><tbody>
       ${D.menues.map(m => `<tr><td>${esc(m.name)}</td><td class="mono">${esc(m.number)}</td>
-        <td>${m.ansage ? `<button class="small" data-act="menue-hoeren" data-id="${m.id}">▶ Anhören</button>` : '<span class="muted">keine Ansage</span>'}</td>
+        <td>${m.ansage ? `<button class="small" data-act="menue-hoeren" data-id="${m.id}">▶ Anhören</button>` : '<span class="muted">keine Ansage</span>'}
+          ${m.ansage_veraltet ? `<br><button class="small" data-act="menue-ansage" data-id="${m.id}" title="Die Ansage gehört noch zum vorigen Text">Ansage veraltet – erneut erzeugen</button>` : ""}</td>
         <td>${ziel(m)}</td><td>${knoepfe("menue", m.id)}</td></tr>`).join("")
         || `<tr><td colspan="5" class="empty">Noch kein Ansagemenü.</td></tr>`}</tbody></table>
       <div class="body" style="border-top:1px solid var(--line)">${offen === "menue/neu" ? "" : `<button class="primary" data-act="auf" data-id="menue/neu">+ Neues Menü</button>`}
@@ -268,7 +269,7 @@ async function api(path, opts = {}) {
       menue: m,
       menues: D.menues.map(x => ({ id: x.id, name: x.name })),
       ziele: { dial: nr([...D.anschluesse, ...D.gruppen]), voicemail: D.postfaecher.filter(p => p.eingeschaltet).map(p => ({ number: p.nummer })) },
-      neuMethode: "PUT", freieNummer: false, tasten: [..."1234567890*#"], sprache: D.sprache, hochladen: false, nummerPflicht: true, textImMenue: true,
+      neuMethode: "PUT", titelNeu: "Neues Ansagemenü", nummerPlatzhalter: "200", freieNummer: false, tasten: [..."1234567890*#"], sprache: D.sprache, hochladen: false, nummerPflicht: true, textImMenue: true,
       aktionen: ["dial", "ivr", "voicemail", "repeat", "hangup"],
       urls: {
         speichern: (id) => `/api/anlage/menue/${id ?? "neu"}`,
@@ -345,6 +346,11 @@ async function api(path, opts = {}) {
         r = await api(geraetUrl(name, "/password"), { method: "POST", body: "{}" });
         if (r.ok && art === "telefon") await zugang(name);
       }
+    } else if (act === "menue-ansage") {
+      const vorher = b.textContent;
+      b.textContent = "Ansage wird erzeugt …";
+      r = await api(`/api/anlage/menue/${b.dataset.id}/ansage`, { method: "POST", body: "{}" });
+      b.textContent = vorher;
     } else if (act === "qr") await qr(name);
     b.disabled = false;
     if (!r.ok) { alert(r.error || "Fehler"); return; }

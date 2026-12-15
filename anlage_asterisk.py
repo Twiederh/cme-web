@@ -189,8 +189,19 @@ class AsteriskAnlage:
             rufnummern=alle("SELECT * FROM rufnummer ORDER BY e164"),
             leitungen=leitungen,
             postfaecher=alle("SELECT * FROM postfach ORDER BY nummer"),
-            menues=[{**json.loads(m["inhalt"]), "id": m["id"], "name": m["name"], "number": m["nummer"],
-                     "ansage": (self.sounds / f"ivr-{m['id']}.wav").exists()} for m in alle("SELECT * FROM menue ORDER BY id")])
+            menues=[self._menue_zeile(m) for m in alle("SELECT * FROM menue ORDER BY id")])
+
+    def ansage_datei(self, mid: int) -> Path:
+        """Mit CME heißen die Ansagen im selben Ordner ivr-<id>.wav (vmapps), deshalb ein eigener Name"""
+        return self.sounds / f"menue-{mid}.wav"
+
+    def _menue_zeile(self, z: dict) -> dict:
+        """Menü wie mit CME, dazu ansage (WAV vorhanden), ansage_veraltet (sie gehört zu einem anderen Text) und erzeugt
+        (tts, aus dem die WAV entstand; nur intern)"""
+        m = {**json.loads(z["inhalt"]), "id": z["id"], "name": z["name"], "number": z["nummer"]}
+        m["ansage"] = self.ansage_datei(z["id"]).exists()
+        m["ansage_veraltet"] = m["ansage"] and m.get("erzeugt") != m.get("tts")
+        return m
 
     @staticmethod
     def menue_nutzer(d: waehlplan.Daten, ziel: str, arten=("dial", "voicemail")) -> list[str]:
@@ -482,32 +493,42 @@ class AsteriskAnlage:
             raise AnlageError("Wird noch benutzt: " + ", ".join(stoert) + ".")
         text, voice, speed = self.sprache.eingabe(b["tts"] if isinstance(b.get("tts"), dict) else {})
         tts = {"text": text, "voice": voice, "speed": speed}
+        erzeugt = {"erzeugt": alt["erzeugt"]} if alt and alt.get("erzeugt") else {}   # gilt, bis ansage() eine neue WAV ablegt
         werte = {"nummer": m["number"], "name": m["name"], "inhalt": json.dumps(
-            {**{k: m[k] for k in ("timeout", "repeats", "direct", "keys", "on_timeout", "on_invalid")}, "tts": tts})}
+            {**{k: m[k] for k in ("timeout", "repeats", "direct", "keys", "on_timeout", "on_invalid")}, "tts": tts, **erzeugt})}
         if not alt:
             return {"id": c.execute("INSERT INTO menue (nummer, name, inhalt) VALUES (:nummer, :name, :inhalt)", werte).lastrowid,
                     "vorlesen": True}
         c.execute("UPDATE menue SET nummer = :nummer, name = :name, inhalt = :inhalt WHERE id = :id", {**werte, "id": alt["id"]})
-        return {"id": alt["id"], "vorlesen": alt.get("tts") != tts or not alt["ansage"]}
+        # nicht alt["tts"]: Der steht nach gescheiterter Sprachausgabe schon auf dem neuen Text, die WAV nicht
+        return {"id": alt["id"], "vorlesen": alt.get("erzeugt") != tts or not alt["ansage"]}
 
     def ansage(self, mid: int) -> str:
-        """sounds/ivr-<id>.wav aus dem Text des Menüs vorlesen. Ergebnis: "" oder warum es nicht ging; die alte Datei
-        bleibt dann. Ohne die Sperre: Das erste Laden einer Stimme dauert lange."""
+        """sounds/menue-<id>.wav aus dem Text des Menüs vorlesen. Ergebnis: "" oder warum es nicht ging; die alte Datei
+        bleibt dann. Ohne die Sperre: Das erste Laden einer Stimme dauert lange. Hat inzwischen ein anderes Speichern den
+        Text geändert, verfällt das Ergebnis; die Ansage zu dessen Text erzeugt dieses."""
         m = next((m for m in self.daten().menues if m["id"] == mid), None)
         if m is None:
             return f"Das Menü {mid} gibt es nicht."
-        tmp = self.sounds / f".ivr-{mid}-{os.getpid()}-{threading.get_ident()}.tmp"
+        tmp = self.sounds / f".menue-{mid}-{os.getpid()}-{threading.get_ident()}.tmp"
+        tts = m.get("tts")
         try:
-            text, voice, speed = self.sprache.eingabe(m.get("tts") or {})
+            text, voice, speed = self.sprache.eingabe(tts or {})
             audio = self.sprache.fuer_telefon(self.sprache.vorlesen(text, voice, speed))
             self.sounds.mkdir(parents=True, exist_ok=True)
             tmp.unlink(missing_ok=True)
             with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "wb") as f:
                 f.write(audio)
             with self.lock:
-                if not any(x["id"] == mid for x in self.daten().menues):
+                c = self.db.anlage()
+                zeile = c.execute("SELECT inhalt FROM menue WHERE id = ?", (mid,)).fetchone()
+                if zeile is None:
                     return "Das Menü wurde inzwischen gelöscht."
-                tmp.replace(self.sounds / f"ivr-{mid}.wav")
+                inhalt = json.loads(zeile[0])
+                if inhalt.get("tts") != tts:
+                    return ""
+                tmp.replace(self.ansage_datei(mid))
+                c.execute("UPDATE menue SET inhalt = ? WHERE id = ?", (json.dumps({**inhalt, "erzeugt": tts}), mid))
         except menue.MenueFehler as e:
             return str(e)
         except Exception as e:  # noqa: BLE001 – Piper und ffmpeg: das Menü bleibt trotzdem gespeichert
@@ -613,8 +634,7 @@ class AsteriskAnlage:
             if art not in ("anschluss", "gruppe"):
                 c.execute(sql, (wert,))
                 if art == "menue":
-                    # sonst bekäme ein neues Menü mit derselben ID diese Ansage
-                    (self.sounds / f"ivr-{wert}.wav").unlink(missing_ok=True)
+                    self.ansage_datei(wert).unlink(missing_ok=True)
                 return
             n = len(list_messages(self.spool, key))
             if n and not nachrichten:
@@ -704,7 +724,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                                    "verbraucht": verbraucht.get(l["id"], 0)} for l in d.leitungen],
                        hinweise=hinweise(d, zustand, verbraucht), vorgaben=LEITUNG_ARTEN,
                        einstellungen=an.einstellungen(), meldung=" ".join([an.meldung, *db.problems()]).strip(),
-                       postfaecher=an.postfaecher(d), menues=d.menues, sprache=an.sprache.info(), mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),
+                       postfaecher=an.postfaecher(d), menues=[{k: v for k, v in m.items() if k != "erzeugt"} for m in d.menues], sprache=an.sprache.info(), mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),
                        anschluesse=[{**a, "geraete": an.geraete(a["nummer"])} for a in d.anschluesse])
 
     def schreiben() -> None:
@@ -742,7 +762,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                 fehler = an.ansage(mehr["id"]) if vorlesen else ""
                 if vorlesen and not fehler:
                     schreiben()                          # der Wählplan nennt jetzt die Datei statt beep
-                return jsonify(ok=True, warnung=an.meldung, ansage_fehler=fehler, **mehr)
+                m = next((m for m in an.daten().menues if m["id"] == mehr["id"]), {})
+                return jsonify(ok=True, warnung=an.meldung, ansage_fehler=fehler, ansage_veraltet=m.get("ansage_veraltet", False), **mehr)
             zugang = mehr.pop("zugang", False)           # neue Leitungen melden sich von selbst an
             antwort = geaendert(**mehr)
             if zugang:
@@ -768,7 +789,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
 
     @app.get("/api/anlage/menue/<int:mid>/ansage")
     def menue_ansage(mid):
-        datei = an.sounds / f"ivr-{mid}.wav"
+        datei = an.ansage_datei(mid)
         if not any(m["id"] == mid for m in an.daten().menues) or not datei.exists():
             abort(404)
         return send_file(datei, mimetype="audio/wav", max_age=0)
@@ -777,8 +798,14 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     def sprache_probe():
         b = request.get_json(force=True, silent=True)
         text, voice, speed = an.sprache.eingabe(b if isinstance(b, dict) else {})
-        return an.sprache.fuer_telefon(an.sprache.vorlesen(text, voice, speed)), 200, {
-            "Content-Type": "audio/wav", "Cache-Control": "no-store"}
+        try:
+            audio = an.sprache.fuer_telefon(an.sprache.vorlesen(text, voice, speed))
+        except menue.MenueFehler:
+            raise
+        except Exception as e:  # noqa: BLE001 – Piper und ffmpeg, wie ansage()
+            print(f"Anlage: Probehören gescheitert ({type(e).__name__}: {e})", flush=True)
+            raise AnlageError(f"Die Ansage ließ sich nicht erzeugen: {type(e).__name__}: {e}") from None
+        return audio, 200, {"Content-Type": "audio/wav", "Cache-Control": "no-store"}
 
     an.schreiben()
     if an.ami:

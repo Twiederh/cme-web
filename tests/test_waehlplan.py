@@ -232,10 +232,10 @@ ivr = k["ivr-1"]
 check(ivr[:2] == ["exten => s,1,Answer()", " same => n,Set(CHANNEL(language)=de)"], "Sprache Deutsch direkt nach Answer()")
 check(" same => n,Set(TIMEOUT(digit)=2)" in ivr, "Durchwahl: 2 s zwischen den Ziffern")
 check(" same => n(menu),Background(beep)" in ivr, "ohne Ansage ein Piepton")
-check(" same => n(menu),Background(/etc/asterisk/cme/sounds/ivr-1)" in kontexte(extensions(mit_menues(ansage=True)))["ivr-1"],
+check(" same => n(menu),Background(/etc/asterisk/cme/sounds/menue-1)" in kontexte(extensions(mit_menues(ansage=True)))["ivr-1"],
       "mit Ansage die Datei des Menüs")
 check(taste(ivr, "1") == ["Playback(transfer)", "Goto(von-geraet,21,1)"], f"Taste 1 -> Anschluss 21: {taste(ivr, '1')}")
-check(taste(ivr, "2") == ["Set(POSTFACH=21)", "Goto(aufsprechen,s,1)"], f"Taste 2 -> Postfach 21: {taste(ivr, '2')}")
+check(taste(ivr, "2") == ["Set(DIALSTATUS=)", "Set(POSTFACH=21)", "Goto(aufsprechen,s,1)"], f"Taste 2 -> Postfach 21: {taste(ivr, '2')}")
 check(taste(kontexte(extensions(mit_menues(postfach_an=0)))["ivr-1"], "2") == ["Playback(vm-goodbye)", "Hangup()"],
       "Postfach ausgeschaltet: auflegen")
 check(taste(ivr, "3") == ["Goto(ivr-2,s,1)"], "Taste 3 -> Untermenü 2")

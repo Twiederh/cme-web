@@ -45,8 +45,8 @@ def pruefen(body: dict, menues: list[dict], eigenes: dict | None,
         raise MenueFehler("Rufnummer fuer das Menue fehlt.")
     try:
         timeout, repeats = int(body.get("timeout") or 5), int(body.get("repeats") or 2)
-    except ValueError:
-        raise MenueFehler("Wartezeit und Wiederholungen muessen Zahlen sein.")
+    except (TypeError, ValueError):     # TypeError: Liste oder Objekt statt Zahl
+        raise MenueFehler("Wartezeit und Wiederholungen muessen Zahlen sein.") from None
     if not 1 <= timeout <= 30 or not 1 <= repeats <= 5:
         raise MenueFehler("Wartezeit 1-30 s, Wiederholungen 1-5.")
     ivr_ids = {i["id"] for i in menues}

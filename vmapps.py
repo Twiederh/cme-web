@@ -76,6 +76,7 @@ def wahlplan(d: dict, dn_numbers: list[str], sounds: Path, mbid) -> str:
         lambda i: (f"/etc/asterisk/cme/sounds/ivr-{i['id']}" if (sounds / f"ivr-{i['id']}.wav").exists() else "beep"))
     return "\n".join(out) + "\n"
 
+
 def register(app, router, apply, demo: bool, ctx: dict) -> dict:
     cfgdir: Path = ctx["cfgdir"]
     db = open_db(cfgdir)

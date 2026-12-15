@@ -3,7 +3,9 @@
 // opt: { menue, menues:[{id,name}], ziele:{dial,voicemail,queue?,conf?}, freieNummer, tasten, sprache:{available,voices},
 //        hochladen, nummerPflicht, aktionen, urls:{speichern(id), ansageText(id), ansageDatei(id), anhoeren(id), probe, ansageLoeschen(id)},
 //        textImMenue (Ansagetext steht im Formular des Menüs und wird mit ihm gespeichert, Feld tts im Rumpf; urls.ansageNeu(id) = POST „erneut erzeugen“),
-//        neuMethode (HTTP-Verb für ein neues Menü, Vorgabe "POST"), nachSpeichern(id), nachSchliessen() }   (urls.* mit (id) sind Funktionen; speichern(id) ohne id = POST, mit id = PUT)
+//        neuMethode (HTTP-Verb für ein neues Menü, Vorgabe "POST"; ein bestehendes immer PUT), titelNeu (Überschrift eines neuen Menüs,
+//        Vorgabe „Neues Sprachmenü“), nummerPlatzhalter (Vorgabe eine E.164-Nummer), nachSpeichern(id), nachSchliessen() }
+//        (urls.* mit (id) sind Funktionen; speichern(null) = Adresse für ein neues Menü)
 (() => {
   const ACTION_LABEL = { "": "–", dial: "Durchstellen zu", ivr: "Untermenü", queue: "Warteschlange", conf: "Konferenzraum", voicemail: "Voicemail", repeat: "Ansage wiederholen", hangup: "Auflegen" };
   const keyLabel = (k) => k === "*" ? "✱" : k;
@@ -106,8 +108,9 @@
       ${ttsFelder(A, v.tts)}
       <div class="actions"><button type="button" id="tts-preview">▶ Probehören</button>
         ${ivr && (ivr.ansage || ivr.greeting) ? '<button type="button" id="ivr-greet-play">▶ Gespeicherte Ansage anhören</button>' : ""}
-        ${ivr && opt.urls.ansageNeu ? '<button type="button" id="ivr-ansage-neu">Ansage erneut erzeugen</button>' : ""}</div>
+        ${ivr && opt.urls.ansageNeu ? `<button type="button" id="ivr-ansage-neu">${ivr.ansage_veraltet ? "Ansage veraltet – erneut erzeugen" : "Ansage erneut erzeugen"}</button>` : ""}</div>
       <div class="msg" id="m-ivr-tts"></div>
+      ${ivr && ivr.ansage_veraltet ? '<div class="hint">Ansage veraltet: Die gespeicherte Ansage gehört noch zum vorigen Text, der Anrufer hört sie trotzdem.</div>' : ""}
       ${ivr && !ivr.ansage ? '<div class="hint">Noch keine Ansage erzeugt – der Anrufer hört nur einen Piepton.</div>' : ""}
     </div>`;
   }
@@ -121,10 +124,10 @@
                        on_timeout: { action: "hangup" }, on_invalid: { action: "repeat" } };
     ed.innerHTML = `
       <form id="f-ivr" data-id="${id ?? ""}">
-        <label style="font-weight:600;color:var(--text);font-size:13px;margin-bottom:8px">${ivr ? `Menü „${esc(ivr.name)}“ bearbeiten` : "Neues Sprachmenü"}</label>
+        <label style="font-weight:600;color:var(--text);font-size:13px;margin-bottom:8px">${ivr ? `Menü „${esc(ivr.name)}“ bearbeiten` : esc(opt.titelNeu || "Neues Sprachmenü")}</label>
         <div class="row">
           <div><label>Name *</label><input name="name" required maxlength="40" value="${esc(v.name)}" placeholder="Hauptmenü"></div>
-          <div><label>${opt.nummerPflicht ? "Nummer *" : "Nummer (leer = Untermenü)"}</label><input name="number" class="mono" ${opt.nummerPflicht ? "required" : ""} value="${esc(v.number || "")}" placeholder="4961874191280"></div>
+          <div><label>${opt.nummerPflicht ? "Nummer *" : "Nummer (leer = Untermenü)"}</label><input name="number" class="mono" ${opt.nummerPflicht ? "required" : ""} value="${esc(v.number || "")}" placeholder="${esc(opt.nummerPlatzhalter || "4961874191280")}"></div>
         </div>
         <div class="row">
           <div class="row" style="margin:0">
