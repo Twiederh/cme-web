@@ -93,6 +93,7 @@ services:
       ASTERISK: ${NETZ:-172.30.77}.10
       AMT: ${NETZ:-172.30.77}.30
       FREMD: ${NETZ:-172.30.77}.31
+      SPRACHE: ${NETZ:-172.30.77}.32:9091
       AMT_KENNWORT: ${AMI_SECRET}
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
