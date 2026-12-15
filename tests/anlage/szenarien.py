@@ -1937,7 +1937,7 @@ def m16b_dienst_weg_dann_wiederholung(lab):
     """Dienst fällt während der ersten Ansage weg, keine Taste bis nach der ersten Wiederholung: die Ansage wird
     wieder gespielt (nicht sofort durch alle Wiederholungen), Taste 1 stellt danach durch"""
     a, c = lab.phone("LABa"), lab.phone("LABc")
-    anruf = amt_sagt([], tasten="w" * 38 + "1", pause=1)     # Taste 1 nach 20 s
+    anruf = amt_sagt([], tasten="w" * 26 + "1", pause=1)     # Taste 1 nach 14 s, in der Wiederholung (sie beginnt nach ~10 s, dauert ~11 s)
     t0 = angenommen(anruf)
     warten(lambda: (k := menue_kanal()) and k[5] == "SpeechBackground", "keine Erkennung im Menü", 5)
     try:
@@ -1949,7 +1949,7 @@ def m16b_dienst_weg_dann_wiederholung(lab):
         start = time.time()
         while time.time() < start + 3:
             k = menue_kanal()
-            check(k and k[5] in ("SpeechBackground", "Background", "WaitExten"),
+            check(k and k[5].lower() in ("speechbackground", "background", "waitexten"),
                   f"nach {time.time() - t0:.1f} s keine Ansage mehr: Kanal {k and k[:7]}")
             time.sleep(0.3)
         ra = a.wait_incoming(30)
