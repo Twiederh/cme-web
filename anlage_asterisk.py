@@ -7,6 +7,7 @@ Leitungen (waehlplan.py) als Dateien im gemeinsamen Volume mit Asterisk. Geräte
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
@@ -182,25 +183,33 @@ class AsteriskAnlage:
                 leitungen.append({**l, "kennwort_gesetzt": bool(blob), "kennwort_lesbar": lesbar})
             elif lesbar:
                 leitungen.append({**l, "kennwort": pw})
-        return waehlplan.Daten(
+        d = waehlplan.Daten(
             standorte=alle("SELECT * FROM standort ORDER BY id"),
             anschluesse=alle("SELECT * FROM anschluss ORDER BY nummer"),
             gruppen=[{**g, "mitglieder": json.loads(g["mitglieder"])} for g in alle("SELECT * FROM gruppe ORDER BY nummer")],
             rufnummern=alle("SELECT * FROM rufnummer ORDER BY e164"),
             leitungen=leitungen,
-            postfaecher=alle("SELECT * FROM postfach ORDER BY nummer"),
-            menues=[self._menue_zeile(m) for m in alle("SELECT * FROM menue ORDER BY id")])
+            postfaecher=alle("SELECT * FROM postfach ORDER BY nummer"))
+        namen = waehlplan.namen(d)
+        return dataclasses.replace(d, menues=[self._menue_zeile(m, namen) for m in alle("SELECT * FROM menue ORDER BY id")])
 
     def ansage_datei(self, mid: int) -> Path:
         """Mit CME heißen die Ansagen im selben Ordner ivr-<id>.wav (vmapps), deshalb ein eigener Name"""
         return self.sounds / f"menue-{mid}.wav"
 
-    def _menue_zeile(self, z: dict) -> dict:
-        """Menü wie mit CME, dazu ansage (WAV vorhanden), ansage_veraltet (sie gehört zu einem anderen Text) und erzeugt
-        (tts, aus dem die WAV entstand; nur intern)"""
+    def satz_dateien(self, mid: int) -> list[str]:
+        """Vorhandene Sätze der Spracherkennung eines Menüs (Dateinamen ohne Endung)"""
+        return sorted(p.stem for p in self.sounds.glob(f"menue-{mid}-*.wav"))
+
+    def _menue_zeile(self, z: dict, namen: dict[str, str]) -> dict:
+        """Menü wie mit CME, dazu ansage (WAV vorhanden), ansage_veraltet (sie gehört zu einem anderen Text, oder ein Satz
+        der Spracherkennung fehlt oder ist veraltet). Nur intern: erzeugt (tts, aus dem die WAV entstand), erzeugt_saetze
+        (Datei -> menue.satz_stempel), satz_dateien (vorhandene Sätze)."""
         m = {**json.loads(z["inhalt"]), "id": z["id"], "name": z["name"], "number": z["nummer"]}
         m["ansage"] = self.ansage_datei(z["id"]).exists()
-        m["ansage_veraltet"] = m["ansage"] and m.get("erzeugt") != m.get("tts")
+        m["satz_dateien"] = self.satz_dateien(z["id"])
+        m["ansage_veraltet"] = bool(m["ansage"] and m.get("erzeugt") != m.get("tts")
+                                    or menue.saetze_offen("menue", m, namen, set(m["satz_dateien"]).__contains__))
         return m
 
     @staticmethod
@@ -488,14 +497,16 @@ class AsteriskAnlage:
         def frei(nummer: str) -> None:
             if not alt or nummer != alt["number"]:
                 self._frei(d, nummer)
-        m = menue.pruefen(b, d.menues, alt, ziele, frei, nummer_pflicht=True)
+        m = menue.pruefen(b, d.menues, alt, ziele, frei, nummer_pflicht=True, namen=waehlplan.namen(d))
         if alt and m["number"] != alt["number"] and (stoert := [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == alt["number"]]):
             raise AnlageError("Wird noch benutzt: " + ", ".join(stoert) + ".")
         text, voice, speed = self.sprache.eingabe(b["tts"] if isinstance(b.get("tts"), dict) else {})
         tts = {"text": text, "voice": voice, "speed": speed}
-        erzeugt = {"erzeugt": alt["erzeugt"]} if alt and alt.get("erzeugt") else {}   # gilt, bis ansage() eine neue WAV ablegt
+        # gilt, bis vorlesen() eine neue WAV ablegt
+        erzeugt = {k: alt[k] for k in ("erzeugt", "erzeugt_saetze") if alt and alt.get(k)}
         werte = {"nummer": m["number"], "name": m["name"], "inhalt": json.dumps(
-            {**{k: m[k] for k in ("timeout", "repeats", "direct", "keys", "on_timeout", "on_invalid")}, "tts": tts, **erzeugt})}
+            {**{k: m[k] for k in ("timeout", "repeats", "direct", "sprache", "namen", "keys", "on_timeout", "on_invalid")},
+             "tts": tts, **erzeugt})}
         if not alt:
             return {"id": c.execute("INSERT INTO menue (nummer, name, inhalt) VALUES (:nummer, :name, :inhalt)", werte).lastrowid,
                     "vorlesen": True}
@@ -504,39 +515,76 @@ class AsteriskAnlage:
         return {"id": alt["id"], "vorlesen": alt.get("erzeugt") != tts or not alt["ansage"]}
 
     def ansage(self, mid: int) -> str:
-        """sounds/menue-<id>.wav aus dem Text des Menüs vorlesen. Ergebnis: "" oder warum es nicht ging; die alte Datei
-        bleibt dann. Ohne die Sperre: Das erste Laden einer Stimme dauert lange. Hat inzwischen ein anderes Speichern den
-        Text geändert, verfällt das Ergebnis; die Ansage zu dessen Text erzeugt dieses."""
-        m = next((m for m in self.daten().menues if m["id"] == mid), None)
+        """Ansage erneut erzeugen (Knopf im Editor), dazu fehlende oder veraltete Sätze. Ergebnis: "" oder warum nicht"""
+        return self.vorlesen(mid, True)[0]
+
+    def vorlesen(self, mid: int, ansage: bool) -> tuple[str, bool]:
+        """sounds/menue-<id>.wav aus dem Text des Menüs vorlesen (ansage: ja), dazu die fehlenden oder veralteten Sätze der
+        Spracherkennung (menue-<id>-<v|f>-<ext>.wav); Sätze, die das Menü nicht mehr braucht, gehen. Ergebnis: Fehler ("" =
+        keiner) und ob sich eine Datei geändert hat. Was nicht ging, bleibt beim Alten. Ohne die Sperre: Das erste Laden
+        einer Stimme dauert lange. Hat inzwischen ein anderes Speichern den Text geändert, verfällt das Ergebnis; die
+        Ansage zu dessen Text erzeugt dieses."""
+        d = self.daten()
+        m = next((m for m in d.menues if m["id"] == mid), None)
         if m is None:
-            return f"Das Menü {mid} gibt es nicht."
-        tmp = self.sounds / f".menue-{mid}-{os.getpid()}-{threading.get_ident()}.tmp"
-        tts = m.get("tts")
+            return f"Das Menü {mid} gibt es nicht.", False
+        namen = waehlplan.namen(d)
+        offen = menue.saetze_offen("menue", m, namen, set(m["satz_dateien"]).__contains__)
+        soll = menue.satz_texte("menue", m, namen)
+        if not ansage and not offen and set(m["satz_dateien"]) <= set(soll):
+            return "", False
+        tts, neu, fehler = m.get("tts"), {}, ""
+
+        def tmp(name: str) -> Path:
+            return self.sounds / f".{name}-{os.getpid()}-{threading.get_ident()}.tmp"
         try:
-            text, voice, speed = self.sprache.eingabe(tts or {})
-            audio = self.sprache.fuer_telefon(self.sprache.vorlesen(text, voice, speed))
+            if ansage:
+                text, voice, speed = self.sprache.eingabe(tts or {})
+                neu[f"menue-{mid}"] = self.sprache.fuer_telefon(self.sprache.vorlesen(text, voice, speed))
+            for datei, t in offen.items():      # einzeln: was gelang, bleibt
+                neu.update(self.sprache.saetze({datei: t}, tts))
+        except menue.MenueFehler as e:
+            fehler = str(e)
+        except Exception as e:  # noqa: BLE001 – Piper und ffmpeg: das Menü bleibt trotzdem gespeichert
+            print(f"Anlage: Ansage für Menü {mid} nicht erzeugt ({type(e).__name__}: {e})", flush=True)
+            fehler = f"Die Ansage ließ sich nicht erzeugen: {type(e).__name__}: {e}"
+        if ansage and f"menue-{mid}" not in neu:
+            return fehler, False        # ohne die Ansage auch keine Sätze: sie gehören zu ihrer Stimme
+        try:
             self.sounds.mkdir(parents=True, exist_ok=True)
-            tmp.unlink(missing_ok=True)
-            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "wb") as f:
-                f.write(audio)
+            for name, audio in neu.items():
+                tmp(name).unlink(missing_ok=True)
+                with os.fdopen(os.open(tmp(name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "wb") as f:
+                    f.write(audio)
             with self.lock:
                 c = self.db.anlage()
                 zeile = c.execute("SELECT inhalt FROM menue WHERE id = ?", (mid,)).fetchone()
                 if zeile is None:
-                    return "Das Menü wurde inzwischen gelöscht."
+                    return "Das Menü wurde inzwischen gelöscht.", False
                 inhalt = json.loads(zeile[0])
                 if inhalt.get("tts") != tts:
-                    return ""
-                tmp.replace(self.ansage_datei(mid))
-                c.execute("UPDATE menue SET inhalt = ? WHERE id = ?", (json.dumps({**inhalt, "erzeugt": tts}), mid))
-        except menue.MenueFehler as e:
-            return str(e)
-        except Exception as e:  # noqa: BLE001 – Piper und ffmpeg: das Menü bleibt trotzdem gespeichert
-            print(f"Anlage: Ansage für Menü {mid} nicht erzeugt ({type(e).__name__}: {e})", flush=True)
-            return f"Die Ansage ließ sich nicht erzeugen: {type(e).__name__}: {e}"
+                    return "", False
+                d = self.daten()
+                soll = menue.satz_texte("menue", next(x for x in d.menues if x["id"] == mid), waehlplan.namen(d))
+                stempel = {k: v for k, v in (inhalt.get("erzeugt_saetze") or {}).items() if k in soll}
+                for name in neu:
+                    tmp(name).replace(self.sounds / f"{name}.wav")
+                    if name != f"menue-{mid}":
+                        stempel[name] = menue.satz_stempel(offen[name], tts)
+                for name in set(self.satz_dateien(mid)) - set(soll):
+                    (self.sounds / f"{name}.wav").unlink(missing_ok=True)
+                    stempel.pop(name, None)
+                inhalt = {**inhalt, **({"erzeugt": tts} if ansage else {}), "erzeugt_saetze": stempel}
+                if not stempel:
+                    inhalt.pop("erzeugt_saetze")
+                c.execute("UPDATE menue SET inhalt = ? WHERE id = ?", (json.dumps(inhalt), mid))
+        except OSError as e:
+            print(f"Anlage: Ansage für Menü {mid} nicht abgelegt ({e})", flush=True)
+            return f"Die Ansage ließ sich nicht ablegen: {e}", False
         finally:
-            tmp.unlink(missing_ok=True)
-        return ""
+            for name in neu:
+                tmp(name).unlink(missing_ok=True)
+        return fehler, True
 
     def speichern(self, art: str, key: str, b: dict) -> dict:
         with self.lock:
@@ -635,6 +683,8 @@ class AsteriskAnlage:
                 c.execute(sql, (wert,))
                 if art == "menue":
                     self.ansage_datei(wert).unlink(missing_ok=True)
+                    for name in self.satz_dateien(wert):
+                        (self.sounds / f"{name}.wav").unlink(missing_ok=True)
                 return
             n = len(list_messages(self.spool, key))
             if n and not nachrichten:
@@ -719,13 +769,20 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     def anlage_get():
         d = an.daten()
         zustand, verbraucht = an.zustand(d.leitungen), an.verbraucht() if d.leitungen else {}
+        erkennung = menue.erkennung()
+        unbekannt = menue.unbekannte(d.menues, waehlplan.namen(d)) if erkennung else {}
         return jsonify(ok=True, standorte=d.standorte, gruppen=d.gruppen, rufnummern=d.rufnummern,
                        leitungen=[{**l, "zustand": zustand.get(l["id"], ""),
                                    "verbraucht": verbraucht.get(l["id"], 0)} for l in d.leitungen],
                        hinweise=hinweise(d, zustand, verbraucht), vorgaben=LEITUNG_ARTEN,
                        einstellungen=an.einstellungen(), meldung=" ".join([an.meldung, *db.problems()]).strip(),
-                       postfaecher=an.postfaecher(d), menues=[{k: v for k, v in m.items() if k != "erzeugt"} for m in d.menues], sprache=an.sprache.info(), mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),
+                       postfaecher=an.postfaecher(d), menues=[menue_aussen(m, unbekannt.get(m["id"], [])) for m in d.menues],
+                       sprache={**an.sprache.info(), "erkennung": erkennung}, mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),
                        anschluesse=[{**a, "geraete": an.geraete(a["nummer"])} for a in d.anschluesse])
+
+    def menue_aussen(m: dict, unbekannt: list[str]) -> dict:
+        """Menü für die Oberfläche: ohne die internen Felder, mit den Wörtern, die die Erkennung nicht kennt"""
+        return {**{k: v for k, v in m.items() if k not in ("erzeugt", "erzeugt_saetze", "satz_dateien")}, "unbekannt": unbekannt}
 
     def schreiben() -> None:
         an.schreiben()
@@ -759,11 +816,14 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                 # Erst Menü und Wählplan, dann die Ansage. Scheitert sie, bleibt das Menü mit der alten Ansage oder dem Piepton.
                 vorlesen = mehr.pop("vorlesen")
                 schreiben()
-                fehler = an.ansage(mehr["id"]) if vorlesen else ""
-                if vorlesen and not fehler:
-                    schreiben()                          # der Wählplan nennt jetzt die Datei statt beep
-                m = next((m for m in an.daten().menues if m["id"] == mehr["id"]), {})
-                return jsonify(ok=True, warnung=an.meldung, ansage_fehler=fehler, ansage_veraltet=m.get("ansage_veraltet", False), **mehr)
+                fehler, geschrieben = an.vorlesen(mehr["id"], vorlesen)
+                if geschrieben:
+                    schreiben()                          # der Wählplan nennt jetzt die Dateien (statt beep)
+                d = an.daten()
+                m = next((m for m in d.menues if m["id"] == mehr["id"]), {})
+                unbekannt = menue.unbekannte([m], waehlplan.namen(d)).get(m["id"], []) if m else []
+                return jsonify(ok=True, warnung=an.meldung, ansage_fehler=fehler, ansage_veraltet=m.get("ansage_veraltet", False),
+                               unbekannt=unbekannt, **mehr)
             zugang = mehr.pop("zugang", False)           # neue Leitungen melden sich von selbst an
             antwort = geaendert(**mehr)
             if zugang:

@@ -27,7 +27,13 @@ class Daten:
     rufnummern: list
     leitungen: list
     postfaecher: list | tuple = ()
-    menues: list | tuple = ()       # Ansagemenüs wie mit CME (menue.py), dazu "ansage": WAV vorhanden
+    menues: list | tuple = ()       # Ansagemenüs wie mit CME (menue.py), dazu "ansage": WAV vorhanden,
+                                    # "satz_dateien": vorhandene Sätze der Spracherkennung (Dateinamen ohne Endung)
+
+
+def namen(d: Daten) -> dict[str, str]:
+    """Nummer -> Name der Anschlüsse und Gruppen: was ein Menü per Durchwahl erreicht, für die Spracherkennung"""
+    return {x["nummer"]: x["name"] for x in [*d.anschluesse, *d.gruppen]}
 
 
 AUFLEGEN = ["Playback(vm-goodbye)", "Hangup()"]
@@ -145,10 +151,13 @@ def extensions(d: Daten) -> str:
     menue_id = {m["number"]: m["id"] for m in d.menues}
     out += [f"exten => {r['e164']},1," + (f"Goto(ivr-{menue_id[r['ziel']]},s,1)" if r["ziel"] in menue_id
                                           else f"Goto(von-geraet,{r['ziel']},klingeln)") for r in d.rufnummern]
+    def satz(m: dict, art: str, ext: str) -> str | None:
+        datei = menue.satz_datei("menue", m["id"], art, ext)
+        return f"/etc/asterisk/cme/sounds/{datei}" if datei in m.get("satz_dateien", ()) else None
     out += menue.kontexte(
         list(d.menues), [x["nummer"] for x in [*d.anschluesse, *d.gruppen]], lambda a: aktion_anlage(a, d),
         lambda m: f"/etc/asterisk/cme/sounds/menue-{m['id']}" if m.get("ansage") else "beep",
-        vorspann=["Set(CHANNEL(language)=de)"])
+        vorspann=["Set(CHANNEL(language)=de)"], namen=namen(d), satz=satz)
     for l in d.leitungen:
         out += ["", f"[von-leitung-{l['id']}]"]
         if l["gerufen"] == "to":            # "Name" <sip:+49…@host>

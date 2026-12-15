@@ -5,6 +5,7 @@ Betriebsart kommen als Parameter: erlaubte Ziele und der Wählplan je Aktion.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -13,7 +14,9 @@ import subprocess
 import tempfile
 import threading
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, Iterable, Sequence
+from urllib.parse import urlencode
+from urllib.request import ProxyHandler, build_opener
 
 RE_NAME = re.compile(r"^[A-Za-z0-9 äöüÄÖÜß_.,()/+\-]{1,40}$")
 TASTEN = [*"1234567890", "*", "#"]
@@ -185,6 +188,64 @@ def satz_datei(prefix: str, mid: int, art: str, ext: str) -> str:
     return f"{prefix}-{mid}-{art}-{ext.replace('*', 'stern').replace('#', 'raute')}"
 
 
+def satz_texte(prefix: str, m: dict, namen: dict[str, str]) -> dict[str, str]:
+    """Alle Sätze eines Menüs mit Spracherkennung: Dateiname (ohne Endung) -> Text. Ohne Erkennung oder ohne Wörter
+    leer. `namen` wie für kontexte() (nur Nummern mit Durchwahl-Zeile)."""
+    if not m.get("sprache"):
+        return {}
+    out: dict[str, str] = {}
+    for ext, s in saetze(m, namen).items():
+        if s["verbinden"]:
+            out[satz_datei(prefix, m["id"], "v", ext)] = s["verbinden"]
+        out[satz_datei(prefix, m["id"], "f", ext)] = s["frage"]
+    return out
+
+
+def satz_stempel(text: str, tts: dict | None) -> dict:
+    """Woraus ein Satz entsteht: Text, Stimme und Tempo der Ansage (ohne Ansagetext die Vorgaben)"""
+    tts = tts or {}
+    return {"text": text, "voice": tts.get("voice") or "de_DE-thorsten-medium", "speed": tts.get("speed") or 1.0}
+
+
+def saetze_offen(prefix: str, m: dict, namen: dict[str, str], vorhanden: Callable[[str], bool]) -> dict[str, str]:
+    """Sätze, die fehlen oder aus einem anderen Text, einer anderen Stimme oder einem anderen Tempo entstanden
+    (m["erzeugt_saetze"]: Dateiname -> satz_stempel). Ergebnis wie satz_texte()."""
+    erzeugt = m.get("erzeugt_saetze") or {}
+    return {d: t for d, t in satz_texte(prefix, m, namen).items()
+            if not vorhanden(d) or erzeugt.get(d) != satz_stempel(t, m.get("tts"))}
+
+
+def _dienst(pfad: str) -> dict:
+    """Einfaches HTTP an den Erkennungsdienst (sprache_dienst.py), höchstens 1 s, ohne Proxy"""
+    host = os.environ.get("SPRACHE_HOST", "").strip() or "sprache"
+    port = int(os.environ.get("SPRACHE_PORT", "").strip() or 9091)
+    with build_opener(ProxyHandler({})).open(f"http://{host}:{port}{pfad}", timeout=1) as r:
+        return json.loads(r.read())
+
+
+def erkennung() -> bool:
+    """Ist der Erkennungsdienst erreichbar?"""
+    try:
+        return _dienst("/").get("ok") is True
+    except Exception:  # noqa: BLE001 – Netz, Zeitlimit, kaputte Antwort: nicht erreichbar
+        return False
+
+
+def unbekannte(menues: Iterable[dict], namen: dict[str, str]) -> dict[int, list[str]]:
+    """Je Menü die Wörter (Stichworte, Namen; wie in der Wortliste), die das Modell nicht kennt. Eine Anfrage für
+    alle Menüs; ist der Dienst nicht erreichbar, überall leer."""
+    menues = list(menues)
+    worte = {m["id"]: sorted(treffer(m, namen)) if m.get("sprache") else [] for m in menues}
+    alle = sorted({w for ws in worte.values() for w in ws})
+    unbekannt: set[str] = set()
+    if alle:
+        try:
+            unbekannt = set(_dienst("/woerter?" + urlencode({"w": ",".join(alle)})).get("unbekannt") or [])
+        except Exception:  # noqa: BLE001 – wie erkennung()
+            pass
+    return {mid: [w for w in ws if w in unbekannt] for mid, ws in worte.items()}
+
+
 def ivr_ziele(m: dict) -> set[str]:
     """IDs (als Text) der Untermenüs, auf die das Menü zeigt (Tasten, keine/falsche Eingabe)."""
     return {str(a.get("target")) for a in [*m["keys"].values(), m.get("on_timeout") or {}, m.get("on_invalid") or {}]
@@ -340,6 +401,15 @@ class Sprache:
         if not 0.7 <= speed <= 1.4:
             raise MenueFehler("Tempo zwischen 0,7 und 1,4.")
         return text, voice, round(speed, 2)
+
+    def saetze(self, texte: dict[str, str], tts: dict | None) -> dict[str, bytes]:
+        """Sätze (Dateiname -> Text) mit Stimme und Tempo der Ansage vorlesen, als WAV für Asterisk"""
+        out = {}
+        for datei, t in texte.items():
+            st = satz_stempel(t, tts)
+            text, voice, speed = self.eingabe(st)
+            out[datei] = self.fuer_telefon(self.vorlesen(text, voice, speed))
+        return out
 
     def fuer_telefon(self, raw: bytes) -> bytes:
         """Beliebige Audiodatei -> WAV 8 kHz mono 16 bit (fuer Asterisk), Lautstaerke angeglichen."""

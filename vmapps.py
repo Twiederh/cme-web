@@ -60,8 +60,13 @@ def action_lines(a: dict, mbid) -> list[str]:
     return ["Playback(vm-goodbye)", "Hangup()"]
 
 
-def wahlplan(d: dict, dn_numbers: list[str], sounds: Path, mbid) -> str:
-    """extensions_cme.conf: [cme-numbers] mit Fax- und Menue-Nummern, dazu je Menue ein Kontext [ivr-<id>]."""
+def wahlplan(d: dict, dn_numbers: list[str], sounds: Path, mbid, namen: dict[str, str] | None = None) -> str:
+    """extensions_cme.conf: [cme-numbers] mit Fax- und Menue-Nummern, dazu je Menue ein Kontext [ivr-<id>].
+    namen: Nummer -> Name der DNs (Spracherkennung); Saetze ivr-<id>-<v|f>-<ext>.wav nur, wenn die Datei da ist."""
+    def satz(i: dict, art: str, ext: str) -> str | None:
+        datei = menue.satz_datei("ivr", i["id"], art, ext)
+        return f"/etc/asterisk/cme/sounds/{datei}" if (sounds / f"{datei}.wav").exists() else None
+
     out = ["; Von cme-web erzeugt - Aenderungen hier gehen verloren.", "", "[cme-numbers]"]
     for f in d["fax"]:
         out += [f"exten => {f['number']},1,Set(FAXMAIL={f['email']})",
@@ -73,7 +78,8 @@ def wahlplan(d: dict, dn_numbers: list[str], sounds: Path, mbid) -> str:
             out.append(f"exten => {ivr['number']},1,Goto(ivr-{ivr['id']},s,1)")
     out += menue.kontexte(
         d["ivrs"], dn_numbers, lambda a: action_lines(a, mbid),
-        lambda i: (f"/etc/asterisk/cme/sounds/ivr-{i['id']}" if (sounds / f"ivr-{i['id']}.wav").exists() else "beep"))
+        lambda i: (f"/etc/asterisk/cme/sounds/ivr-{i['id']}" if (sounds / f"ivr-{i['id']}.wav").exists() else "beep"),
+        namen=namen or {}, satz=satz)
     return "\n".join(out) + "\n"
 
 
@@ -94,10 +100,14 @@ def register(app, router, apply, demo: bool, ctx: dict) -> dict:
         d.update(db.get("cme-apps", {}, strict=True))
         return d
 
+    def dn_namen() -> dict[str, str]:
+        """Nummer -> Name der DNs: was ein Menue per Durchwahl erreicht, fuer die Spracherkennung"""
+        return {n["number"]: n.get("name") or "" for n in ctx["numbers"]()}
+
     def save(d: dict) -> None:
         cfgdir.mkdir(parents=True, exist_ok=True)
         dn_numbers = [n["number"] for n in ctx["numbers"]()]
-        files = {"extensions_cme.conf": wahlplan(d, dn_numbers, sounds, ctx["mbid"])}
+        files = {"extensions_cme.conf": wahlplan(d, dn_numbers, sounds, ctx["mbid"], dn_namen())}
         db.put("cme-apps", d)
         for name, text in files.items():
             tmp = cfgdir / f".{name}.tmp"
@@ -253,12 +263,18 @@ def register(app, router, apply, demo: bool, ctx: dict) -> dict:
             ps = {}
         for f in d["fax"]:
             f["dialpeer"] = ps.get(f["number"], "")
+        namen, erkennung = dn_namen(), menue.erkennung()
+        unbekannt = menue.unbekannte(d["ivrs"], namen) if erkennung else {}
         for i in d["ivrs"]:
             i["dialpeer"] = ps.get(i.get("number", ""), "")
             i["greeting"] = (sounds / f"ivr-{i['id']}.wav").exists()
+            i["ansage_veraltet"] = bool(saetze_offen(i, namen))
+            i["unbekannt"] = unbekannt.get(i["id"], [])
+            i.pop("erzeugt_saetze", None)
         boxes = [{"number": n, "id": ctx["mbid"](n)} for n in ctx["settings"]()["mailboxes"]]
         return jsonify(ok=True, enabled=True, mail=ctx["mail_ready"], fax=d["fax"], received=received(), sent=sent_list(),
-                       ivrs=d["ivrs"], numbers=ctx["numbers"](), dial_targets=dial_targets(), mailboxes=boxes, keys=KEYS, tts=sprache.info(),
+                       ivrs=d["ivrs"], numbers=ctx["numbers"](), dial_targets=dial_targets(), mailboxes=boxes, keys=KEYS,
+                       tts={**sprache.info(), "erkennung": erkennung},
                        queues=[{"id": q["id"], "name": q["name"]} for q in queue_list()],
                        confs=[{"id": str(r["id"]), "name": r["name"], "number": r["number"]} for r in conf_list()])
 
@@ -508,7 +524,46 @@ def register(app, router, apply, demo: bool, ctx: dict) -> dict:
                  "queue": (lambda t: t in {q["id"] for q in queue_list()}, "Warteschlange auswaehlen."),
                  "conf": (lambda t: t in {str(r["id"]) for r in conf_list()}, "Konferenzraum auswaehlen."),
                  "voicemail": (lambda t: t in boxes, "Postfach auswaehlen.")}
-        return menue.pruefen(body, d["ivrs"], own, ziele, frei)
+        return menue.pruefen(body, d["ivrs"], own, ziele, frei, namen=dn_namen())
+
+    def saetze_offen(ivr: dict, namen: dict[str, str]) -> dict[str, str]:
+        return menue.saetze_offen("ivr", ivr, namen, lambda datei: (sounds / f"{datei}.wav").exists())
+
+    def saetze(iid: int) -> dict:
+        """Fehlende oder veraltete Saetze der Spracherkennung vorlesen (ivr-<id>-<v|f>-<ext>.wav), nicht mehr gebrauchte
+        entfernen. Scheitert die Sprachausgabe, bleibt das Menue gespeichert (wie die Ansage ohne CME): Ergebnis
+        ansage_fehler, ansage_veraltet und unbekannt (Woerter, die die Erkennung nicht kennt) fuer die Antwort."""
+        d, namen = data(), dn_namen()
+        ivr = next((i for i in d["ivrs"] if i["id"] == iid), None)
+        if ivr is None:
+            return {"ansage_fehler": "", "ansage_veraltet": False, "unbekannt": []}
+        offen, soll = saetze_offen(ivr, namen), menue.satz_texte("ivr", ivr, namen)
+        weg = [p for p in sounds.glob(f"ivr-{iid}-*.wav") if p.stem not in soll]
+        fehler, neu = "", {}
+        if offen or weg:
+            try:
+                for datei, t in offen.items():      # einzeln: was gelang, bleibt
+                    audio = sprache.saetze({datei: t}, ivr.get("tts"))[datei]
+                    sounds.mkdir(parents=True, exist_ok=True)
+                    tmp = sounds / f".{datei}.tmp"
+                    tmp.write_bytes(audio)
+                    tmp.replace(sounds / f"{datei}.wav")
+                    neu[datei] = menue.satz_stempel(t, ivr.get("tts"))
+            except menue.MenueFehler as e:
+                fehler = str(e)
+            except Exception as e:  # noqa: BLE001 – Piper und ffmpeg: das Menue bleibt trotzdem gespeichert
+                print(f"vmapps: Saetze fuer Menue {iid} nicht erzeugt ({type(e).__name__}: {e})", flush=True)
+                fehler = f"Die Saetze liessen sich nicht erzeugen: {type(e).__name__}: {e}"
+            for p in weg:
+                p.unlink(missing_ok=True)
+            stempel = {k: v for k, v in (ivr.get("erzeugt_saetze") or {}).items() if k in soll} | neu
+            if stempel:
+                ivr["erzeugt_saetze"] = stempel
+            else:
+                ivr.pop("erzeugt_saetze", None)
+            save(d)
+        return {"ansage_fehler": fehler, "ansage_veraltet": bool(saetze_offen(ivr, namen)),
+                "unbekannt": menue.unbekannte([ivr], namen)[iid]}
 
     def find_ivr(d: dict, iid: str) -> dict:
         ivr = next((i for i in d["ivrs"] if str(i["id"]) == iid), None)
@@ -526,6 +581,8 @@ def register(app, router, apply, demo: bool, ctx: dict) -> dict:
         d["ivrs"].append(ivr)
         res = apply_change(old, d)
         res["id"] = ivr["id"]
+        if res["ok"]:
+            res.update(saetze(ivr["id"]))
         return jsonify(res), (200 if res["ok"] else 400)
 
     @app.put("/api/vmapps/ivr/<iid>")
@@ -536,11 +593,14 @@ def register(app, router, apply, demo: bool, ctx: dict) -> dict:
         cur = find_ivr(d, iid)
         new = ivr_input(request.get_json(force=True) or {}, d, cur)
         new["id"] = cur["id"]
-        if cur.get("tts"):
-            new["tts"] = cur["tts"]
+        for k in ("tts", "erzeugt_saetze"):
+            if cur.get(k):
+                new[k] = cur[k]
         d["ivrs"] = [new if i is cur else i for i in d["ivrs"]]
         res = apply_change(old, d)
         res["id"] = cur["id"]
+        if res["ok"]:
+            res.update(saetze(cur["id"]))
         return jsonify(res), (200 if res["ok"] else 400)
 
     @app.delete("/api/vmapps/ivr/<iid>")
@@ -556,6 +616,8 @@ def register(app, router, apply, demo: bool, ctx: dict) -> dict:
         res = apply_change(old, d)
         if res["ok"]:
             (sounds / f"ivr-{cur['id']}.wav").unlink(missing_ok=True)
+            for p in sounds.glob(f"ivr-{cur['id']}-*.wav"):
+                p.unlink(missing_ok=True)
         return jsonify(res), (200 if res["ok"] else 400)
 
     @app.post("/api/vmapps/ivr/<iid>/greeting")
@@ -574,7 +636,7 @@ def register(app, router, apply, demo: bool, ctx: dict) -> dict:
         ivr["greeting"] = True
         ivr.pop("tts", None)
         save(d)
-        return jsonify(ok=True)
+        return jsonify(ok=True, **saetze(ivr["id"]))      # Stimme der Saetze jetzt die Vorgabe
 
     @app.post("/api/vmapps/ivr/<iid>/greeting/tts")
     def tts_greeting(iid):
@@ -588,7 +650,7 @@ def register(app, router, apply, demo: bool, ctx: dict) -> dict:
         ivr["greeting"] = True
         ivr["tts"] = {"text": text, "voice": voice, "speed": speed}
         save(d)
-        return jsonify(ok=True)
+        return jsonify(ok=True, **saetze(ivr["id"]))
 
     @app.post("/api/vmapps/tts/preview")
     def tts_preview():
@@ -614,7 +676,7 @@ def register(app, router, apply, demo: bool, ctx: dict) -> dict:
         ivr["greeting"] = False
         ivr.pop("tts", None)
         save(d)
-        return jsonify(ok=True)
+        return jsonify(ok=True, **saetze(ivr["id"]))
 
     # Gespraechsaufzeichnung (recording.py) nutzt denselben Asterisk und die Sprachausgabe
     tools = {"tts_info": sprache.info, "tts_input": sprache.eingabe, "synthesize": sprache.vorlesen,

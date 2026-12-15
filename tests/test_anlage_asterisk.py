@@ -6,6 +6,7 @@ os.environ.update(ANLAGE="asterisk", CME_DEMO="", VM_CONFIG_DIR=d + "/cfg", PHON
                   VM_SPOOL_DIR=d + "/spool", VM_HOST_IP="192.168.1.110", SIP_DOMAIN="anlage.test", VM_AMI_SECRET="probe", SIP_GW_NAME="")
 os.environ.pop("CME_HOST", None)
 os.environ["MENUE_SPRACHE_ERSATZ"] = "1"           # Sprachausgabe: 1 s Stille statt Piper
+os.environ.update(SPRACHE_HOST="127.0.0.1", SPRACHE_PORT="9")   # Spracherkennung: niemand hört dort
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 import anlage_asterisk
@@ -328,10 +329,13 @@ check({k: m1[k] for k in ("name", "number", "timeout", "repeats", "direct", "ans
 sp = c.get("/api/anlage").get_json()["sprache"]
 check(sp["available"] and any(v["id"] == "de_DE-thorsten-medium" for v in sp["voices"]), "Sprachausgabe in /api/anlage")
 inhalt = json.loads(sqlite3.connect(d + "/cfg/cme-web.db").execute("SELECT inhalt FROM menue").fetchone()[0])
-check(set(inhalt) == {"timeout", "repeats", "direct", "keys", "on_timeout", "on_invalid", "tts", "erzeugt"} and inhalt["erzeugt"] == TTS,
+check(set(inhalt) == {"timeout", "repeats", "direct", "sprache", "namen", "keys", "on_timeout", "on_invalid", "tts", "erzeugt"}
+      and inhalt["erzeugt"] == TTS and inhalt["sprache"] is False and inhalt["namen"] is False,
       f"Inhalt als JSON {set(inhalt)}")
 check(not m1["ansage_veraltet"] and "erzeugt" not in m1, "Ansage aktuell, erzeugt nur intern")
 check(not list(wav.glob("ivr-*")), "Datei heißt menue-<id>.wav, nicht wie mit CME")
+check(sorted(p.name for p in wav.iterdir()) == ["menue-1.wav"], "ohne Spracherkennung keine Sätze")
+check("Speech" not in ext.read_text() and m1["sprache"] is False and m1["unbekannt"] == [], "ohne Spracherkennung Wählplan wie bisher")
 
 # Nummer: Pflicht, Regeln wie für Anschlüsse, frei unter Anschlüssen, Gruppen, Menüs
 mnein("neu", "schon", number="21")
@@ -480,6 +484,97 @@ for i in (2, 1):
     check(c.delete(f"/api/anlage/menue/{i}").get_json()["ok"], f"Menü {i} gelöscht")
 check(menues() == {} and list(wav.glob("*.wav")) == [] and "[ivr-" not in ext.read_text(), "keine Menüs mehr")
 ok("postfach", "21", eingeschaltet=True)
+
+# --- Spracherkennung: Namen aus Anschlüssen und Gruppen, Sätze beim Speichern ---
+ok("anschluss", "24", neu=True, name="Anna", standort=1)
+SP = {"number": "203", "sprache": True, "namen": True,
+      "keys": {"1": {"action": "dial", "target": "22", "stichworte": ["Küche", "Kochen"]}, "2": {"action": "hangup", "stichworte": "Tschüss"}}}
+mnein("neu", "schon der Name von Anna (24)", **{**SP, "keys": {**SP["keys"], "2": {"action": "hangup", "stichworte": ["anna"]}}})
+mnein("neu", "doppelt", **{**SP, "keys": {**SP["keys"], "2": {"action": "hangup", "stichworte": ["kochen"]}}})
+gelesen.clear()
+an.sprache.vorlesen = zaehlen
+s, j = mput("neu", **SP)
+mid = j["id"]
+def saetze_da():
+    return sorted(p.name for p in wav.glob(f"menue-{mid}-*.wav"))
+SOLL = sorted(f"menue-{mid}-{a}-{e}.wav" for a, e in [("v", "1"), ("f", "1"), ("f", "2"), *[(a, e) for e in ("n21", "n22", "n24", "n30") for a in "vf"]])
+check(s == 200 and j["ansage_fehler"] == "" and not j["ansage_veraltet"] and j["unbekannt"] == [], f"Menü mit Spracherkennung gespeichert {j}")
+check((wav / f"menue-{mid}.wav").exists() and saetze_da() == SOLL, f"Ansage und Sätze erzeugt {saetze_da()}")
+check(sorted(g[0] for g in gelesen) == sorted([TTS["text"], "Ich verbinde mit Keller.", "Keller, richtig? Sagen Sie Ja oder drücken Sie die 1.",
+      "Tschüss, richtig? Sagen Sie Ja oder drücken Sie die 1."] + [t.format(n) for n in ("Thomas", "Keller", "Anna", "Alle")
+      for t in ("Ich verbinde mit {}.", "{}, richtig? Sagen Sie Ja oder drücken Sie die 1.")]), "Texte der Sätze")
+inhalt = json.loads(sqlite3.connect(d + "/cfg/cme-web.db").execute("SELECT inhalt FROM menue WHERE id = ?", (mid,)).fetchone()[0])
+check(inhalt["sprache"] and inhalt["namen"] and inhalt["keys"]["1"]["stichworte"] == ["Küche", "Kochen"]
+      and inhalt["keys"]["2"]["stichworte"] == ["Tschüss"] and len(inhalt["erzeugt_saetze"]) == len(SOLL), "Stichworte und Schalter im Inhalt")
+mm, j = menues()[mid], c.get("/api/anlage").get_json()
+check(mm["sprache"] and mm["namen"] and not mm["ansage_veraltet"] and mm["unbekannt"] == []
+      and not {"satz_dateien", "erzeugt_saetze", "erzeugt"} & set(mm), f"Menü in /api/anlage {set(mm)}")
+check(j["sprache"]["erkennung"] is False and j["sprache"]["available"], "Dienst nicht erreichbar: erkennung falsch")
+k = ext.read_text().split(f"[ivr-{mid}]")[1].split("\n[")[0]
+check("Set(SPEECH_ENGINE(ziele)=alle:n30|anna:n24|keller:n22|kochen:1|küche:1|thomas:n21|tschüss:2)" in k
+      and f"SpeechBackground(/etc/asterisk/cme/sounds/menue-{mid},5)" in k and f"Playback(/etc/asterisk/cme/sounds/menue-{mid}-v-n24)" in k
+      and f"Set(IVR_FRAGE=/etc/asterisk/cme/sounds/menue-{mid}-f-2)" in k, "Wählplan mit Wortliste und Sätzen")
+# gleich gespeichert: nichts neu
+n = len(gelesen)
+s, j = mput(str(mid), **SP)
+check(s == 200 and len(gelesen) == n and not j["ansage_veraltet"], "unverändert: nichts vorgelesen")
+# Umbenennen: Sätze veraltet, erneut speichern erzeugt nur sie
+ok("anschluss", "24", name="Anja", standort=1)
+check(menues()[mid]["ansage_veraltet"] and "anja:n24" in ext.read_text(), "Anschluss umbenannt: Sätze veraltet, Wortliste neu")
+s, j = mput(str(mid), **SP)
+check(s == 200 and not j["ansage_veraltet"] and sorted(g[0] for g in gelesen[n:]) == ["Anja, richtig? Sagen Sie Ja oder drücken Sie die 1.",
+      "Ich verbinde mit Anja."] and saetze_da() == SOLL, f"nur die Sätze mit dem neuen Namen {gelesen[n:]}")
+# Ansage erneut erzeugen: Ansage und fehlende Sätze
+(wav / f"menue-{mid}-f-2.wav").unlink()
+check(menues()[mid]["ansage_veraltet"], "fehlender Satz: veraltet")
+n = len(gelesen)
+r = c.post(f"/api/anlage/menue/{mid}/ansage")
+check(r.status_code == 200 and [g[0] for g in gelesen[n:]] == [TTS["text"], "Tschüss, richtig? Sagen Sie Ja oder drücken Sie die 1."]
+      and saetze_da() == SOLL and not menues()[mid]["ansage_veraltet"], f"erneut erzeugt: Ansage und fehlender Satz {gelesen[n:]}")
+# Anschluss gelöscht: Name fällt heraus, alte Sätze gehen beim nächsten Speichern
+check(c.delete("/api/anlage/anschluss/24").get_json()["ok"], "Anschluss mit erkanntem Namen löschbar")
+check("anja" not in ext.read_text() and f"exten => n24," not in ext.read_text() and not menues()[mid]["ansage_veraltet"],
+      "gelöschter Anschluss: kein Name, keine Zeile")
+s, j = mput(str(mid), **SP)
+check(saetze_da() == [x for x in SOLL if "n24" not in x], f"Sätze zum gelöschten Anschluss entfernt {saetze_da()}")
+# Sprachausgabe scheitert: Menü gespeichert, Fehler gemeldet, veraltet
+an.sprache.vorlesen = kaputt
+s, j = mput(str(mid), **{**SP, "keys": {**SP["keys"], "2": {"action": "hangup", "stichworte": ["Ende"]}}})
+check(s == 200 and "piper" in j["ansage_fehler"] and j["ansage_veraltet"] and menues()[mid]["keys"]["2"]["stichworte"] == ["Ende"]
+      and "ende:2" in ext.read_text(), f"Satz nicht erzeugt: gespeichert, Fehler, veraltet {j}")
+an.sprache.vorlesen = echt
+# Spracherkennung aus: Sätze gehen, Stichworte bleiben
+s, j = mput(str(mid), **{**SP, "sprache": False})
+check(s == 200 and saetze_da() == [] and menues()[mid]["keys"]["1"]["stichworte"] == ["Küche", "Kochen"]
+      and "Speech" not in ext.read_text(), "aus: keine Sätze, Stichworte bleiben")
+mput(str(mid), **SP)
+check(len(saetze_da()) == 9, "wieder an: Sätze da")
+# Dienst erreichbar: erkennung und unbekannte Wörter
+import http.server, sprache_dienst
+sprache_dienst.kennt = lambda w: w != "kochen"
+class Dienst(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        code, jj = sprache_dienst.http_antwort(self.path)
+        roh = json.dumps(jj).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(roh)))
+        self.end_headers()
+        self.wfile.write(roh)
+    def log_message(self, *a):
+        pass
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Dienst)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+os.environ["SPRACHE_PORT"] = str(srv.server_address[1])
+j = c.get("/api/anlage").get_json()
+check(j["sprache"]["erkennung"] is True and next(m for m in j["menues"] if m["id"] == mid)["unbekannt"] == ["kochen"],
+      "Dienst erreichbar, unbekanntes Stichwort gemeldet")
+s, j = mput(str(mid), **SP)
+check(s == 200 and j["unbekannt"] == ["kochen"], f"unbekannte Wörter beim Speichern {j}")
+srv.shutdown()
+srv.server_close()
+os.environ["SPRACHE_PORT"] = "9"
+# Löschen entfernt Ansage und alle Sätze
+check(c.delete(f"/api/anlage/menue/{mid}").get_json()["ok"] and list(wav.glob("*.wav")) == [], "Menü gelöscht samt Sätzen")
 
 # --- Zustand ---
 # Ausgabe von Asterisk 20 (14.12.); „Rejected“ steht dort auch, wenn niemand antwortet

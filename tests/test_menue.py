@@ -229,3 +229,58 @@ check("thomas:21|" in mit_dw and "exten => 21,1,Goto(dial,21)" in mit_dw and "n2
       "Durchwahl: Name springt auf die Zeile der Nummer")
 leer = {**BSP, "namen": False, "keys": {"1": {"action": "hangup"}}}
 check("Speech" not in "\n".join(kontexte([leer], [], akt, lambda m: "beep", namen=NB)), "sprache ohne Wörter: wie bisher")
+
+# --- Sätze je Menü (beide Betriebsarten) ---
+F = "Thomas, richtig? Sagen Sie Ja oder drücken Sie die 1."
+st = menue.satz_texte("menue", BSP, NB)
+check(st == {"menue-7-v-1": "Ich verbinde mit Thomas.", "menue-7-f-1": F, "menue-7-f-2": "Verkauf, richtig? Sagen Sie Ja oder drücken Sie die 1.",
+             "menue-7-v-n21": "Ich verbinde mit Thomas.", "menue-7-f-n21": F}, f"satz_texte: Datei -> Text {st}")
+check(menue.satz_texte("ivr", {**BSP, "sprache": False}, NB) == {}, "satz_texte: ohne Spracherkennung keine Sätze")
+check(menue.satz_texte("ivr", {**BSP, "namen": False, "keys": {"1": {"action": "hangup"}}}, NB) == {},
+      "satz_texte: Erkennung ohne Wörter keine Sätze")
+check(set(menue.satz_texte("ivr", BSP, NB)) == {s.replace("menue-", "ivr-") for s in st}, "satz_texte: Präfix ivr mit CME")
+TT = {"text": "x", "voice": "de_DE-kerstin-low", "speed": 1.1}
+check(menue.satz_stempel("A", TT) == {"text": "A", "voice": "de_DE-kerstin-low", "speed": 1.1}, "Stempel: Text, Stimme, Tempo")
+check(menue.satz_stempel("A", None) == {"text": "A", "voice": "de_DE-thorsten-medium", "speed": 1.0}, "Stempel ohne tts: Vorgabe")
+alle = set(st)
+erz = {d: menue.satz_stempel(t, TT) for d, t in st.items()}
+check(menue.saetze_offen("menue", {**BSP, "tts": TT, "erzeugt_saetze": erz}, NB, alle.__contains__) == {}, "alle Sätze aktuell")
+check(menue.saetze_offen("menue", {**BSP, "tts": TT, "erzeugt_saetze": erz}, NB, (alle - {"menue-7-f-2"}).__contains__)
+      == {"menue-7-f-2": st["menue-7-f-2"]}, "fehlende Datei: offen")
+check(set(menue.saetze_offen("menue", {**BSP, "tts": TT, "erzeugt_saetze": erz}, {"21": "Anna"}, alle.__contains__))
+      == {"menue-7-v-1", "menue-7-f-1", "menue-7-v-n21", "menue-7-f-n21"}, "umbenannt: Sätze mit dem Namen offen")
+check(len(menue.saetze_offen("menue", {**BSP, "tts": {**TT, "speed": 1.0}, "erzeugt_saetze": erz}, NB, alle.__contains__)) == 5,
+      "andere Stimme oder Tempo: alle offen")
+check(menue.saetze_offen("menue", {**BSP, "sprache": False}, NB, lambda d: False) == {}, "ohne Erkennung nichts offen")
+s = Sprache(Path(tempfile.mkdtemp()))
+wavs = s.saetze({"menue-7-f-2": "Verkauf?"}, TT)
+check(list(wavs) == ["menue-7-f-2"] and wavs["menue-7-f-2"][:4] == b"RIFF", "Sätze vorlesen (Ersatz: Stille)")
+
+# --- Dienst erreichbar? Wörter unbekannt? (HTTP auf demselben Port wie AEAP) ---
+import http.server, threading, sprache_dienst
+sprache_dienst.kennt = lambda w: w not in ("zzz", "qqq")
+class Dienst(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        code, j = sprache_dienst.http_antwort(self.path)
+        roh = json.dumps(j).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(roh)))
+        self.end_headers()
+        self.wfile.write(roh)
+    def log_message(self, *a):
+        pass
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Dienst)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+os.environ.update(SPRACHE_HOST="127.0.0.1", SPRACHE_PORT=str(srv.server_address[1]))
+check(menue.erkennung() is True, "Dienst erreichbar")
+M2 = {**BSP, "id": 8, "keys": {"1": {"action": "hangup", "stichworte": ["Zzz", "Hallo"]}}}
+MA = {**BSP, "id": 9, "sprache": False, "keys": {"1": {"action": "hangup", "stichworte": ["Qqq"]}}}
+u = menue.unbekannte([BSP, M2, MA], {"21": "Thomas Zzz"})
+check(u == {7: ["thomas zzz"], 8: ["thomas zzz", "zzz"], 9: []}, f"unbekannte Wörter je Menü (Name aus zwei Wörtern) {u}")
+srv.shutdown()
+srv.server_close()
+check(menue.erkennung() is False, "Dienst aus: nicht erreichbar")
+check(menue.unbekannte([BSP], NB) == {7: []}, "Dienst aus: keine unbekannten Wörter")
+os.environ["SPRACHE_HOST"] = "host.invalid"
+check(menue.erkennung() is False, "Name lässt sich nicht auflösen: nicht erreichbar")
+print("ok")

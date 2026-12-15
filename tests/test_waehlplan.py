@@ -262,4 +262,20 @@ check(aktion_anlage({"action": "dial", "target": "_X."}, dd) == ["Playback(vm-go
 check(aktion_anlage({"action": "fax", "target": "21"}, dd) == ["Playback(vm-goodbye)", "Hangup()"], "unbekannte Aktion: auflegen")
 check(aktion_anlage({}, dd) == ["Playback(vm-goodbye)", "Hangup()"], "keine Aktion: auflegen")
 check(aktion_anlage({"action": "dial", "target": "200"}, dd) == ["Playback(vm-goodbye)", "Hangup()"], "dial nur auf Anschluss oder Gruppe")
+# --- Spracherkennung: Namen aus Anschlüssen und Gruppen, Sätze nur, wo die Datei da ist ---
+d = mit_menues()
+sp = menue(3, "202", {"1": {"action": "dial", "target": "21", "stichworte": ["Chef"]}}, direct=False, sprache=True, namen=True,
+           ansage=True, satz_dateien=["menue-3-v-1", "menue-3-f-n22"])
+ivr3 = kontexte(extensions(Daten(d.standorte, d.anschluesse, d.gruppen, d.rufnummern, [], d.postfaecher, menues=[*d.menues, sp])))["ivr-3"]
+t3 = "\n".join(ivr3)
+check("Set(SPEECH_ENGINE(ziele)=alle:n30|chef:1|küche:n22|thomas:n21)" in t3, f"Wortliste mit Namen der Anschlüsse und Gruppen")
+check("SpeechBackground(/etc/asterisk/cme/sounds/menue-3,5)" in t3, "Ansage mit SpeechBackground")
+check('Playback(/etc/asterisk/cme/sounds/menue-3-v-1)' in t3 and "Set(IVR_FRAGE=/etc/asterisk/cme/sounds/menue-3-f-n22)" in t3
+      and "-f-1)" not in t3 and "-v-n22" not in t3 and "-n21)" not in t3, "Sätze nur, wo die Datei da ist")
+check(taste(ivr3, "n21") == ["Playback(transfer)", "Goto(von-geraet,21,1)"] and taste(ivr3, "n30") == ["Playback(transfer)", "Goto(von-geraet,30,1)"],
+      "Name führt über von-geraet zur Nummer")
+def ivr3_mit(m):
+    return kontexte(extensions(Daten(d.standorte, d.anschluesse, d.gruppen, d.rufnummern, [], d.postfaecher, menues=[*d.menues, m])))["ivr-3"]
+check(ivr3_mit({**sp, "sprache": False}) == ivr3_mit(menue(3, "202", {"1": {"action": "dial", "target": "21"}}, direct=False, ansage=True)),
+      "Erkennung aus: Zeilen wie ohne die neuen Felder")
 print("ok")
