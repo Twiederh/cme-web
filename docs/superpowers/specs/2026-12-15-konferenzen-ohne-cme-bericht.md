@@ -5,7 +5,7 @@ Stand 15.12.2026. Zum Plan `docs/superpowers/plans/2026-12-15-konferenzen-ohne-c
 ## Ergebnis
 Im Betrieb ohne CME gibt es Konferenzräume (Asterisk ConfBridge) mit denselben Einstellungen wie mit CME: Name, Nummer, PIN, Moderator-PIN, höchstens N Teilnehmer, Wartemusik, Ansage der Teilnehmerzahl. Verwaltet wird im Tab Anlage (Karte „Konferenzräume“, mit der Zahl der Teilnehmer gerade). Erreichbar sind sie intern über die Nummer, von draußen als Ziel einer Rufnummer und aus dem Ansagemenü über die Aktion „Konferenzraum“. Mit `ANLAGE=cme` (Standard) bleiben `extensions_conf.conf` und `confbridge_cme.conf` Zeichen für Zeichen gleich (Fixture `tests/daten/konferenz-cme-vorher.json` und `.conf`, aus dem unveränderten Code aufgenommen).
 
-Auf Branch `konferenzen-ohne-cme`, noch nicht in `main`. Das Zusammenführen startet die Anlage neu und geschieht erst nach Thomas' Ja, außerhalb eines Gesprächs.
+In `main`, noch nicht ausgerollt. Das Ausrollen startet die Anlage neu und geschieht erst nach Thomas' Ja, außerhalb eines Gesprächs.
 
 ## Was gebaut ist
 - **Kern `konferenz.py`:** Prüfung der Eingaben, Profile, Kontext `[conf-<id>]`, Teilnehmer aus `confbridge list`. `features.py` (CME) nutzt ihn; die Fehlertexte sind dieselben.
@@ -13,7 +13,7 @@ Auf Branch `konferenzen-ohne-cme`, noch nicht in `main`. Das Zusammenführen sta
 - **Wählplan:** `waehlplan.py` erzeugt die Zeilen in `[von-geraet]` und `[eigene]`, die Kontexte `[conf-<id>]` und `confbridge_anlage.conf`. Ohne Räume bleibt der Wählplan unverändert (`tests/daten/waehlplan-vorher.conf`).
 - **Asterisk:** `asterisk/etc-anlage/confbridge.conf` mit denselben Menüs wie `asterisk/etc/confbridge.conf` und `#include cme/confbridge_anlage.conf`. `asterisk/entrypoint.sh` legt eine leere Datei an, sonst scheitert das Include beim Start. Module: `bridge_softmix`, `app_confbridge`, `app_read`. Beim Neuladen kommt `app_confbridge` vor dem Wählplan.
 - **API und Oberfläche:** `/api/anlage/konferenz/...` in `anlage_asterisk.py`; Karte in `static/anlage.html/.js`; Räume als Ziel bei Rufnummern und als Aktion im Menü-Editor.
-- **Schutz:** Nummer Pflicht, 2 bis 5 Ziffern, frei unter Anschlüssen, Gruppen, Menüs und Räumen. Löschen oder Nummer ändern eines benutzten Raums: „Wird noch benutzt: Menü …, Rufnummer ….“
+- **Schutz:** Nummer Pflicht, 2 bis 5 Ziffern, frei unter Anschlüssen, Gruppen, Menüs und Räumen. Löschen eines benutzten Raums und Nummer ändern, solange eine Rufnummer darauf zeigt: „Wird noch benutzt: Menü …, Rufnummer ….“
 
 ## Geprüft
 | Prüfung | Ergebnis |
@@ -50,7 +50,6 @@ Oberfläche (Browser-Pane, Testanlage, 15.12.): Raum anlegen; Nummer 21 → „g
 - **Hotfix auf `main`** (575401d, `FILTER` mit `+`) kam beim Merge in den Branch.
 
 ## Bekannte Grenzen
-- **Nummernänderung strenger als nötig:** Sie wird auch abgelehnt, wenn nur ein Menü den Raum per ID benutzt (die Nummer spielt dort keine Rolle). Gewollt zurückgestellt.
 - **K2** prüft nicht, dass erst die dritte falsche PIN auflegt (DTMF während einer Ansage kann verloren gehen). **K3** unterscheidet Wartemusik nicht sicher von Stille-Paketen. **K4 bis K7** räumen bei einem Fehler nicht in `finally` auf. **K7**: Die Ziffern 1, 1, 0 im Raum schalten über das Menü stumm und wieder laut; das ist harmlos und wird nicht einzeln geprüft. `*8` ist nicht getestet.
 - **`los.sh`-Muster** `Unable to find` und `Unable to open` sind breit.
 - **`Failed to playback file`** von `app_confbridge` steht nicht in der Suche (erscheint, wenn ein Raum während einer Ansage gelöscht wird).

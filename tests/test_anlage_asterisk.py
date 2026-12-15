@@ -736,8 +736,12 @@ check(s == 200 and j["ok"], f"Menü mit Raum {j}")
 mnein("neu", "Konferenzraum auswählen.", number="202", keys={"1": {"action": "conf", "target": "99"}})
 r = c.delete(f"/api/anlage/konferenz/{rid}")
 check(r.status_code == 400 and "Wird noch benutzt: Rufnummer +4961875555, Menü Konfmenü." in r.get_json()["error"], f"Raum bleibt {r.get_json()}")
-check(c.delete("/api/anlage/menue/%d" % max(menues())).get_json()["ok"], "Menü weg")
 check(c.delete("/api/anlage/rufnummer/+4961875555").get_json()["ok"], "Rufnummer weg")
+ok("konferenz", str(rid), name="Besprechung", number="302", pin="1234", mpin="0987")
+check("exten => 302,1,Goto(conf-%d,s,1)" % rid in ext.read_text() and "Goto(conf-%d,s,1)" % rid in ext.read_text().split("[ivr-")[-1],
+      "Nummer ändern geht, wenn nur ein Menü per ID zeigt; das Menü springt weiter auf conf-<id>")
+ok("konferenz", str(rid), name="Besprechung", number="300", pin="1234", mpin="0987")
+check(c.delete("/api/anlage/menue/%d" % max(menues())).get_json()["ok"], "Menü weg")
 ami.ausgabe["confbridge list"] = f"Conference Bridge Name  Users  Marked  Locked?\n=====  =====\ncme-{rid}  2  0  unlocked\n"
 check(raeume()[rid]["aktiv"] == 2, "Teilnehmer aus confbridge list")
 ami.ausgabe.clear()

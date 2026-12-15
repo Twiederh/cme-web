@@ -254,7 +254,7 @@ async function api(path, opts = {}) {
     const ziel = (m) => D.rufnummern.filter(r => r.ziel === m.number).map(r => `<span class="mono">${esc(r.e164)}</span>`).join("<br>")
       || '<span class="muted">keine</span>';
     $("#menue-card").innerHTML = `<h2>Ansagemenüs <span class="count">(${D.menues.length})</span></h2>
-      <div class="body"><div class="hint">Ein Anrufer hört eine vorgelesene Ansage und kommt mit einer Taste zu einem Anschluss, einer Gruppe, einem Postfach oder einem
+      <div class="body"><div class="hint">Ein Anrufer hört eine vorgelesene Ansage und kommt mit einer Taste zu einem Anschluss, einer Gruppe, einem Postfach, einem Konferenzraum oder einem
         weiteren Menü. Eine Rufnummer führt zu einem Menü, indem man sie dort als Ziel wählt. Ein Menü hat eine eigene interne Nummer.</div></div>
       <table><thead><tr><th>Name</th><th>Nummer</th><th>Ansage</th><th>Rufnummern</th><th></th></tr></thead><tbody>
       ${D.menues.map(m => `<tr><td>${esc(m.name)}</td><td class="mono">${esc(m.number)}</td>

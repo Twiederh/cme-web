@@ -527,7 +527,8 @@ class AsteriskAnlage:
         name, nummer = _name(b), str(b.get("number") or "")
         if not alt or nummer != alt["number"]:
             self._frei(d, nummer)
-        if alt and nummer != alt["number"] and (stoert := self.raum_nutzer(d, alt)):
+        # Menüs springen per ID (conf-<id>), die Nummer ist ihnen gleich; nur Rufnummern zeigen auf die Nummer
+        if alt and nummer != alt["number"] and (stoert := [f"Rufnummer {x['e164']}" for x in d.rufnummern if x["ziel"] == alt["number"]]):
             raise AnlageError("Wird noch benutzt: " + ", ".join(stoert) + ".")
         try:
             inhalt = konferenz.einstellungen(b, {"default"})
