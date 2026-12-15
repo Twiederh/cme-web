@@ -24,7 +24,7 @@ Abläufe M1 bis M7 (Anruf vom simulierten Amt, Tasten per DTMF):
 - M7: intern das Menü wählen und eine Taste tippen.
 
 ## Nicht geprüft (offen)
-- **Oberfläche im Browser:** Karte „Ansagemenüs“ im Tab Anlage und der Tab mit CME nach dem Auslagern des Editors sind nur gelesen und mit `node --check` geprüft. Das Durchklicken auf der Testanlage steht noch aus (Stand dieses Berichts).
+- **Oberfläche im Tab Anlage:** am 15.12. im Browser auf der Testanlage durchgeklickt, ok: neues Menü anlegen („Gespeichert.“, Editor bleibt mit dem gespeicherten Menü offen), Aktionsliste ohne Warteschlange und Konferenz, Durchstellen-Ziel als Auswahl (21, 22, 23, 30), Ziel-Auswahl der Rufnummer mit Gruppe „Ansagemenüs“ und Verweis in beiden Karten, Löschen eines noch benutzten Menüs mit „Wird noch benutzt: Rufnummer …“ abgelehnt, Anhören liefert audio/wav, erneutes Öffnen zeigt die gespeicherten Werte. Offen: der Fehlerweg `ansage_fehler` im Browser (nur im Unit-Test) und der Tab mit CME nach dem Auslagern des Editors (braucht Thomas' CME, bisher nur gelesen und mit `node --check` geprüft).
 - **Mit CME an Thomas' Anlage:** nicht getestet. Nach dem Zusammenführen am Tab mit CME ein Menü öffnen und speichern, dann ein Anruf auf ein Menü.
 - **Tasten über die echte Leitung (Deutsche Giganetz):** ungeprüft. Ob der Provider DTMF als RFC 4733 schickt, ist offen. Sonst braucht die Leitung eine andere DTMF-Einstellung in `pjsip`.
 - **Echte Sprachausgabe (Piper):** auf der Testanlage nicht gelaufen, dort ersetzt `MENUE_SPRACHE_ERSATZ=1` sie durch 1 s Stille. Die erste Nutzung einer Stimme lädt sie aus dem Internet (60 bis 110 MB).
@@ -51,6 +51,7 @@ Ein Anrufer von draußen kommt über ein Menü nie nach draußen. Bewiesen durch
 - **`/api/anlage/sprache/probe`** macht aus anderen Fehlern als `MenueFehler` einen 500 ohne Meldung.
 - **`anlage_asterisk.py`** hat rund 790 Zeilen. Die Menüteile ließen sich in ein eigenes Modul auslagern.
 - **Tests:** M6 prüft `amt_gespraeche() == 1` (besser `<= 1`, kleiner Wettlauf), die Eingabe `0049…1234567` enthält die Tasten 2 und 3 (zeitabhängig), M2 und M5 warten nicht auf das Ende der Amt-Ansage.
+- **Platzhalter der Menünummer:** Ohne CME zeigt das Feld eine E.164-Nummer (4961874191280) statt einer internen wie 200. Nur Schönheitsfehler.
 - **Kein Hochladen** einer Ansage ohne CME, nur Text. Mit CME bleibt das Hochladen.
 - **Ohne Zeitpläne, Warteschlange, Konferenz und Spracherkennung** (eigener Schritt, siehe Entwurf).
 - **Zurück auf eine ältere Fassung** geht bei einer Anlage ohne CME nur mit der Sicherung der Datenbank: Das Schema steht jetzt auf Stand 5, ältere Images lehnen es ab. Anlagen mit CME sind nicht betroffen (Stand 1 genügt).
