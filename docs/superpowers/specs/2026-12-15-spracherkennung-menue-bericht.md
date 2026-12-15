@@ -14,7 +14,7 @@ Auf Branch `spracherkennung-menue`, noch nicht in `main`. Das Zusammenführen st
 - Oberfläche: Schalter „Spracherkennung“ und „Namen erkennen“, Stichwortfelder je Taste, Hinweise zu unbekannten Wörtern und zum Dienst (`static/menue.js`, beide Tabs).
 
 ## Befunde des Probelaufs (Aufgabe 1)
-- **Weg 2 (AEAP, Mithören während der Ansage) funktioniert:** 10 von 10 Testwörtern richtig, die Ansage bricht beim Treffer ab (Ergebnis 2,4–2,7 s ab SpeechBackground, davon ~0,5–0,7 s Wortende), Tasten 2 und 21 kommen an.
+- **Weg 2 (AEAP, Mithören während der Ansage) funktioniert:** 10 von 10 Testwörtern richtig, die Ansage bricht beim Treffer ab (Ergebnis 2,4–2,7 s ab SpeechBackground, davon 0,7 s Wortende), Tasten 2 und 21 kommen an.
 - **Codec:** Der Name im AEAP-Setup ist bei 8 und 16 kHz gleich `slin`, der Dienst sieht die Rate nicht. Mit `codecs=slin16` liefert Asterisk immer 16 kHz. Vosk rechnet nicht selbst um (Rate 8000 am 16-kHz-Modell: „Sampling frequency mismatch“).
 - **Tasten:** `SpeechBackground` sammelt sie als ein Ergebnis mit Grammatik `dtmf` (Bewertung 1000), nach jeder Ziffer wartet es `TIMEOUT(digit)` (Vorgabe 5 s), `#` beendet sofort. Die erste Taste stoppt die Ansage, danach geht kein Ton mehr an den Dienst. Ein eigenes `WaitExten` ist nicht nötig.
 - **Wortschatz:** Wörter müssen im Modell stehen (`küche`, nicht `kueche`), sonst ignoriert Vosk sie still. Deshalb `GET /woerter` und der Hinweis im Editor; Bindestrich wird zu Leerzeichen (Vosk kennt keine Bindestrich-Wörter).
@@ -40,6 +40,7 @@ Abläufe M8 bis M21 (Anruf vom simulierten Amt, gesprochene Testwörter mit Pipe
 - M14: `*` und `#` als Tasten (Terminator `A`).
 - M15: Dienst gestoppt → Menü wie ohne Erkennung; nach Neustart erkennt es wieder.
 - M16: Dienst mitten im Gespräch getötet → Anrufer hängt nicht, Taste 1 führt weiter (21 klingelt 11,7 s nach dem Annehmen).
+- M16b: Dienst während der ersten Ansage getötet, keine Taste bis nach der Wiederholung → die Ansage läuft in der Wiederholung wieder (kein sofortiges Durchlaufen aller Wiederholungen), Taste 1 stellt durch. Dafür baut das Menü die Sitzung vor jeder Wiederholung ab (`t`/`i`), SpeechCreate wird neu versucht und fällt auf „ohne Erkennung“ zurück.
 - M17: gelöschter Anschluss („tobias“) → „ungültig“, keiner klingelt.
 - M18: sechs Anrufe gleichzeitig: `set` 154–293 ms (Fenster 1 s), Ergebnis 3,2–3,9 s statt 2,4–2,7 s.
 - M19: zweimal Rauschen während der Ansage → die Ansage läuft weiter, kein „ungültig“.
@@ -77,8 +78,18 @@ Sprache führt nur dorthin, wo Taste oder Durchwahl hinkäme:
 - **Name mit Nummer = Taste** geht zur Taste. „Ja“ bei der Nachfrage gilt unabhängig von der Bewertung.
 - **Umbenennen** eines Anschlusses liest die Sätze nicht neu vor, der alte Satz spielt bis zum nächsten Speichern. Verwaiste Sätze bleiben bis dahin liegen.
 - **Die Tastensperre** hängt an `set ziele` vor jedem `SpeechBackground`; die Zeitreserve von M21 (3,2 s gegen 4 s) ist knapp. Im ERSATZ-Modus sind die Sätze weiter 1 s Stille (nicht trivial zu ändern).
+- **Durchwahl-Sprachmenüs** warten nach der letzten Taste immer `TIMEOUT(digit)` (2 s), weil `SpeechBackground` die Tasten selbst sammelt; `WaitExten` löste eindeutige Einzeltasten sofort auf.
+- **CME-Betrieb, Wortliste:** `extensions_cme.conf` wird nur beim Speichern eines Menüs (oder Ändern der Menüliste) neu geschrieben, nicht bei Änderungen der DNs auf der CME. Wird ein DN gelöscht oder umbenannt, wählt `n<Nummer>` (Name ohne Durchwahl) eine tote Nummer, bis ein Menü wieder gespeichert wird. Ohne CME entsteht die Wortliste dagegen mit jedem Schreiben des Wählplans neu.
+- **Länge der Wortliste:** `Set(SPEECH_ENGINE(ziele)=…)` wächst mit den Namen; Asterisks Puffer für Anwendungsdaten ist begrenzt (vermutlich ~8 KB). Bei Hunderten Anschlüssen und Gruppen mit Namen prüfen.
+- **Stille bei gestopptem Dienst:** die ~3,2 s (M21) gelten für die feste IP der Anlage (`anlage-sprache`, niemand antwortet, Zeitlimit 2 s). Im CME-Stack (Name `sprache`) scheitert die Namensauflösung eines gestoppten Dienstes sofort, das Menü beginnt dort schneller.
 - **`repeat`** bei „keine/falsche Eingabe“ läuft weiter endlos (von der CME geerbt).
 
-## Ergänzungen (aus CLAUDE.md hierher)
-- **Sätze:** `inhalt.erzeugt_saetze` merkt Text und Stimme jedes Satzes (`satz_stempel`). Beim Umbenennen eines Ziels ist die Wortliste im Wählplan sofort neu, nur die Sätze gelten als veraltet.
-- **Messwerte (Testanlage, ein Kern):** Ergebnis 2,4–2,7 s ab SpeechBackground (davon 0,7 s Stille), bei sechs gleichzeitigen Anrufen 3,2–3,9 s; das 1-s-Fenster für `set` einzeln 25–47 ms, bei sechs gleichzeitig 154–293 ms.
+## Ergänzungen: Sätze und Messwerte
+- **Sätze:** `inhalt.erzeugt_saetze` merkt Text, Stimme und Tempo jedes Satzes (`satz_stempel`). Beim Umbenennen eines Ziels ist die Wortliste im Wählplan sofort neu, nur die Sätze gelten als veraltet.
+- **Messwerte (Testanlage, ein Kern):** Ergebnis 2,4–2,7 s ab SpeechBackground (davon 0,7 s Stille); das 1-s-Fenster für `set` einzeln 25–47 ms. Sechs gleichzeitig: M18.
+
+## Einführen (Merge nach `main`)
+1. Erst nach Thomas' Ja und außerhalb eines Gesprächs: Portainer deployt nach dem Push selbst neu.
+2. Nach dem Push zuerst den Image-Build der Actions abwarten, erst dann in Portainer „Pull and redeploy“. Sonst startet `cme-sprache` mit dem alten Image ohne `sprache_dienst.py` und läuft in einer Schleife (harmlos, hört nach dem neuen Image auf).
+3. `docker-compose.anlage.yml` hat im Netz `anlage` ein neues `ip_range`; das kann Docker veranlassen, das Netz neu anzulegen. Einmal gegen den laufenden Anlage-Stack prüfen (`docker compose up -d` im Wartungsfenster, Container danach erreichbar?).
+4. Neue Dienste und Schalter in Tab Anlage bzw. Ansagemenü zuerst mit einem Testmenü prüfen; ohne Haken bei „Spracherkennung“ ändert sich nichts.
