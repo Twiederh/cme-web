@@ -134,15 +134,19 @@ check(r["keys"]["2"]["stichworte"] == ["Verkauf", "Bestellung"], "Stichworte als
 check("stichworte" not in r["keys"]["3"], "leere Stichworte nicht gespeichert")
 r = ps({"sprache": False, "keys": {"1": {"action": "hangup", "stichworte": ["Ende"]}}})
 check(r["sprache"] is False and r["keys"]["1"]["stichworte"] == ["Ende"], "sprache aus: Stichworte bleiben")
-check(fehler(lambda: ps({"keys": {"1": {"action": "hangup", "stichworte": ["Verkauf"]},
+check(fehler(lambda: ps({"sprache": True, "keys": {"1": {"action": "hangup", "stichworte": ["Verkauf"]},
                                   "2": {"action": "repeat", "stichworte": ["verkauf"]}}}), "Stichwort", "verkauf", "doppelt"),
       "Stichwort an zwei Tasten abgelehnt")
 check(fehler(lambda: ps({"namen": True, "sprache": True, "keys": {"1": {"action": "hangup", "stichworte": ["Küche"]}}}),
              "Küche", "Name"), "Stichwort = Name eines erreichbaren Ziels abgelehnt")
 check(fehler(lambda: ps({"namen": True, "sprache": True, "keys": {"1": {"action": "dial", "target": "22", "stichworte": ["Thomas"]}}}),
              "Thomas"), "Stichwort = Name eines anderen Ziels als dem eigenen abgelehnt")
-check(ps({"namen": False, "keys": {"1": {"action": "hangup", "stichworte": ["Küche"]}}})["keys"]["1"]["stichworte"] == ["Küche"],
+check(ps({"sprache": True, "namen": False, "keys": {"1": {"action": "hangup", "stichworte": ["Küche"]}}})["keys"]["1"]["stichworte"] == ["Küche"],
       "Namen aus: Stichwort gleich Name erlaubt")
+r = ps({"sprache": False, "namen": True, "keys": {"1": {"action": "hangup", "stichworte": ["Küche"]},
+                                                 "2": {"action": "repeat", "stichworte": ["küche"]}}})
+check(r["keys"]["1"]["stichworte"] == ["Küche"] and r["keys"]["2"]["stichworte"] == ["küche"],
+      "sprache aus: kein Abgleich (doppelt, Name), Stichworte bleiben")
 check(fehler(lambda: ps({"keys": {"1": {"action": "hangup", "stichworte": ["aa", "bb", "cc", "dd", "ee", "ff"]}}}), "5"), "höchstens 5 Stichworte")
 for falsch in ("a", "x" * 31, "Büro 2", "a,b;", "Café", "--"):
     check(fehler(lambda: ps({"keys": {"1": {"action": "hangup", "stichworte": [falsch]}}}), "Stichwort"),
@@ -154,19 +158,20 @@ check(fehler(lambda: ps({"keys": {"1": {"action": "hangup", "stichworte": 5}}}),
 # --- wort
 check(menue.wort("Büro 2") == "büro", "wort: Büro 2")
 check(menue.wort("21") is None, "wort: 21")
-check(menue.wort("Fax-Gerät") == "fax-gerät", "wort: Fax-Gerät")
+check(menue.wort("Fax-Gerät") == "fax gerät", "wort: Fax-Gerät, Bindestrich wird Leerzeichen")
 check(menue.wort("ABC") == "abc", "wort: ABC")
 check(menue.wort("Küche") == "küche" and menue.wort("Straße") == "straße", "wort: Umlaute und ß bleiben")
 check(menue.wort("  Thomas   Wiederhold ") == "thomas wiederhold", "wort: Leerzeichen")
 check(menue.wort("X 1") is None and menue.wort("") is None and menue.wort("-") is None, "wort: zu kurz")
-check(menue.wort("Fax - Gerät:|") == "fax-gerät", "wort: Sonderzeichen raus")
+check(menue.wort("Fax - Gerät:|") == "fax gerät", "wort: Sonderzeichen raus")
 
 # --- treffer, saetze, satz_datei
 BSP = {"id": 7, "name": "Haupt", "sprache": True, "namen": True, "direct": False, "timeout": 5, "repeats": 2,
        "keys": {"1": {"action": "dial", "target": "21", "stichworte": ["Chef"]},
                 "2": {"action": "ivr", "target": "3", "stichworte": ["Verkauf"]}}, **AUF}
 NB = {"21": "Thomas"}
-check(menue.treffer(BSP, NB) == {"chef": "1", "thomas": "21", "verkauf": "2"}, "treffer: Stichworte und Namen")
+check(menue.treffer(BSP, NB) == {"chef": "1", "thomas": "n21", "verkauf": "2"}, "treffer: Stichworte und Namen (n<Nr> ohne Durchwahl)")
+check(menue.treffer({**BSP, "direct": True}, NB) == {"chef": "1", "thomas": "21", "verkauf": "2"}, "treffer: mit Durchwahl deren Nummer")
 check(menue.treffer({**BSP, "namen": False}, NB) == {"chef": "1", "verkauf": "2"}, "treffer: ohne Namen")
 check(menue.treffer({**BSP, "keys": {"5": {"action": "hangup", "stichworte": ["Thomas"]}}}, NB) == {"thomas": "5"},
       "treffer: Stichwort hat Vorrang vor Name")
@@ -174,9 +179,10 @@ check(menue.treffer(BSP, {"21": "Thomas", "25": "Thomas", "26": "42"}) == {"chef
       "treffer: doppelte und unsprechbare Namen fallen heraus")
 s = menue.saetze(BSP, NB)
 check(s == {"1": {"verbinden": "Ich verbinde mit Thomas.", "frage": "Thomas, richtig? Sagen Sie Ja oder drücken Sie die 1."},
-            "21": {"verbinden": "Ich verbinde mit Thomas.", "frage": "Thomas, richtig? Sagen Sie Ja oder drücken Sie die 1."},
+            "n21": {"verbinden": "Ich verbinde mit Thomas.", "frage": "Thomas, richtig? Sagen Sie Ja oder drücken Sie die 1."},
             "2": {"verbinden": None, "frage": "Verkauf, richtig? Sagen Sie Ja oder drücken Sie die 1."}}, "saetze")
 check(menue.satz_datei("/s/menue", 7, "v", "21") == "/s/menue-7-v-21", "satz_datei")
+check(menue.satz_datei("/s/menue", 7, "v", "n21") == "/s/menue-7-v-n21", "satz_datei: Name ohne Durchwahl")
 check(menue.satz_datei("ivr", 3, "f", "*") == "ivr-3-f-stern" and menue.satz_datei("ivr", 3, "f", "#") == "ivr-3-f-raute",
       "satz_datei: * und #")
 
@@ -196,25 +202,30 @@ z = kontexte([BSP], ["21", "22"], akt, lambda m: "/s/menue-7", vorspann=["Set(X=
 txt = "\n".join(z)
 print(txt)
 check("SpeechCreate(sprache)" in txt, "SpeechCreate")
-check("Set(SPEECH_ENGINE(ziele)=chef:1|thomas:21|verkauf:2)" in txt, "ziele sortiert")
+check("Set(SPEECH_ENGINE(ziele)=chef:1|thomas:n21|verkauf:2)" in txt, "ziele sortiert, Name als n21")
+check("Set(IVR_WAHL=${FILTER(0123456789*#n,${SPEECH_TEXT(0)})})" in txt, "Ergebnis gefiltert")
 check("DIALPLAN_EXISTS(ivr-7," in txt, "Ergebnis nur auf vorhandene Zeile")
 i_create, i_bg = txt.index("SpeechCreate(sprache)"), txt.index("Background(/s/menue-7)")
 check('GotoIf($["${ERROR}" = "1"]?aus)' in txt and txt.index("(aus)") < i_bg and "(ohne),Background(/s/menue-7)" in txt
       and txt.index("WaitExten(5)") > i_bg, "Rückfall Background/WaitExten nach gescheitertem SpeechCreate")
 check("SpeechBackground(/s/menue-7,5)" in txt, "Ansage mit SpeechBackground")
 check("Set(SPEECH_ENGINE(ziele)=ja:1|nein:0)" in txt and "SpeechBackground(${IVR_FRAGE},5)" in txt, "Nachfrage mit ja/nein")
-check("Set(IVR_FRAGE=/s/menue-7-f-21)" in txt and "Playback(/s/menue-7-v-21)" in txt and "-v-2)" not in txt
+check("Set(IVR_FRAGE=/s/menue-7-f-n21)" in txt and "Playback(/s/menue-7-v-n21)" in txt and "-v-2)" not in txt
       and "-f-2)" not in txt, "Sätze nur, wo vorhanden")
 check("$[0${SPEECH_SCORE(0)} >= 700]" in txt, "Schwelle SICHER")
-check("exten => 21,1,Goto(dial,21)" in z, "Name ohne Durchwahl: Zeile der Nummer erzeugt")
-check(not any(l.startswith("exten => 22,") for l in z), "nur Nummern mit Namen bekommen eine Zeile")
+check("exten => n21,1,Goto(dial,21)" in z, "Name ohne Durchwahl: eigene Zeile n21")
+check(not any(l.startswith(("exten => 21,", "exten => 22,", "exten => n22,")) for l in z),
+      "ohne Durchwahl keine Zeile, die Tasten erreichen; n nur für Namen")
 check(not any(l.startswith(("exten => 110", "exten => 112", "exten => *98", "exten => _")) for l in z),
       "keine Zeile 110/112/*98/Muster")
-check("(menu)" in txt and "Set(SPEECH_DTMF_MAXLEN=1)" in txt, "menu-Marke, eine Taste ohne Durchwahl")
+check("(menu)" in txt and "Set(SPEECH_DTMF_MAXLEN=1)" in txt and "Set(SPEECH_DTMF_TERMINATOR=#)" in txt,
+      "menu-Marke, eine Taste ohne Durchwahl, # beendet")
 check(txt.count("SpeechDestroy()") == 3, "SpeechDestroy beim Durchstellen, bei t und i")
 mit_dw = "\n".join(kontexte([{**BSP, "direct": True, "keys": {**BSP["keys"], "#": {"action": "hangup"}}}],
                              ["21", "22"], akt, lambda m: "beep", namen=NB, satz=satz))
 check("Set(SPEECH_DTMF_MAXLEN=)" in mit_dw and "Set(SPEECH_DTMF_TERMINATOR=A)" in mit_dw and "exten => 22,1" in mit_dw,
       "Durchwahl: mehrere Ziffern, # als Taste")
+check("thomas:21|" in mit_dw and "exten => 21,1,Goto(dial,21)" in mit_dw and "n21" not in mit_dw,
+      "Durchwahl: Name springt auf die Zeile der Nummer")
 leer = {**BSP, "namen": False, "keys": {"1": {"action": "hangup"}}}
 check("Speech" not in "\n".join(kontexte([leer], [], akt, lambda m: "beep", namen=NB)), "sprache ohne Wörter: wie bisher")

@@ -90,10 +90,11 @@ def pruefen(body: dict, menues: list[dict], eigenes: dict | None,
             if worte := _stichworte((roh or {}).get("stichworte"), f"Taste {k}"):
                 a["stichworte"] = worte
             keys[k] = a
-    mit_namen = bool(body.get("namen"))
-    _stichworte_abgleichen(keys, namen if mit_namen else {})
+    mit_namen, sprache = bool(body.get("namen")), bool(body.get("sprache"))
+    if sprache:     # aus: Stichworte bleiben gespeichert, geprüft wird beim Einschalten
+        _stichworte_abgleichen(keys, namen if mit_namen else {})
     return {"name": name, "number": number, "timeout": timeout, "repeats": repeats,
-            "direct": bool(body.get("direct")), "sprache": bool(body.get("sprache")), "namen": mit_namen, "keys": keys,
+            "direct": bool(body.get("direct")), "sprache": sprache, "namen": mit_namen, "keys": keys,
             "on_timeout": act(body.get("on_timeout"), "Keine Eingabe", False) or {"action": "hangup"},
             "on_invalid": act(body.get("on_invalid"), "Falsche Eingabe", False) or {"action": "hangup"}}
 
@@ -135,16 +136,16 @@ def _stichworte_abgleichen(keys: dict, namen: dict[str, str]) -> None:
 
 
 def wort(s: str) -> str | None:
-    """Name oder Stichwort für die Wortliste der Erkennung: klein, Umlaute und ß bleiben, nur Buchstaben,
-    Leerzeichen und Bindestrich. Weniger als 2 Buchstaben: None (lässt sich nicht sprechen)."""
-    t = "".join(c if c.isalpha() or c == "-" else " " for c in str(s or "").lower())
-    t = re.sub(r"-+", "-", re.sub(r"\s*-\s*", "-", " ".join(t.split())))
-    t = " ".join(x.strip("-") for x in t.split() if x.strip("-"))
+    """Name oder Stichwort für die Wortliste der Erkennung: klein, Umlaute und ß bleiben, nur Buchstaben und
+    einzelne Leerzeichen (Bindestriche werden Leerzeichen, Vosk kennt keine Wörter mit Bindestrich).
+    Weniger als 2 Buchstaben: None (lässt sich nicht sprechen)."""
+    t = " ".join("".join(c if c.isalpha() else " " for c in str(s or "").lower()).split())
     return t if sum(c.isalpha() for c in t) >= 2 else None
 
 
 def treffer(m: dict, namen: dict[str, str]) -> dict[str, str]:
-    """Wortliste eines Menüs: Wort -> Extension. Stichworte -> ihre Taste; bei m["namen"] Name -> Nummer.
+    """Wortliste eines Menüs: Wort -> Extension. Stichworte -> ihre Taste; bei m["namen"] Name -> Nummer
+    (mit Durchwahl deren Zeile, sonst eine eigene Zeile n<Nummer>, die keine Taste erreicht).
     Stichworte haben Vorrang. Namen, die zwei Nummern hätten oder sich nicht sprechen lassen, fallen heraus."""
     out: dict[str, str] = {}
     if m.get("namen"):
@@ -152,7 +153,8 @@ def treffer(m: dict, namen: dict[str, str]) -> dict[str, str]:
         for nr, n in namen.items():
             if (w := wort(n)) is not None:
                 nummern.setdefault(w, set()).add(nr)
-        out = {w: next(iter(nrs)) for w, nrs in nummern.items() if len(nrs) == 1}
+        vor = "" if m.get("direct") else "n"
+        out = {w: vor + next(iter(nrs)) for w, nrs in nummern.items() if len(nrs) == 1}
     for k, a in m.get("keys", {}).items():
         if a.get("action"):
             for s in a.get("stichworte", []):
@@ -171,7 +173,7 @@ def saetze(m: dict, namen: dict[str, str]) -> dict[str, dict]:
             erstes = (a.get("stichworte") or [None])[0]
             name = (namen.get(a.get("target", "")) if dial else None) or erstes or namen.get(ext) or ext
         else:
-            dial, name = True, namen.get(ext) or ext
+            dial, name = True, namen.get(ext.removeprefix("n")) or ext
         out[ext] = {"verbinden": VERBINDEN.format(name) if dial else None, "frage": FRAGE.format(name)}
     return out
 
@@ -214,13 +216,18 @@ def kontexte(menues: list[dict], durchwahl: list[str], aktion: Callable[[dict], 
                 lines = aktion(a)
                 out.append(f"exten => {key},1,{lines[0]}")
                 out += [f" same => n,{l}" for l in lines[1:]]
-        # Durchwahl: nur die internen Rufnummern, keine beliebigen Ziele. Ein erkannter Name springt auf dieselbe
-        # Zeile, deshalb gibt es sie für Namen auch ohne Durchwahl per Taste.
-        nummern = durchwahl if ivr.get("direct") else [n for n in durchwahl if n in ziele.values()]
-        for num in nummern:
-            if num not in ivr["keys"] or not ivr["keys"][num].get("action"):
-                lines = aktion({"action": "dial", "target": num})
-                out.append(f"exten => {num},1,{lines[0]}")
+        if ivr.get("direct"):
+            # Durchwahl: nur die internen Rufnummern, keine beliebigen Ziele
+            for num in durchwahl:
+                if num not in ivr["keys"] or not ivr["keys"][num].get("action"):
+                    lines = aktion({"action": "dial", "target": num})
+                    out.append(f"exten => {num},1,{lines[0]}")
+                    out += [f" same => n,{l}" for l in lines[1:]]
+        else:
+            # erkannte Namen ohne Durchwahl: eigene Zeile n<Nummer>, Tasten erreichen sie nicht
+            for ext in sorted({e for e in ziele.values() if e.startswith("n")}):
+                lines = aktion({"action": "dial", "target": ext[1:]})
+                out.append(f"exten => {ext},1,{lines[0]}")
                 out += [f" same => n,{l}" for l in lines[1:]]
         repeats = int(ivr.get("repeats", 2))
         for ex, act, pre in (("t", ivr.get("on_timeout") or {}, None),
@@ -248,7 +255,9 @@ def _hoeren(ivr: dict, ziele: dict[str, str], ansage: str, satz: Callable[[dict,
     f = [(e, p) for e in exts if (p := satz(ivr, "f", e))]
     zeilen = [
         f"Set(SPEECH_DTMF_MAXLEN={'' if ivr.get('direct') else 1})",
-        f"Set(SPEECH_DTMF_TERMINATOR={'A' if '#' in ivr['keys'] else ''})",
+        # '#' beendet sonst die Eingabe; ist es eine Taste, beendet A (kommt praktisch nie). Immer setzen: die
+        # Variable geht ins nächste Menü mit, leer schaltete das Ende per # ab
+        f"Set(SPEECH_DTMF_TERMINATOR={'A' if '#' in tasten else '#'})",
         "Set(IVR_SPRACHE=)",
         '(menu)GotoIf($["${IVR_SPRACHE}" = "1"]?hoeren)',
         'GotoIf($["${IVR_SPRACHE}" = "0"]?ohne)',
@@ -258,7 +267,7 @@ def _hoeren(ivr: dict, ziele: dict[str, str], ansage: str, satz: Callable[[dict,
         "(hoeren)Set(SPEECH_ENGINE(ziele)=" + "|".join(f"{w}:{e}" for w, e in sorted(ziele.items())) + ")",
         f"SpeechBackground({ansage},{timeout})",
         "GotoIf($[0${SPEECH(results)} = 0]?t,1)",
-        "Set(IVR_WAHL=${SPEECH_TEXT(0)})",
+        "Set(IVR_WAHL=${FILTER(0123456789*#n,${SPEECH_TEXT(0)})})",
         f"GotoIf(${{DIALPLAN_EXISTS({ctx},${{IVR_WAHL}},1)}}?:i,1)",
         'GotoIf($["${SPEECH_GRAMMAR(0)}" = "dtmf"]?gehe)',
         f"GotoIf($[0${{SPEECH_SCORE(0)}} >= {SICHER}]?sicher)",
