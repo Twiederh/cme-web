@@ -11,15 +11,16 @@ Anschlüsse und Gruppen haben im Betrieb ohne CME ein Postfach. Nachrichten gibt
 | Ablauf | Ergebnis |
 |---|---|
 | Nachrichtenanzeige am Gigaset N610 | ok, von Hand ausgelöst |
-| Nachricht über die Deutsche Giganetz, App, `*98`, Löschen, Anzeige aus | offen |
-| Knopf „Voicemail“ an Mac und iPhone, das andere Gerät verstummt | offen |
-| „Nicht stören“ auf allen Geräten | offen |
+| Nachricht über die Deutsche Giganetz, App, `*98`, Löschen, Anzeige aus | ok (15.12.) |
+| Knopf „Voicemail“ an Mac und iPhone, das andere Gerät verstummt | ging nicht, behoben, erneut offen |
+| „Nicht stören“ auf allen Geräten | ok (15.12.) |
 | E-Mail über einen echten Mailserver, mit und ohne Abschrift | offen |
 
 Alles andere ist nur mit Test-Telefonen geprüft (Abläufe V1 bis V15 in `tests/anlage/los.sh`).
 
 ## Was dabei auffiel
 - **Anrufer landete nach dem Gespräch im Postfach**, wenn das Gespräch vorher übernommen worden war. Behoben, Ablauf V14.
+- **Knopf „Voicemail“ ging nicht** (Abnahme 15.12.): Die Apps holen ihre Einstellungen nur beim Start. War da noch kein Postfach angelegt, kannten sie keine Nummer für den Knopf und schickten „besetzt“, die übrigen Geräte klingelten weiter. Ohne CME bekommen die Apps die Nummer jetzt immer. Wer schon vorher eingerichtet war, muss die App einmal neu starten.
 - **Falsche Nachricht gelöscht:** Asterisk merkt sich beim Abhören am Telefon Plätze, nicht Nachrichten, und löscht erst beim Auflegen. Löschte währenddessen jemand in der App, verschwand eine Nachricht, die niemand gelöscht hatte. Jetzt hört immer nur einer ein Postfach am Telefon ab, und die App lehnt Löschen und Verschieben solange ab. Ablauf V15. **Mit der CME besteht der Fehler vermutlich weiter**, die Voicemail dort arbeitet genauso und wurde nicht geändert.
 
 ## Bekannte Grenzen

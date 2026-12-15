@@ -104,7 +104,9 @@ def register(app, an) -> None:
         return jsonify(msg_action(box, folder, file, {"Action": "VoicemailMove", "ToFolder": to}))
 
     app.config["VOICEMAIL"] = {"settings": settings, "numbers": an.numbers, "mbid": lambda n: n,
-                               "enabled": lambda: bool(postfaecher(an.daten())), "messages": messages,
+                               # immer: Die Apps holen die Nummer für den Knopf „Voicemail“ nur beim Start, ein später angelegtes Postfach
+                               # kennten sie sonst nicht. Ohne Postfach beendet der Knopf das Klingeln trotzdem (Kamailio: 603).
+                               "enabled": lambda: True, "messages": messages,
                                "msg_path": msg_path, "msg_action": msg_action,
                                # nur ohne CME: mehrere Postfächer je Nummer, feste Kennungen
                                "boxes": boxes, "name": name, "gruppe": gruppe, "kennung": RE_KENNUNG}
