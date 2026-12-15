@@ -67,7 +67,7 @@
       <select name="action" style="width:auto">${acts.map(k => `<option value="${k}" ${k === cur ? "selected" : ""}>${esc(ACTION_LABEL[k])}</option>`).join("")}</select>
       <span class="tgt" style="width:auto;flex:1">${targetField(opt, cur, a?.target || "", ownId)}</span>
       ${name.startsWith("key:") ? `<input name="stichworte" class="stw" value="${esc((a?.stichworte || []).join(", "))}" maxlength="170" placeholder="Stichworte, z. B. Vertrieb, Verkauf"
-        title="Wörter, bei denen der Anrufer zu dieser Taste kommt (höchstens 5, durch Komma getrennt)" style="width:200px"${sprache ? "" : " hidden"}>` : ""}</div>`;
+        title="Wörter, bei denen der Anrufer zu dieser Taste kommt (höchstens 5, durch Komma getrennt)" style="width:200px"${sprache && cur ? "" : " hidden"}>` : ""}</div>`;
   }
 
   const ttsBody = (f) => ({ text: f.text.value, voice: f.voice.value, speed: f.speed.value });
@@ -120,13 +120,21 @@
     </div>`;
   }
 
+  // Wörter ohne Wortschatz: Stichworte lassen sich ändern, Namen von Anschlüssen und Gruppen nur dort umbenennen
+  function unbekanntText(unb, namen) {
+    unb = unb || []; namen = namen || [];
+    const stich = unb.filter(w => !namen.includes(w)), nam = unb.filter(w => namen.includes(w));
+    return [stich.length ? `Diese Wörter kennt die Erkennung nicht: ${stich.join(", ")} – bitte ein anderes Wort wählen.` : "",
+            nam.length ? `Diese Namen kennt die Erkennung nicht: ${nam.join(", ")} – Anschluss bzw. Gruppe umbenennen.` : ""].filter(Boolean);
+  }
+
   // Hinweise zur Spracherkennung: Dienst nicht erreichbar, Stichworte ohne Wortschatz
   function erkennungHinweise(A, v) {
     const aus = v.sprache && A.tts && A.tts.erkennung === false;
-    const unb = Array.isArray(v.unbekannt) ? v.unbekannt : [];
+    const unb = v.sprache && Array.isArray(v.unbekannt) ? unbekanntText(v.unbekannt, v.unbekannt_namen) : [];
     return `<div id="erkennung-hinweis">
       ${aus ? '<div class="hint">Spracherkennung nicht erreichbar – Tasten gehen weiter.</div>' : ""}
-      ${v.sprache && unb.length ? `<div class="hint">Diese Wörter kennt die Erkennung nicht: ${esc(unb.join(", "))} – bitte ein anderes Wort wählen.</div>` : ""}
+      ${unb.map(t => `<div class="hint">${esc(t)}</div>`).join("")}
     </div>`;
   }
 
@@ -193,13 +201,18 @@
     const sp = ed.querySelector("[name=speed]");
     if (sp) sp.addEventListener("input", () => { ed.querySelector("#tts-speed-v").textContent = `${Math.round(sp.value * 100)} %`; });
     const spr = ed.querySelector("[name=sprache]"), nam = ed.querySelector("[name=namen]");
-    if (spr) spr.addEventListener("change", () => {   // Stichwort-Felder und „Namen erkennen“ nur mit Spracherkennung
-      ed.querySelectorAll(".stw").forEach(i => { i.hidden = !spr.checked; });
+    // Stichwort-Felder nur mit Spracherkennung und nur bei Tasten mit Aktion (sonst ginge der Text still verloren)
+    const stwZeigen = () => ed.querySelectorAll(".ln[data-act] .stw").forEach(i => {
+      i.hidden = !(spr && spr.checked) || !i.closest(".ln").querySelector("[name=action]").value;
+    });
+    if (spr) spr.addEventListener("change", () => {   // „Namen erkennen“ nur mit Spracherkennung
+      stwZeigen();
       nam.disabled = !spr.checked;
       if (!spr.checked) nam.checked = false;
     });
     ed.querySelectorAll(".ln[data-act] select[name=action]").forEach(sel => sel.addEventListener("change", () => {
       sel.closest(".ln").querySelector(".tgt").innerHTML = targetField(opt, sel.value, "", id);
+      stwZeigen();
     }));
     if (!ed._menueBound) { ed._menueBound = true; binden(ed); }
     ed.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -221,10 +234,10 @@
         await opt.nachSpeichern(j.id);
         const neu = aktuell();
         if (j.ansage_fehler) {
-          showMsg(neu.querySelector("#m-ivr"), false, `Menü gespeichert, aber die Ansage ließ sich nicht erzeugen: ${j.ansage_fehler}${(j.unbekannt || []).length ? `\nDiese Wörter kennt die Erkennung nicht: ${j.unbekannt.join(", ")} – bitte ein anderes Wort wählen.` : ""}\nMit „Ansage erneut erzeugen“ noch einmal versuchen.`);
+          showMsg(neu.querySelector("#m-ivr"), false, `Menü gespeichert, aber die Ansage ließ sich nicht erzeugen: ${j.ansage_fehler}${unbekanntText(j.unbekannt, j.unbekannt_namen).map(t => `\n${t}`).join("")}\nMit „Ansage erneut erzeugen“ noch einmal versuchen.`);
           return;
         }
-        const unb = (j.unbekannt || []).length ? `\n\nDiese Wörter kennt die Erkennung nicht: ${j.unbekannt.join(", ")} – bitte ein anderes Wort wählen.` : "";
+        const unb = unbekanntText(j.unbekannt, j.unbekannt_namen).map(t => `\n\n${t}`).join("");
         showMsg(neu.querySelector("#m-ivr"), true, "Gespeichert." + unb + (j.config?.length ? `\n\n${j.config.join("\n")}` : "") +
           (j.warnung ? `\n\n${j.warnung}` : "") + (id || !opt.hochladen ? "" : "\n\nJetzt kannst du unten die Ansage hochladen."));
       } else if (f.id === "f-ivr-tts") {

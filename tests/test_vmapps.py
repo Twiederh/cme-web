@@ -55,8 +55,8 @@ check(r.status_code == 200 and j["ok"] and j["ansage_fehler"] == "" and not j["a
       f"Menü ohne Erkennung gespeichert {j.get('error')}")
 check(saetze_da(alt) == [] and "Speech" not in ext.read_text() and gelesen == [], "ohne Erkennung keine Sätze, kein Speech")
 a = apps()
-check(a["tts"]["erkennung"] is False and ivr(alt)["unbekannt"] == [] and not ivr(alt)["ansage_veraltet"],
-      "Dienst nicht erreichbar: erkennung falsch")
+check(a["tts"]["erkennung"] is None and ivr(alt)["unbekannt"] == [] and not ivr(alt)["ansage_veraltet"],
+      "kein Menü mit Spracherkennung: der Dienst wird nicht gefragt")
 
 # Stichwort gleich dem Namen einer DN: abgelehnt
 SP = {"name": "Haupt", "number": "8302", "sprache": True, "namen": True,
@@ -98,7 +98,7 @@ def kaputt(self, *a):
 menue.Sprache.vorlesen = kaputt
 r = c.put(f"/api/vmapps/ivr/{mid}", json={**SP, "keys": {**SP["keys"], "2": {"action": "hangup", "stichworte": ["Ende"]}}})
 j = r.get_json()
-check(r.status_code == 200 and j["ok"] and j["ansage_fehler"].startswith("Die Sätze ließen sich nicht erzeugen: Die Sprachausgabe (piper")
+check(r.status_code == 200 and j["ok"] and j["ansage_fehler"].startswith(f"Die Sätze ließen sich nicht erzeugen: ivr-{mid}-f-2 (Die Sprachausgabe (piper")
       and j["ansage_veraltet"] and ivr(mid)["ansage_veraltet"]
       and "ende:2" in kontext(mid), f"Satz nicht erzeugt: Menü gespeichert, Fehler, veraltet {j}")
 menue.Sprache.vorlesen = zaehlen
@@ -107,8 +107,12 @@ check(r.status_code == 200 and not r.get_json()["ansage_veraltet"] and f"ivr-{mi
 
 # Dienst erreichbar: erkennung und unbekannte Wörter
 sprache_dienst.kennt = lambda w: w != "tschüss"
+pfade = []
+
+
 class Dienst(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        pfade.append(self.path.split("?")[0])
         code, jj = sprache_dienst.http_antwort(self.path)
         roh = json.dumps(jj).encode()
         self.send_response(code)
@@ -123,11 +127,17 @@ os.environ["SPRACHE_PORT"] = str(srv.server_address[1])
 a = apps()
 check(a["tts"]["erkennung"] is True and ivr(mid)["unbekannt"] == ["tschüss"] and ivr(alt)["unbekannt"] == [],
       "Dienst erreichbar, unbekanntes Wort gemeldet")
+check(sorted(pfade) == ["/", "/woerter"], f"Dienst einmal gefragt {pfade}")
+a = apps()
+check(sorted(pfade) == ["/", "/woerter"] and ivr(mid)["unbekannt"] == ["tschüss"], f"zweiter Abruf aus dem Zwischenspeicher {pfade}")
 r = c.put(f"/api/vmapps/ivr/{mid}", json=SP)
 check(r.get_json()["unbekannt"] == ["tschüss"], "unbekannte Wörter beim Speichern")
+check(r.get_json()["unbekannt_namen"] == [] and ivr(mid)["unbekannt_namen"] == [], "„tschüss“ ist ein Stichwort, kein Name")
 srv.shutdown()
 srv.server_close()
 os.environ["SPRACHE_PORT"] = "9"
+menue._CACHE.clear()
+check(apps()["tts"]["erkennung"] is False, "Dienst nicht erreichbar: erkennung falsch")
 
 # Hochgeladene Ansage: Stimme der Vorgabe, Sätze neu
 n = len(gelesen)

@@ -209,6 +209,10 @@ i_create, i_bg = txt.index("SpeechCreate(sprache)"), txt.index("Background(/s/me
 check('GotoIf($["${ERROR}" = "1"]?aus)' in txt and txt.index("(aus)") < i_bg and "(ohne),Background(/s/menue-7)" in txt
       and txt.index("WaitExten(5)") > i_bg, "Rückfall Background/WaitExten nach gescheitertem SpeechCreate")
 check("SpeechBackground(/s/menue-7,5)" in txt, "Ansage mit SpeechBackground")
+te = txt.split("exten => t,1,")[1].split("exten => i,1,")[0].splitlines()
+check(te[0].startswith("Set(IVR_TRY=") and "SpeechDestroy()" in te[1] and "Set(IVR_SPRACHE=)" in te[2]
+      and te[3].startswith(" same => n,GotoIf($[${IVR_TRY} < 2]?s,menu)"), f"Wiederholung baut die Sitzung ab, bevor es zurück zum Menü geht {te[:4]}")
+check("ExecIf($[\"${IVR_SPRACHE}\" = \"1\"]?Set(IVR_SPRACHE=))" in te[2], "0 (Dienst nicht erreichbar) bleibt über Wiederholungen stehen")
 check("Set(SPEECH_ENGINE(ziele)=ja:1|nein:0)" in txt and "SpeechBackground(${IVR_FRAGE},5)" in txt, "Nachfrage mit ja/nein")
 check("Set(IVR_FRAGE=/s/menue-7-f-n21)" in txt and "Playback(/s/menue-7-v-n21)" in txt and "-v-2)" not in txt
       and "-f-2)" not in txt, "Sätze nur, wo vorhanden")
@@ -277,8 +281,23 @@ M2 = {**BSP, "id": 8, "keys": {"1": {"action": "hangup", "stichworte": ["Zzz", "
 MA = {**BSP, "id": 9, "sprache": False, "keys": {"1": {"action": "hangup", "stichworte": ["Qqq"]}}}
 u = menue.unbekannte([BSP, M2, MA], {"21": "Thomas Zzz"})
 check(u == {7: ["thomas zzz"], 8: ["thomas zzz", "zzz"], 9: []}, f"unbekannte Wörter je Menü (Name aus zwei Wörtern) {u}")
+check(menue.unbekannte_namen(BSP, u[7]) == ["thomas zzz"] and menue.unbekannte_namen(M2, u[8]) == ["thomas zzz"],
+      f"Namen unter den unbekannten Wörtern: Stichwort zzz nicht dabei {menue.unbekannte_namen(M2, u[8])}")
+# Zwischenspeicher: gleiche Wörter, keine zweite Anfrage; ohne Menü mit Erkennung keine Anfrage
+anfragen = []
+_dienst = menue._dienst
+menue._dienst = lambda pfad: (anfragen.append(pfad), _dienst(pfad))[1]
+menue._CACHE.clear()
+menue.erkennung(), menue.erkennung(), menue.unbekannte([M2], {}), menue.unbekannte([M2], {})
+check(len(anfragen) == 2, f"Zwischenspeicher: je eine Anfrage {anfragen}")
+anfragen.clear()
+menue.unbekannte([MA], {"21": "Thomas"})
+check(anfragen == [], "kein Menü mit Erkennung: keine Anfrage")
+menue._dienst = _dienst
 srv.shutdown()
 srv.server_close()
+check(menue.erkennung() is True, "Dienst aus, aber erst nach dem Zwischenspeichern bemerkt (30 s)")
+menue._CACHE.clear()
 check(menue.erkennung() is False, "Dienst aus: nicht erreichbar")
 check(menue.unbekannte([BSP], NB) == {7: []}, "Dienst aus: keine unbekannten Wörter")
 os.environ["SPRACHE_HOST"] = "host.invalid"

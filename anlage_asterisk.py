@@ -548,13 +548,15 @@ class AsteriskAnlage:
             fehler = f"Die Ansage ließ sich nicht erzeugen: {type(e).__name__}: {e}"
         if ansage and f"menue-{mid}" not in neu:
             return fehler, False        # ohne die Ansage auch keine Sätze: sie gehören zu ihrer Stimme
-        try:
-            for datei, t in offen.items():      # einzeln: was gelang, bleibt
+        gescheitert = []
+        for datei, t in offen.items():          # einzeln: was gelang, bleibt
+            try:
                 neu.update(self.sprache.saetze({datei: t}, tts))
-        except Exception as e:  # noqa: BLE001 – wie oben
-            print(f"Anlage: Sätze für Menü {mid} nicht erzeugt ({type(e).__name__}: {e})", flush=True)
-            fehler = "Die Sätze ließen sich nicht erzeugen: " + (
-                str(e) if isinstance(e, menue.MenueFehler) else f"{type(e).__name__}: {e}")
+            except Exception as e:  # noqa: BLE001 – wie oben
+                print(f"Anlage: Satz {datei} für Menü {mid} nicht erzeugt ({type(e).__name__}: {e})", flush=True)
+                gescheitert.append(f"{datei} ({str(e) if isinstance(e, menue.MenueFehler) else type(e).__name__ + ': ' + str(e)})")
+        if gescheitert:
+            fehler = "Die Sätze ließen sich nicht erzeugen: " + "; ".join(gescheitert)
         try:
             self.sounds.mkdir(parents=True, exist_ok=True)
             for name, audio in neu.items():
@@ -774,7 +776,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     def anlage_get():
         d = an.daten()
         zustand, verbraucht = an.zustand(d.leitungen), an.verbraucht() if d.leitungen else {}
-        erkennung = menue.erkennung()
+        mit_sprache = any(m.get("sprache") for m in d.menues)      # sonst den Dienst gar nicht fragen
+        erkennung = menue.erkennung() if mit_sprache else None
         unbekannt = menue.unbekannte(d.menues, waehlplan.namen(d)) if erkennung else {}
         return jsonify(ok=True, standorte=d.standorte, gruppen=d.gruppen, rufnummern=d.rufnummern,
                        leitungen=[{**l, "zustand": zustand.get(l["id"], ""),
@@ -787,7 +790,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
 
     def menue_aussen(m: dict, unbekannt: list[str]) -> dict:
         """Menü für die Oberfläche: ohne die internen Felder, mit den Wörtern, die die Erkennung nicht kennt"""
-        return {**{k: v for k, v in m.items() if k not in ("erzeugt", "erzeugt_saetze", "satz_dateien")}, "unbekannt": unbekannt}
+        return {**{k: v for k, v in m.items() if k not in ("erzeugt", "erzeugt_saetze", "satz_dateien")}, "unbekannt": unbekannt,
+                "unbekannt_namen": menue.unbekannte_namen(m, unbekannt)}
 
     def schreiben() -> None:
         an.schreiben()
@@ -828,7 +832,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                 m = next((m for m in d.menues if m["id"] == mehr["id"]), {})
                 unbekannt = menue.unbekannte([m], waehlplan.namen(d)).get(m["id"], []) if m else []
                 return jsonify(ok=True, warnung=an.meldung, ansage_fehler=fehler, ansage_veraltet=m.get("ansage_veraltet", False),
-                               unbekannt=unbekannt, **mehr)
+                               unbekannt=unbekannt, unbekannt_namen=menue.unbekannte_namen(m, unbekannt), **mehr)
             zugang = mehr.pop("zugang", False)           # neue Leitungen melden sich von selbst an
             antwort = geaendert(**mehr)
             if zugang:

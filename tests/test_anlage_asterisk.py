@@ -531,6 +531,22 @@ n = len(gelesen)
 r = c.post(f"/api/anlage/menue/{mid}/ansage")
 check(r.status_code == 200 and [g[0] for g in gelesen[n:]] == [TTS["text"], "Tschüss, richtig? Sagen Sie Ja oder drücken Sie die 1."]
       and saetze_da() == SOLL and not menues()[mid]["ansage_veraltet"], f"erneut erzeugt: Ansage und fehlender Satz {gelesen[n:]}")
+# Sätze einzeln: scheitert nur die Nachfrage, bleibt „Ich verbinde mit …“ und der Fehler nennt die gescheiterte Datei
+ok("anschluss", "24", name="Berta", standort=1)
+def nachfrage_kaputt(text, *a):
+    if "richtig" in text:
+        raise RuntimeError("Piper hängt")
+    return zaehlen(text, *a)
+an.sprache.vorlesen = nachfrage_kaputt
+(wav / f"menue-{mid}-v-n24.wav").unlink()
+n = len(gelesen)
+s, j = mput(str(mid), **SP)
+check(s == 200 and j["ansage_fehler"] == f"Die Sätze ließen sich nicht erzeugen: menue-{mid}-f-n24 (RuntimeError: Piper hängt)"
+      and (wav / f"menue-{mid}-v-n24.wav").exists() and [g[0] for g in gelesen[n:]] == ["Ich verbinde mit Berta."]
+      and menues()[mid]["ansage_veraltet"], f"ein Satz scheitert, der andere bleibt {j.get('ansage_fehler')} {gelesen[n:]}")
+an.sprache.vorlesen = zaehlen
+s, j = mput(str(mid), **SP)
+check(s == 200 and j["ansage_fehler"] == "" and not j["ansage_veraltet"] and saetze_da() == SOLL, "danach alles wieder aktuell")
 # Anschluss gelöscht: Name fällt heraus, alte Sätze gehen beim nächsten Speichern
 check(c.delete("/api/anlage/anschluss/24").get_json()["ok"], "Anschluss mit erkanntem Namen löschbar")
 check("anja" not in ext.read_text() and f"exten => n24," not in ext.read_text() and not menues()[mid]["ansage_veraltet"],
@@ -540,7 +556,7 @@ check(saetze_da() == [x for x in SOLL if "n24" not in x], f"Sätze zum gelöscht
 # Sprachausgabe scheitert: Menü gespeichert, Fehler gemeldet, veraltet
 an.sprache.vorlesen = kaputt
 s, j = mput(str(mid), **{**SP, "keys": {**SP["keys"], "2": {"action": "hangup", "stichworte": ["Ende"]}}})
-check(s == 200 and j["ansage_fehler"].startswith("Die Sätze ließen sich nicht erzeugen: Die Sprachausgabe (piper") and j["ansage_veraltet"]
+check(s == 200 and j["ansage_fehler"].startswith("Die Sätze ließen sich nicht erzeugen: menue-4-f-2 (Die Sprachausgabe (piper") and j["ansage_veraltet"]
       and menues()[mid]["keys"]["2"]["stichworte"] == ["Ende"]
       and "ende:2" in ext.read_text(), f"Satz nicht erzeugt: gespeichert, Fehler, veraltet {j}")
 an.sprache.vorlesen = echt

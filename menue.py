@@ -13,6 +13,7 @@ import struct
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 from urllib.parse import urlencode
@@ -223,27 +224,54 @@ def _dienst(pfad: str) -> dict:
         return json.loads(r.read())
 
 
+_CACHE: dict = {}
+CACHE_S = 30.0
+
+
+def _gemerkt(key, holen: Callable, ok: Callable = lambda v: True):
+    """Ergebnis von holen() ~CACHE_S Sekunden merken (die Statusseiten fragen alle 15 s); nur, wenn ok(Ergebnis)"""
+    jetzt = time.monotonic()
+    if (z := _CACHE.get(key)) and jetzt - z[0] < CACHE_S:
+        return z[1]
+    v = holen()
+    if ok(v):
+        _CACHE[key] = (jetzt, v)
+    return v
+
+
 def erkennung() -> bool:
-    """Ist der Erkennungsdienst erreichbar?"""
-    try:
-        return _dienst("/").get("ok") is True
-    except Exception:  # noqa: BLE001 – Netz, Zeitlimit, kaputte Antwort: nicht erreichbar
-        return False
+    """Ist der Erkennungsdienst erreichbar? (30 s gemerkt, nur ein „ja“)"""
+    def holen() -> bool:
+        try:
+            return _dienst("/").get("ok") is True
+        except Exception:  # noqa: BLE001 – Netz, Zeitlimit, kaputte Antwort: nicht erreichbar
+            return False
+    return _gemerkt("erkennung", holen, bool)
 
 
 def unbekannte(menues: Iterable[dict], namen: dict[str, str]) -> dict[int, list[str]]:
     """Je Menü die Wörter (Stichworte, Namen; wie in der Wortliste), die das Modell nicht kennt. Eine Anfrage für
-    alle Menüs; ist der Dienst nicht erreichbar, überall leer."""
+    alle Menüs (je Wortmenge 30 s gemerkt); ist der Dienst nicht erreichbar, überall leer. Menüs ohne Spracherkennung
+    kosten nichts."""
     menues = list(menues)
     worte = {m["id"]: sorted(treffer(m, namen)) if m.get("sprache") else [] for m in menues}
     alle = sorted({w for ws in worte.values() for w in ws})
     unbekannt: set[str] = set()
     if alle:
-        try:
-            unbekannt = set(_dienst("/woerter?" + urlencode({"w": ",".join(alle)})).get("unbekannt") or [])
-        except Exception:  # noqa: BLE001 – wie erkennung()
-            pass
+        def holen() -> set[str] | None:
+            try:
+                return set(_dienst("/woerter?" + urlencode({"w": ",".join(alle)})).get("unbekannt") or [])
+            except Exception:  # noqa: BLE001 – wie erkennung()
+                return None
+        unbekannt = _gemerkt(("woerter", tuple(alle)), holen, lambda v: v is not None) or set()
     return {mid: [w for w in ws if w in unbekannt] for mid, ws in worte.items()}
+
+
+def unbekannte_namen(m: dict, unbekannt: list[str]) -> list[str]:
+    """Die unbekannten Wörter eines Menüs, die Namen von Anschlüssen oder Gruppen sind (nicht Stichworte): Der
+    Editor sagt dazu „umbenennen“ statt „ein anderes Wort wählen“."""
+    stich = {wort(s) for a in m.get("keys", {}).values() if a.get("action") for s in a.get("stichworte", [])}
+    return [w for w in unbekannt if w not in stich]
 
 
 def ivr_ziele(m: dict) -> set[str]:
@@ -294,11 +322,17 @@ def kontexte(menues: list[dict], durchwahl: list[str], aktion: Callable[[dict], 
         for ex, act, pre in (("t", ivr.get("on_timeout") or {}, None),
                              ("i", ivr.get("on_invalid") or {}, "Playback(invalid)")):
             out.append(f"exten => {ex},1,Set(IVR_TRY=$[${{IVR_TRY}} + 1])")
+            if ziele:
+                # Sitzung vor jeder Wiederholung und vor dem Ende abbauen: War der Dienst inzwischen weg, versucht
+                # der nächste Durchgang SpeechCreate neu und fällt auf „ohne Erkennung“ zurück, statt mit toter
+                # Sitzung sofort alle Wiederholungen zu verbrauchen. 0 (Dienst nicht erreichbar) bleibt stehen.
+                out += [' same => n,ExecIf($["${IVR_SPRACHE}" = "1"]?SpeechDestroy())',
+                        ' same => n,ExecIf($["${IVR_SPRACHE}" = "1"]?Set(IVR_SPRACHE=))']
             if pre:
                 out.append(f" same => n,{pre}")
             out.append(f" same => n,GotoIf($[${{IVR_TRY}} < {repeats}]?s,menu)")
             if ziele:
-                out += [' same => n,ExecIf($["${IVR_SPRACHE}" = "1"]?SpeechDestroy())', " same => n,Set(IVR_SPRACHE=)"]
+                out.append(" same => n,Set(IVR_SPRACHE=)")
             out += [f" same => n,{l}" for l in aktion(act)]
     return out
 
@@ -325,6 +359,8 @@ def _hoeren(ivr: dict, ziele: dict[str, str], ansage: str, satz: Callable[[dict,
         "SpeechCreate(sprache)",
         'GotoIf($["${ERROR}" = "1"]?aus)',
         "Set(IVR_SPRACHE=1)",
+        # Länge wächst mit den Namen; Asterisks Puffer für Anwendungsdaten ist begrenzt (vermutlich ~8 KB):
+        # bei Hunderten Anschlüssen und Gruppen mit Namen prüfen
         "(hoeren)Set(SPEECH_ENGINE(ziele)=" + "|".join(f"{w}:{e}" for w, e in sorted(ziele.items())) + ")",
         f"SpeechBackground({ansage},{timeout})",
         "GotoIf($[0${SPEECH(results)} = 0]?t,1)",

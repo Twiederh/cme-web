@@ -1932,6 +1932,36 @@ def m16_dienst_weg_im_gespraech(lab):
     return f"ok, {verlauf}, 21 klingelt {t:.1f} s nach dem Annehmen"
 
 
+@mit_menue(sprache=True, namen=True)
+def m16b_dienst_weg_dann_wiederholung(lab):
+    """Dienst fällt während der ersten Ansage weg, keine Taste bis nach der ersten Wiederholung: die Ansage wird
+    wieder gespielt (nicht sofort durch alle Wiederholungen), Taste 1 stellt danach durch"""
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    anruf = amt_sagt([], tasten="w" * 38 + "1", pause=1)     # Taste 1 nach 20 s
+    t0 = angenommen(anruf)
+    warten(lambda: (k := menue_kanal()) and k[5] == "SpeechBackground", "keine Erkennung im Menü", 5)
+    try:
+        print("SPRACHEKILL", flush=True)
+        warten(lambda: not sprache_erreichbar(), "Dienst läuft noch", 10)
+        warten(lambda: ivr_try() >= 1, "keine Wiederholung nach dem Wegfall", 25)
+        t1 = time.time() - t0
+        # in der Wiederholung läuft die Ansage wirklich (mindestens 3 s am Stück), sie ist nicht sofort vorbei
+        start = time.time()
+        while time.time() < start + 3:
+            k = menue_kanal()
+            check(k and k[5] in ("SpeechBackground", "Background", "WaitExten"),
+                  f"nach {time.time() - t0:.1f} s keine Ansage mehr: Kanal {k and k[:7]}")
+            time.sleep(0.3)
+        ra = a.wait_incoming(30)
+        check(ra, f"21 klingelt nicht nach Taste 1 (Kanal {menue_kanal()})")
+        t = time.time() - t0
+        niemand_klingelt(c)
+        gespraech_mit(ra, "Dienst weg, Wiederholung, Taste 1: ")
+    finally:
+        sprache_steuern("SPRACHEAN", True)
+    return f"ok, erste Wiederholung nach {t1:.1f} s, 21 klingelt {t:.1f} s nach dem Annehmen"
+
+
 def sprache_erreichbar() -> bool:
     try:
         return sprache_http("/") == {"ok": True}

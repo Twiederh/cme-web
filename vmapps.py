@@ -265,13 +265,15 @@ def register(app, router, apply, demo: bool, ctx: dict) -> dict:
             ps = {}
         for f in d["fax"]:
             f["dialpeer"] = ps.get(f["number"], "")
-        namen, erkennung = dn_namen(), menue.erkennung()
+        namen = dn_namen()
+        erkennung = menue.erkennung() if any(i.get("sprache") for i in d["ivrs"]) else None   # sonst den Dienst nicht fragen
         unbekannt = menue.unbekannte(d["ivrs"], namen) if erkennung else {}
         for i in d["ivrs"]:
             i["dialpeer"] = ps.get(i.get("number", ""), "")
             i["greeting"] = (sounds / f"ivr-{i['id']}.wav").exists()
             i["ansage_veraltet"] = bool(saetze_offen(i, namen))
             i["unbekannt"] = unbekannt.get(i["id"], [])
+            i["unbekannt_namen"] = menue.unbekannte_namen(i, i["unbekannt"])
             i.pop("erzeugt_saetze", None)
         boxes = [{"number": n, "id": ctx["mbid"](n)} for n in ctx["settings"]()["mailboxes"]]
         return jsonify(ok=True, enabled=True, mail=ctx["mail_ready"], fax=d["fax"], received=received(), sent=sent_list(),
@@ -541,13 +543,15 @@ def register(app, router, apply, demo: bool, ctx: dict) -> dict:
             return {"ansage_fehler": "", "ansage_veraltet": False, "unbekannt": []}
         offen, tts = saetze_offen(ivr, namen), ivr.get("tts")
         fehler, audio = "", {}
-        try:
-            for datei, t in offen.items():      # einzeln: was gelang, bleibt
+        gescheitert = []
+        for datei, t in offen.items():          # einzeln: was gelang, bleibt
+            try:
                 audio.update(sprache.saetze({datei: t}, tts))
-        except Exception as e:  # noqa: BLE001 – Piper und ffmpeg: das Menue bleibt trotzdem gespeichert
-            print(f"vmapps: Saetze fuer Menue {iid} nicht erzeugt ({type(e).__name__}: {e})", flush=True)
-            fehler = "Die Sätze ließen sich nicht erzeugen: " + (
-                str(e) if isinstance(e, menue.MenueFehler) else f"{type(e).__name__}: {e}")
+            except Exception as e:  # noqa: BLE001 – Piper und ffmpeg: das Menue bleibt trotzdem gespeichert
+                print(f"vmapps: Satz {datei} fuer Menue {iid} nicht erzeugt ({type(e).__name__}: {e})", flush=True)
+                gescheitert.append(f"{datei} ({str(e) if isinstance(e, menue.MenueFehler) else type(e).__name__ + ': ' + str(e)})")
+        if gescheitert:
+            fehler = "Die Sätze ließen sich nicht erzeugen: " + "; ".join(gescheitert)
         # Piper brauchte Sekunden: neu lesen, nur ablegen, was das Menue jetzt noch so braucht
         d, namen = data(), dn_namen()
         ivr = next((i for i in d["ivrs"] if i["id"] == iid), None)
@@ -575,7 +579,7 @@ def register(app, router, apply, demo: bool, ctx: dict) -> dict:
                 ivr.pop("erzeugt_saetze", None)
             save(d)
         return {"ansage_fehler": fehler, "ansage_veraltet": bool(saetze_offen(ivr, namen)),
-                "unbekannt": menue.unbekannte([ivr], namen)[iid]}
+                "unbekannt": (unb := menue.unbekannte([ivr], namen)[iid]), "unbekannt_namen": menue.unbekannte_namen(ivr, unb)}
 
     def find_ivr(d: dict, iid: str) -> dict:
         ivr = next((i for i in d["ivrs"] if str(i["id"]) == iid), None)
