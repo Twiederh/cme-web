@@ -1,5 +1,5 @@
 """Gemeinsamer Kern der Ansagemenüs (menue.py) und der unveränderte Wählplan mit CME"""
-import difflib, json, os, sys, tempfile
+import difflib, json, os, re, sys, tempfile
 from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 os.environ["MENUE_SPRACHE_ERSATZ"] = "1"
@@ -203,7 +203,13 @@ txt = "\n".join(z)
 print(txt)
 check("SpeechCreate(sprache)" in txt, "SpeechCreate")
 check("Set(SPEECH_ENGINE(ziele)=chef:1|thomas:n21|verkauf:2)" in txt, "ziele sortiert, Name als n21")
-check("Set(IVR_WAHL=${FILTER(0123456789*#n,${SPEECH_TEXT(0)})})" in txt, "Ergebnis gefiltert")
+check("Set(IVR_WAHL=${FILTER(0123456789*#n+,${SPEECH_TEXT(0)})})" in txt, "Ergebnis gefiltert")
+# Mit CME sind die Ziele Rufnummern mit +: Der Filter darf kein Zeichen eines Ziels entfernen
+zc = "\n".join(kontexte([BSP], ["+4961874191283"], akt, lambda m: "/s/menue-7", namen={"+4961874191283": "Thomas"}, satz=satz))
+erlaubt = set(re.search(r"FILTER\(([^,]+),", zc).group(1))
+ziele_cme = re.search(r"SPEECH_ENGINE\(ziele\)=([^)]*)\)", zc).group(1)
+check("thomas:n+4961874191283" in ziele_cme and all(set(z.split(":")[1]) <= erlaubt for z in ziele_cme.split("|")),
+      "Filter lässt Ziele mit + (CME) unverändert")
 check("DIALPLAN_EXISTS(ivr-7," in txt, "Ergebnis nur auf vorhandene Zeile")
 i_create, i_bg = txt.index("SpeechCreate(sprache)"), txt.index("Background(/s/menue-7)")
 check('GotoIf($["${ERROR}" = "1"]?aus)' in txt and txt.index("(aus)") < i_bg and "(ohne),Background(/s/menue-7)" in txt
