@@ -14,11 +14,11 @@ Auf Branch `spracherkennung-menue`, noch nicht in `main`. Das Zusammenführen st
 - Oberfläche: Schalter „Spracherkennung“ und „Namen erkennen“, Stichwortfelder je Taste, Hinweise zu unbekannten Wörtern und zum Dienst (`static/menue.js`, beide Tabs).
 
 ## Befunde des Probelaufs (Aufgabe 1)
-- **Weg 2 (AEAP, Mithören während der Ansage) funktioniert:** 10 von 10 Testwörtern richtig, die Ansage bricht beim Treffer ab (Ergebnis 2,4–2,6 s nach dem Wort, davon ~0,5–0,7 s Wortende), Tasten 2 und 21 kommen an.
+- **Weg 2 (AEAP, Mithören während der Ansage) funktioniert:** 10 von 10 Testwörtern richtig, die Ansage bricht beim Treffer ab (Ergebnis 2,4–2,7 s ab SpeechBackground, davon ~0,5–0,7 s Wortende), Tasten 2 und 21 kommen an.
 - **Codec:** Der Name im AEAP-Setup ist bei 8 und 16 kHz gleich `slin`, der Dienst sieht die Rate nicht. Mit `codecs=slin16` liefert Asterisk immer 16 kHz. Vosk rechnet nicht selbst um (Rate 8000 am 16-kHz-Modell: „Sampling frequency mismatch“).
 - **Tasten:** `SpeechBackground` sammelt sie als ein Ergebnis mit Grammatik `dtmf` (Bewertung 1000), nach jeder Ziffer wartet es `TIMEOUT(digit)` (Vorgabe 5 s), `#` beendet sofort. Die erste Taste stoppt die Ansage, danach geht kein Ton mehr an den Dienst. Ein eigenes `WaitExten` ist nicht nötig.
 - **Wortschatz:** Wörter müssen im Modell stehen (`küche`, nicht `kueche`), sonst ignoriert Vosk sie still. Deshalb `GET /woerter` und der Hinweis im Editor; Bindestrich wird zu Leerzeichen (Vosk kennt keine Bindestrich-Wörter).
-- **Bewertung:** Mit Grammatik liefert Vosk für jedes erkannte Wort 1,0. Gelöst über den Abstand zwischen bester und zweitbester Alternative und eine Gegenprobe mit einem Erkenner ohne Grammatik (hört er das Wort nicht: höchstens 500). Gemessen: richtige Wörter 1000, „Tobi“ 500, „Doris“ 145–185 (Nachfrage), „Tomas“ 1000 (klingt wie Thomas, nicht unterscheidbar), „Bananenbrot“ kein Treffer. `SICHER` 700.
+- **Bewertung:** Mit Grammatik liefert Vosk für jedes erkannte Wort 1,0. Gelöst über den Abstand zwischen bester und zweitbester Alternative und eine Gegenprobe mit einem Erkenner ohne Grammatik (hört er das Wort nicht: höchstens 500). Gemessen: richtige Wörter 1000, „Tobi“ 500, „Doris“ 145–185 (zwei Messreihen, Nachfrage), „Tomas“ 1000 (klingt wie Thomas, nicht unterscheidbar), „Bananenbrot“ kein Treffer. `SICHER` 700.
 - **Wortende:** Vosk meldet ein Wort erst, wenn danach weiter Ton kommt. Der Dienst wertet deshalb nach 0,7 s ohne Ton aus (Test „thomas ohne Stille“: 21 nach 2,5 s).
 - **CPU:** rund 3 % eines Kerns je laufender Erkennung (beide Erkenner, aarch64, Messung Aufgabe 1).
 - **Asterisk:** `Set(DB(…))` ist in Kanälen aus AMI-Originate gesperrt, im simulierten Amt gilt deshalb `live_dangerously` (nur dort).
@@ -58,7 +58,7 @@ Im Browser (Tab Anlage, Testanlage, über einen Hilfscontainer, danach entfernt)
 
 ## Sicherheit
 Sprache führt nur dorthin, wo Taste oder Durchwahl hinkäme:
-- Sprunge nur auf vorhandene Zeilen des Kontexts `[ivr-<id>]` (`DIALPLAN_EXISTS`), nie auf Muster, nie nach draußen. 110, `*98`, gelöschte Anschlüsse und Unsinn ergeben „ungültig“ (M11, M17).
+- Sprünge nur auf vorhandene Zeilen des Kontexts `[ivr-<id>]` (`DIALPLAN_EXISTS`), nie auf Muster, nie nach draußen. 110, `*98`, gelöschte Anschlüsse und Unsinn ergeben „ungültig“ (M11, M17).
 - Namen bei ausgeschalteter Durchwahl liegen auf eigenen Extensions `n<nr>`, die per Taste nicht erzeugbar sind; der Schalter Durchwahl behält seine Bedeutung.
 - Eine Durchwahl wird nie abgeschnitten: Nach der ersten Taste schickt der Dienst bis zum nächsten `set ziele` nichts mehr, und Asterisk schickt dann ohnehin keinen Ton mehr (M20).
 - Stichwort doppelt oder gleich dem Namen eines anderen erreichbaren Ziels: Speichern abgelehnt. Zeichen, Länge und Anzahl werden geprüft.
