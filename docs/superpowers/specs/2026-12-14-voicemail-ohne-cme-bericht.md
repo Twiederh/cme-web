@@ -5,14 +5,14 @@ Stand 14.12.2026. Zum Plan `docs/superpowers/plans/2026-12-14-voicemail-ohne-cme
 ## Ergebnis
 Anschlüsse und Gruppen haben im Betrieb ohne CME ein Postfach. Nachrichten gibt es in der App, auf der Benutzerseite, am Telefon mit `*98` und per E-Mail, Tischtelefone zeigen neue Nachrichten an. Mit `ANLAGE=cme` (Standard) bleibt alles wie bisher.
 
-**Die Abnahme an echten Geräten steht noch aus.**
+Abgenommen am 15.12. auf der Testanlage mit Mac, iPhone und Gigaset N610. Offen ist nur der Versand über einen echten Mailserver.
 
 ## Echte Geräte
 | Ablauf | Ergebnis |
 |---|---|
-| Nachrichtenanzeige am Gigaset N610 | ok, von Hand ausgelöst |
+| Nachrichtenanzeige am Gigaset N610 | ok (15.12.) |
 | Nachricht über die Deutsche Giganetz, App, `*98`, Löschen, Anzeige aus | ok (15.12.) |
-| Knopf „Voicemail“ an Mac und iPhone, das andere Gerät verstummt | ging nicht, behoben, erneut offen |
+| Knopf „Voicemail“ an Mac und iPhone, das andere Gerät verstummt | ok nach Korrektur (15.12.) |
 | „Nicht stören“ auf allen Geräten | ok (15.12.) |
 | E-Mail über einen echten Mailserver, mit und ohne Abschrift | offen |
 
