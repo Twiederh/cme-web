@@ -1,0 +1,56 @@
+# Bericht: Ansagemenü ohne CME
+
+Stand 15.12.2026. Zum Plan `docs/superpowers/plans/2026-12-15-ansagemenue-ohne-cme.md`, Entwurf `docs/superpowers/specs/2026-12-15-ansagemenue-ohne-cme-design.md`, Teilprojekt 3, zweiter Schritt (nach der Voicemail).
+
+## Ergebnis
+Im Betrieb ohne CME hört ein Anrufer auf einer Rufnummer mit Menü eine vorgelesene Ansage und landet per Taste bei einem Anschluss, einer Gruppe, einem Postfach oder einem Untermenü. Eingerichtet wird es nur im Tab Anlage (Karte „Ansagemenüs“, Ziel-Auswahl bei den Rufnummern). Das Sprachmenü mit CME benutzt jetzt denselben Kern (`menue.py`) und denselben Editor (`static/menue.js`). Mit `ANLAGE=cme` (Standard) bleibt der Wählplan des Menüs Zeichen für Zeichen gleich (`tests/daten/ivr-cme-vorher.conf`, vor dem Umbau aufgenommen).
+
+Auf Branch `ansagemenue-ohne-cme`, noch nicht in `main`. Das Zusammenführen startet Thomas' Anlage neu und geschieht erst nach seinem Ja, außerhalb eines Gesprächs.
+
+## Geprüft
+| Prüfung | Ergebnis |
+|---|---|
+| Python-Tests `tests/run.sh` | 26/26 ok |
+| Testanlage `tests/anlage/los.sh` | 63/63 ok (vorher 56, neu M1 bis M7) |
+| Wählplan mit CME vorher/nachher | identisch (Test gegen die aufgenommene Datei) |
+
+Abläufe M1 bis M7 (Anruf vom simulierten Amt, Tasten per DTMF):
+- M1: Taste → Anschluss klingelt, Ton in beide Richtungen.
+- M2: Taste → Postfach, kein Gerät klingelt.
+- M3: Taste → Untermenü → Gruppe.
+- M4: keine Eingabe → nach den Wiederholungen aufgelegt.
+- M5: Durchwahl an, `22` stellt durch, die Taste 2 allein wirkt erst nach der Wartezeit.
+- M6: `110`, `*98`, `0049…` und eine unbekannte Nummer enden ohne Anruf am Amt.
+- M7: intern das Menü wählen und eine Taste tippen.
+
+## Nicht geprüft (offen)
+- **Oberfläche im Browser:** Karte „Ansagemenüs“ im Tab Anlage und der Tab mit CME nach dem Auslagern des Editors sind nur gelesen und mit `node --check` geprüft. Das Durchklicken auf der Testanlage steht noch aus (Stand dieses Berichts).
+- **Mit CME an Thomas' Anlage:** nicht getestet. Nach dem Zusammenführen am Tab mit CME ein Menü öffnen und speichern, dann ein Anruf auf ein Menü.
+- **Tasten über die echte Leitung (Deutsche Giganetz):** ungeprüft. Ob der Provider DTMF als RFC 4733 schickt, ist offen. Sonst braucht die Leitung eine andere DTMF-Einstellung in `pjsip`.
+- **Echte Sprachausgabe (Piper):** auf der Testanlage nicht gelaufen, dort ersetzt `MENUE_SPRACHE_ERSATZ=1` sie durch 1 s Stille. Die erste Nutzung einer Stimme lädt sie aus dem Internet (60 bis 110 MB).
+- **Piepton nach gescheiterter Sprachausgabe:** nur im Unit-Test (`tests/test_anlage_asterisk.py`), nicht als Ablauf.
+
+## Sicherheit
+Ein Anrufer von draußen kommt über ein Menü nie nach draußen. Bewiesen durch Wählplan-Tests und Ablauf M6:
+- Menüaktionen springen nur auf ausdrücklich erzeugte Zeilen der Nummer in `[von-geraet]`, nie auf ein Muster (`_+X.`, `_0X.`, `_11X` …). Fehlt ein Ziel, wird es nicht erzeugt, die Taste legt auf.
+- `110`, `*98`, `0049…` und unbekannte Nummern ergeben „ungültige Eingabe“.
+- Namen, Tasten und Nummern werden vor dem Schreiben des Wählplans geprüft (Zeilenumbruch im Namen, Taste `_X.`, leere Nummer).
+- Ziele von Untermenüs werden auf ASCII-Ziffern ohne führende Null gebracht (Korrektur in Aufgabe 4: `01` oder Unicode-Ziffern zeigten ins Leere und umgingen den Löschschutz).
+- Löschen oder Ausschalten eines Ziels (Anschluss, Gruppe, Postfach, Untermenü) wird mit „Wird noch benutzt: Menü …“ abgelehnt.
+
+## Was dabei auffiel
+- **Neues Menü ging nicht:** Die Oberfläche schickte POST an `/api/anlage/menue/neu`, der Server kennt nur PUT (405). Behoben, die Oberfläche nimmt PUT.
+- **Untermenü-Ziel nicht normalisiert:** siehe oben.
+- **Testanlage:** Die Module lädt Asterisk einzeln, für `SendDTMF` im simulierten Amt musste `app_senddtmf.so` in `tests/anlage/amt/start.sh` dazu.
+- **M6 ohne Taste 1:** Mit Taste 1 → 21 gälte `110` sofort als Taste 1 (Anruf an 21). Es käme auch dann nichts nach draußen, aber die Prüfung „kein Anruf am Amt“ wäre nicht mehr aussagekräftig.
+
+## Bekannte Grenzen
+- **`repeat` als „keine Eingabe“ oder „falsche Eingabe“ läuft endlos** (von der CME geerbt). Ein Anrufer, der nichts tippt, kann so einen Leitungsplatz belegen, bis er auflegt.
+- **Nach gescheiterter Sprachausgabe** ist der gespeicherte Text neuer als die WAV-Datei, und GET meldet trotzdem `ansage=true`. Der Editor zeigt den Fehler mit „Ansage erneut erzeugen“.
+- **Zwei Speichern gleichzeitig** können die ältere WAV-Datei hinterlassen. Erneut speichern behebt es.
+- **`/api/anlage/sprache/probe`** macht aus anderen Fehlern als `MenueFehler` einen 500 ohne Meldung.
+- **`anlage_asterisk.py`** hat rund 790 Zeilen. Die Menüteile ließen sich in ein eigenes Modul auslagern.
+- **Tests:** M6 prüft `amt_gespraeche() == 1` (besser `<= 1`, kleiner Wettlauf), die Eingabe `0049…1234567` enthält die Tasten 2 und 3 (zeitabhängig), M2 und M5 warten nicht auf das Ende der Amt-Ansage.
+- **Kein Hochladen** einer Ansage ohne CME, nur Text. Mit CME bleibt das Hochladen.
+- **Ohne Zeitpläne, Warteschlange, Konferenz und Spracherkennung** (eigener Schritt, siehe Entwurf).
+- **Zurück auf eine ältere Fassung** geht bei einer Anlage ohne CME nur mit der Sicherung der Datenbank: Das Schema steht jetzt auf Stand 5, ältere Images lehnen es ab. Anlagen mit CME sind nicht betroffen (Stand 1 genügt).

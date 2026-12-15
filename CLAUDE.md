@@ -21,7 +21,7 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 | Statusseite | `setupstatus.py`, `static/setup.js`, `dnsprovider.py` (Tab Einrichtung) | Prüft alle Einrichtungsschritte; „Einrichten“ mit Vorschau für Trusted-Liste, Codec-Klasse 3, Dial-Peers zu Kamailio, fehlende SRV-Einträge bei All-Inkl (KAS, Zugangsdaten aus `cme-acme.json`; SRV-Format record_aux = Priorität noch nicht gegen das echte KAS geprüft) (Konzept „Einrichtung und Anlagen-Unabhängigkeit“, Phase 1) |
 | Jitsi (Jigasi) | `jitsi.py`, `static/jitsi.js` (Tab Jitsi) | Jigasi auf 192.168.2.111 per SSH einrichten, Räume (Nummer → Raum) für Kamailio und CME-Dial-Peers |
 | asterisk, recorder, whisper | jeweilige Ordner | Voicemail/Aufnahme/Transkription |
-| Betrieb ohne CME | `anlage.py` (Treiber), `anlage_asterisk.py`, `waehlplan.py`, `ami.py`, `halten.py`, `lampe.py`, `postfach.py`, `asterisk/etc-anlage/`, `static/anlage.html/.js` | `ANLAGE=asterisk`: Asterisk statt CME, siehe „Betrieb ohne CME“ |
+| Betrieb ohne CME | `anlage.py` (Treiber), `anlage_asterisk.py`, `waehlplan.py`, `ami.py`, `halten.py`, `lampe.py`, `postfach.py`, `menue.py`, `asterisk/etc-anlage/`, `static/anlage.html/.js`, `static/menue.js` | `ANLAGE=asterisk`: Asterisk statt CME, siehe „Betrieb ohne CME“ |
 | Softphone | `softphone/` (`CMEPhone` = iOS, `CMEPhoneMac` = Menüleisten-App, `Shared`) | baresip über `third_party/` (CMESIP.xcframework, C-Schicht `cmesip`), gemeinsamer `CMEPhone/Core/SIPManager.swift`; iOS mit CallKit und eigenem PushKit |
 
 **Deployment:**
@@ -58,6 +58,10 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
   - Eine am Telefon geänderte PIN liegt im Spool und gilt vor der aus cme-web, bis dort eine neue gespeichert wird. Asterisk lädt `mailboxes.conf` nur bei neuer Änderungszeit, deshalb fasst cme-web sie dann immer an.
   - Knopf „Voicemail“ der Apps (302): Kamailio macht daraus 603, damit klingelt auch kein anderes Gerät der Nummer weiter.
   - Nachrichtenanzeige (`lampe.py`): `PJSIPNotify` mit `message-summary` an Kamailio, das gibt sie nur an Tischtelefone weiter (`route TO_TELEFON`). Bei jeder Anmeldung eines Telefons kommt der Stand erneut. Das Gigaset N610 zeigt sie an (14.12.). Im AMI-Feld `Variable` stehen alle Angaben mit Komma in einer Zeile, nicht als Liste.
+- Ansagemenü (15.12., Bericht `docs/superpowers/specs/2026-12-15-ansagemenue-ohne-cme-bericht.md`, auf Branch `ansagemenue-ohne-cme`, noch nicht in `main`): Kern in `menue.py` (Prüfung, Kontexte `[ivr-<id>]`, Sprachausgabe), gemeinsam mit `vmapps.py` (CME; dort bleibt der Wählplan Zeichen für Zeichen gleich, `tests/daten/ivr-cme-vorher.conf`); Editor `static/menue.js` für beide Tabs. Ohne CME: Tabelle `menue` (DB-Version 5, `inhalt` = JSON), `waehlplan.py` erzeugt die Kontexte, Ansage `sounds/ivr-<id>.wav` im Volume `config`, Ändern lädt nur den Wählplan (`dialplan reload`). Kein Hochladen ohne CME, nur Text; Nummer Pflicht (wie Anschlüsse, frei unter Anschlüssen, Gruppen, Menüs). Aktionen: Durchstellen (Anschluss/Gruppe), Untermenü, Voicemail, Ansage wiederholen, Auflegen; Durchwahl nur auf Nummern von Anschlüssen und Gruppen.
+  - Aktionen springen nur auf ausdrücklich erzeugte Zeilen der Nummer in `[von-geraet]`, nie auf dessen Muster (die führen nach draußen); fehlt ein Ziel, wird es nicht erzeugt (Taste legt auf). 110, `*98`, 0049… und unbekannte Nummern ergeben „ungültige Eingabe“ (Ablauf M6). Untermenü-Ziele nur aus ASCII-Ziffern ohne führende Null. Ziel löschen oder ausschalten: „Wird noch benutzt: Menü …“.
+  - Scheitert die Sprachausgabe, bleibt das Menü gespeichert, der Anrufer hört die alte Ansage oder einen Piepton, der Editor zeigt den Fehler. `MENUE_SPRACHE_ERSATZ=1`: 1 s Stille statt Piper (Testanlage hat kein Internet).
+  - Offen: Browser-Test der Oberfläche, Test mit CME, Tasten über die echte Leitung (DTMF der Deutschen Giganetz). `repeat` bei „keine/falsche Eingabe“ läuft endlos (von der CME geerbt).
 - Module lädt Asterisk einzeln (`modules.conf`, `autoload=no`). Fehlt eine Funktion, scheitert der Wählplan leise; `los.sh` sucht deshalb im Protokoll danach.
 
 **Kommunikation cme-web → push-relay:**
@@ -171,7 +175,7 @@ tests/run.sh              # alle
 tests/run.sh test_jitsi   # nur eine Datei
 ```
 
-**Testanlage ohne CME:** `tests/anlage/los.sh` baut Kamailio, Asterisk und cme-web lokal, fährt 56 Abläufe mit Test-Telefonen (S: Klingeln, Halten, Übernehmen, `*8`, Missbrauch, Neustart; A: Leitungen gegen ein simuliertes Amt, `tests/anlage/amt/`; V: Voicemail) und räumt auf. Einzelne: `tests/anlage/los.sh S4 S12`.
+**Testanlage ohne CME:** `tests/anlage/los.sh` baut Kamailio, Asterisk und cme-web lokal, fährt 63 Abläufe mit Test-Telefonen (S: Klingeln, Halten, Übernehmen, `*8`, Missbrauch, Neustart; A: Leitungen gegen ein simuliertes Amt, `tests/anlage/amt/`; V: Voicemail; M: Ansagemenüs mit Tasten vom Amt) und räumt auf. Einzelne: `tests/anlage/los.sh S4 S12`.
 
 **Apps:** `softphone/build.command`
 - `ONLY=ios` oder `ONLY=mac` baut nur eine Plattform.
