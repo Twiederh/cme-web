@@ -70,7 +70,7 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
   - Tasten kommen aus `SpeechBackground` als ein dtmf-Ergebnis (mehrstellig, `TIMEOUT(digit)`); `#` beendet die Eingabe, ist `#` selbst eine Taste, ist der Terminator `A`; FILTER auf dem Ergebnis. Sprung nur, wenn `DIALPLAN_EXISTS(ivr-<id>,<ergebnis>,1)`, sonst „ungültig“ (110, `*98`, gelöschter Anschluss, Unsinn: nichts nach draußen, M11, M17). Namen bei ausgeschalteter Durchwahl bekommen Extensions `n<nr>`, per Taste nicht erreichbar.
   - Stichworte: ≤5 je Taste, 2–30 Zeichen, doppelt = abgelehnt; Wörter müssen im Modellwortschatz stehen (`küche`, nicht `kueche`, Bindestrich → Leerzeichen), der Editor warnt über `unbekannt`. Unsprechbare Namen („Büro 2“, „21“) fallen still heraus.
   - Sätze als WAV `menue-<id>-<v|f>-<ext>.wav` (mit CME `ivr-<id>-…`), Stimme wie die Ansage; Umbenennen eines Ziels markiert sie nur als veraltet.
-  - Dienst aus: Menü läuft ohne Erkennung weiter, nach ~3,2 s Stille (0,5 s Wait + 2 s AEAP-Zeitlimit, M21); mitten im Gespräch getötet hängt der Anrufer nicht, Tasten gehen weiter (M16). Editor: „Spracherkennung nicht erreichbar – Tasten gehen weiter.“
+  - Dienst aus: Menü läuft ohne Erkennung weiter, nach ~3,2 s Stille (0,5 s Wait, 2 s AEAP-Zeitlimit, Rest Aufbau; M21); mitten im Gespräch getötet hängt der Anrufer nicht, Tasten gehen weiter (M16). Editor: „Spracherkennung nicht erreichbar – Tasten gehen weiter.“
   - Offen: echte Leitung und Geräte, Test im CME-Betrieb, echte Piper-Stimme für die Sätze; Schwellen (500, Abstand 10, `SICHER` 700) stammen von wenigen Wörtern.
 - Module lädt Asterisk einzeln (`modules.conf`, `autoload=no`). Fehlt eine Funktion, scheitert der Wählplan leise; `los.sh` sucht deshalb im Protokoll danach.
 

@@ -18,7 +18,7 @@ Auf Branch `spracherkennung-menue`, noch nicht in `main`. Das Zusammenführen st
 - **Codec:** Der Name im AEAP-Setup ist bei 8 und 16 kHz gleich `slin`, der Dienst sieht die Rate nicht. Mit `codecs=slin16` liefert Asterisk immer 16 kHz. Vosk rechnet nicht selbst um (Rate 8000 am 16-kHz-Modell: „Sampling frequency mismatch“).
 - **Tasten:** `SpeechBackground` sammelt sie als ein Ergebnis mit Grammatik `dtmf` (Bewertung 1000), nach jeder Ziffer wartet es `TIMEOUT(digit)` (Vorgabe 5 s), `#` beendet sofort. Die erste Taste stoppt die Ansage, danach geht kein Ton mehr an den Dienst. Ein eigenes `WaitExten` ist nicht nötig.
 - **Wortschatz:** Wörter müssen im Modell stehen (`küche`, nicht `kueche`), sonst ignoriert Vosk sie still. Deshalb `GET /woerter` und der Hinweis im Editor; Bindestrich wird zu Leerzeichen (Vosk kennt keine Bindestrich-Wörter).
-- **Bewertung:** Mit Grammatik liefert Vosk für jedes erkannte Wort 1,0. Gelöst über den Abstand zwischen bester und zweitbester Alternative und eine Gegenprobe mit einem Erkenner ohne Grammatik (hört er das Wort nicht: höchstens 500). Gemessen: richtige Wörter 1000, „Tobi“ 500, „Doris“ 145–185 (zwei Messreihen, Nachfrage), „Tomas“ 1000 (klingt wie Thomas, nicht unterscheidbar), „Bananenbrot“ kein Treffer. `SICHER` 700.
+- **Bewertung:** Mit Grammatik liefert Vosk für jedes erkannte Wort 1,0. Gelöst über den Abstand zwischen bester und zweitbester Alternative und eine Gegenprobe (Erkenner mit `SetMaxAlternatives(3)` für den Abstand, zweiter ohne Grammatik; hört er das Wort nicht: höchstens 500). Gemessen: richtige Wörter 1000, „Tobi“ 500, „Doris“ 145–185 (zwei Messreihen, Nachfrage), „Tomas“ 1000 (klingt wie Thomas, nicht unterscheidbar), „Bananenbrot“ kein Treffer. `SICHER` 700.
 - **Wortende:** Vosk meldet ein Wort erst, wenn danach weiter Ton kommt. Der Dienst wertet deshalb nach 0,7 s ohne Ton aus (Test „thomas ohne Stille“: 21 nach 2,5 s).
 - **CPU:** rund 3 % eines Kerns je laufender Erkennung (beide Erkenner, aarch64, Messung Aufgabe 1).
 - **Asterisk:** `Set(DB(…))` ist in Kanälen aus AMI-Originate gesperrt, im simulierten Amt gilt deshalb `live_dangerously` (nur dort).
@@ -31,7 +31,7 @@ Auf Branch `spracherkennung-menue`, noch nicht in `main`. Das Zusammenführen st
 | Wählplan ohne Spracherkennung vorher/nachher | identisch (beide Fixtures) |
 
 Abläufe M8 bis M21 (Anruf vom simulierten Amt, gesprochene Testwörter mit Piper `de_DE-thorsten-medium` unter `tests/anlage/worte/`):
-- M8: Probe, alle Wörter richtig, `ERROR=1` vor `SpeechCreate` stört nicht, Dauer von `set` 31–47 ms.
+- M8: Probe, alle Wörter richtig, `ERROR=1` vor `SpeechCreate` stört nicht, Dauer von `set` 25–47 ms.
 - M9: Stichwort „Verkauf“ → Untermenü, Taste 1 → Gruppe.
 - M10: Name „Thomas“ → 21; die Ansage (6 s) bricht nach 2,5 s ab, 21 klingelt nach 6,8 s.
 - M11: unbekanntes Wort → „ungültig“ nach 2,7 s, nichts klingelt, nichts geht nach draußen.
@@ -44,7 +44,7 @@ Abläufe M8 bis M21 (Anruf vom simulierten Amt, gesprochene Testwörter mit Pipe
 - M18: sechs Anrufe gleichzeitig: `set` 154–293 ms (Fenster 1 s), Ergebnis 3,2–3,9 s statt 2,4–2,7 s.
 - M19: zweimal Rauschen während der Ansage → die Ansage läuft weiter, kein „ungültig“.
 - M20: Taste 2, dann „ja“, dann 1 → 21 klingelt, andere nicht.
-- M21: Dienst aus → 3,2 s vom Annehmen bis zur Ansage (Grenze 4 s).
+- M21: Dienst aus (`SpeechCreate` scheitert) → 3,2 s vom Annehmen bis zur Ansage (Grenze 4 s).
 - M1 bis M7 laufen mit der 6-s-Ansage weiter.
 
 Im Browser (Tab Anlage, Testanlage, über einen Hilfscontainer, danach entfernt): Schalter, Stichwortfelder erst mit Spracherkennung, „Xqzwurst“ → „Diese Wörter kennt die Erkennung nicht: …“, Dienst gestoppt → „Spracherkennung nicht erreichbar – Tasten gehen weiter.“
@@ -67,7 +67,7 @@ Sprache führt nur dorthin, wo Taste oder Durchwahl hinkäme:
 ## Was dabei auffiel
 - **Bewertung 1000 immer** bei Grammatik: erst die Gegenprobe trennt sicher von unsicher.
 - **`[unk]` zunächst als „ungültig“** brach bei Geräuschen die Ansage ab und konnte eine Durchwahl abschneiden. Jetzt zählt es nur, wenn der freie Erkenner ein echtes Wort hörte und die Äußerung ≥ 0,4 s dauerte (M19, M20).
-- **Dienst aus:** Unter einer toten festen IP antwortet niemand, Asterisk wartet 2 s (AEAP-Zeitlimit), cme-web 1 s. Abgelehnte Verbindungen und unbekannte Namen scheitern sofort. Gemessen 3,2 s bis zur Ansage (erst als Stille ungemessen, dann M21).
+- **Dienst aus:** Ausgelöst wird es, wenn `SpeechCreate` scheitert; das Menü spielt dann wie ohne Erkennung (Messung M21 oben). Unter einer toten festen IP antwortet niemand, Asterisk wartet 2 s (AEAP-Zeitlimit), cme-web 1 s; abgelehnte Verbindungen und unbekannte Namen scheitern sofort. Beim Töten mitten im Gespräch (M16) meldet Asterisk `read failure`, danach je 1 s Zeitüberschreitung für `get` und `set`, SpeechBackground endet, der Anrufer hängt nicht.
 - **Lost Update in `vmapps.saetze()`:** Ein Stand von vor der Sprachausgabe wurde danach gespeichert und überschrieb eine Änderung. Behoben (Aufgabe 3); eine Gegenprobe mit dem alten Code schlägt fehl.
 - **Testanlage:** `ANSAGE = 6.0` überdeckte die Rufnummer `ANSAGE` des Amts (A13), umbenannt in `ANSAGE_S`. `STRFTIME(,,%s)` lag mit TZ=Europe/Berlin eine Stunde daneben, das Amt nimmt `${EPOCH}`. Das Netz der Anlage hat `ip_range <NETZ>.128/25`, damit feste Adressen nicht mit dynamischen kollidieren.
 
@@ -78,3 +78,7 @@ Sprache führt nur dorthin, wo Taste oder Durchwahl hinkäme:
 - **Umbenennen** eines Anschlusses liest die Sätze nicht neu vor, der alte Satz spielt bis zum nächsten Speichern. Verwaiste Sätze bleiben bis dahin liegen.
 - **Die Tastensperre** hängt an `set ziele` vor jedem `SpeechBackground`; die Zeitreserve von M21 (3,2 s gegen 4 s) ist knapp. Im ERSATZ-Modus sind die Sätze weiter 1 s Stille (nicht trivial zu ändern).
 - **`repeat`** bei „keine/falsche Eingabe“ läuft weiter endlos (von der CME geerbt).
+
+## Ergänzungen (aus CLAUDE.md hierher)
+- **Sätze:** `inhalt.erzeugt_saetze` merkt Text und Stimme jedes Satzes (`satz_stempel`). Beim Umbenennen eines Ziels ist die Wortliste im Wählplan sofort neu, nur die Sätze gelten als veraltet.
+- **Messwerte (Testanlage, ein Kern):** Ergebnis 2,4–2,7 s ab SpeechBackground (davon 0,7 s Stille), bei sechs gleichzeitigen Anrufen 3,2–3,9 s; das 1-s-Fenster für `set` einzeln 25–47 ms, bei sechs gleichzeitig 154–293 ms.
