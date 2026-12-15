@@ -1,7 +1,7 @@
 """Wählplan für Asterisk aus den Daten von cme-web (waehlplan.py)"""
 import os, re, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from waehlplan import Daten, e164, extensions, mailboxes, pjsip
+from waehlplan import Daten, aktion_anlage, e164, extensions, mailboxes, pjsip
 
 
 def check(cond, msg):
@@ -185,4 +185,81 @@ for pw in ("a;b", ";--x", ">abc", "a\\", "#x", "a=b", "${X}", "ab\\;c", "[x]", "
 check(mit(leitung(1, benutzer="a@b;c"))[("leitung-1", "registration")]["client_uri"] == "sip:a%40b%3Bc@sip1.example.net", "Benutzer in der Adresse kodiert")
 gut = len(pjsip(Daten([], [], [], [], [leitung(1)]), "192.168.1.110").splitlines())
 check(len(pjsip(Daten([], [], [], [], [leitung(1, name="A\n[neu]")]), "192.168.1.110").splitlines()) == gut, "Name schleust keine Zeile ein")
+
+# --- Ansagemenüs ---
+def vorher_daten():
+    """Daten, mit denen tests/daten/waehlplan-vorher.conf vor dem Einbau der Menüs erzeugt wurde"""
+    d = Daten(standorte=[{"id": 1, "name": "Zentrale", "vorwahl": "6187", "notruf_leitung": 3},
+                         {"id": 2, "name": "Lager", "vorwahl": "", "notruf_leitung": None}],
+              anschluesse=[{"nummer": "21", "name": "Thomas", "standort": 1, "abgehend": "+4961871111"},
+                           {"nummer": "22", "name": "Küche", "standort": 1, "abgehend": None}],
+              gruppen=[{"nummer": "30", "name": "Alle", "mitglieder": ["21", "22"], "sekunden": 25}],
+              rufnummern=[{"e164": "+4961871111", "leitung": 1, "ziel": "21"}, {"e164": "+4961872222", "leitung": 2, "ziel": "30"}],
+              leitungen=[], postfaecher=[{"nummer": "21", "pin": "1", "eingeschaltet": 1, "sekunden": 25, "email": ""}])
+    l = dict(format="e164", gerufen="to", ausland=0, minuten=120, gleichzeitig=2)
+    d.leitungen.extend([{**l, "id": 1, "standort": 2}, {**l, "id": 2, "standort": 1, "format": "national", "gerufen": "fest"},
+                        {**l, "id": 3, "standort": 1, "format": "ohneplus", "gerufen": "ruri", "ausland": 1}])
+    return d
+
+
+vorher = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "daten/waehlplan-vorher.conf")).read()
+check(extensions(vorher_daten()) == vorher, "ohne Menüs Wählplan Zeichen für Zeichen wie vor dem Einbau")
+
+
+def menue(id, nummer, keys, **w):
+    return {"id": id, "number": nummer, "name": f"Menü {id}", "timeout": 5, "repeats": 2, "direct": True, "keys": keys,
+            "on_timeout": {"action": "hangup"}, "on_invalid": {"action": "repeat"}, "ansage": False, **w}
+
+
+def mit_menues(postfach_an=1, ansage=False):
+    d = daten()
+    return Daten(d.standorte, d.anschluesse, d.gruppen, [{"e164": "+4961871111", "leitung": 1, "ziel": "200"}], [],
+                 [{"nummer": "21", "pin": "1", "eingeschaltet": postfach_an, "sekunden": 25, "email": ""}],
+                 menues=[menue(1, "200", {"1": {"action": "dial", "target": "21"}, "2": {"action": "voicemail", "target": "21"},
+                                          "3": {"action": "ivr", "target": "2"}, "4": {"action": "dial", "target": "99"}},
+                               ansage=ansage),
+                         menue(2, "201", {"1": {"action": "ivr", "target": "1"}, "9": {"action": "repeat"}}, direct=False)])
+
+
+def taste(ctx, t):
+    i = ctx.index(next(z for z in ctx if z.startswith(f"exten => {t},1,")))
+    return [ctx[i].split(",", 2)[2]] + [z.split(",", 1)[1] for z in ctx[i + 1:next((j for j in range(i + 1, len(ctx)) if ctx[j].startswith("exten")), len(ctx))]]
+
+
+text_m = extensions(mit_menues())
+k = kontexte(text_m)   # prüft auch: kein Kontext doppelt, Menüs im Kreis (1 -> 2 -> 1) gehen
+ivr = k["ivr-1"]
+check(ivr[:2] == ["exten => s,1,Answer()", " same => n,Set(CHANNEL(language)=de)"], "Sprache Deutsch direkt nach Answer()")
+check(" same => n,Set(TIMEOUT(digit)=2)" in ivr, "Durchwahl: 2 s zwischen den Ziffern")
+check(" same => n(menu),Background(beep)" in ivr, "ohne Ansage ein Piepton")
+check(" same => n(menu),Background(/etc/asterisk/cme/sounds/ivr-1)" in kontexte(extensions(mit_menues(ansage=True)))["ivr-1"],
+      "mit Ansage die Datei des Menüs")
+check(taste(ivr, "1") == ["Playback(transfer)", "Goto(von-geraet,21,1)"], f"Taste 1 -> Anschluss 21: {taste(ivr, '1')}")
+check(taste(ivr, "2") == ["Set(POSTFACH=21)", "Goto(aufsprechen,s,1)"], f"Taste 2 -> Postfach 21: {taste(ivr, '2')}")
+check(taste(kontexte(extensions(mit_menues(postfach_an=0)))["ivr-1"], "2") == ["Playback(vm-goodbye)", "Hangup()"],
+      "Postfach ausgeschaltet: auflegen")
+check(taste(ivr, "3") == ["Goto(ivr-2,s,1)"], "Taste 3 -> Untermenü 2")
+check(taste(ivr, "4") == ["Playback(vm-goodbye)", "Hangup()"], "Anschluss 99 gibt es nicht: auflegen")
+check(taste(k["ivr-2"], "1") == ["Goto(ivr-1,s,1)"] and taste(k["ivr-2"], "9") == ["Goto(s,menu)"], "Kreis und wiederholen")
+check(taste(ivr, "i")[-2:] == ["GotoIf($[${IVR_TRY} < 2]?s,menu)", "Goto(s,menu)"], "falsche Eingabe: wiederholen")
+durch = sorted(z.split(",")[0][len("exten => "):] for z in ivr if z.startswith("exten => ") and z.split(",")[0][9:] not in "s t i 1 2 3 4".split())
+check(durch == ["21", "22", "30"], f"Durchwahl genau für Anschlüsse und Gruppen: {durch}")
+check(taste(ivr, "22") == ["Playback(transfer)", "Goto(von-geraet,22,1)"] and taste(ivr, "30") == ["Playback(transfer)", "Goto(von-geraet,30,1)"],
+      "Durchwahl über von-geraet")
+check(not any(z.startswith(("exten => 21,", "exten => 22,", "exten => 30,")) for z in k["ivr-2"]), "Menü 2 ohne Durchwahl")
+for name in ("ivr-1", "ivr-2"):
+    t = "\n".join(k[name])
+    for w in ("raus", "notruf", "abfragen", "holen", "exten => _", "*98", "*8", "110", "112"):
+        check(w not in t, f"{name}: kein {w!r}")
+check("exten => 200,1,Goto(ivr-1,s,1)" in k["von-geraet"] and "exten => 201,1,Goto(ivr-2,s,1)" in k["von-geraet"], "Menü-Nummern intern wählbar")
+check(k["eigene"] == ["exten => +4961871111,1,Goto(ivr-1,s,1)"], f"Rufnummer mit Ziel Menü: {k['eigene']}")
+namen = [n for n in k]
+check(namen.index("ivr-1") == namen.index("eigene") + 1, "Menü-Kontexte nach [eigene]")
+dd = mit_menues()
+check(aktion_anlage({"action": "ivr", "target": "7"}, dd) == ["Playback(vm-goodbye)", "Hangup()"], "Untermenü, das es nicht gibt: auflegen")
+check(aktion_anlage({"action": "dial", "target": "110"}, dd) == ["Playback(vm-goodbye)", "Hangup()"], "kein Notruf aus dem Menü")
+check(aktion_anlage({"action": "dial", "target": "_X."}, dd) == ["Playback(vm-goodbye)", "Hangup()"], "kein Muster aus dem Menü")
+check(aktion_anlage({"action": "fax", "target": "21"}, dd) == ["Playback(vm-goodbye)", "Hangup()"], "unbekannte Aktion: auflegen")
+check(aktion_anlage({}, dd) == ["Playback(vm-goodbye)", "Hangup()"], "keine Aktion: auflegen")
+check(aktion_anlage({"action": "dial", "target": "200"}, dd) == ["Playback(vm-goodbye)", "Hangup()"], "dial nur auf Anschluss oder Gruppe")
 print("ok")

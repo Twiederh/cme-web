@@ -11,6 +11,8 @@ import re
 from dataclasses import dataclass
 from urllib.parse import quote
 
+import menue
+
 WIEDERHOLEN = 30    # Sekunden bis zum nächsten Anmeldeversuch, wenn die Gegenstelle nicht antwortet
 KLINGELN = 60       # Sekunden, einzelner Anschluss ohne Postfach
 KOPF = "; von cme-web erzeugt, Änderungen gehen verloren\n"
@@ -25,6 +27,10 @@ class Daten:
     rufnummern: list
     leitungen: list
     postfaecher: list | tuple = ()
+    menues: list | tuple = ()       # Ansagemenüs wie mit CME (menue.py), dazu "ansage": WAV vorhanden
+
+
+AUFLEGEN = ["Playback(vm-goodbye)", "Hangup()"]
 
 
 def text(name: str) -> str:
@@ -65,6 +71,21 @@ def mailboxes(d: Daten) -> str:
     return out
 
 
+def aktion_anlage(a: dict, d: Daten) -> list[str]:
+    """Wählplan einer Aktion im Ansagemenü. Nur ausdrücklich vorhandene Ziele, alles andere legt auf:
+    ein Anrufer von draußen kommt so nie nach draußen, an *98, *8, 110/112 oder auf ein Muster."""
+    kind, ziel = a.get("action"), str(a.get("target") or "")
+    if kind == "dial" and ziel in {x["nummer"] for x in [*d.anschluesse, *d.gruppen]}:
+        return ["Playback(transfer)", f"Goto(von-geraet,{ziel},1)"]
+    if kind == "voicemail" and ziel in _postfaecher(d):
+        return [f"Set(POSTFACH={ziel})", "Goto(aufsprechen,s,1)"]
+    if kind == "ivr" and ziel in {str(m["id"]) for m in d.menues}:
+        return [f"Goto(ivr-{ziel},s,1)"]
+    if kind == "repeat":
+        return ["Goto(s,menu)"]
+    return list(AUFLEGEN)
+
+
 def extensions(d: Daten) -> str:
     faecher = _postfaecher(d)
 
@@ -90,6 +111,7 @@ def extensions(d: Daten) -> str:
                 _klingeln([a["nummer"]], faecher[a["nummer"]]["sekunden"] if a["nummer"] in faecher else KLINGELN), *danach(a["nummer"])]
     for g in d.gruppen:
         out += [f"exten => {g['nummer']},1,Gosub(anrufer,s,1)", _klingeln(g["mitglieder"], g["sekunden"]), *danach(g["nummer"])]
+    out += [f"exten => {m['number']},1,Goto(ivr-{m['id']},s,1)" for m in d.menues]
     out += ["", "; eingeschaltete Postfächer", "[postfach]", *(f"exten => {n},1,Return()" for n in faecher)]
     out += ["", "; Nummer und Name am Kanal eines Anschlusses, für den Anrufer und den Angerufenen", "[anschluss]"]
     for a in d.anschluesse:
@@ -118,7 +140,13 @@ def extensions(d: Daten) -> str:
                 f" same => n,Set(L_MINUTEN={l['minuten']})", f" same => n,Set(L_GLEICHZEITIG={l['gleichzeitig']})",
                 f" same => n,Set(L_NR={erste})", " same => n,Return()"]
     out += ["", "; eigene Rufnummern, von innen und von außen gewählt", "[eigene]"]
-    out += [f"exten => {r['e164']},1,Goto(von-geraet,{r['ziel']},klingeln)" for r in d.rufnummern]
+    menue_id = {m["number"]: m["id"] for m in d.menues}
+    out += [f"exten => {r['e164']},1," + (f"Goto(ivr-{menue_id[r['ziel']]},s,1)" if r["ziel"] in menue_id
+                                          else f"Goto(von-geraet,{r['ziel']},klingeln)") for r in d.rufnummern]
+    out += menue.kontexte(
+        list(d.menues), [x["nummer"] for x in [*d.anschluesse, *d.gruppen]], lambda a: aktion_anlage(a, d),
+        lambda m: f"/etc/asterisk/cme/sounds/ivr-{m['id']}" if m.get("ansage") else "beep",
+        vorspann=["Set(CHANNEL(language)=de)"])
     for l in d.leitungen:
         out += ["", f"[von-leitung-{l['id']}]"]
         if l["gerufen"] == "to":            # "Name" <sip:+49…@host>
