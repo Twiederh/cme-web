@@ -3,7 +3,7 @@
 // opt: { menue, menues:[{id,name}], ziele:{dial,voicemail,queue?,conf?}, freieNummer, tasten, sprache:{available,voices},
 //        hochladen, nummerPflicht, aktionen, urls:{speichern(id), ansageText(id), ansageDatei(id), anhoeren(id), probe, ansageLoeschen(id)},
 //        textImMenue (Ansagetext steht im Formular des Menüs und wird mit ihm gespeichert, Feld tts im Rumpf; urls.ansageNeu(id) = POST „erneut erzeugen“),
-//        nachSpeichern(id), nachSchliessen() }   (urls.* mit (id) sind Funktionen; speichern(id) ohne id = POST, mit id = PUT)
+//        neuMethode (HTTP-Verb für ein neues Menü, Vorgabe "POST"), nachSpeichern(id), nachSchliessen() }   (urls.* mit (id) sind Funktionen; speichern(id) ohne id = POST, mit id = PUT)
 (() => {
   const ACTION_LABEL = { "": "–", dial: "Durchstellen zu", ivr: "Untermenü", queue: "Warteschlange", conf: "Konferenzraum", voicemail: "Voicemail", repeat: "Ansage wiederholen", hangup: "Auflegen" };
   const keyLabel = (k) => k === "*" ? "✱" : k;
@@ -184,7 +184,7 @@
       if (f.id === "f-ivr") {
         const m = q("#m-ivr"), id = f.dataset.id, btn = q("#ivr-save"), label = btn.textContent;
         if (opt.textImMenue) { btn.disabled = true; btn.textContent = "Ansage wird erzeugt …"; showMsg(m, true, "Wird gespeichert und vorgelesen …"); }
-        const j = await api(opt.urls.speichern(id ? +id : null), { method: id ? "PUT" : "POST", body: JSON.stringify(lesen(f)) });
+        const j = await api(opt.urls.speichern(id ? +id : null), { method: id ? "PUT" : (opt.neuMethode || "POST"), body: JSON.stringify(lesen(f)) });
         btn.disabled = false; btn.textContent = label;
         if (!j.ok) { showMsg(m, false, j.error || "Fehler"); return; }
         await opt.nachSpeichern(j.id);

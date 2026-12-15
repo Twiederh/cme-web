@@ -268,7 +268,7 @@ async function api(path, opts = {}) {
       menue: m,
       menues: D.menues.map(x => ({ id: x.id, name: x.name })),
       ziele: { dial: nr([...D.anschluesse, ...D.gruppen]), voicemail: D.postfaecher.filter(p => p.eingeschaltet).map(p => ({ number: p.nummer })) },
-      freieNummer: false, tasten: [..."1234567890*#"], sprache: D.sprache, hochladen: false, nummerPflicht: true, textImMenue: true,
+      neuMethode: "PUT", freieNummer: false, tasten: [..."1234567890*#"], sprache: D.sprache, hochladen: false, nummerPflicht: true, textImMenue: true,
       aktionen: ["dial", "ivr", "voicemail", "repeat", "hangup"],
       urls: {
         speichern: (id) => `/api/anlage/menue/${id ?? "neu"}`,

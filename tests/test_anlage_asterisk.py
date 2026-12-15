@@ -580,6 +580,7 @@ for pfad in ("/", "/api/users", "/api/phonebook", "/api/phonebook/speeddials", "
              "/static/anlage.js", "/static/menue.js", "/static/users.js", "/static/phonebook.js", "/static/acme.js"):
     check(c.get(pfad).status_code == 200, f"{pfad} geht")
 seite = c.get("/").get_data(as_text=True)
+check('neuMethode: "PUT"' in (Path(__file__).resolve().parent.parent / "static" / "anlage.js").read_text(encoding="utf-8"), "Tab Anlage legt Menüs mit PUT an")
 check("anschluss-card" in seite and "menue-card" in seite and "/static/menue.js" in seite and "CME Telefonanlage" not in seite and "f-phone" not in seite, "eigene Startseite ohne CME-Teile")
 check([x["tag"] for x in c.get("/api/phoneapp/devices").get_json()["numbers"]] == ["21", "22"], "Anschlüsse im Formular")
 check(c.post("/api/phonebook/entries", json={"number": "061871234", "name": "Max"}).get_json()["ok"], "Telefonbuch")
