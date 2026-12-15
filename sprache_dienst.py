@@ -13,7 +13,10 @@ von Asterisk 20.6, res/res_speech_aeap.c):
 Ergebnis: Der Dienst schickt selbst {"request":"set","params":{"results":[{"text","score","grammar","best"}]}};
 Asterisk setzt den Zustand auf DONE, SpeechBackground bricht die Ansage ab.
 Text = Extension aus ziele, Bewertung 0–1000, Grammatik "sprache". Gesprochen, aber kein Wort der Liste: Text leer
-(Wählplan: ungültig). Nichts gehört: kein Ergebnis.
+(Wählplan: ungültig), aber nur, wenn der Erkenner ohne Grammatik ein Wort gehört hat und die Äußerung mindestens
+GESPROCHEN_MIN s dauerte; Husten, Lachen, kurze Laute verwirft der Dienst und hört weiter. Nichts gehört: kein
+Ergebnis. Nach einer Taste ("set dtmf") schickt der Dienst bis zum nächsten "set ziele" (vor jedem
+SpeechBackground) kein Ergebnis mehr.
 
 Bewertung: Mit Grammatik nennt Vosk jedes erkannte Wort mit conf 1,0. Deshalb zählt der Abstand der besten zur
 zweitbesten Alternative (SetMaxAlternatives), und ein zweiter Erkenner ohne Grammatik hört denselben Ton mit:
@@ -39,6 +42,7 @@ ALTERNATIVEN = 3
 ABSTAND_SICHER = 10.0            # Abstand der Alternativen (Vosk "confidence"), ab dem die Bewertung 1000 ist
 UNSICHER_HOECHSTENS = 500        # Erkenner ohne Grammatik hört etwas anderes
 STILLE = 0.7                     # s ohne Ton bei angefangenem Wort: Wort zu Ende
+GESPROCHEN_MIN = 0.4             # s, die ein unbekanntes Wort mindestens dauert, damit es als „ungültig“ zählt
 log = logging.getLogger("sprache")
 _modell = None
 kennt = None                     # Wort → bool; None: das Modell fragen (Tests setzen eine Liste)
@@ -95,6 +99,19 @@ def treffer(ziele: dict, text: str, punkte: int):
     return (ziele[wort], punkte) if wort in ziele else None
 
 
+def gesprochen(frei_erg: dict | None) -> float:
+    """s vom Anfang des ersten bis zum Ende des letzten Worts, das der Erkenner ohne Grammatik gehört hat
+    (0: kein Wort, kein Erkenner)"""
+    worte = [w for w in ((frei_erg or {}).get("result") or [])
+             if isinstance(w, dict) and str(w.get("word", "")).strip() not in ("", "[unk]")]
+    if not worte:
+        return 0.0
+    try:
+        return max(float(w["end"]) for w in worte) - min(float(w["start"]) for w in worte)
+    except (KeyError, TypeError, ValueError):
+        return 0.0
+
+
 def hochrechnen(daten: bytes, faktor: int, vorher: int = 0) -> tuple[bytes, int]:
     """slin um einen ganzzahligen Faktor hochrechnen (linear), vorher = letzter Wert des vorigen Stücks"""
     ein, aus = array.array("h", daten[:len(daten) // 2 * 2]), array.array("h")
@@ -144,6 +161,7 @@ class Sitzung:
         self.rec = None
         self.frei = None
         self.offen = False            # ein Wort hat angefangen, Vosk hat es noch nicht abgeschlossen
+        self.tasten = False           # Asterisk meldete eine Taste: bis zum nächsten "set ziele" kein Ergebnis
         self._vorher = 0
 
     def _schicke(self, **m) -> None:
@@ -158,7 +176,9 @@ class Sitzung:
 
     def frei_erkenner(self):
         import vosk
-        return vosk.KaldiRecognizer(modell(), MODELL_RATE)
+        rec = vosk.KaldiRecognizer(modell(), MODELL_RATE)
+        rec.SetWords(True)            # Zeiten der Wörter: Dauer einer Äußerung ohne Treffer
+        return rec
 
     def text(self, roh: str) -> None:
         try:
@@ -198,9 +218,11 @@ class Sitzung:
                     self.ziele = ziele_lesen(wert)
                     for w in unbekannt(self.ziele):
                         log.info("Sprache: Wort nicht im Wortschatz: %s", w)
-                    self.letzte, self.offen = [], False
+                    self.letzte, self.offen, self.tasten = [], False, False
                     self.rec = self.erkenner() if self.ziele else None
                     self.frei = self.frei_erkenner() if self.ziele else None
+                elif name == "dtmf":
+                    self.tasten = True
                 elif name == "menue":
                     self.menue = wert
             return self._schicke(response="set", id=mid)
@@ -242,17 +264,22 @@ class Sitzung:
 
     def ergebnis(self, erg: dict) -> None:
         text = text_von(erg)
-        frei = json.loads(self.frei.FinalResult()).get("text", "") if self.frei is not None else None
+        frei_erg = json.loads(self.frei.FinalResult()) if self.frei is not None else None
+        frei = frei_erg.get("text", "") if frei_erg is not None else None
         self.letzte = []
         self._zuruecksetzen()
-        if not text.strip():
+        if not text.strip() or self.tasten:
             return
         punkte = bewertung(erg, frei)
         t = treffer(self.ziele, text, punkte)
         menue = f"Menü {self.menue}: " if self.menue else ""
-        log.info("Sprache: %sWort %s Bewertung %d -> %s", menue, text, punkte, t[0] if t else "-")
         # Gesprochen, aber kein Wort der Liste ([unk]): Ergebnis ohne Text. Der Wählplan hat dafür keine Zeile und
-        # behandelt es wie eine falsche Taste ("ungültig", Wiederholung); ohne Ergebnis liefe die Ansage weiter.
+        # behandelt es wie eine falsche Taste ("ungültig", Wiederholung). Nur bei einem echten Wort: Geräusche
+        # (Husten, Lachen, Echo der Leitung) brächen sonst die Ansage ab und zählten als falsche Eingabe.
+        if t is None and gesprochen(frei_erg) < GESPROCHEN_MIN:
+            log.info("Sprache: %sWort %s verworfen (kein Wort gehört)", menue, text)
+            return
+        log.info("Sprache: %sWort %s Bewertung %d -> %s", menue, text, punkte, t[0] if t else "-")
         self.letzte = [{"text": t[0] if t else "", "score": t[1] if t else 0, "grammar": GRAMMATIK, "best": 0}]
         self._schicke(request="set", id=str(uuid.uuid4()), params={"results": self.letzte})
 

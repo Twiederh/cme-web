@@ -97,7 +97,8 @@ for kaputt, art in (({"request": "set", "id": "k1", "params": ["ziele"]}, "set")
     check(a.get("response") == art and a.get("id") == kaputt["id"] and "error_msg" in a, f"falsche params: Fehler {a}")
 check(s.rate == 8000, "falsches setup ändert nichts")
 
-# Ergebnis an Asterisk
+# Ergebnis an Asterisk (oben kam "set dtmf": erst ein neues "set ziele" lässt wieder Ergebnisse zu)
+s.text(json.dumps({"request": "set", "id": "d2", "params": {"ziele": "thomas:21|ja:1"}}))
 s.ergebnis({"text": "thomas", "result": [{"word": "thomas", "conf": 0.8}]})
 m = json.loads(gesendet[-1])
 check(m["request"] == "set" and m["id"] and m["params"]["results"] == [
@@ -106,12 +107,67 @@ check(s.letzte == [{"text": "21", "score": 800, "grammar": "sprache", "best": 0}
 n = len(gesendet)
 s.ergebnis({"text": "", "result": []})
 check(len(gesendet) == n, "nichts gehört: nichts an Asterisk")
-# gesprochen, aber kein Wort der Liste: Ergebnis ohne Text (Wählplan: keine Zeile → ungültig wie eine falsche Taste)
+# [unk] ohne Erkenner ohne Grammatik (kein Beleg für ein Wort): verworfen
 s.ergebnis({"text": "[unk]", "result": [{"word": "[unk]", "conf": 0.9}]})
-m = json.loads(gesendet[-1])
-check(len(gesendet) == n + 1 and m["request"] == "set" and m["params"]["results"] == [
-    {"text": "", "score": 0, "grammar": "sprache", "best": 0}], f"kein Treffer: leeres Ergebnis {m}")
-check(s.letzte == m["params"]["results"], "kein Treffer gemerkt")
+check(len(gesendet) == n and s.letzte == [], "[unk] ohne Gegenprobe: nichts an Asterisk")
+
+# gesprochen() – Dauer der Wörter des Erkenners ohne Grammatik
+check(sd.gesprochen(None) == 0 and sd.gesprochen({"text": ""}) == 0, "gesprochen: nichts")
+check(abs(sd.gesprochen({"result": [{"word": "bananen", "start": 0.24, "end": 0.66},
+                                    {"word": "brot", "start": 0.66, "end": 1.08}]}) - 0.84) < 1e-9, "gesprochen: Spanne")
+check(sd.gesprochen({"result": [{"word": "[unk]", "start": 0, "end": 2}]}) == 0, "gesprochen: [unk] zählt nicht")
+check(sd.gesprochen({"result": [{"word": "x"}]}) == 0, "gesprochen: kaputte Zeiten")
+
+
+class MitFrei(OhneVosk):
+    """frei liefert ein festes Ergebnis des Erkenners ohne Grammatik"""
+    def __init__(self, senden, frei_erg):
+        super().__init__(senden)
+        self.frei = type("F", (), {"FinalResult": lambda _s: json.dumps(frei_erg), "Reset": lambda _s: None})()
+
+
+def unk_mit(frei_erg):
+    raus = []
+    x = MitFrei(raus.append, frei_erg)
+    x.ziele = {"thomas": "21"}
+    x.ergebnis({"text": "[unk]", "result": [{"word": "[unk]", "conf": 0.9}]})
+    return raus, x
+
+
+# gesprochen, aber kein Wort der Liste: Ergebnis ohne Text (Wählplan: keine Zeile → ungültig wie eine falsche Taste)
+raus, x = unk_mit({"text": "bananen brot", "result": [{"word": "bananen", "start": 0.24, "end": 0.66},
+                                                      {"word": "brot", "start": 0.66, "end": 1.08}]})
+m = json.loads(raus[-1]) if raus else {}
+check(len(raus) == 1 and m["request"] == "set" and m["params"]["results"] == [
+    {"text": "", "score": 0, "grammar": "sprache", "best": 0}], f"unbekanntes Wort: leeres Ergebnis {m}")
+check(x.letzte == m["params"]["results"], "kein Treffer gemerkt")
+# Geräusch: kein Wort (Husten, Rauschen) oder zu kurz ("ja" 0,3 s): verworfen, Ansage läuft weiter
+for frei_erg, was in (({"text": ""}, "kein Wort"),
+                      ({"text": "ja", "result": [{"word": "ja", "start": 0.21, "end": 0.51}]}, "0,3 s")):
+    raus, x = unk_mit(frei_erg)
+    check(raus == [] and x.letzte == [], f"[unk] bei {was}: verworfen")
+# Treffer brauchen keine Gegenprobe der Dauer
+raus = []
+x = MitFrei(raus.append, {"text": ""})
+x.ziele = {"thomas": "21"}
+x.ergebnis({"text": "thomas", "result": [{"word": "thomas", "conf": 1.0}]})
+check(len(raus) == 1 and json.loads(raus[0])["params"]["results"][0]["text"] == "21", "Treffer ohne Gegenprobe-Wort")
+
+# nach einer Taste: kein Ergebnis bis zum nächsten "set ziele"
+raus = []
+x = MitFrei(raus.append, {"text": "thomas", "result": [{"word": "thomas", "start": 0.1, "end": 0.6}]})
+x.text(json.dumps({"request": "set", "id": "t1", "params": {"ziele": "thomas:21"}}))
+x.text(json.dumps({"request": "set", "id": "t2", "params": {"dtmf": "2"}}))
+check(x.tasten, "dtmf merkt Taste")
+raus.clear()
+x.ergebnis({"text": "thomas", "result": [{"word": "thomas", "conf": 1.0}]})
+x.ergebnis({"text": "[unk]", "result": [{"word": "[unk]", "conf": 1.0}]})
+check(raus == [] and x.letzte == [], "nach Taste: kein Ergebnis")
+x.text(json.dumps({"request": "set", "id": "t3", "params": {"ziele": "thomas:21"}}))
+check(not x.tasten, "set ziele setzt die Taste zurück")
+raus.clear()
+x.ergebnis({"text": "thomas", "result": [{"word": "thomas", "conf": 1.0}]})
+check(len(raus) == 1, "nach neuem set ziele: wieder Ergebnisse")
 
 # --- hochrechnen 8 → 16 kHz
 import array
@@ -173,7 +229,8 @@ class MitFalsch(sd.Sitzung):
 
     def frei_erkenner(self):
         f = Falsch(self._frei)
-        f.Result = f.FinalResult = lambda: json.dumps({"text": self._frei})
+        f.Result = f.FinalResult = lambda: json.dumps(
+            {"text": self._frei, "result": [{"word": w, "start": i, "end": i + 0.5} for i, w in enumerate(self._frei.split())]})
         return f
 
 
@@ -203,7 +260,7 @@ r = json.loads(raus[-1])["params"]["results"][0]
 check((r["text"], r["score"]) == ("23", sd.UNSICHER_HOECHSTENS), f"Gegenprobe anders: unsicher {r}")
 
 # letzte wird bei jedem neuen Ergebnis geleert
-z.rec.text = "[unk]"
+z.rec.text, z._frei = "[unk]", "bananen"
 z.ton(b"\0" * 640)
 z.stille()
 check(z.letzte == [{"text": "", "score": 0, "grammar": "sprache", "best": 0}],

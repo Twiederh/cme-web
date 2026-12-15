@@ -1677,16 +1677,19 @@ ANSAGE_S = 6.0                    # s Stille statt Ansage (MENUE_SPRACHE_ERSATZ 
 RUF = [0]
 
 
-def amt_sagt(wort, nummer: str = NR1, tasten: str = "", pause: float = 1, danach: str = "echo") -> int:
-    """Amt ruft an und spricht pause s nach dem Annehmen die Wörter aus tests/anlage/worte (je danach 3 s Stille),
-    dann tippt es tasten. danach: echo, ton, still (siehe amt/extensions.conf [tippen]). Ergebnis: Nummer des Rufs
-    für angenommen()"""
+def amt_sagt(wort, nummer: str = NR1, tasten: str = "", pause: float = 1, danach: str = "echo",
+             vortasten: str = "", stille: bool = True) -> int:
+    """Amt ruft an, tippt pause s nach dem Annehmen vortasten, spricht die Wörter aus tests/anlage/worte (mit stille je
+    danach 3 s Stille), dann tippt es tasten. danach: echo, ton, still (siehe amt/extensions.conf [tippen]).
+    Ergebnis: Nummer des Rufs für angenommen()"""
     worte = [wort] if isinstance(wort, str) else list(wort)
+    pause_nach = "&/tmp/stille" if stille else ""
     RUF[0] += 1
     amt_befehl(f"database del tippen {RUF[0]}")
     amt(f"Action: Originate\r\nChannel: PJSIP/{nummer}@konto1\r\nContext: tippen\r\nExten: s\r\nPriority: 1\r\n"
         f"Async: true\r\nTimeout: 20000\r\nCallerID: <+491701234567>\r\n"
-        f"Variable: WORTE={'&'.join(f'/worte/{w}&/tmp/stille' for w in worte)}\r\nVariable: TASTEN={tasten}\r\n"
+        f"Variable: WORTE={'&'.join(f'/worte/{w}{pause_nach}' for w in worte)}\r\nVariable: TASTEN={tasten}\r\n"
+        f"Variable: VORTASTEN={vortasten}\r\n"
         f"Variable: PAUSE={pause}\r\nVariable: DANACH={danach}\r\nVariable: RUF={RUF[0]}")
     return RUF[0]
 
@@ -1791,10 +1794,13 @@ def m10_name(lab):
 
 
 def hoeren_ende(ruf: int) -> float:
-    """s vom Annehmen beim Amt, bis der Kanal SpeechBackground verlässt"""
+    """s vom Annehmen beim Amt, bis der Kanal SpeechBackground verlässt. Ohne Eingabe beginnt das Menü schneller
+    von vorn, als die Abfrage nachsieht: dann zählt das Hochzählen von IVR_TRY"""
     t0 = angenommen(ruf)
     warten(lambda: (k := menue_kanal()) and k[5] == "SpeechBackground", "SpeechBackground läuft nicht", 5)
-    warten(lambda: not ((k := menue_kanal()) and k[5] == "SpeechBackground"), "SpeechBackground endet nicht", 20)
+    vorher = ivr_try()
+    warten(lambda: not ((k := menue_kanal()) and k[5] == "SpeechBackground") or ivr_try() != vorher,
+           "SpeechBackground endet nicht", 20)
     return time.time() - t0
 
 
@@ -1987,6 +1993,57 @@ def m18_last(lab):
     setzen = probe_setzen(range(101, 101 + len(worte)))
     check(max(setzen) < 1000, f"Set(ziele) unter Last: {setzen} ms")
     return f"ok, {len(worte)} zugleich: " + ", ".join(befund) + f", Set(ziele) {setzen} ms"
+
+
+@mit_menue(sprache=True, namen=True)
+def m19_geraeusch(lab):
+    """Rauschen (zweimal 0,4 s, wie Husten oder Rascheln) während der Ansage: sie läuft weiter, kein „ungültig“,
+    keiner klingelt"""
+    a, b, c, d = (lab.phone(x) for x in ("LABa", "LABb", "LABc", "LABd"))
+    anruf = amt_sagt(["rauschen", "rauschen"], danach="still")
+    h = hoeren_ende(anruf)
+    # Ansage ab 0,5 s, 6 s lang, danach 5 s Warten auf Eingabe: ohne Abbruch endet SpeechBackground nach ~11,5 s
+    check(h > ANSAGE_S + 3, f"Ansage nach {h:.1f} s abgebrochen (Geräusch ab 1 s)")
+    # kein „ungültig“ (das hätte SpeechBackground früh beendet), sondern „keine Eingabe“: Menü beginnt von vorn
+    warten(lambda: (k := menue_kanal()) and k[5] == "SpeechBackground" and ivr_try() == 1,
+           f"Menü beginnt nicht wieder (IVR_TRY {ivr_try()}, Kanal {menue_kanal()})", 5)
+    niemand_klingelt(a, b, c, d, sekunden=0.5)
+    if k := menue_kanal():
+        anlage_befehl(f"channel request hangup {k[0]}")
+    warten(lambda: amt_gespraeche() == 0, "das Amt hat das Gespräch noch", 10)
+    return f"ok, Ansage lief weiter, SpeechBackground endete nach {h:.1f} s (keine Eingabe)"
+
+
+@mit_menue(direct=True, sprache=True, namen=True)
+def m20_wort_zwischen_tasten(lab):
+    """Durchwahl 2, „ja“, 1: es zählt 21 (Taste 2 allein wäre das Postfach)"""
+    a, b, c, d = (lab.phone(x) for x in ("LABa", "LABb", "LABc", "LABd"))
+    anruf = amt_sagt("ja", vortasten="2", tasten="1", pause=2, stille=False)
+    (ra,), t = klingelt(anruf, a)
+    niemand_klingelt(c, d)
+    check(kanal_var("IVR_WAHL") in ("", "21"), f"IVR_WAHL {kanal_var('IVR_WAHL')}")
+    gespraech_mit(ra, "2, ja, 1: ")
+    return f"ok, 21 klingelt {t:.1f} s nach dem Annehmen"
+
+
+@mit_menue(sprache=True, namen=True)
+def m21_stille_ohne_dienst(lab):
+    """Dienst gestoppt (Adresse tot): wie lange hört der Anrufer Stille, bis die Ansage ohne Erkennung beginnt"""
+    sprache_steuern("SPRACHEAUS", False)
+    try:
+        anruf = amt_sagt([], danach="still")
+        t0 = angenommen(anruf)
+        warten(lambda: (k := menue_kanal()) and k[5].lower() in ("background", "backgrounddetect"),
+               "Ansage ohne Erkennung beginnt nicht", 15)
+        t = time.time() - t0
+        k = menue_kanal()
+        check(kanal_var("IVR_SPRACHE") == "0", f"IVR_SPRACHE {kanal_var('IVR_SPRACHE')!r} statt 0")
+        anlage_befehl(f"channel request hangup {k[0]}")
+        warten(lambda: amt_gespraeche() == 0, "das Amt hat das Gespräch noch", 10)
+        check(t < 4, f"Stille bis zur Ansage {t:.1f} s")
+    finally:
+        sprache_steuern("SPRACHEAN", True)
+    return f"ok, Ansage ohne Erkennung {t:.1f} s nach dem Annehmen (davon 0,5 s Wait)"
 
 
 def anrufen(number: str, dauer: float = 600) -> None:

@@ -32,7 +32,8 @@ services:
       VM_SMTP_FROM: ${SMTP_FROM:-}
       SIP_DOMAIN: ${SIP_DOMAIN:-anlage.local}
       APNS_TEAM_ID: ${APNS_TEAM_ID:-}
-      # Spracherkennung der Ansagemenüs: feste Adresse, ist der Dienst aus, scheitert die Prüfung sofort
+      # Spracherkennung der Ansagemenüs: feste Adresse, kein Warten auf DNS. Ist der Dienst aus, antwortet unter
+      # der Adresse niemand: Verbindungen warten bis zu ihrem Zeitlimit (cme-web 1 s, Asterisk 2 s, danach Tasten)
       SPRACHE_HOST: ${NETZ:-172.30.77}.12
       TZ: Europe/Berlin
     volumes:
@@ -139,6 +140,7 @@ networks:
     ipam:
       config:
         - subnet: ${NETZ:-172.30.77}.0/24
+          ip_range: ${NETZ:-172.30.77}.128/25   # freie Adressen nur oben, die festen (.10, .12, Tests .20–.31) bleiben frei
 
 volumes:
   config:
