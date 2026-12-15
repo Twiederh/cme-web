@@ -21,6 +21,7 @@ services:
     ports: !reset []
     environment:
       CME_WEB_USER: ""
+      MENUE_SPRACHE_ERSATZ: "1"   # kein Internet für die Stimmen: 1 s Stille statt Piper
   anlage-asterisk:
     build: ./asterisk
     image: anlagetest-asterisk

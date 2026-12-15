@@ -1420,6 +1420,174 @@ def a15_nummern_ohne_plus(lab):
         leitung(1, format="e164")
 
 
+# ---------- Ansagemenüs (Rufnummer NR1 → Menü 200) ----------
+
+def menue_anlegen(**w) -> int:
+    """Menü über die Schnittstelle anlegen wie im Tab Anlage, Ergebnis: seine ID"""
+    r = ruf("PUT", "/api/anlage/menue/neu", {
+        "name": "Hauptmenü", "number": "200", "timeout": 5, "repeats": 2, "direct": False, "keys": {},
+        "on_timeout": None, "on_invalid": None,
+        "tts": {"text": "Willkommen. Für Thomas die 1.", "voice": "de_DE-thorsten-medium", "speed": 1.0}, **w})
+    check(not r.get("ansage_fehler"), f"Ansage: {r.get('ansage_fehler')}")
+    return r["id"]
+
+
+def menues_weg() -> None:
+    """NR1 wieder auf 21, alle Menüs löschen (Hauptmenü zuerst, es zeigt auf das Untermenü)"""
+    ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "21"})
+    for m in sorted(ruf("GET", "/api/anlage")["menues"], key=lambda m: m["number"]):
+        ruf("DELETE", f"/api/anlage/menue/{m['id']}")
+
+
+def mit_menue(direct: bool = False, tasten: str = "123"):
+    """Ablauf mit Leitungen, Postfach 21, Untermenü 201 (1 → Gruppe 30) und Menü 200 an NR1:
+    1 → Anschluss 21, 2 → Postfach 21, 3 → Untermenü. Danach ist alles wieder weg."""
+    def huelle(f):
+        def lauf(lab):
+            leitungen_anlegen()
+            menues_weg()
+            leeren("21")
+            postfach("21")
+            try:
+                unter = menue_anlegen(name="Untermenü", number="201", keys={"1": {"action": "dial", "target": "30"}})
+                alle = {"1": {"action": "dial", "target": "21"}, "2": {"action": "voicemail", "target": "21"},
+                        "3": {"action": "ivr", "target": str(unter)}}
+                menue_anlegen(direct=direct, keys={k: v for k, v in alle.items() if k in tasten})
+                ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "200"})
+                return f(lab)
+            finally:
+                menues_weg()
+                postfach("21", eingeschaltet=False)
+                leeren("21")
+        lauf.__name__ = f.__name__
+        return scenario(lauf)
+    return huelle
+
+
+def amt_tippt(tasten: str, nummer: str = NR1, danach: str = "echo") -> None:
+    """Amt ruft an, wartet nach dem Annehmen 2 s, tippt (RFC 4733, w = 0,5 s Pause) und bleibt dran:
+    danach="echo" schickt den Ton zurück, "ton" spricht 28 s lang (Nachricht im Postfach)"""
+    amt(f"Action: Originate\r\nChannel: PJSIP/{nummer}@konto1\r\nContext: tippen\r\nExten: s\r\nPriority: 1\r\n"
+        f"Async: true\r\nTimeout: 20000\r\nCallerID: <+491701234567>\r\nVariable: TASTEN={tasten}\r\n"
+        f"Variable: DANACH={danach}")
+
+
+def niemand_klingelt(*geraete: Phone, sekunden: float = 0.1) -> None:
+    for p in geraete:
+        check(p.wait_incoming(sekunden) is None, f"{p.device} klingelt")
+        sekunden = 0.1
+
+
+def amt_legt_auf() -> None:
+    amt_befehl("channel request hangup all")
+    warten(lambda: amt_gespraeche() == 0, "das Amt hat das Gespräch noch", 5)
+
+
+@mit_menue()
+def m1_taste_anschluss(lab):
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    amt_tippt("1")
+    ra, rb = a.wait_incoming(15), b.wait_incoming(2)
+    check(ra and rb, "nicht beide Geräte der 21 klingeln")
+    niemand_klingelt(c)
+    ra.answer()
+    check(rb.wait_state("ended", 2), "LABb klingelt nach dem Annehmen weiter")
+    echo(ra, "nach Taste 1: ")
+    ra.hangup()
+    warten(lambda: amt_gespraeche() == 0, "das Amt hat das Gespräch noch", 5)
+    check(len(gesehen()) == 0, f"beim Amt kam ein Anruf an: {gesehen()}")
+
+
+@mit_menue()
+def m2_taste_postfach(lab):
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    amt_tippt("2", danach="ton")
+    ende = time.time() + 60
+    while stand("21") == (0, 0) and time.time() < ende:
+        niemand_klingelt(a, b, c, sekunden=1)
+    check(stand("21") == (1, 0), f"Nachrichten {stand('21')}")
+    niemand_klingelt(a, b, c)
+
+
+@mit_menue()
+def m3_untermenue(lab):
+    a, b, c, d = (lab.phone(x) for x in ("LABa", "LABb", "LABc", "LABd"))
+    amt_tippt("3wwww1")                            # 2 s Pause: das Untermenü beginnt
+    ra, rc = a.wait_incoming(15), c.wait_incoming(2)
+    check(ra and rc, "Gruppe 30 klingelt nicht")
+    niemand_klingelt(d)
+    rc.answer()
+    check(ra.wait_state("ended", 2), "21 klingelt nach dem Annehmen weiter")
+    echo(rc, "nach 3, 1: ")
+    rc.hangup()
+    warten(lambda: amt_gespraeche() == 0, "das Amt hat das Gespräch noch", 5)
+
+
+@mit_menue()
+def m4_keine_eingabe(lab):
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    amt_tippt("")
+    warten(lambda: amt_gespraeche() == 1, "das Amt ruft nicht an", 5)
+    start = time.time()
+    while amt_gespraeche() and time.time() < start + 30:
+        niemand_klingelt(a, b, c, sekunden=0.5)
+    dauer = time.time() - start
+    check(amt_gespraeche() == 0, "Asterisk legt nicht auf")
+    # 2 × (0,5 s + 1 s Ansage + 5 s Wartezeit) und „Auf Wiederhören“
+    check(11 < dauer < 20, f"aufgelegt nach {dauer:.1f} s")
+    check(len(gesehen()) == 0, f"beim Amt kam ein Anruf an: {gesehen()}")
+    return f"ok, aufgelegt nach {dauer:.0f} s"
+
+
+@mit_menue(direct=True)
+def m5_durchwahl(lab):
+    a, b, c, d = (lab.phone(x) for x in ("LABa", "LABb", "LABc", "LABd"))
+    amt_tippt("22")                                # 2 ist eine Taste und Anfang von 21, 22, 23
+    rc = c.wait_incoming(15)
+    check(rc, "22 klingelt nicht")
+    niemand_klingelt(a, b, d)
+    rc.answer()
+    echo(rc, "Durchwahl 22: ")
+    rc.hangup()
+    warten(lambda: amt_gespraeche() == 0, "das Amt hat das Gespräch noch", 5)
+    amt_tippt("2", danach="ton")                   # nach 2 s gilt die Taste
+    ende = time.time() + 60
+    while stand("21") == (0, 0) and time.time() < ende:
+        niemand_klingelt(a, b, c, d, sekunden=1)
+    check(stand("21") == (1, 0), f"Taste 2: Nachrichten {stand('21')}")
+
+
+@mit_menue(direct=True, tasten="23")
+def m6_ungueltig(lab):
+    """Notruf, Postfach, nach draußen, unbekannte Nummer: nichts davon aus dem Menü, das Amt sieht keinen Anruf.
+    Ohne Taste 1: sonst wäre 110 die Taste 1 (Anschluss 21)."""
+    a, b, c, d = (lab.phone(x) for x in ("LABa", "LABb", "LABc", "LABd"))
+    for tasten in ("110", "*98", "00491701234567", "99"):
+        amt_tippt(tasten)
+        warten(lambda: amt_gespraeche() == 1, f"{tasten}: das Amt ruft nicht an", 5)
+        start = time.time()
+        while amt_gespraeche() and time.time() < start + 40:
+            check(amt_gespraeche() == 1, f"{tasten}: zweiter Kanal am Amt")
+            niemand_klingelt(a, b, c, d, sekunden=0.3)
+        check(amt_gespraeche() == 0, f"{tasten}: Anruf endet nicht")
+        check(len(gesehen()) == 0, f"{tasten}: beim Amt kam ein Anruf an: {gesehen()}")
+        check(stand("21") == (0, 0), f"{tasten}: Nachricht im Postfach")
+
+
+@mit_menue()
+def m7_intern(lab):
+    a, b = lab.phone("LABa"), lab.phone("LABb")
+    da = waehlen(a, "200")
+    time.sleep(2)
+    da.dtmf("1")
+    db = b.wait_incoming(10)
+    check(db, "LABb klingelt nicht")
+    niemand_klingelt(a)
+    db.answer()
+    check(da.wait_state("up"), "nicht verbunden")
+    hoeren_sich(da, db, "nach Taste 1: ")
+
+
 def anrufen(number: str, dauer: float = 600) -> None:
     lab = Lab()
     try:
