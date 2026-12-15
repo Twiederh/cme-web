@@ -11,6 +11,7 @@ import re
 from dataclasses import dataclass
 from urllib.parse import quote
 
+import konferenz
 import menue
 
 WIEDERHOLEN = 30    # Sekunden bis zum nächsten Anmeldeversuch, wenn die Gegenstelle nicht antwortet
@@ -29,6 +30,7 @@ class Daten:
     postfaecher: list | tuple = ()
     menues: list | tuple = ()       # Ansagemenüs wie mit CME (menue.py), dazu "ansage": WAV vorhanden,
                                     # "satz_dateien": vorhandene Sätze der Spracherkennung (Dateinamen ohne Endung)
+    konferenzen: list | tuple = ()  # Konferenzräume im Format der CME (konferenz.py): id, name, number, pin, mpin, max, music, announce
 
 
 def namen(d: Daten) -> dict[str, str]:
@@ -89,9 +91,16 @@ def aktion_anlage(a: dict, d: Daten) -> list[str]:
         return ["Set(DIALSTATUS=)", f"Set(POSTFACH={ziel})", "Goto(aufsprechen,s,1)"]
     if kind == "ivr" and ziel in {str(m["id"]) for m in d.menues}:
         return [f"Goto(ivr-{ziel},s,1)"]
+    if kind == "conf" and ziel in {str(r["id"]) for r in d.konferenzen}:
+        return [f"Goto(conf-{ziel},s,1)"]
     if kind == "repeat":
         return ["Goto(s,menu)"]
     return list(AUFLEGEN)
+
+
+def confbridge(d: Daten) -> str:
+    """confbridge_anlage.conf: Profile aller Räume. Wartemusik ohne CME nur die Klasse default."""
+    return KOPF + "".join("\n" + konferenz.profile({**r, "name": text(r["name"])}, lambda m: m) for r in d.konferenzen)
 
 
 def extensions(d: Daten) -> str:
@@ -120,6 +129,7 @@ def extensions(d: Daten) -> str:
     for g in d.gruppen:
         out += [f"exten => {g['nummer']},1,Gosub(anrufer,s,1)", _klingeln(g["mitglieder"], g["sekunden"]), *danach(g["nummer"])]
     out += [f"exten => {m['number']},1,Goto(ivr-{m['id']},s,1)" for m in d.menues]
+    out += [f"exten => {r['number']},1,Goto(conf-{r['id']},s,1)" for r in d.konferenzen]
     out += ["", "; eingeschaltete Postfächer", "[postfach]", *(f"exten => {n},1,Return()" for n in faecher)]
     out += ["", "; Nummer und Name am Kanal eines Anschlusses, für den Anrufer und den Angerufenen", "[anschluss]"]
     for a in d.anschluesse:
@@ -149,7 +159,9 @@ def extensions(d: Daten) -> str:
                 f" same => n,Set(L_NR={erste})", " same => n,Return()"]
     out += ["", "; eigene Rufnummern, von innen und von außen gewählt", "[eigene]"]
     menue_id = {m["number"]: m["id"] for m in d.menues}
+    raum_id = {r["number"]: r["id"] for r in d.konferenzen}
     out += [f"exten => {r['e164']},1," + (f"Goto(ivr-{menue_id[r['ziel']]},s,1)" if r["ziel"] in menue_id
+                                          else f"Goto(conf-{raum_id[r['ziel']]},s,1)" if r["ziel"] in raum_id
                                           else f"Goto(von-geraet,{r['ziel']},klingeln)") for r in d.rufnummern]
     def satz(m: dict, art: str, ext: str) -> str | None:
         datei = menue.satz_datei("menue", m["id"], art, ext)
@@ -158,6 +170,8 @@ def extensions(d: Daten) -> str:
         list(d.menues), [x["nummer"] for x in [*d.anschluesse, *d.gruppen]], lambda a: aktion_anlage(a, d),
         lambda m: f"/etc/asterisk/cme/sounds/menue-{m['id']}" if m.get("ansage") else "beep",
         vorspann=["Set(CHANNEL(language)=de)"], namen=namen(d), satz=satz)
+    for r in d.konferenzen:
+        out += konferenz.kontext({**r, "name": text(r["name"])})
     for l in d.leitungen:
         out += ["", f"[von-leitung-{l['id']}]"]
         if l["gerufen"] == "to":            # "Name" <sip:+49…@host>

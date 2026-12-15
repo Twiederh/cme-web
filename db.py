@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 DATEI = "cme-web.db"
-VERSION = 5                 # höchster Stand, den diese Fassung kennt
+VERSION = 6                 # höchster Stand, den diese Fassung kennt
 VERSION_CME = 1             # reicht für den Betrieb mit der CME, siehe Db.anlage
 NAMEN = ("cme-acme", "cme-apps", "cme-conf", "cme-jitsi", "cme-phoneapp", "cme-phoneapp-creds",
          "cme-phoneapp-mobile", "cme-queues", "cme-recording", "cme-sharedline", "cme-sharedline-apps",
@@ -92,6 +92,13 @@ SCHEMA = [
         name   TEXT NOT NULL,
         inhalt TEXT NOT NULL                          -- JSON: timeout, repeats, direct, keys, on_timeout, on_invalid, tts,
                                                       -- erzeugt (tts, aus dem die Ansage entstand)
+    )"""],
+    # Konferenzräume
+    ["""CREATE TABLE IF NOT EXISTS konferenz (
+        id     INTEGER PRIMARY KEY AUTOINCREMENT,
+        nummer TEXT NOT NULL UNIQUE,
+        name   TEXT NOT NULL,
+        inhalt TEXT NOT NULL                          -- JSON: pin, mpin, max, music ("default" oder ""), announce
     )"""],
 ]
 
