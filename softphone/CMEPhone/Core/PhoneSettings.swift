@@ -338,7 +338,8 @@ final class PhoneSettings: ObservableObject {
         // Push-Schlüssel (nur ohne CME): neuer Schlüssel ersetzt den alten; kennt cme-web keinen oder einen
         // anderen, wird der eigene gelöscht – die App meldet sich dann ohne cme-enc=1 an (Klartext-Push).
         if let k = info.pushKey, !k.isEmpty {
-            PushSchluessel.speichern(k)
+            // Ohne gültigen Schlüssel kein cme-enc=1: einen alten nicht stehen lassen
+            if !PushSchluessel.speichern(k) { PushSchluessel.loeschen() }
         } else if let id = info.pushKeyID, id == PushSchluessel.id {
             // passt, behalten
         } else if PushSchluessel.vorhanden {

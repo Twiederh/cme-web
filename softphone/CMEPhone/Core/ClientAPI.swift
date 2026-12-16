@@ -308,7 +308,7 @@ enum Provisioning {
                 let changed = s.apply(info: info)
                 #if os(iOS)
                 let hatSchluessel = PushSchluessel.vorhanden
-                if info.pushKey != nil && !hatSchluessel {
+                if !(info.pushKey ?? "").isEmpty && !hatSchluessel {
                     SIPManager.shared.log("Push-Schlüssel nicht gespeichert")
                 } else if hatSchluessel != hatteSchluessel {
                     SIPManager.shared.log(hatSchluessel ? "Push-Schlüssel erhalten (Anrufer verschlüsselt)"

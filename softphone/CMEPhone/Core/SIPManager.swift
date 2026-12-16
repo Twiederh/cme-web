@@ -1328,12 +1328,17 @@ final class SIPManager: ObservableObject {
         String(cString: strerror(err)) + " (\(err))"
     }
 
+    /// Sperre: zwei gleichzeitige Aufrufer (Start, Provisionierung) dürfen nie zwei verschiedene UUIDs anlegen
+    private nonisolated static let instanceLock = OSAllocatedUnfairLock()
+
     nonisolated static var sipInstanceUUID: String {
-        let key = "sipInstanceUUID"
-        if let u = UserDefaults.standard.string(forKey: key) { return u }
-        let u = UUID().uuidString.lowercased()
-        UserDefaults.standard.set(u, forKey: key)
-        return u
+        instanceLock.withLock {
+            let key = "sipInstanceUUID"
+            if let u = UserDefaults.standard.string(forKey: key) { return u }
+            let u = UUID().uuidString.lowercased()
+            UserDefaults.standard.set(u, forKey: key)
+            return u
+        }
     }
 
     func log(_ line: String) {

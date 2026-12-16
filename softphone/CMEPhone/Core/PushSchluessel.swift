@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import Security
+import os
 
 /// Schlüssel dieses Geräts für verschlüsselte Anrufer-Angaben im VoIP-Push (Installation ohne CME, B4).
 /// cme-web gibt ihn nur über TLS (`push_key` in /client/v1/info); der push-relay verschlüsselt damit Name und
@@ -17,30 +18,51 @@ enum PushSchluessel {
          kSecAttrAccount as String: konto]
     }
 
-    private static func laden() -> Data? {
+    /// Rohbytes im Speicher (PushKit liest vor reportIncoming nicht jedes Mal aus dem Schlüsselbund):
+    /// `.none` = noch nicht gelesen, `.some(nil)` = keiner da
+    private static let cache = OSAllocatedUnfairLock<Data??>(initialState: .none)
+
+    /// (Schlüssel, endgültig): nicht endgültig, wenn der Schlüsselbund noch gesperrt ist (vor dem ersten Entsperren)
+    private static func ausSchluesselbund() -> (Data?, Bool) {
         var q = basisAnfrage
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var ergebnis: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &ergebnis) == errSecSuccess,
-              let d = ergebnis as? Data, d.count == 32 else { return nil }
-        return d
+        let st = SecItemCopyMatching(q as CFDictionary, &ergebnis)
+        if st == errSecSuccess, let d = ergebnis as? Data, d.count == 32 { return (d, true) }
+        return (nil, st == errSecSuccess || st == errSecItemNotFound)
+    }
+
+    private static func laden() -> Data? {
+        cache.withLock { c in
+            if case .some(let d) = c { return d }
+            let (d, endgueltig) = ausSchluesselbund()
+            if endgueltig { c = .some(d) }   // gesperrt: beim nächsten Zugriff erneut lesen
+            return d
+        }
     }
 
     /// Base64 von 32 Byte aus cme-web speichern (ersetzt einen vorhandenen). Falsches Format: false, nichts geändert.
     @discardableResult
     static func speichern(_ base64: String) -> Bool {
         guard let d = Data(base64Encoded: base64), d.count == 32 else { return false }
-        if laden() == d { return true }
-        SecItemDelete(basisAnfrage as CFDictionary)
-        var q = basisAnfrage
-        q[kSecValueData as String] = d
-        q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
+        return cache.withLock { c in
+            if case .some(.some(let alt)) = c, alt == d { return true }
+            SecItemDelete(basisAnfrage as CFDictionary)
+            var q = basisAnfrage
+            q[kSecValueData as String] = d
+            q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            let ok = SecItemAdd(q as CFDictionary, nil) == errSecSuccess
+            c = .some(ok ? d : nil)
+            return ok
+        }
     }
 
     static func loeschen() {
-        SecItemDelete(basisAnfrage as CFDictionary)
+        cache.withLock { c in
+            SecItemDelete(basisAnfrage as CFDictionary)
+            c = .some(nil)
+        }
     }
 
     static var vorhanden: Bool { laden() != nil }
