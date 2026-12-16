@@ -54,6 +54,16 @@ check("music_on_hold_class=klasse-m" in p and "max_members=3" in p and "end_mark
 k = konferenz.kontext({"id": 7, "name": "X", "number": "70", "pin": "", "mpin": ""})
 check(k[:3] == ["", "; X", "[conf-7]"], "kontext beginnt mit Leerzeile, Name, Kontext")
 
+# --- Aufnahme (nur ohne CME): ohne Angabe bleibt alles gleich
+check(konferenz.profile(r, lambda m: m) == konferenz.profile(r, lambda m: m, aufnahme=None) and "record_" not in p, "ohne aufnahme kein record_")
+pa = konferenz.profile({**r, "number": "70"}, lambda m: m, aufnahme=("/eingang", "/bin/fertig"))
+check(pa.index("record_conference=yes") < pa.index("[cme-7-user]") and "record_file=/eingang/konf-7.wav" in pa
+      and "record_command=/bin/fertig 'konf-7' 'conf' '' '70' '' '${MIXMONITOR_FILENAME}'" in pa, "aufnahme: Einträge in der Brücke")
+raum_k = {"id": 7, "name": "X", "number": "70", "pin": "", "mpin": ""}
+check(konferenz.kontext(raum_k) == konferenz.kontext(raum_k, hinweis=None) and "Playback" not in "".join(konferenz.kontext(raum_k)),
+      "ohne hinweis keine Ansage")
+check(konferenz.kontext(raum_k, hinweis="/a/b")[5] == " same => n,Playback(/a/b)", "hinweis nach dem Antworten")
+
 # --- teilnehmer
 check(teilnehmer("cme-3   2 …\ncme-10  1 …") == {"cme-3": 2, "cme-10": 1}, "teilnehmer")
 check(teilnehmer("Conference Bridge Name Users Marked Locked\n") == {}, "teilnehmer ohne Räume")

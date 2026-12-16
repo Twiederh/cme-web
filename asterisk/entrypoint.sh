@@ -77,8 +77,13 @@ printf '[sprache]\ntype=client\nurl=%s\nprotocol=speech_to_text\ncodecs=slin16\n
 chmod 640 /etc/asterisk/aeap.conf
 
 mkdir -p /var/spool/asterisk/voicemail/default /run/asterisk
+# Eingang des Recorders (Aufzeichnung ohne CME, Volume aufnahmen): Asterisk schreibt, cme-web legt <id>.info.json dazu, der
+# Recorder liest und loescht. Alle drei laufen mit uid 10001 (Recorder mit --clear-groups, also nur ueber den Besitzer);
+# ein neues Volume gehoert aber root, wenn ein anderer Container es zuerst eingehaengt hat.
+if [ "$ANLAGE" = asterisk ]; then mkdir -p /var/spool/asterisk/aufnahme; fi
 chown -R asterisk:asterisk /etc/asterisk /var/spool/asterisk /var/lib/asterisk /var/log/asterisk /run/asterisk
 chmod -R g+rwX,u+rwX /etc/asterisk/cme /var/spool/asterisk/voicemail
+if [ -d /var/spool/asterisk/aufnahme ]; then chmod 775 /var/spool/asterisk/aufnahme; fi
 
 echo "Asterisk (Betrieb ${ANLAGE}): HOST_IP=${HOST_IP} CME_IP=${CME_IP:-} LOCAL_NET=${LOCAL_NET} RTP ${RTP_START}-${RTP_END} Sprache ${SPRACHE_URL:-ws://sprache:9091}"
 exec asterisk -f -U asterisk -G asterisk -vv

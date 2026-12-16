@@ -12,4 +12,16 @@ for f in pjsip extensions manager; do sed "s|@KENNWORT@|$AMI_SECRET|g" "/amt/$f.
 python3 -c 'open("/tmp/ton.alaw", "wb").write(bytes([0x77]) * 32000)'
 # Ablauf M8: 6 s lange Ansage, 3 s Stille nach einem gesprochenen Wort (sonst sieht die Erkennung kein Wortende)
 python3 -c 'open("/tmp/ansage6.alaw", "wb").write(bytes([0x77]) * 48000); open("/tmp/stille.alaw", "wb").write(bytes([0xd5]) * 24000)'
+# Abläufe R (Aufzeichnung): 60 s Sinus 400 Hz, in der Aufnahme von der Seite des Geräts (1000 Hz) zu unterscheiden.
+# A-law wie alaw() in sipclient.py
+python3 - <<'PY'
+import math
+def alaw(x):
+    sign = 0x80 if x >= 0 else 0
+    m = min(x if x >= 0 else -x - 1, 32767) >> 4
+    exp = max(m.bit_length() - 4, 0) if m > 15 else 0
+    man = (m >> (exp - 1)) & 15 if exp > 1 else m & 15
+    return (sign | exp << 4 | man) ^ 0x55
+open("/tmp/ton400.alaw", "wb").write(bytes(alaw(int(6000 * math.sin(2 * math.pi * 400 * i / 8000))) for i in range(480000)))
+PY
 exec asterisk -f -vv

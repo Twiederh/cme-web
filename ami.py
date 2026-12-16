@@ -84,7 +84,7 @@ class AMI:
             time.sleep(self.pause)
 
     def _anmelden(self) -> None:
-        r = self.action("Login", Username=self.user, Secret=self.secret, Events="call")
+        r = self.action("Login", Username=self.user, Secret=self.secret, Events="call,user")
         if r.get("Response") == "Success":
             self._melden("")
             self._events.put(None)

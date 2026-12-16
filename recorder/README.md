@@ -55,6 +55,27 @@ Damit Anrufer den Hinweis hören, muss der eingehende Anruf erst zu Asterisk. Da
 (z. B. `/^\+49301234567\(..\)$/` → `/8199\1/`). Der Router schickt `8199…` an Asterisk, Asterisk spielt
 die Ansage als Early Media (der Anruf ist noch nicht angenommen) und ruft dann die Nummer dahinter an.
 
+## Betrieb ohne CME (Eingang)
+
+Mit `ANLAGE=asterisk` zeichnet Asterisk selbst auf (MixMonitor) und legt fertige Dateien in den
+Eingang (`EINGANG`, Standard `/eingang`, Volume `aufnahmen`). Der Recorder wertet sie wie SIPREC aus
+(MP3, JSON, Abschrift, Mail) und leert den Eingang. Ohne `HOST_IP` läuft nur dieser Teil.
+
+Je Gespräch, ID im Format `JJJJMMTT-HHMMSS-xxxxxx`:
+
+| Datei | Inhalt |
+|---|---|
+| `<id>.sln16` | Stereo, s16le, 16 kHz, verschachtelt: Kanal 0 = extern (von der Leitung), Kanal 1 = intern. Bei Konferenzen mono. |
+| `<id>-r.sln16`, `<id>-t.sln16` | Je Seite mono: `-r` extern, `-t` intern. So schreibt es die Anlage (MixMonitor `r()`/`t()`; Asterisk 20.6 kennt die Option `D` nicht) |
+| `<id>.wav` | Konferenz (`richtung` `conf`), mono, sonst wie `.sln16` |
+| `<id>.fertig` | JSON von Asterisk, kommt zuletzt: `{"richtung":"in|out|conf","leitung":"3","intern":"21","extern":"+4930…","format":"D|rt|mono"}` |
+| `<id>.info.json` | optional, von cme-web, hat Vorrang: `{"direction","internal","external","parties":[{"number","name"}],"channels":[…],"events":[[sek, an/aus]…],"start":epoch}` |
+
+Ohne `info.json` wartet der Recorder bis 5 s nach `.fertig`, danach gelten die Angaben aus `.fertig`.
+Im MP3 liegt intern links, extern rechts. Gespräche unter `min_secs` entfallen. Eine ID wird nur
+einmal ausgewertet (ein zweites `.fertig` danach wird verworfen), Reste ohne `.fertig` löscht der
+Recorder nach 24 Stunden. `.status.json` meldet `"eingang": true`, wenn der Ordner da ist.
+
 ## Prüfen
 
 ```

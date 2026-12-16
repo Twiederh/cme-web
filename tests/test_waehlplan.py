@@ -308,4 +308,77 @@ check(taste(ivr_r, "1") == ["Goto(conf-4,s,1)"], f"Taste -> Raum: {taste(ivr_r, 
 check(taste(ivr_r, "2") == ["Playback(vm-goodbye)", "Hangup()"], "gelöschter Raum: auflegen")
 check(aktion_anlage({"action": "conf", "target": "4"}, dr) == ["Goto(conf-4,s,1)"], "aktion_anlage conf")
 check(aktion_anlage({"action": "conf", "target": "x"}, dr) == ["Playback(vm-goodbye)", "Hangup()"], "aktion_anlage conf unbekannt")
+
+# --- Aufzeichnung ---
+from dataclasses import replace
+check(kontexte(extensions(vorher_daten()))["aufnahme"] == [], "ohne Einstellungen: Kontext aufnahme ohne Zeilen")
+check(extensions(vorher_daten()) == vorher, "ohne Einstellungen: Wählplan wie die Fixture (nur der leere Kontext dazu)")
+einst = {"enabled": True, "mode": "always", "notice": True, "leitungen": [3, 1, 9], "ansage": True}
+da = replace(vorher_daten(), aufnahme=einst)
+ka = kontexte(extensions(da))
+check(ka["aufnahme"] == ["exten => 1,1,Return(always)", "exten => 3,1,Return(always)", "exten => hinweis,1,Return(1)"],
+      f"[aufnahme]: zwei Leitungen, unbekannte ID fällt weg, Hinweis: {ka['aufnahme']}")
+check(kontexte(extensions(replace(da, aufnahme={**einst, "mode": "demand", "ansage": False})))["aufnahme"]
+      == ["exten => 1,1,Return(demand)", "exten => 3,1,Return(demand)"], "Modus demand, ohne Ansage keine hinweis-Zeile")
+check(kontexte(extensions(replace(da, aufnahme={**einst, "notice": False})))["aufnahme"][-1] == "exten => 3,1,Return(always)",
+      "Ansage aus: keine hinweis-Zeile")
+check(kontexte(extensions(replace(da, aufnahme={**einst, "enabled": False})))["aufnahme"] == [], "ausgeschaltet: keine Zeilen")
+check("; Aufzeichnung aus\n" in extensions(replace(da, aufnahme={**einst, "enabled": False})), "ausgeschaltet: Kommentar")
+check(extensions(replace(da, aufnahme={})) == extensions(vorher_daten()), "leere Einstellungen = keine")
+
+# Räume
+raum_a = {**raum, "aufzeichnen": True}
+dra = replace(mit_raum(raum_a), aufnahme=einst)
+cba = confbridge(dra)
+check("record_conference=yes" in cba and "record_file=/var/spool/asterisk/aufnahme/konf-4.wav" in cba
+      and "record_command=/usr/local/bin/aufnahme-fertig 'konf-4' 'conf' '' '300' '' '${MIXMONITOR_FILENAME}'" in cba,
+      "Profil mit aufzeichnen: Aufnahme in die Brücke")
+check(cba.index("record_conference") < cba.index("[cme-4-user]"), "Aufnahme steht im Bridge-Profil")
+check("record_" not in confbridge(replace(mit_raum(raum), aufnahme=einst)), "Raum ohne aufzeichnen: keine Aufnahme")
+check("record_" not in confbridge(replace(mit_raum(raum_a), aufnahme={**einst, "enabled": False})), "Aufzeichnung aus: keine Aufnahme")
+check("record_" not in confbridge(replace(mit_raum(raum_a), aufnahme={**einst, "mode": "demand"})), "Modus demand: Räume nicht")
+RAUM_STOPP = [" same => n,UserEvent(AufnahmeRaum,Kanal: ${CHANNEL(name)})", " same => n,StopMixMonitor()"]
+k4 = kontexte(extensions(dra))["conf-4"]
+check(k4[:5] == ["exten => s,1,Answer()", " same => n,Wait(0.5)", *RAUM_STOPP, " same => n,Playback(/etc/asterisk/cme/sounds/rec-notice)"],
+      f"Aufnahme der Leitung endet, dann Ansage vor dem Betreten: {k4[:5]}")
+# Befund 1: Die Aufnahme der Leitung (MixMonitor am Kanal) endet vor jedem Raum, sonst zeichnete sie die Konferenz auf
+for name, dx in (("ohne Häkchen", replace(mit_raum(raum), aufnahme=einst)),
+                 ("demand", replace(mit_raum(raum_a), aufnahme={**einst, "mode": "demand"}))):
+    kx = kontexte(extensions(dx))["conf-4"]
+    check(kx[2:4] == RAUM_STOPP and all("ConfBridge" not in z for z in kx[:4]), f"{name}: StopMixMonitor vor ConfBridge {kx[:5]}")
+check("StopMixMonitor" not in extensions(mit_raum(raum)) and "AufnahmeRaum" not in extensions(mit_raum(raum)),
+      "Aufzeichnung aus: Raum wie bisher")
+check("rec-notice" not in extensions(replace(dra, aufnahme={**einst, "ansage": False})), "ohne WAV keine Ansage im Raum")
+check("rec-notice" not in extensions(replace(dra, aufnahme={**einst, "notice": False})), "Ansage aus: keine im Raum")
+check("rec-notice" not in extensions(replace(mit_raum(raum), aufnahme=einst)), "Raum ohne aufzeichnen: keine Ansage")
+
+# fester Teil
+fest = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../asterisk/etc-anlage/extensions.conf")).read()
+def fester(name):
+    m = re.search(r"^\[" + name + r"\]\n(.*?)(?=^\[|\Z)", fest, re.M | re.S)
+    return m.group(1)
+check("aufzeichnen" not in fester("notruf") and "aufnahme" not in fester("notruf").lower(), "notruf zeichnet nie auf")
+check("Gosub(aufzeichnen,s,1(out))" in fester("amt-kanal"), "amt-kanal ruft aufzeichnen mit out")
+her = fester("herein")
+check("Gosub(aufzeichnen,s,1(in))" in her and her.index("aufzeichnen") < her.index("?eigene,${NUMMER},1)"), "herein ruft aufzeichnen mit in, vor eigene")
+az = fester("aufzeichnen")
+import aufnahme
+check(f"MixMonitor(,{aufnahme.optionen('${AUFNAHME_ID}')},{aufnahme.BEFEHL})" in az, "MixMonitor mit Optionen und BEFEHL aus aufnahme.py")
+check(aufnahme.optionen("X") == "br(/var/spool/asterisk/aufnahme/X-r.sln16)t(/var/spool/asterisk/aufnahme/X-t.sln16)",
+      "je Seite eine Datei: r = von der Leitung (extern), t = zur Leitung (intern); Asterisk 20.6 kennt Option D nicht")
+check(aufnahme.EINGANG_ASTERISK == "/var/spool/asterisk/aufnahme", "Eingang wie in aufnahme.py")
+check("UserEvent(AufnahmeBeginn,ID: ${AUFNAHME_ID},Kanal: ${CHANNEL(name)},Richtung: ${AUFNAHME_RICHTUNG},Leitung: ${LEITUNG},"
+      "Intern: ${AUFNAHME_INTERN},Extern: ${AUFNAHME_EXTERN},Modus: ${MODUS})" in az, "UserEvent mit den Feldern, die aufnahme.py liest")
+check("DIALPLAN_EXISTS(aufnahme,${LEITUNG},1)" in az and "FILTER(0-9a-f-," in az and az.count("FILTER(0-9+,") == 2, "Prüfung und Filter")
+check(az.splitlines()[0] == "exten => s,1,Set(LEITUNG=${FILTER(0-9,${LEITUNG})})", "LEITUNG wird als Erstes gefiltert")
+check('"${MODUS}" != "always"]?aufnehmen' not in az and '"${AUFNAHME_RICHTUNG}" != "in"]?aufnehmen' in az
+      and az.index("Playback(/etc/asterisk/cme/sounds/rec-notice") < az.index("MixMonitor("), "Ansage unabhängig vom Modus, vor MixMonitor")
+check(az.index('"${MODUS}" != "always"]?melden') < az.index("MixMonitor(") < az.index("(melden)"), "demand springt vor MixMonitor zur Meldung")
+check("Progress()" in az and "Wait(0.3)" in az and "Playback(/etc/asterisk/cme/sounds/rec-notice,noanswer)" in az, "Ansage als Early Media")
+check("set(__AUFNAHME_INTERN=${ANLAGE_NR})".lower() in fester("raus").lower(), "raus gibt den Anschluss an den Kanal der Leitung weiter")
+mods = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../asterisk/etc-anlage/modules.conf")).read()
+check("STRFTIME(${EPOCH},${ENV(TZ)},%Y%m%d-%H%M%S)" in az,
+      "ID in Ortszeit (TZ des Containers) wie mit CME und bei Konferenzen; Asterisk selbst rechnet in UTC (/etc/localtime)")
+for modul in ("app_mixmonitor.so", "app_userevent.so", "func_sha1.so", "func_env.so"):
+    check(f"load => {modul}" in mods, f"{modul} wird geladen")
 print("ok")

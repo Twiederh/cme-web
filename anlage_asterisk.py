@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -31,7 +32,7 @@ from nachrichten import list_messages
 from phoneapp import AppError
 
 BASE = Path(__file__).resolve().parent
-TABS = ("anlage", "softphone", "users", "phonebook")
+TABS = ("anlage", "softphone", "users", "phonebook", "recording")
 NACHHOLEN = 10          # s, so oft wird ein gescheitertes Neuladen wiederholt
 RE_NUMMER = re.compile(r"[1-9][0-9]{1,4}")
 RE_NOTRUF = re.compile(r"11[0-9]?")       # 110, 112 und die übrigen 11x müssen immer nach draußen gehen
@@ -164,6 +165,7 @@ class AsteriskAnlage:
         self.meldung = ""                  # warum Asterisk den Stand noch nicht hat
         self.halten: Halten | None = None  # register()
         self.lampe: Lampe | None = None    # register()
+        self.aufnahmen = None              # register(): aufnahme.Aufnahmen
         # Dateien, die Asterisk noch laden muss. Nach dem Start alle: der letzte Versuch kann gescheitert sein
         self.offen = set() if demo else set(NEULADEN)
 
@@ -194,8 +196,36 @@ class AsteriskAnlage:
         namen = waehlplan.namen(d)
         raeume = [{**json.loads(z["inhalt"]), "id": z["id"], "name": z["name"], "number": z["nummer"]}
                   for z in alle("SELECT * FROM konferenz ORDER BY id")]
-        return dataclasses.replace(d, konferenzen=raeume,
+        return dataclasses.replace(d, konferenzen=raeume, aufnahme=self.aufnahme_daten(),
                                    menues=[self._menue_zeile(m, namen) for m in alle("SELECT * FROM menue ORDER BY id")])
+
+    def aufnahme_daten(self) -> dict:
+        """Einstellungen der Aufzeichnung für den Wählplan (Dokument cme-recording, ohne CME standardmäßig aus)"""
+        s = self.db.get("cme-recording", {})
+        s = s if isinstance(s, dict) else {}
+        ids = []
+        for x in s.get("leitungen") or []:
+            try:
+                ids.append(int(x))
+            except (TypeError, ValueError):
+                pass
+        return {"enabled": bool(s.get("enabled", False)), "mode": "demand" if s.get("mode") == "demand" else "always",
+                "notice": bool(s.get("notice", True)), "leitungen": ids, "ansage": (self.sounds / "rec-notice.wav").exists()}
+
+    def ansage_fuer_raum(self) -> None:
+        """Ein Raum soll aufzeichnen, die Ansage „wird aufgezeichnet“ ist an, ihre Datei fehlt aber: Standardtext vorlesen.
+        Sonst gingen die Teilnehmer ohne Hinweis in den aufgezeichneten Raum. Geht das nicht, wird nicht gespeichert."""
+        a = self.aufnahme_daten()
+        if not (a["enabled"] and a["mode"] == "always" and a["notice"]) or a["ansage"] or not self.aufnahmen:
+            return
+        import recording
+        tts = self.db.get("cme-recording", {}).get("notice_tts")
+        tts = tts if isinstance(tts, dict) else {}
+        try:
+            self.aufnahmen.notice(recording.DEFAULT_NOTICE, tts.get("voice"), tts.get("speed"))
+        except Exception as e:  # noqa: BLE001 – Piper und ffmpeg
+            raise AnlageError(f"Die Ansage „wird aufgezeichnet“ fehlt und lässt sich nicht erzeugen ({e}). "
+                              "Ansage im Tab Aufzeichnung anlegen oder ausschalten.") from None
 
     def ansage_datei(self, mid: int) -> Path:
         """Mit CME heißen die Ansagen im selben Ordner ivr-<id>.wav (vmapps), deshalb ein eigener Name"""
@@ -534,6 +564,8 @@ class AsteriskAnlage:
             inhalt = konferenz.einstellungen(b, {"default"})
         except konferenz.KonferenzFehler as e:
             raise AnlageError(str(e)) from None
+        # nur ohne CME, dort gibt es das Feld nicht; fehlt es in der Eingabe, bleibt der Wert
+        inhalt["aufzeichnen"] = bool(b["aufzeichnen"] if "aufzeichnen" in b else alt and alt.get("aufzeichnen"))
         werte = {"nummer": nummer, "name": name, "inhalt": json.dumps(inhalt)}
         if not alt:
             return {"id": c.execute("INSERT INTO konferenz (nummer, name, inhalt) VALUES (:nummer, :name, :inhalt)", werte).lastrowid}
@@ -550,7 +582,7 @@ class AsteriskAnlage:
         """Räume für die Oberfläche, dazu aktiv = Teilnehmer jetzt"""
         aktiv = self.konferenz_aktiv()
         return [{k: r[k] for k in ("id", "name", "number", "pin", "mpin", "max", "music", "announce")}
-                | {"aktiv": aktiv.get(f"cme-{r['id']}", 0)} for r in d.konferenzen]
+                | {"aufzeichnen": bool(r.get("aufzeichnen")), "aktiv": aktiv.get(f"cme-{r['id']}", 0)} for r in d.konferenzen]
 
     def konferenz_aktiv(self) -> dict[str, int]:
         """Teilnehmer je Raum (cme-<id>); ohne AMI oder bei Fehler leer"""
@@ -741,6 +773,8 @@ class AsteriskAnlage:
                 raise AnlageError("Wird noch benutzt: " + ", ".join(stoert) + ".")
             if art not in ("anschluss", "gruppe"):
                 c.execute(sql, (wert,))
+                if art == "leitung":
+                    self._aus_aufzeichnung(wert)
                 if art == "menue":
                     self.ansage_datei(wert).unlink(missing_ok=True)
                     for name in self.satz_dateien(wert):
@@ -759,6 +793,13 @@ class AsteriskAnlage:
                     c.execute("ROLLBACK")
                 raise
 
+    def _aus_aufzeichnung(self, leitung: int) -> None:
+        """Eine gelöschte Leitung verschwindet aus den aufgezeichneten, sonst wäre eine spätere mit derselben ID gleich dabei"""
+        s = self.db.get("cme-recording", {})
+        if isinstance(s, dict) and leitung in [x for x in s.get("leitungen") or [] if isinstance(x, int)]:
+            s["leitungen"] = [x for x in s["leitungen"] if x != leitung]
+            self.db.put("cme-recording", s)
+
     def postfach_leeren(self, nummer: str) -> str:
         """Nachrichten und Ansagen eines gelöschten Postfachs entfernen, sonst bekäme sie der Nächste mit dieser Nummer.
         Erst, wenn Asterisk das Postfach nicht mehr kennt. Ergebnis: Warnung"""
@@ -769,6 +810,45 @@ class AsteriskAnlage:
         except OSError as e:
             return f"Die Nachrichten von {nummer} ließen sich nicht löschen: {e}"
         return ""
+
+
+class Mithoerer:
+    """Gibt die Ereignisse des gemeinsamen AMI-Stroms (halten.py) an Nachrichtenanzeige und Aufnahmen weiter"""
+
+    def __init__(self, lampe: Lampe, aufnahmen):
+        self.lampe, self.aufnahmen = lampe, aufnahmen
+
+    def handle(self, event: dict) -> None:
+        try:
+            self.aufnahmen.ereignis(event)
+        except Exception as e:  # noqa: BLE001   die Nachrichtenanzeige und das Halten gehen weiter
+            print(f"Aufnahmen: {type(e).__name__}: {e}", flush=True)
+        self.lampe.handle(event)
+
+    def alle(self) -> None:
+        self.aufnahmen.verbunden_neu()
+        self.lampe.alle()
+
+
+def aufnahme_registrieren(app, an: AsteriskAnlage, demo: bool, cfgdir: Path, verbindung) -> None:
+    """Aufzeichnung im Tab Aufzeichnung: derselbe Tab und dieselbe API wie mit CME, der Treiber ist aufnahme.Aufnahmen"""
+    import aufnahme
+    import recording
+    recdir = Path(tempfile.gettempdir()) / "cme-web-demo-rec" if demo else Path(os.environ.get("VM_REC_DIR", "/data/recordings"))
+    an.aufnahmen = aufnahme.Aufnahmen(
+        verbindung, an.db, cfgdir, an.sprache, aufnahme.eingang_pfad(), recdir,
+        leitungen=lambda: an.daten().leitungen, namen=lambda: {a["nummer"]: a["name"] for a in an.daten().anschluesse},
+        laden=an.schreiben)
+
+    def postfach_adressen() -> dict[str, str]:
+        return {p["nummer"]: p["email"] for p in an.daten().postfaecher if p.get("email")}
+    recording.register_anlage(app, demo, {
+        "cfgdir": cfgdir, "db": an.db, "treiber": an.aufnahmen,
+        "numbers": lambda: [{"number": a["nummer"], "name": a["name"]} for a in an.daten().anschluesse],
+        "own": lambda: [r["e164"] for r in an.daten().rufnummern],
+        "vm_emails": postfach_adressen, "mail_ready": demo or bool(os.environ.get("VM_SMTP_USER")),
+        "tts_info": an.sprache.info, "host_ip": an.host_ip,
+        "raeume_aufzeichnen": lambda: any(r.get("aufzeichnen") for r in an.daten().konferenzen)})
 
 
 def register(app, router, demo: bool, cfgdir: Path) -> None:
@@ -836,7 +916,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                        leitungen=[{**l, "zustand": zustand.get(l["id"], ""),
                                    "verbraucht": verbraucht.get(l["id"], 0)} for l in d.leitungen],
                        hinweise=hinweise(d, zustand, verbraucht), vorgaben=LEITUNG_ARTEN,
-                       einstellungen=an.einstellungen(), meldung=" ".join([an.meldung, *db.problems()]).strip(),
+                       einstellungen=an.einstellungen(), aufzeichnung={"immer": waehlplan.aufnahme_modus(d) == "always"}, meldung=" ".join([an.meldung, *db.problems()]).strip(),
                        postfaecher=an.postfaecher(d), konferenzen=an.konferenzen_aussen(d), menues=[menue_aussen(m, unbekannt.get(m["id"], [])) for m in d.menues],
                        sprache={**an.sprache.info(), "erkennung": erkennung}, mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),
                        anschluesse=[{**a, "geraete": an.geraete(a["nummer"])} for a in d.anschluesse])
@@ -873,6 +953,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         if not isinstance(b, dict):
             raise AnlageError("Ungültige Anfrage.")
         try:
+            if art == "konferenz" and b.get("aufzeichnen") is True:
+                an.ansage_fuer_raum()
             mehr = an.speichern(art, key, b)
             if art == "menue":
                 # Erst Menü und Wählplan, dann die Ansage. Scheitert sie, bleibt das Menü mit der alten Ansage oder dem Piepton.
@@ -930,12 +1012,14 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         return audio, 200, {"Content-Type": "audio/wav", "Cache-Control": "no-store"}
 
     an.schreiben()
+    verbindung = ereignisse() if an.ami else None
+    aufnahme_registrieren(app, an, demo, cfgdir, verbindung)
     if an.ami:
-        verbindung, host = ereignisse(), os.environ.get("VM_HOST_IP", "").strip()
+        host = os.environ.get("VM_HOST_IP", "").strip()
         an.lampe = Lampe(verbindung, lambda nr: an.nachrichtenstand(postfaecher["boxes"](nr)), an.telefone,
                          lambda box: [a["nummer"] for a in an.daten().anschluesse if box in postfaecher["boxes"](a["nummer"])], host)
         an.halten = Halten(verbindung, app.config["PHONEAPP_MOBILE"]["notify_held"], os.environ.get("SIP_DOMAIN", "").strip(),
-                           host, klingeln=lambda: an.einstellungen()["hinweis_ruf"], auch=an.lampe)
+                           host, klingeln=lambda: an.einstellungen()["hinweis_ruf"], auch=Mithoerer(an.lampe, an.aufnahmen))
         an.halten.start()
     if not demo:
         threading.Thread(target=an.nachholen, daemon=True, name="anlage").start()

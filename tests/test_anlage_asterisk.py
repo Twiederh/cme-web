@@ -65,7 +65,7 @@ def nein(art, key, teil, /, **w):
 
 # --- Grundzustand ---
 m = c.get("/api/meta").get_json()
-check(m["anlage"] == "asterisk" and m["tabs"] == ["anlage", "softphone", "users", "phonebook"], "/api/meta")
+check(m["anlage"] == "asterisk" and m["tabs"] == ["anlage", "softphone", "users", "phonebook", "recording"], "/api/meta")
 j = c.get("/api/anlage").get_json()
 check([s["name"] for s in j["standorte"]] == ["Zentrale"] and j["standorte"][0]["id"] == 1, "Standort 1 ist da")
 check(j["anschluesse"] == j["gruppen"] == j["rufnummern"] == j["leitungen"] == [], "sonst leer")
@@ -728,6 +728,31 @@ nein("konferenz", "neu", "Name", name="", number="301")
 nein("konferenz", str(rid + 5), "gibt es nicht", name="x", number="301")
 ok("konferenz", str(rid), name="Besprechung", number="300", pin="1234", mpin="0987", max=10, music="default")
 check(len(raeume()) == 1, "eigene Nummer beim Ändern erlaubt")
+check(raeume()[rid]["aufzeichnen"] is False and "record_" not in cb.read_text(), "Raum standardmäßig ohne Aufzeichnung")
+ok("konferenz", str(rid), name="Besprechung", number="300", pin="1234", mpin="0987", max=10, music="default", aufzeichnen=True)
+check(raeume()[rid]["aufzeichnen"] is True, "aufzeichnen gespeichert und gelesen")
+check("record_" not in cb.read_text(), "Aufzeichnung der Anlage aus: Raum zeichnet nicht auf")
+an.db.put("cme-recording", {"enabled": True, "mode": "always", "notice": True, "leitungen": []})
+an.schreiben()
+check("record_file=/var/spool/asterisk/aufnahme/konf-%d.wav" % rid in cb.read_text(), "Aufzeichnung an: Profil mit record_file")
+check("Playback(/etc/asterisk/cme/sounds/rec-notice)" not in ext.read_text(), "ohne Ansage-WAV keine Ansage im Raum")
+# Befund 2: Raum mit Aufzeichnen, Ansage an, aber keine WAV -> Standardansage wird erzeugt
+wav = an.sounds / "rec-notice.wav"
+ok("konferenz", str(rid), name="Besprechung", number="300", pin="1234", mpin="0987", max=10, music="default", aufzeichnen=True)
+check(wav.exists() and "Playback(/etc/asterisk/cme/sounds/rec-notice)" in ext.read_text(), "Raum mit Aufzeichnen: Standardansage erzeugt und gespielt")
+wav.unlink()
+r = c.put("/api/recording/settings", json={"enabled": True, "mode": "always", "notice": True, "leitungen": [], "transcript": False,
+                                           "mail": False, "retention_days": 90, "min_secs": 3, "emails": {}, "default_email": ""})
+check(r.status_code == 200 and wav.exists(), f"Tab Aufzeichnung kennt die Räume mit Aufzeichnen {r.get_json()}")
+wav.unlink()
+an.db.put("cme-recording", {"enabled": True, "mode": "always", "notice": True, "leitungen": []})
+an.schreiben()
+ok("konferenz", str(rid), name="Besprechung", number="300", pin="1234", mpin="0987", max=10, music="default")
+check(raeume()[rid]["aufzeichnen"] is True, "ohne Angabe bleibt aufzeichnen")
+ok("konferenz", str(rid), name="Besprechung", number="300", pin="1234", mpin="0987", max=10, music="default", aufzeichnen=False)
+check(raeume()[rid]["aufzeichnen"] is False and "record_" not in cb.read_text(), "aufzeichnen wieder aus")
+an.db.put("cme-recording", {})
+an.schreiben()
 ok("rufnummer", "+4961875555", neu=True, leitung=1, ziel="300")
 check("exten => +4961875555,1,Goto(conf-%d,s,1)" % rid in ext.read_text(), "Rufnummer → Raum")
 nein("konferenz", str(rid), "Wird noch benutzt: Rufnummer +4961875555", name="Besprechung", number="301")
@@ -753,8 +778,20 @@ check(c.delete(f"/api/anlage/konferenz/{rid}").status_code == 400, "zweimal lös
 
 # --- wegräumen ---
 ok("anschluss", "21", name="Thomas", standort=1)
+an.db.put("cme-recording", {"enabled": True, "mode": "always", "leitungen": [1, 2, 3]})
+an.schreiben()
+check([z for z in ext.read_text().split("[aufnahme]\n")[1].splitlines() if z.startswith("exten")]
+      == ["exten => 1,1,Return(always)", "exten => 2,1,Return(always)", "exten => 3,1,Return(always)"],
+      "[aufnahme] nennt die gewählten Leitungen")
 for x in ("rufnummer/+4961871111", "rufnummer/+4961872222", "rufnummer/+4961873333", "leitung/1", "leitung/2", "leitung/3"):
     check(c.delete("/api/anlage/" + x).get_json()["ok"], f"{x} gelöscht")
+    if x.startswith("leitung/"):
+        check(int(x[8:]) not in an.db.get("cme-recording", {})["leitungen"], f"{x} nicht mehr in der Aufzeichnung")
+check(an.db.get("cme-recording", {})["leitungen"] == [] and an.db.get("cme-recording", {})["enabled"] is True,
+      "Einstellungen sonst unverändert, keine Leitung mehr aufgezeichnet")
+an.schreiben()
+check([z for z in ext.read_text().split("[aufnahme]\n")[1].splitlines() if z.startswith("exten")] == [], "[aufnahme] ohne Zeilen")
+an.db.put("cme-recording", {})
 check("leitung-" not in pj.read_text(), "keine Leitung mehr in der Datei")
 
 # --- übrige Teile ohne CME ---
@@ -834,4 +871,23 @@ e = c.get(f"/client/v1/events?ext=21&since={last}&wait=0", headers=H).get_json()
 check(len(e) == 1 and {k: v for k, v in e[0].items() if k not in ("id", "time")} == {
     "type": "held", "callId": "c1", "localTag": "ast", "remoteTag": "dev", "remoteURI": "sip:22@anlage.test",
     "remoteName": "Keller", "holder": "LABgig"}, f"Ereignis für die anderen Geräte {e}")
+
+# --- Aufzeichnung: derselbe AMI-Strom, derselbe Tab wie mit CME
+check(an.aufnahmen is not None, "Aufnahmen sind eingerichtet")
+RID = "20261216-101500-a1b2c3"
+an.halten.handle({"Event": "UserEvent", "UserEvent": "AufnahmeBeginn", "ID": RID, "Kanal": "PJSIP/leitung-1-0001", "Richtung": "out",
+                  "Leitung": "1", "Intern": "21", "Extern": "+4930123456", "Modus": "demand"})
+g = c.get("/api/recording").get_json()
+check(g["ok"] and g["anlage"] is True and [a["id"] for a in g["active"]] == [RID] and g["active"][0]["numbers"] == ["21", "+4930123456"],
+      f"/api/recording zeigt das laufende Gespräch {g.get('active')}")
+check(g["settings"]["enabled"] is False and [n["number"] for n in g["numbers"]] == [a["nummer"] for a in an.daten().anschluesse],
+      f"Standard: aus; Rufnummern = Anschlüsse {g['numbers']}")
+an.halten.auch.alle()
+check(c.get("/api/recording").get_json()["active"] == [], "neue Verbindung zu Asterisk leert die Buchführung")
+# Befund 4: „Probehören“ im Tab Aufzeichnung ohne CME geht an die Sprachausgabe der Anlage (vmapps gibt es hier nicht)
+js = open(os.path.join(ROOT, "static", "recording.js"), encoding="utf-8").read()
+check('R.anlage ? "/api/anlage/sprache/probe" : "/api/vmapps/tts/preview"' in js, "recording.js: Probehören ohne CME über die Anlage")
+check(c.post("/api/vmapps/tts/preview", json={"text": "x"}).status_code == 404, "vmapps gibt es ohne CME nicht")
+r = c.post("/api/anlage/sprache/probe", json={"text": "Dieses Gespräch wird aufgezeichnet.", "voice": "de_DE-thorsten-medium", "speed": "1.0"})
+check(r.status_code == 200 and r.data[:4] == b"RIFF", f"Probehören mit dem Formular des Tabs (Tempo als Text) {r.status_code}")
 os._exit(0)

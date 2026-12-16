@@ -33,6 +33,9 @@ rc=$(cat "$rcdatei"); rm -f "$rcdatei"
 # Fehler im Wählplan (fehlende Funktion, fehlendes Ziel) fallen in den Abläufen nicht immer auf.
 # "Request to hangup": AmtSperre legt beide Leitungen auf, die zweite ist manchmal schon mit der ersten weg.
 if dc logs --no-color --no-log-prefix anlage-asterisk 2>&1 | grep -v "Request to hangup non-existent" | grep -E "not registered|non-existent|No such function|No application|Unable to load module|Error loading module|could not be loaded|Unable to open|does not exist in any format|Unable to find"; then rc=1; fi
+# Aufzeichnung: MixMonitor kann den Eingang nicht schreiben, der Recorder scheitert an einer Datei
+if dc logs --no-color --no-log-prefix anlage-asterisk 2>&1 | grep -E "MixMonitor.*(Cannot|Unable|failed)"; then rc=1; fi
+if dc logs --no-color --no-log-prefix anlage-recorder 2>&1 | grep -E "Auswertung fehlgeschlagen|keine Sprachdatei|Eingang: [A-Za-z]+Error|Traceback"; then rc=1; fi
 # Antworten, die topos verstümmelt: Asterisk wiederholt seine Anfrage dann
 if dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep "mandatory headers missing" | head -3 | grep .; then rc=1; fi
 if [ "$rc" -ne 0 ]; then

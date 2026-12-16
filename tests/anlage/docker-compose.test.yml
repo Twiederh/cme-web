@@ -45,6 +45,11 @@ services:
     container_name: !reset null
     network_mode: !override service:netz
 
+  anlage-recorder:
+    build: ./recorder
+    image: anlagetest-recorder
+    container_name: !reset null
+
   amt:                          # simuliertes Amt
     image: anlagetest-asterisk
     entrypoint: ["sh", "/amt/start.sh"]
@@ -78,7 +83,7 @@ services:
         ipv4_address: ${NETZ:-172.30.77}.31
 
   test:
-    image: python:3.12-slim
+    image: anlagetest-recorder    # python:3.12-slim mit ffmpeg: Abläufe R prüfen die Aufnahmen (Pegel je Kanal)
     network_mode: service:netz
     profiles: [test]
     working_dir: /anlage
@@ -93,3 +98,5 @@ services:
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
       - ./tests/anlage:/anlage:ro
+      - recordings:/recordings:ro   # fertige Aufnahmen
+      - aufnahmen:/eingang:ro       # Eingang des Recorders: bleibt nach jedem Gespräch leer
