@@ -480,7 +480,9 @@ def i9_vorbereiten(web, eigen):
     netze = f"{e['NETZ']}.0/24,127.0.0.0/8"
     pruefe(agent_bereit(), "I9", "Agent antwortet nicht")
     s, d = agent("PUT", "/umgebung", {"VERWALTUNG_NETZE": netze}, frist=600)
-    pruefe(s == 200, "I9", f"VERWALTUNG_NETZE setzen: {s} {d}")
+    pruefe(s == 202 and d.get("auftrag"), "I9", f"VERWALTUNG_NETZE setzen: {s} {d}")
+    a = auftrag_abwarten(d["auftrag"])
+    pruefe(a["zustand"] == "fertig", "I9", f"Auftrag VERWALTUNG_NETZE: {a}")
     pruefe(env_von("cme-anlage-web").get("VERWALTUNG_NETZE") == netze, "I9", "cme-web nicht mit VERWALTUNG_NETZE neu erzeugt")
     pruefe(warten(web.gesund, 120), "I9", "/healthz nach dem Setzen")
 

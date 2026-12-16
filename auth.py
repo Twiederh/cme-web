@@ -166,7 +166,9 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
         SESSION_COOKIE_NAME="cme_session",
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
-        SESSION_COOKIE_SECURE=public_url.startswith("https://")
+        # Installation (einmal): Secure je Anfrage (_sitzung_https); eine https-CME_PUBLIC_URL darf den LAN-Weg
+        # über http://HOST_IP:WEB_PORT nicht aussperren (der Browser verwirft ein Secure-Cookie über HTTP)
+        SESSION_COOKIE_SECURE=(public_url.startswith("https://") and not einmal)
         or os.environ.get("CME_COOKIE_SECURE", "").lower() in ("1", "true", "yes"),
         PERMANENT_SESSION_LIFETIME=timedelta(hours=float(os.environ.get("CME_SESSION_HOURS", "12"))),
     )

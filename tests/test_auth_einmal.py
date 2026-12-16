@@ -113,6 +113,18 @@ check(cme_web._einmal_dir("", demo=True) is None, "Demo: nie")
 os.environ["ANLAGE"] = "cme"
 check(cme_web._einmal_dir("") is None, "ANLAGE=cme: nie")
 
+# Öffentliche Adresse mit https (Karte „Server und Netz“): Im LAN über HTTP bleibt das Cookie ohne Secure, sonst
+# verwirft es der Browser und die Anmeldung über http://HOST_IP:WEB_PORT ginge nicht mehr; ohne Einmal-Modus wie bisher
+os.environ["CME_PUBLIC_URL"] = "https://anlage.example.test"
+c = app_mit(cfg).test_client()
+r = login(c, "noch-ein-neues")
+kopf = r.headers.get("Set-Cookie", "")
+check(r.status_code == 200 and "cme_session=" in kopf and "Secure" not in kopf, f"Installation, https-URL, HTTP: ohne Secure ({kopf[:80]})")
+check(c.get("/api/daten").status_code == 200, "Installation, https-URL: Sitzung über HTTP gültig")
+a2 = app_mit(cfg, web_pass="x", einmal=False)
+check(a2.config["SESSION_COOKIE_SECURE"] is True, "mit CME_WEB_PASS: https-URL setzt Secure wie bisher")
+del os.environ["CME_PUBLIC_URL"]
+
 # Ordner fehlt: kein Absturz, Login 401
 c = app_mit(Path(tempfile.gettempdir()) / "gibt-es-nicht" / "x").test_client()
 check(login(c, "irgendwas").status_code == 401, "Ordner fehlt: Login 401")
