@@ -3,7 +3,7 @@
 Stand 16.12.2026. Zum Plan `docs/superpowers/plans/2026-12-16-installation-b2.md`, Entwurf `docs/superpowers/specs/2026-12-16-installation-design.md` §5.
 
 ## Ergebnis
-Die Installation hat Traefik vor cme-web, ein Zertifikat für Web und SIP, Zugriffsregeln und einen zweiten Faktor für die Verwaltung von außen. Auf dem Branch `installation-b2`, nicht in `main`, nicht ausgerollt. Mit `ANLAGE=cme` ändert sich nichts: `docker-compose.yml`, `docker-compose.traefik.yml`, `docker-compose.anlage.yml`, `kamailio.cfg`-Template, `.github/workflows` und die Fixtures sind unberührt; `acme.py` mit Methode `dns` (auch ohne Feld `methode`) hat dieselben lego-Argumente wie vorher.
+Die Installation hat Traefik vor cme-web, ein Zertifikat für Web und SIP, Zugriffsregeln und einen zweiten Faktor für die Verwaltung von außen. In `main`, nicht ausgerollt. Mit `ANLAGE=cme` ändert sich nichts: `docker-compose.yml`, `docker-compose.traefik.yml`, `docker-compose.anlage.yml`, `kamailio.cfg`-Template, `.github/workflows` und die Fixtures sind unberührt; `acme.py` mit Methode `dns` (auch ohne Feld `methode`) hat dieselben lego-Argumente wie vorher.
 
 ## Was gebaut ist
 - **Traefik (`installation/traefik/traefik.yml`, `installation/docker-compose.yml`):** `traefik:v3.3.5`, Container `cme-anlage-traefik`, feste IP `.14`, Ports 80/443 nur auf `0.0.0.0` (IPv4). Läuft als uid 10001, `cap_drop ALL`, `sysctl net.ipv4.ip_unprivileged_port_start=0`. File-Provider, kein ACME-Resolver, Dashboard aus, `ping` an. `http://HOST_IP:8080` bleibt als Rückfallweg.

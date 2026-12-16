@@ -204,7 +204,7 @@ Oben im Tab stehen Hinweise, solange etwas fehlt, zum Beispiel eine Notrufleitun
 
 ## Installation auf einem eigenen Server
 
-Stand B2 (16.12., Branch `installation-b2`): Ein Befehl richtet die Anlage ohne CME auf einem leeren Server ein, mit Traefik, Zertifikat und zweitem Faktor für die Verwaltung von außen. Der Assistent kommt mit B3.
+Stand B2 (16.12.): Ein Befehl richtet die Anlage ohne CME auf einem leeren Server ein, mit Traefik, Zertifikat und zweitem Faktor für die Verwaltung von außen. Der Assistent kommt mit B3.
 
 ```
 curl -fsSL https://raw.githubusercontent.com/Twiederh/cme-web/main/installation/install.sh | sudo bash
