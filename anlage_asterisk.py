@@ -963,6 +963,14 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     # Assistent: im Installationsstack leitet / dorthin um, bis er abgeschlossen ist (Testanlage: nie)
     assistent = einrichtung.register(app, an, cfgdir, installation=bool(agent_url))
     dienste.aus_umgebung(app, abgleichen)   # Karte „Dienste und Updates“ nur mit AGENT_URL (installation/)
+    if agent_url:                           # Einstellungen der .env in der Oberfläche (umgebung.py)
+        import umgebung
+        umgebung.register(app, dienste.Client(agent_url, os.environ.get("AGENT_TOKEN", "")),
+                          Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push")))
+
+    @app.get("/static/umgebung.js")
+    def anlage_umgebung_js():           # ohne AGENT_URL gibt es die API nicht (404), die Karten bleiben verborgen
+        return send_file(BASE / "static" / "umgebung.js", mimetype="text/javascript", max_age=0)
 
     @app.get("/static/dienste.js")
     def anlage_dienste_js():            # ohne AGENT_URL gibt es die API nicht, die Datei meldet das und bleibt still
