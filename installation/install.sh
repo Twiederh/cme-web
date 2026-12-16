@@ -612,7 +612,9 @@ main() {
         meldung "Version: ${tag:0:7}"
     fi
     [ -f "$CME_ZIEL/docker-compose.yml" ] || compose_holen "$tag"
-    [ -f "$CME_ZIEL/traefik/traefik.yml" ] || traefik_holen "$tag"
+    if [ ! -f "$CME_ZIEL/traefik/traefik.yml" ] && grep -q '^  traefik:' "$CME_ZIEL/docker-compose.yml"; then
+        traefik_holen "$tag"      # Stände vor B2 (Compose-Datei ohne Dienst traefik) brauchen sie nicht
+    fi
     host=$(env_wert HOST_IP)
     [ -n "$host" ] || host=$(host_ip)
     netz=$(env_wert NETZ)

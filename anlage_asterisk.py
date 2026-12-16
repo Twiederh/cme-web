@@ -23,6 +23,7 @@ from flask import abort, jsonify, request, send_file
 import db
 import konferenz
 import menue
+import traefik_dyn
 import waehlplan
 from db import open_db
 from geheim import Geheim
@@ -870,7 +871,6 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     portal.register(app, router, demo, cfgdir)
     phoneapp.register(app, router, demo, cfgdir)
     acme.register(app, demo, cfgdir, Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push")))
-    import traefik_dyn
     traefik_dyn.aktualisieren(cfgdir)    # Installation: Router und Zertifikat für Traefik (sonst nichts)
     mobil, postfaecher = app.config["PHONEAPP_MOBILE"], app.config["VOICEMAIL"]
     app_gemeldet = mobil["app_registered"]

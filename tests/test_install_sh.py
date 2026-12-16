@@ -345,7 +345,7 @@ for name in agent.BILDER:
     (reg / "twiederh" / name / NEU).touch()
 (quelle_v / "versionen.json").write_text(json.dumps([{"sha": NEU}, {"sha": MITTE}]))
 (quelle_v / NEU).mkdir()
-(quelle_v / NEU / "docker-compose.yml").write_text("name: cme\nservices:\n  web: {}\n")
+(quelle_v / NEU / "docker-compose.yml").write_text("name: cme\nservices:\n  web: {}\n  traefik: {}\n")
 (quelle_v / NEU / "traefik.yml").write_text("entryPoints:\n  web: {}\n")
 haupt = dict(CME_ZIEL=TMP / "anlage", CME_QUELLE=quelle_v, FAKE_REG=reg, CURL_LOG=curl_log, DOCKER_LOG=TMP / "docker.log",
              CME_LOG=TMP / "log" / "install.log", CME_OS_RELEASE=deb12, CME_MEMINFO=meminfo(4000000),
@@ -396,7 +396,7 @@ env_vorher = (anlage / ".env").read_bytes()
 (anlage / "agent").chmod(0o755)
 (anlage / "sicherungen" / "20260101-120000-aaaaaaa.tar.gz").write_bytes(b"x")
 (anlage / "sicherungen" / "20260101-120000-aaaaaaa.tar.gz").chmod(0o644)
-(anlage / "docker-compose.yml").write_text("name: cme\nservices:\n  web: {} # eigene Änderung\n")
+(anlage / "docker-compose.yml").write_text("name: cme\nservices:\n  web: {} # eigene Änderung\n  traefik: {}\n")
 (TMP / "docker.log").write_text("")
 curl_log.write_text("")
 r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage)
@@ -518,4 +518,13 @@ check(r.returncode == 0 and "iproute2" in apt_log.read_text(), "hilfsprogramme: 
 # --- Aufruf ---------------------------------------------------------------------------------------------------
 r = lauf("main")
 check(r.returncode != 0 and "Unbekannte Funktion" in r.stderr, "--nur: nur freigegebene Funktionen")
+# B1-Stand: Compose-Datei ohne Dienst traefik, keine traefik.yml: zweiter Lauf holt sie nicht
+(anlage / "docker-compose.yml").write_text("name: cme\nservices:\n  web: {}\n")
+(anlage / "traefik" / "traefik.yml").unlink()
+r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage)
+check(r.returncode == 0 and not (anlage / "traefik" / "traefik.yml").exists(), "B1-Stand: zweiter Lauf holt traefik.yml nicht")
+(anlage / "docker-compose.yml").write_text("name: cme\nservices:\n  web: {}\n  traefik: {}\n")
+r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage)
+check(r.returncode == 0 and (anlage / "traefik" / "traefik.yml").exists(), "Stand mit Dienst traefik: zweiter Lauf holt traefik.yml nach")
+
 print("alle Prüfungen bestanden")

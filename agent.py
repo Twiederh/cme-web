@@ -381,7 +381,16 @@ class Agent:
     def _dienste_ohne_agent(self, env):
         """Dienste, die mit diesen Einstellungen laufen sollen, ohne den Agent selbst. Dienste aus Profilen nur,
         wenn das Modul an ist: Ein ausdrücklich genannter Dienst würde sein Profil sonst einschalten."""
-        return [d for d in KERN if d != "agent"] + [MODULE[m] for m in self._module(env)]
+        dienste = [d for d in KERN if d != "agent" and (d != "traefik" or self._hat_dienst("traefik"))]
+        return dienste + [MODULE[m] for m in self._module(env)]
+
+    def _hat_dienst(self, name):
+        """Kennt die Compose-Datei, die gerade gilt, diesen Dienst? (Versionen vor B2 haben traefik nicht.)"""
+        try:
+            text = self.compose_datei.read_text(encoding="utf-8")
+        except OSError:
+            return False
+        return re.search(rf"(?m)^  {re.escape(name)}:", text) is not None
 
     # -- Aufträge --------------------------------------------------------------------------------------------
 
@@ -714,6 +723,9 @@ class Agent:
         elif not self._gesund_warten(aid):
             grund = f"cme-web meldete sich nach dem Update nicht binnen {GESUND_WARTEN} s"
         else:
+            if traefik != alt_traefik and self._hat_dienst("traefik"):
+                self._schritt(aid, "Traefik neu erzeugen")
+                self.docker(self.compose("up", "-d", "--force-recreate", "--no-deps", "traefik"))
             self._vorige_schreiben({"tag": alt_tag, "sicherung": name, "version": sha, "unterbrochen": False})
             # Neue Version läuft gesund: Ein Fehler in den letzten Schritten darf sie nicht mehr zurückspielen.
             self._eingegriffen = False

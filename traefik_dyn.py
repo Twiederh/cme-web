@@ -99,6 +99,11 @@ def aktualisieren(cfgdir, wurzel=None, datadir=None):
     ip = os.environ.get("TRAEFIK_IP", "").strip()
     if not ip or not wurzel.is_dir():
         return None
+    try:
+        ipaddress.IPv4Address(ip)
+    except ValueError:
+        print(f"Traefik: TRAEFIK_IP ist keine IPv4-Adresse ({ip!r}), dynamische Datei nicht geschrieben", flush=True)
+        return None
     netz = ".".join(ip.split(".")[:3])
     datadir = Path(datadir or os.environ.get("PHONEAPP_DATA_DIR", "/data/push"))
     from db import open_db
@@ -107,6 +112,6 @@ def aktualisieren(cfgdir, wurzel=None, datadir=None):
     try:
         return schreiben(wurzel / "dyn" / DATEI, netz=netz, verwaltung_netze=netze_aus_env(), extern=extern,
                          zertifikat=zertifikat)
-    except ValueError as e:
+    except (ValueError, OSError) as e:      # cme-web darf beim Start nie daran scheitern
         print(f"Traefik: dynamische Datei nicht geschrieben ({e})", flush=True)
         return None

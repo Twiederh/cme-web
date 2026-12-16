@@ -21,8 +21,8 @@ COMPOSE_PROFILES=
 SIP_DOMAIN=192.168.1.50
 WEB_PORT=8080
 """
-COMPOSE_ALT = b"services:\n  web: {}\n# alt\n"
-COMPOSE_NEU = b"services:\n  web: {}\n# neu\n"
+COMPOSE_ALT = b"services:\n  web: {}\n  traefik: {}\n# alt\n"
+COMPOSE_NEU = b"services:\n  web: {}\n  traefik: {}\n# neu\n"
 TRAEFIK_ALT = b"entryPoints:\n  web: {}\n"
 TRAEFIK_NEU = b"entryPoints:\n  web: {}\n# neu\n"
 
@@ -377,7 +377,7 @@ for art, x, _ in w.log:
         reihe.append("gesund")
     elif art == "docker" and x[:2] == ["run", "-d"]:
         reihe.append("nachfolger")
-check(reihe == ["vacuum", "sicherung", "compose-datei", "pull", "up", "gesund", "nachfolger"], f"Update-Reihenfolge {reihe}")
+check(reihe == ["vacuum", "sicherung", "compose-datei", "pull", "up", "gesund", "up", "nachfolger"], f"Update-Reihenfolge {reihe}")
 check(oct((w.ziel / "sicherungen").stat().st_mode & 0o777) == "0o700"
       and all(oct(p_.stat().st_mode & 0o777) == "0o600" for p_ in (w.ziel / "sicherungen").iterdir()),
       "Sicherungen: Ordner 0700, Archive 0600")
@@ -754,6 +754,69 @@ def gesund_warten_mit(wert):
 check(gesund_warten_mit(None) == "300", "Wartezeit ohne AGENT_GESUND_WARTEN: 300 s")
 check(gesund_warten_mit("") == "300", "Wartezeit mit leerem AGENT_GESUND_WARTEN: 300 s")
 check(gesund_warten_mit("90") == "90", "Wartezeit mit AGENT_GESUND_WARTEN=90: 90 s")
+
+# Fix-Runde: Zurück auf eine Version ohne Dienst traefik (B1): up ohne traefik
+w = Welt()
+alt_b1 = b"services:\n  web: {}\n  asterisk: {}\n"
+(w.ziel / "docker-compose.yml").write_bytes(alt_b1)
+name = "20261216-120000-aaaaaaa.tar.gz"
+with tarfile.open(w.ziel / "sicherungen" / name, "w:gz") as t:
+    for n_, daten in ((".env", ENV.encode()), ("docker-compose.yml", alt_b1)):
+        info = tarfile.TarInfo("./" + n_)
+        info.size = len(daten)
+        t.addfile(info, io.BytesIO(daten))
+(w.ziel / "agent" / "vorige.json").write_text(json.dumps({"tag": ALT, "sicherung": name, "version": NEU, "unterbrochen": False}))
+s, r = w.anfrage("POST", "/zurueck")
+a = w.warten(r["auftrag"])
+ups = [x for x in w.docker_aufrufe() if x[5:7] == ["up", "-d"]]
+check(a["zustand"] == "fertig" and ups and all("traefik" not in x for x in ups),
+      f"Zurück auf Compose-Datei ohne traefik: up ohne traefik ({a['meldung']})")
+
+# Update ändert traefik.yml: traefik danach neu erzeugt; unverändert: nicht
+w = Welt()
+(w.ziel / "docker-compose.yml").write_bytes(b"services:\n  web: {}\n  traefik: {}\n")
+s, r = w.anfrage("POST", "/update", {"version": NEU})
+a = w.warten(r["auftrag"])
+check(a["zustand"] == "fertig" and compose(w, "up", "-d", "--force-recreate", "--no-deps", "traefik") in w.docker_aufrufe(),
+      f"Update mit geänderter traefik.yml: traefik neu erzeugt ({a['meldung']})")
+w = Welt()
+(w.ziel / "traefik" / "traefik.yml").write_bytes(TRAEFIK_NEU)
+s, r = w.anfrage("POST", "/update", {"version": NEU})
+a = w.warten(r["auftrag"])
+check(a["zustand"] == "fertig" and not any("--force-recreate" in x for x in w.docker_aufrufe()),
+      "Update ohne Änderung an traefik.yml: kein Neuerzeugen")
+
+print("alle Prüfungen bestanden")
+# Fix-Runde: Zurück auf eine Version ohne Dienst traefik (B1): up ohne traefik
+w = Welt()
+alt_b1 = b"services:\n  web: {}\n  asterisk: {}\n"
+(w.ziel / "docker-compose.yml").write_bytes(alt_b1)
+name = "20261216-120000-aaaaaaa.tar.gz"
+with tarfile.open(w.ziel / "sicherungen" / name, "w:gz") as t:
+    for n_, daten in ((".env", ENV.encode()), ("docker-compose.yml", alt_b1)):
+        info = tarfile.TarInfo("./" + n_)
+        info.size = len(daten)
+        t.addfile(info, io.BytesIO(daten))
+(w.ziel / "agent" / "vorige.json").write_text(json.dumps({"tag": ALT, "sicherung": name, "version": NEU, "unterbrochen": False}))
+s, r = w.anfrage("POST", "/zurueck")
+a = w.warten(r["auftrag"])
+ups = [x for x in w.docker_aufrufe() if x[5:7] == ["up", "-d"]]
+check(a["zustand"] == "fertig" and ups and all("traefik" not in x for x in ups),
+      f"Zurück auf Compose-Datei ohne traefik: up ohne traefik ({a['meldung']})")
+
+# Update ändert traefik.yml: traefik danach neu erzeugt; unverändert: nicht
+w = Welt()
+(w.ziel / "docker-compose.yml").write_bytes(b"services:\n  web: {}\n  traefik: {}\n")
+s, r = w.anfrage("POST", "/update", {"version": NEU})
+a = w.warten(r["auftrag"])
+check(a["zustand"] == "fertig" and compose(w, "up", "-d", "--force-recreate", "--no-deps", "traefik") in w.docker_aufrufe(),
+      f"Update mit geänderter traefik.yml: traefik neu erzeugt ({a['meldung']})")
+w = Welt()
+(w.ziel / "traefik" / "traefik.yml").write_bytes(TRAEFIK_NEU)
+s, r = w.anfrage("POST", "/update", {"version": NEU})
+a = w.warten(r["auftrag"])
+check(a["zustand"] == "fertig" and not any("--force-recreate" in x for x in w.docker_aufrufe()),
+      "Update ohne Änderung an traefik.yml: kein Neuerzeugen")
 
 print("alle Prüfungen bestanden")
 

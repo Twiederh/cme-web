@@ -106,4 +106,17 @@ check(t.aktualisieren(cfg, wurzel, daten) is True
 os.environ["VERWALTUNG_NETZE"] = "10.0.0.0/8,mist"
 vorher = (wurzel / "dyn" / "cme.json").read_text()
 check(t.aktualisieren(cfg, wurzel, daten) is None and (wurzel / "dyn" / "cme.json").read_text() == vorher, "ungültige Netze: Datei bleibt")
+# Fix-Runde: Ordner nicht beschreibbar / TRAEFIK_IP kein IPv4: kein Absturz
+os.environ.pop("VERWALTUNG_NETZE", None)
+ro = Path(tempfile.mkdtemp()); (ro / "dyn").mkdir(); os.chmod(ro / "dyn", 0o500)
+if os.geteuid() != 0:
+    check(t.aktualisieren(cfg, ro, daten) is None, "nicht beschreibbarer Ordner: None statt Absturz")
+else:
+    import unittest.mock as m
+    with m.patch.object(t, "schreiben", side_effect=PermissionError("x")):
+        check(t.aktualisieren(cfg, ro, daten) is None, "nicht beschreibbarer Ordner: None statt Absturz")
+os.chmod(ro / "dyn", 0o700)
+for schlecht in ("abc", "172.31.0", "172.31.0.300", "::1"):
+    os.environ["TRAEFIK_IP"] = schlecht
+    check(t.aktualisieren(cfg, ro, daten) is None and not (ro / "dyn" / "cme.json").exists(), f"TRAEFIK_IP {schlecht!r}: nichts geschrieben")
 print("alles ok")
