@@ -406,6 +406,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
 
     app.config["SIP_ALIASES"] = write_sip_aliases
     app.config["SIP_DOMAINS"] = sip_domains
+    domains.register(app, db)
 
     def mobile_account(name: str) -> dict:
         """{"number", "password"} des Mobilgeraets (Gross-/Kleinschreibung egal) oder {}"""

@@ -73,6 +73,19 @@ def test_htable():
     check("@m:0:0:ausser:0\n" in (d / "sip_alias").read_text(), "@m ausser")
 
 
+def test_falsche_typen():
+    for schlecht in (["x"], "nur", 5, {"modus": 5}, {"liste": 5}, {"liste": [5]}, {"liste": [None]}, {"liste": {"a": 1}},
+                     {"modus": ["nur"]}):
+        try:
+            D.pruefen_regel(schlecht)
+            raise SystemExit(f"angenommen: {schlecht!r}")
+        except ValueError:
+            pass
+    check(D.pruefen_regel(None) == {"modus": "alle", "liste": []}, "None = Standard")
+    check(D.pruefen_regel({"modus": "nur", "liste": None})["liste"] == [], "liste None = leer")
+
+
+test_falsche_typen()
 test_normalisieren()
 test_htable()
 test_regel()

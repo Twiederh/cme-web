@@ -46,13 +46,18 @@ def normalisieren(eintrag: str) -> str:
 
 
 def pruefen_regel(d: dict) -> dict:
-    d = d or {}
+    if d is None:
+        d = {}
+    if not isinstance(d, dict):
+        raise ValueError("Ungültige Regel")
     modus = d.get("modus", "alle")
-    if modus not in MODI:
+    if not isinstance(modus, str) or modus not in MODI:
         raise ValueError(f"Unbekannter Modus: {modus}")
     liste = d.get("liste") or []
     if isinstance(liste, str):
         liste = [t for t in re.split(r"[,;\s]+", liste) if t]
+    if not isinstance(liste, list) or not all(isinstance(e, str) for e in liste):
+        raise ValueError("Die Domains müssen als Liste oder Text kommen")
     norm = sorted({normalisieren(e) for e in liste})
     if len(norm) > MAX_EINTRAEGE:
         raise ValueError(f"Höchstens {MAX_EINTRAEGE} Einträge")
@@ -89,3 +94,49 @@ def zeilen(regel: dict) -> list[str]:
     if modus not in ("nur", "ausser"):
         return []
     return [f"@m {modus}"] + [f"@x {e}" for e in regel.get("liste") or []]
+
+
+def register(app, db) -> None:
+    """GET/PUT /api/domains, POST /api/domains/pruefen (Regel im DB-Dokument `domains`)"""
+    import os
+    from flask import jsonify, request
+
+    def gespeichert() -> dict:
+        try:
+            return pruefen_regel(db.get("domains", {}))
+        except ValueError:
+            return {"modus": "alle", "liste": []}
+
+    def eigene() -> list[str]:
+        roh = list(app.config["SIP_DOMAINS"]()) + [os.environ.get("SIP_GW_NAME", "")]
+        return list(dict.fromkeys(d.strip().lower().rstrip(".") for d in roh if d and d.strip()))
+
+    def antwort():
+        r = gespeichert()
+        return jsonify(ok=True, modus=r["modus"], liste=r["liste"], eigene=eigene(),
+                       aktiv=bool(os.environ.get("SIP_PUBLIC_DOMAIN", "").strip()))
+
+    @app.get("/api/domains")
+    def domains_lesen():
+        return antwort()
+
+    @app.put("/api/domains")
+    def domains_speichern():
+        try:
+            regel = pruefen_regel(request.get_json(silent=True))
+        except ValueError as e:
+            return jsonify(ok=False, error=str(e)), 400
+        db.put("domains", regel)
+        app.config["SIP_ALIASES"]()
+        return antwort()
+
+    @app.post("/api/domains/pruefen")
+    def domains_pruefen():
+        text = str((request.get_json(silent=True) or {}).get("adresse") or "").strip()
+        dom = text.rpartition("@")[2]
+        try:
+            dom = normalisieren(dom)
+        except ValueError:
+            return jsonify(ok=False, error="Keine gültige Adresse oder Domain."), 400
+        ok, grund = erlaubt(gespeichert(), dom, eigene())
+        return jsonify(ok=True, erlaubt=ok, grund=grund)

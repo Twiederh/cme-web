@@ -457,6 +457,7 @@ async function api(path, opts = {}) {
   window.anlageLaden = load;
   addEventListener("hashchange", () => { if (location.hash === "#anlage" && !offen) load(); });
   load();
+  if (window.domainKarte) window.domainKarte(document.getElementById("domain-card"));
   // Anmeldungen auffrischen, solange niemand ein Formular offen hat. Meldet sich gerade eine Leitung an, öfter.
   let takt = 0;
   setInterval(() => {
