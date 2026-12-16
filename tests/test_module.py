@@ -306,4 +306,14 @@ dd = an.daten()
 check(modul.fuer_waehlplan(dd, set()) == dd, "nichts aus: Daten unverändert")
 check(waehlplan.extensions(modul.fuer_waehlplan(dd, {"aufzeichnung"})) == waehlplan.extensions(
     __import__("dataclasses").replace(dd, aufnahme={})), "aufzeichnung aus: aufnahme leer")
+
+# --- Oberfläche ---
+html = c.get("/").get_data(as_text=True)
+check('id="tab-module"' in html and 'data-modul="telefonbuch"' in html, "Startseite: Tab Module, data-modul am Telefonbuch")
+check(all(f'data-modul="{k}"' in html for k in ("ansagemenue", "konferenzen", "aufzeichnung")), "data-modul an Menü, Konferenz, Aufzeichnung")
+check(c.get("/static/module.js").status_code == 200, "static/module.js wird ausgeliefert")
+import subprocess
+st = subprocess.run(["node", "--check", *[os.path.join(ROOT, "static", f) for f in ("module.js", "anlage.js")]], capture_output=True, text=True) \
+    if __import__("shutil").which("node") else None
+check(st is None or st.returncode == 0, f"node --check: {st and st.stderr}")
 print("alles grün")

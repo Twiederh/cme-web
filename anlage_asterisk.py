@@ -939,6 +939,10 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     def anlage_dienste_js():            # ohne AGENT_URL gibt es die API nicht, die Datei meldet das und bleibt still
         return send_file(BASE / "static" / "dienste.js", mimetype="text/javascript", max_age=0)
 
+    @app.get("/static/module.js")
+    def anlage_module_js():             # Tab „Module“ (Karte auch im Einrichtungsassistenten)
+        return send_file(BASE / "static" / "module.js", mimetype="text/javascript", max_age=0)
+
     @app.get("/static/zugriff.js")
     def anlage_zugriff_js():            # Karte „Anmeldung und Zugriff“; ohne eigenes Passwort gibt es die API nicht (404)
         return send_file(BASE / "static" / "zugriff.js", mimetype="text/javascript", max_age=0)
