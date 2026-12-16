@@ -296,7 +296,9 @@ async function api(path, opts = {}) {
       <div class="row"><div><label>Höchstzahl Teilnehmer (2–50, leer = unbegrenzt)</label><input name="max" type="number" min="2" max="50"
           value="${esc(k && k.max ? k.max : "")}"></div>
         <div><label class="check"><input type="checkbox" name="music" ${k && !k.music ? "" : "checked"}> Wartemusik, solange man allein im Raum ist</label>
-          <label class="check"><input type="checkbox" name="announce" ${k && !k.announce ? "" : "checked"}> Teilnehmerzahl ansagen</label></div></div>
+          <label class="check"><input type="checkbox" name="announce" ${k && !k.announce ? "" : "checked"}> Teilnehmerzahl ansagen</label>
+          <label class="check"><input type="checkbox" name="aufzeichnen" ${k && k.aufzeichnen ? "checked" : ""}> Aufzeichnen</label>
+          ${D.aufzeichnung && D.aufzeichnung.immer ? "" : `<div class="hint" style="margin:0 0 0 24px">Nur bei Aufzeichnung „immer“.</div>`}</div></div>
       <div class="actions"><button class="primary" type="submit">${k ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
 
   function renderKonferenzen() {
@@ -425,7 +427,7 @@ async function api(path, opts = {}) {
       if (art === "postfach") Object.assign(b, { eingeschaltet: f.elements.eingeschaltet.checked, pin: v("pin"), email: v("email"),
         ...(f.elements.sekunden ? { sekunden: v("sekunden") } : {}) });
       if (art === "konferenz") Object.assign(b, { number: v("nummer"), pin: v("pin"), mpin: v("mpin"), max: v("max"),
-        music: f.elements.music.checked ? "default" : "", announce: f.elements.announce.checked });
+        music: f.elements.music.checked ? "default" : "", announce: f.elements.announce.checked, aufzeichnen: f.elements.aufzeichnen.checked });
       if (art === "rufnummer") Object.assign(b, { leitung: v("leitung"), ziel: v("ziel") });
       r = await api(url(art, key), { method: "PUT", body: JSON.stringify(b) });
     }
