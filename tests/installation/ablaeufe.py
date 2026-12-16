@@ -10,7 +10,8 @@ HTTP-01, I11 vorbereiten (zweiter Faktor, Verwaltung von außen an); zuletzt I11
 I12 Einrichtungsassistent bis zum Echotest (Test-Telefon aus tests/anlage/sipclient.py, im Server unter /anlage).
 Zuletzt I13 Push über den zentralen Push-Dienst: `ablaeufe.py i13` (stdin: Schlüssel, den los.sh von der Zentrale
 holt), dann sperrt los.sh die Installation und ruft `ablaeufe.py i13_gesperrt` auf. Umgebung dafür: ZENTRALE (Adresse
-des Dienstes), APNS_ATTRAPPE (tests/installation/apns_attrappe.py).
+des Dienstes), APNS_ATTRAPPE (tests/installation/apns_attrappe.py). Danach I14 Einstellungen der Installation über
+/api/umgebung (`ablaeufe.py i14`).
 Zwischen den Aufrufen liegt der Stand in ZUSTAND (eigenes Passwort, Geheimnis des zweiten Faktors; nur im Test).
 """
 import base64
@@ -901,6 +902,64 @@ def i13_gesperrt(web, eigen):
             "nach 600 s BAD)")
 
 
+def i14(web, eigen):
+    """Einstellungen der Installation über die Oberfläche (/api/umgebung → Agent PUT /umgebung)."""
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I14", f"Anmeldung: {s} {d}")
+    s, d = web.ruf("GET", "/api/umgebung")
+    pruefe(s == 200 and d["werte"].get("HOST_IP") == env()["HOST_IP"] and "SMTP_PASSWORD" not in d["werte"]
+           and "SIP_GW_NAME" in d.get("nur_anzeige", []), "I14", f"GET /api/umgebung: {s} {d}")
+    schritt("I14", "GET /api/umgebung: Werte aus .env, Kennwort nicht dabei, Gateway-Namen nur Anzeige")
+
+    # Mail und öffentliche Adresse: Rückfrage (Asterisk startet neu), dann Auftrag; Werte in .env und Containern
+    kennwort = "i14-" + secrets.token_hex(6)
+    werte = {"SMTP_HOST": "mail.i14.test", "SMTP_PORT": "465", "SMTP_USER": "anlage", "SMTP_PASSWORD": kennwort,
+             "CME_PUBLIC_URL": "https://anlage.i14.test/"}
+    s, d = web.ruf("PUT", "/api/umgebung", {"werte": werte})
+    pruefe(s == 409 and any("Gespräche" in t for t in d.get("bestaetigen", [])), "I14", f"ohne Bestätigung: {s} {d}")
+    s, d = web.ruf("PUT", "/api/umgebung", {"werte": werte, "bestaetigt": True})
+    pruefe(s == 202 and d.get("auftrag"), "I14", f"mit Bestätigung: {s} {d}")
+    a = auftrag_abwarten(d["auftrag"])
+    pruefe(a["zustand"] == "fertig", "I14", f"Auftrag: {a}")
+    e = env()
+    pruefe(e.get("SMTP_HOST") == "mail.i14.test" and e.get("SMTP_PASSWORD") == kennwort
+           and e.get("CME_PUBLIC_URL") == "https://anlage.i14.test", "I14", "Werte nicht in .env")
+    web_env = env_von("cme-anlage-web")
+    pruefe(web_env.get("VM_SMTP_HOST") == "mail.i14.test" and web_env.get("CME_PUBLIC_URL") == "https://anlage.i14.test",
+           "I14", f"cme-web hat die Werte nicht: {web_env.get('VM_SMTP_HOST')} {web_env.get('CME_PUBLIC_URL')}")
+    pruefe(env_von("cme-anlage-asterisk").get("SMTP_HOST") == "mail.i14.test", "I14", "Asterisk hat SMTP_HOST nicht")
+    pruefe(kennwort not in (ZIEL / "agent" / "auftraege.json").read_text(), "I14", "Kennwort in auftraege.json")
+    pruefe(warten(web.gesund, 120), "I14", "/healthz nach dem Auftrag")
+    s, d = web.anmelden(eigen)
+    s, d = web.ruf("GET", "/api/umgebung")
+    pruefe(s == 200 and d["gesetzt"].get("SMTP_PASSWORD") is True and kennwort not in json.dumps(d), "I14",
+           f"Kennwort nach dem Auftrag: {s} {d.get('gesetzt')}")
+    s, d = web.ruf("PUT", "/api/umgebung", {"werte": {**werte, "SMTP_PASSWORD": ""}, "bestaetigt": True})
+    pruefe(s == 200 and d.get("geaendert") == [], "I14", f"unverändert mit leerem Kennwortfeld: {s} {d}")
+    pruefe(env().get("SMTP_PASSWORD") == kennwort, "I14", "leeres Kennwortfeld hat das Kennwort gelöscht")
+    schritt("I14", "Mail und CME_PUBLIC_URL über die Oberfläche gesetzt (Rückfrage, Auftrag, .env, Container), "
+            "Kennwort nie in Antworten oder auftraege.json; leeres Feld ändert nichts")
+
+    # Belegter Port: compose up scheitert, der Agent nimmt die Änderung zurück, cme-web läuft unter dem alten Port
+    belegt = subprocess.Popen(["python3", "-c", "import socket, time; s = socket.socket(); "
+                               "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); "
+                               f"s.bind(('{env()['HOST_IP']}', 8090)); s.listen(); time.sleep(600)"])
+    try:
+        time.sleep(1)
+        vorher = (ZIEL / ".env").read_bytes()
+        s, d = web.ruf("PUT", "/api/umgebung", {"werte": {"WEB_PORT": "8090"}, "bestaetigt": True})
+        pruefe(s == 202 and d.get("neue_adresse", "").endswith(":8090/"), "I14", f"WEB_PORT 8090: {s} {d}")
+        a = auftrag_abwarten(d["auftrag"])
+        pruefe(a["zustand"] == "fehler" and "zurückgenommen" in (a.get("meldung") or ""), "I14",
+               f"Auftrag mit belegtem Port: {a}")
+        pruefe((ZIEL / ".env").read_bytes() == vorher, "I14", ".env nach dem Zurücknehmen nicht wie vorher")
+        pruefe(warten(web.gesund, 180), "I14", "cme-web unter dem alten Port nicht gesund")
+    finally:
+        belegt.kill()
+    schritt("I14", f"WEB_PORT auf belegten Port 8090: Auftrag scheitert ({a.get('meldung')}), .env wie vorher, "
+            "cme-web unter dem alten Port gesund")
+
+
 def main():
     beginn = time.monotonic()
     teil = sys.argv[1] if len(sys.argv) > 1 else ""
@@ -912,6 +971,10 @@ def main():
             schluessel = sys.stdin.readline().strip()
             i13(Web(), json.loads(ZUSTAND.read_text())["passwort"], schluessel)
             print(f"Ablauf I13 (bis zum Sperren) grün nach {time.monotonic() - beginn:.0f} s", flush=True)
+            return 0
+        if teil == "i14":
+            i14(Web(), json.loads(ZUSTAND.read_text())["passwort"])
+            print(f"Ablauf I14 grün nach {time.monotonic() - beginn:.0f} s", flush=True)
             return 0
         if teil == "i13_gesperrt":
             i13_gesperrt(Web(), json.loads(ZUSTAND.read_text())["passwort"])

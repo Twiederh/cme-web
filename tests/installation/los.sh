@@ -1,7 +1,7 @@
 #!/bin/sh
 # Ende-zu-Ende-Test der Installation (installation/install.sh, Dienste-Agent): Images aus dem Repo bauen, in eine
 # eigene Registry schieben, install.sh in einem leeren Debian-12-„Server“ mit eigenem dockerd (privilegiert) laufen
-# lassen und die Abläufe I1–I13 fahren (tests/installation/ablaeufe.py, von außen tests/installation/pruefer.py).
+# lassen und die Abläufe I1–I14 fahren (tests/installation/ablaeufe.py, von außen tests/installation/pruefer.py).
 # Braucht Docker, kein GitHub; aus dem Internet nur die festen Images von Traefik und Pebble (Docker Hub, ghcr.io).
 #   tests/installation/los.sh            alles, danach wegräumen
 #   BLEIBT=1 tests/installation/los.sh   danach stehen lassen (wegräumen: tests/installation/los.sh --weg)
@@ -183,6 +183,7 @@ if [ "$rc" = 0 ]; then
         [ "$rc" = 0 ] && { ablaeufe i13_gesperrt </dev/null || rc=1; }
     fi
 fi
+[ "$rc" = 0 ] && { ablaeufe i14 </dev/null || rc=1; }
 
 if [ "$rc" != 0 ]; then
     docker exec cmeinst-server sh -c 'docker compose -p cme --project-directory /opt/cme-anlage logs --no-color --timestamps; cat /tmp/install-*.log' \
