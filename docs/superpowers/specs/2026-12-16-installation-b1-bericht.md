@@ -11,7 +11,7 @@ Noch B1: Die Verwaltung läuft über HTTP auf Port 8080 im LAN. Traefik, Zertifi
 
 ## Was gebaut ist
 - **Anmeldung (`auth.py`, `cme_web.py`, `static/login.html`):** Ohne `CME_WEB_PASS` und mit `ANLAGE=asterisk` gilt `admin` mit dem Einmal-Passwort (12 Zeichen, Datei `einmal-passwort`, 0640) oder dem scrypt-Hash im Dokument `anmeldung`. Nach dem Einmal-Passwort kommt „Neues Passwort setzen“ (mindestens 10 Zeichen, nicht gleich dem bisherigen); danach ist die Datei weg und das Einmal-Passwort abgelehnt. Bis dahin sperrt cme-web alle `/api/` außer `/api/auth/` mit 403, Basic-Auth ist im Einmal-Modus aus. Mit `CME_WEB_PASS` (CME-Stack, Testanlage) alles wie vorher.
-- **`agent.py`:** HTTP auf Port 9095 mit Bearer-Token, feste Listen für Dienste, Module und Umgebungsschlüssel, `docker` nur mit Argumentlisten. Routen wie Entwurf §4.4. Aufträge nacheinander in einer Warteschlange (`agent/auftraege.json`). Update mit Sicherung, Healthcheck und automatischem Zurück, Zurück, Sicherung (`VACUUM INTO`, 5 behalten), Nachfolger-Container für das Selbst-Update. Die Docker-CLI 27.5.1 mit Compose-Plugin kommt aus `docker:27.5.1-cli` ins cme-web-Image (`Dockerfile`).
+- **`agent.py`:** HTTP auf Port 9095 mit Bearer-Token, feste Listen für Dienste, Module und Umgebungsschlüssel, `docker` nur mit Argumentlisten. Routen wie Entwurf §4.4. Aufträge nacheinander in einer Warteschlange (`agent/auftraege.json`). Update mit Sicherung, Healthcheck und automatischem Zurück, Zurück, Sicherung (`VACUUM INTO`, 5 behalten plus die des letzten Updates, nur für root: 0700/0600), Nachfolger-Container für das Selbst-Update. Versionsliste 10 min zwischengespeichert; `/update` antwortet sofort, die Prüfungen laufen im Auftrag. Die Docker-CLI 27.5.1 mit Compose-Plugin kommt aus `docker:27.5.1-cli` ins cme-web-Image (`Dockerfile`).
 - **`installation/docker-compose.yml`:** Projekt `cme`, Container `cme-anlage-*`, Netz `anlage` mit festen IPs (.10 Asterisk, .11 cme-web, .12 sprache, .13 agent), Module als Profile (`sprache`, `aufzeichnung`, `abschrift`), whisper mit fester Version.
 - **`installation/install.sh`:** Prüfung (System, Ressourcen, Ports), Docker CE aus dem offiziellen Repository (Schlüssel und Fingerabdruck geprüft), Versionswahl über GitHub und Registry, `.env` mit Zufallsgeheimnissen, Einmal-Passwort ins Volume, `pull`, `up -d`, `/healthz`. Sperre per `flock`, Protokoll nach `/var/log/cme-anlage-install.log` (0600), zweiter Lauf ändert nichts an `.env` und Daten.
 - **`dienste.py`, `static/dienste.js`, `static/anlage.html`:** Client für den Agent, Routen nur mit `AGENT_URL`, Karte mit Version, Update, Zurück, Sicherungen, Diensten (Neustart, Protokoll). Sie übersteht den cme-web-Neustart beim Update.
@@ -62,10 +62,19 @@ Ende-zu-Ende-Test: Die sechs Images werden aus dem Repo gebaut, in eine Registry
 - Ende-zu-Ende-Zeiten gelten bei warmem Build-Cache. Die Testeinstellungen landen über `.env` in den Sicherungen; im Betrieb stehen sie dort nicht.
 - Laufende Gespräche brechen bei einem Update ab.
 - Daten, die zwischen Sicherung und einem unterbrochenen Update entstanden, gehen beim automatischen Zurück verloren (Absturz direkt nach der Sicherung ist nicht gesondert behandelt).
+- Zurück setzt auch das Admin-Passwort auf den Stand der Sicherung.
 
 ## Zurückgestellte Kleinigkeiten
 Von den Prüfungen genannt, nicht behoben:
-- Agent: Eine unerwartete Ausnahme in `_update_ausfuehren` lässt `unterbrochen: true` stehen (fehlt `except Exception`). Der automatische Wiederanlauf hat keinen Versuchszähler.
+- Agent: Der automatische Wiederanlauf hat keinen Versuchszähler. (Unerwartete Ausnahmen im Update behebt die Fix-Welle, siehe unten.)
 - Compose-Test: vergleicht Ports, Volumes und Werte nicht gegen `docker-compose.anlage.yml`; `NETZ` im Dienst `agent` ohne `:?`.
 - `install.sh`: Ports erscheinen bei IPv4 und IPv6 doppelt; der Abgleich „eigene Prozesse“ im zweiten Lauf geht über den Namen (`docker-proxy`, `kamailio`, `rtpengine`, `python3`) und kann ein fremdes `python3` auf 8092 übersehen; `freies_netz` bei geteilten Standardrouten ungeprüft.
-- Karte: kein Test für Nicht-Admins an `/api/dienste` (`portal.py` sperrt Pfade ohne Regel); ein laufender Auftrag wird nach dem Neuladen der Seite nicht wieder verfolgt; Zeitlimit für `/versionen` und `/update` sollte mindestens 35 s sein (Agent 30 s); leeres `AGENT_TOKEN` wird nicht gewarnt.
+- Karte: kein Test für Nicht-Admins an `/api/dienste` (`portal.py` sperrt Pfade ohne Regel); ein laufender Auftrag wird nach dem Neuladen der Seite nicht wieder verfolgt; leeres `AGENT_TOKEN` wird nicht gewarnt.
+
+## Fix-Welle nach der Abschlussprüfung
+- **Versionen:** `/versionen` aus dem Zwischenspeicher (10 min), frisch nur mit `?frisch=1` (Knopf „Nach Updates suchen“). `/status` holt eine abgelaufene Liste im Hintergrund und wartet nicht. Die Karte lädt Versionen getrennt vom Status (nicht alle 30 s); ein Fehler dort zeigt nur einen Hinweis. Zeitlimit der Versionsliste in cme-web 60 s.
+- **Update:** antwortet sofort mit dem Auftrag; main (Versionsliste, sonst frisch nur die Commit-Liste von GitHub) und Images (nur dieser SHA) prüft der Auftrag. Läuft schon Update oder Zurück: 409.
+- **Rechte:** `sicherungen/` und `agent/` 0700, Archive 0600 (tar mit `umask 077`, danach `chmod`); Agent und `install.sh` setzen bestehende Ordner und Archive beim Start.
+- **Unerwartete Ausnahme im Update:** vor dem Eingriff nichts geändert, Zwischenstand zurück; nach dem Eingriff sofort zurückgespielt („Interner Fehler … zurückgespielt“), scheitert das, steht `unterbrochen: false` und „Zurück“ versucht es erneut.
+- **Registry im Agent:** nur 404 = fehlt, sonst „Registry nicht erreichbar (HTTP …)“; die Versionsliste meldet dann einen Fehler statt still kürzer zu werden.
+- Nachfolger-Start gescheitert: Schritt und Hinweis im Auftrag. Karte verfolgt Aufträge ohne Zeitgrenze. `UMGEBUNG_ERLAUBT` ohne `SIP_GW_NAME`/`SIP_PUBLIC_DOMAIN` (bis B2 wirkungslos). `install.sh` prüft `WEB_PORT` und bricht ab, solange der Agent einen Auftrag hat.
