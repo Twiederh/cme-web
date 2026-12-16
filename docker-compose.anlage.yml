@@ -3,6 +3,8 @@
 # CME_WEB_USER und CME_WEB_PASS (Anmeldung), SIP_DOMAIN. Start: docker compose -f docker-compose.anlage.yml up -d
 # NETZ = erste drei Stellen des internen Netzes, falls 172.30.77 schon belegt ist.
 # Spracherkennung (Dienst sprache) braucht keinen Port auf dem Host.
+# Aufzeichnung (Dienst anlage-recorder, Image cme-recorder): Asterisk schreibt in das Volume aufnahmen, der Recorder
+# macht daraus MP3 und JSON im Volume recordings (Tab Aufzeichnung). Ohne Port; Abschrift nur mit WHISPER_URL.
 # Ports auf dem Host: TCP WEB_PORT, 5072 (Local Push); TCP/UDP 5062 (Geräte); UDP 5064, 5066, 5068, 5074, 5080, 40000-40399
 name: anlage
 
@@ -35,11 +37,15 @@ services:
       # Spracherkennung der Ansagemenüs: feste Adresse, kein Warten auf DNS. Ist der Dienst aus, antwortet unter
       # der Adresse niemand: Verbindungen warten bis zu ihrem Zeitlimit (cme-web 1 s, Asterisk 2 s, danach Tasten)
       SPRACHE_HOST: ${NETZ:-172.30.77}.12
+      VM_REC_DIR: /data/recordings          # fertige Aufnahmen (Recorder)
+      AUFNAHME_EINGANG: /data/aufnahme      # Eingang des Recorders: hier legt cme-web <id>.info.json ab
       TZ: Europe/Berlin
     volumes:
       - config:/data/asterisk
       - softphone:/data/push
       - spool:/data/voicemail
+      - aufnahmen:/data/aufnahme
+      - recordings:/data/recordings
     networks:
       - anlage
     depends_on:
@@ -72,6 +78,7 @@ services:
       - config:/etc/asterisk/cme
       - spool:/var/spool/asterisk/voicemail
       - asterisk:/var/lib/asterisk          # AstDB: heute verbrauchte Minuten der Leitungen
+      - aufnahmen:/var/spool/asterisk/aufnahme   # MixMonitor und Konferenzen schreiben hier, der Recorder liest
     networks:
       anlage:
         ipv4_address: ${NETZ:-172.30.77}.10
@@ -92,6 +99,31 @@ services:
     networks:
       anlage:
         ipv4_address: ${NETZ:-172.30.77}.12
+
+  # Aufzeichnung: wertet die Dateien von Asterisk aus (MP3 links intern / rechts extern, JSON, Abschrift, Mail).
+  # Ohne HOST_IP kein SIPREC, nur der Eingang. Asterisk, cme-web und der Recorder laufen alle mit uid 10001.
+  anlage-recorder:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-recorder:${IMAGE_TAG:-latest}
+    container_name: anlage-recorder
+    cpu_shares: 4096                       # wie im CME-Stack
+    restart: unless-stopped
+    environment:
+      EINGANG: /eingang
+      REC_DIR: /recordings
+      REC_CONFIG: /config/cme-recording.json
+      WHISPER_URL: ${WHISPER_URL:-}        # Abschrift, z. B. http://whisper:9000; leer = ohne
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      TZ: Europe/Berlin
+    volumes:
+      - aufnahmen:/eingang
+      - recordings:/recordings
+      - config:/config:ro
+    networks:
+      - anlage
 
   anlage-kamailio:
     image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-kamailio:${IMAGE_TAG:-latest}
@@ -148,3 +180,5 @@ volumes:
   spool:
   softphone:
   kamailio:
+  aufnahmen:
+  recordings:

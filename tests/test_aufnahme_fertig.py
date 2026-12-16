@@ -32,6 +32,18 @@ check(sorted(p.name for p in e.iterdir()) == [f"{ID}.fertig", f"{ID}.sln16"], "k
 check(stat.S_IMODE((e / f"{ID}.fertig").stat().st_mode) == 0o664 and stat.S_IMODE((e / f"{ID}.sln16").stat().st_mode) == 0o664,
       "Dateien 0664 (Recorder liest und löscht)")
 
+# je Seite eine Datei (MixMonitor r() und t(), so schreibt es der Wählplan)
+e = neu()
+(e / f"{ID}-r.sln16").write_bytes(b"\0\0" * 100)
+(e / f"{ID}-t.sln16").write_bytes(b"\0\0" * 90)
+check(lauf(e, ID, "out", "1", "21", "+4930123456").returncode == 0, "r/t: Aufruf")
+f = json.loads((e / f"{ID}.fertig").read_text())
+check(f["format"] == "rt" and f["richtung"] == "out", f"r/t: Inhalt {f}")
+check(all(stat.S_IMODE((e / n).stat().st_mode) == 0o664 for n in (f"{ID}-r.sln16", f"{ID}-t.sln16")), "r/t: Dateien 0664")
+e = neu()
+(e / f"{ID}-t.sln16").write_bytes(b"\0\0")
+check(lauf(e, ID, "in", "1", "", "+4930").returncode == 0 and (e / f"{ID}.fertig").exists(), "r/t: eine Seite genügt")
+
 # eingehend, Nummern ohne Angaben
 e = neu()
 (e / f"{ID}.sln16").write_bytes(b"")

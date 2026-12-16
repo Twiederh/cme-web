@@ -6,12 +6,15 @@ Exit 1, wenn ein Ablauf scheitert.
                                          Annehmen auf
   python3 szenarien.py --annehmen s      22 (400 Hz) und 23 (800 Hz) nehmen s Sekunden lang Anrufe an
 """
+import json
 import os
 import re
 import socket
+import subprocess
 import sys
 import time
 import urllib.request
+from pathlib import Path
 
 from einrichten import HOST_IP, WEB, einrichten, ruf
 from sipclient import Phone, replaces
@@ -2241,6 +2244,321 @@ def k7_kein_weg_nach_draussen(lab, raum):
     da.dtmf("1")                                   # wieder laut
     time.sleep(1)
     hoeren_sich(da, dc, "nach dem Laut: ")
+
+
+# ---------- Aufzeichnung (Abläufe R, gegen das simulierte Amt) ----------
+# Das Gerät sendet einen Sinus mit HZ_GERAET, das Amt unter TON einen mit 400 Hz (amt/extensions.conf). So zeigt die
+# Aufnahme, ob links intern und rechts extern liegt. Der Recorder schreibt nach /recordings (Volume recordings), sein
+# Eingang ist /eingang (Volume aufnahmen); beide sind hier nur lesbar eingehängt. ffmpeg kommt aus dem Recorder-Image.
+
+TON = "06187997"
+HZ_GERAET, HZ_AMT, HZ_ZWEITES = 1000, 400, 600
+AUFNAHMEN, EINGANG = Path("/recordings"), Path("/eingang")
+RE_AUFNAHME = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
+LAUT, LEISE = -45.0, -60.0          # dB im Band des Tons: zu hören bzw. Stille
+
+
+def aufzeichnung(**w) -> None:
+    """Einstellungen im Tab Aufzeichnung (ohne Abschrift und Mail: kein whisper in der Testanlage)"""
+    b = {"enabled": True, "mode": "always", "leitungen": [1, 2], "notice": False, "transcript": False, "mail": False,
+         "retention_days": 90, "min_secs": 1, "emails": {}, "default_email": "", **w}
+    ruf("PUT", "/api/recording/settings", b)
+
+
+def aufnahmen() -> set[str]:
+    return {p.stem for p in AUFNAHMEN.glob("*.json") if RE_AUFNAHME.match(p.stem)}
+
+
+def eingang_leer(sekunden: float = 10) -> None:
+    warten(lambda: not [p.name for p in EINGANG.iterdir() if not p.name.startswith(".")],
+           f"im Eingang liegt noch {sorted(p.name for p in EINGANG.iterdir())}", sekunden)
+
+
+def neue_aufnahme(vorher: set[str], sekunden: float = 30) -> dict:
+    """Die eine neue Aufnahme (JSON) seit vorher; danach ist der Eingang leer"""
+    warten(lambda: aufnahmen() - vorher, f"keine Aufnahme nach {sekunden:.0f} s", sekunden)
+    neu = aufnahmen() - vorher
+    check(len(neu) == 1, f"{len(neu)} Aufnahmen statt einer: {sorted(neu)}")
+    rid = neu.pop()
+    m = json.loads((AUFNAHMEN / f"{rid}.json").read_text())
+    check((AUFNAHMEN / m["file"]).is_file(), f"{m['file']} fehlt")
+    eingang_leer()
+    return m
+
+
+def id_in_ortszeit(m: dict) -> None:
+    """Die Zeit in der ID ist die Ortszeit des Beginns, wie mit CME (Asterisk selbst rechnet in UTC)"""
+    import datetime
+    import zoneinfo
+    beginn = datetime.datetime.fromtimestamp(m["start"], zoneinfo.ZoneInfo("Europe/Berlin")).replace(tzinfo=None)
+    in_id = datetime.datetime.strptime(m["id"][:15], "%Y%m%d-%H%M%S")
+    check(abs((in_id - beginn).total_seconds()) < 30, f"ID {m['id']}, Beginn {beginn:%H:%M:%S} Ortszeit")
+
+
+def keine_aufnahme(vorher: set[str], sekunden: float = 8) -> None:
+    """Der Recorder wartet bis 5 s auf die Info von cme-web: so lange und etwas länger entsteht nichts"""
+    time.sleep(sekunden)
+    check(aufnahmen() == vorher, f"Aufnahme entstanden: {sorted(aufnahmen() - vorher)}")
+    eingang_leer(0.5)
+
+
+def laufende() -> list[dict]:
+    return ruf("GET", "/api/recording")["active"]
+
+
+def kanaele(m: dict) -> int:
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=channels", "-of", "csv=p=0",
+                          str(AUFNAHMEN / m["file"])], capture_output=True, text=True, timeout=30).stdout
+    return int(out.strip() or 0)
+
+
+def pegel(m: dict, kanal: int, hz: int, von: float = 0.5, bis: float | None = None) -> float:
+    """Mittlerer Pegel (dB) eines Kanals der MP3 im Band um hz, von … bis s"""
+    bis = m["duration"] - 0.5 if bis is None else bis
+    check(bis - von >= 0.5, f"Abschnitt {von:.1f}–{bis:.1f} s zu kurz (Dauer {m['duration']} s)")
+    filt = (f"atrim=start={von:.2f}:end={bis:.2f},pan=mono|c0=c{kanal},"
+            f"bandpass=f={hz}:width_type=h:w=80,bandpass=f={hz}:width_type=h:w=80,volumedetect")
+    err = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-i", str(AUFNAHMEN / m["file"]), "-af", filt,
+                          "-f", "null", "-"], capture_output=True, text=True, timeout=60).stderr
+    x = re.search(r"mean_volume: (-?[0-9.]+|-inf) dB", err)
+    check(x, f"ffmpeg: {err[-300:]}")
+    return -120.0 if x[1] == "-inf" else float(x[1])
+
+
+def hoert(m: dict, kanal: int, laut: int, leise: tuple[int, ...] = (), von: float = 0.5, bis: float | None = None,
+          text: str = "") -> None:
+    """Im Kanal ist der Ton laut zu hören, die Töne leise kaum"""
+    name = ("links", "rechts")[kanal] if kanal < 2 else str(kanal)
+    p = pegel(m, kanal, laut, von, bis)
+    check(p > LAUT, f"{text}{name} kein {laut} Hz ({p:.0f} dB)")
+    for hz in leise:
+        q = pegel(m, kanal, hz, von, bis)
+        check(p - q > 20, f"{text}{name} auch {hz} Hz ({q:.0f} dB neben {p:.0f} dB für {laut} Hz)")
+
+
+def still(m: dict, von: float, bis: float, *hz: int) -> None:
+    for kanal in range(2):
+        for f in hz:
+            q = pegel(m, kanal, f, von, bis)
+            check(q < LEISE, f"{('links', 'rechts')[kanal]} {von:.1f}–{bis:.1f} s nicht still: {f} Hz mit {q:.0f} dB")
+
+
+def mit_aufzeichnung(**w):
+    """Ablauf mit Leitungen und eingeschalteter Aufzeichnung (Einstellungen w); danach wieder aus wie ab Werk"""
+    def huelle(f):
+        def lauf(lab):
+            leitungen_anlegen()
+            aufzeichnung(**w)
+            try:
+                return f(lab)
+            finally:
+                ruf("DELETE", "/api/recording/notice")
+                aufzeichnung(enabled=False, leitungen=[])
+        lauf.__name__ = f.__name__
+        return scenario(lauf)
+    return huelle
+
+
+def mit_ton(p: Phone, hz: int) -> Phone:
+    p.hz = hz
+    return p
+
+
+def amt_spielt(nummer: str = NR1) -> None:
+    """Amt ruft an und spielt nach dem Annehmen 400 Hz"""
+    amt(f"Action: Originate\r\nChannel: PJSIP/{nummer}@konto1\r\nContext: ton\r\nExten: s\r\nPriority: 1\r\n"
+        f"Async: true\r\nTimeout: 30000\r\nCallerID: <+491701234567>")
+
+
+@mit_aufzeichnung()
+def r1_hinaus(lab):
+    """Abgehend: Stereo, links das Gerät, rechts das Amt, JSON mit Richtung und Nummern"""
+    a = mit_ton(lab.phone("LABa"), HZ_GERAET)
+    vorher = aufnahmen()
+    d = waehlen(a, TON)
+    warten(lambda: len(laufende()) == 1, "cme-web kennt das Gespräch nicht", 5)
+    g = laufende()[0]
+    check(g["recording"] and g["mode"] == "always", f"laufend: {g}")
+    time.sleep(6)
+    d.hangup()
+    m = neue_aufnahme(vorher)
+    check(m["direction"] == "out" and m["internal"] == "21" and m["external"].endswith("6187997"),
+          f"Richtung/Nummern: {m['direction']} {m['internal']} {m['external']}")
+    check(not m["partial"] and m["channels"][1].endswith("6187997"), f"JSON: {m}")
+    check(5 <= m["duration"] <= 8, f"Dauer {m['duration']} s statt etwa 6 s")
+    id_in_ortszeit(m)
+    check(kanaele(m) == 2, f"MP3 mit {kanaele(m)} Kanälen")
+    hoert(m, 0, HZ_GERAET, (HZ_AMT,))
+    hoert(m, 1, HZ_AMT, (HZ_GERAET,))
+    return f"ok, {m['duration']} s"
+
+
+def amt_rx() -> int:
+    """RTP-Pakete, die beim Amt im laufenden Gespräch angekommen sind (pjsip show channelstats, Receive Count)"""
+    for z in amt_befehl("pjsip show channelstats").splitlines():
+        t = z.removeprefix("Output:").split()
+        i = next((i for i, x in enumerate(t) if re.fullmatch(r"\d\d:\d\d:\d\d", x)), None)
+        if i is not None and len(t) > i + 2 and t[i + 2].isdigit():
+            return int(t[i + 2])
+    return 0
+
+
+@mit_aufzeichnung(notice=True)
+def r2_herein_mit_ansage(lab):
+    """Eingehend: Das Amt hört die Ansage vor dem Annehmen (183 mit Ton), die Aufnahme beginnt erst mit dem Gespräch"""
+    ruf("POST", "/api/recording/notice/tts", {"text": "Dieses Gespräch wird aufgezeichnet.", "voice": "de_DE-thorsten-medium"})
+    aufzeichnung(notice=True)                      # Wählplan mit Ansage neu
+    a = mit_ton(lab.phone("LABa"), HZ_GERAET)
+    vorher = aufnahmen()
+    amt_spielt()
+    warten(lambda: (k := menue_kanal()) and k[5] == "Playback" and "rec-notice" in k[6], "keine Ansage", 10)
+    check(a.incoming.empty(), "21 klingelt schon während der Ansage")
+    zustand_amt = amt_befehl("core show channels concise")
+    check("!Up!" not in zustand_amt, f"Amt schon verbunden: {zustand_amt}")
+    warten(lambda: amt_rx() > 0, "beim Amt kommt während der Ansage kein Ton an (183 ohne RTP)", 5)
+    d = a.wait_incoming(15)
+    check(d, "21 klingelt nach der Ansage nicht")
+    d.answer()
+    time.sleep(5)
+    d.hangup()
+    m = neue_aufnahme(vorher)
+    check(m["direction"] == "in" and m["internal"] == "21" and m["external"] == "+491701234567",
+          f"Richtung/Nummern: {m['direction']} {m['internal']} {m['external']}")
+    check(4 <= m["duration"] <= 7, f"Dauer {m['duration']} s statt etwa 5 s (Ansage mit aufgezeichnet?)")
+    hoert(m, 0, HZ_GERAET, (HZ_AMT,))
+    hoert(m, 1, HZ_AMT, (HZ_GERAET,))
+    return f"ok, {m['duration']} s"
+
+
+@mit_aufzeichnung(leitungen=[2])
+def r3_leitung_nicht_gewaehlt(lab):
+    a = mit_ton(lab.phone("LABa"), HZ_GERAET)
+    vorher = aufnahmen()
+    d = waehlen(a, TON)                            # 21 geht über Leitung 1
+    time.sleep(3)
+    check(laufende() == [], f"laufend: {laufende()}")
+    d.hangup()
+    keine_aufnahme(vorher)
+
+
+def schalten(rid: str, an: bool) -> None:
+    check(ruf("POST", f"/api/recording/active/{rid}", {"on": an})["on"] == an, "Ein/Aus abgelehnt")
+
+
+@mit_aufzeichnung()
+def r4_aus_und_ein(lab):
+    a = mit_ton(lab.phone("LABa"), HZ_GERAET)
+    vorher = aufnahmen()
+    d = waehlen(a, TON)
+    warten(lambda: len(laufende()) == 1, "cme-web kennt das Gespräch nicht", 5)
+    rid = laufende()[0]["id"]
+    time.sleep(3)
+    schalten(rid, False)
+    check(not laufende()[0]["recording"], "läuft nach Aus weiter")
+    time.sleep(3)
+    schalten(rid, True)
+    time.sleep(3)
+    d.hangup()
+    m = neue_aufnahme(vorher)
+    check(m["id"] == rid and m["partial"], f"partial {m['partial']}, ID {m['id']} statt {rid}")
+    ev = m["events"]
+    check([e[1] for e in ev] == [True, False, True], f"Ereignisse {ev}")
+    aus, ein = ev[1][0], ev[2][0]
+    check(2 <= aus <= 4.5 and 2 <= ein - aus <= 4, f"Ereignisse {ev}")
+    check(8 <= m["duration"] <= 11, f"Dauer {m['duration']} s statt etwa 9 s (Pause zählt mit)")
+    still(m, aus + 0.5, ein - 0.5, HZ_GERAET, HZ_AMT)
+    hoert(m, 0, HZ_GERAET, (HZ_AMT,), 0.5, aus - 0.5, "vor der Pause: ")
+    hoert(m, 1, HZ_AMT, (HZ_GERAET,), ein + 0.5, None, "nach der Pause: ")
+    hoert(m, 0, HZ_GERAET, (HZ_AMT,), ein + 0.5, None, "nach der Pause: ")
+    return f"ok, Ereignisse {ev}"
+
+
+@mit_aufzeichnung(mode="demand")
+def r5_nur_auf_wunsch(lab):
+    a = mit_ton(lab.phone("LABa"), HZ_GERAET)
+    vorher = aufnahmen()
+    d = waehlen(a, TON)
+    warten(lambda: len(laufende()) == 1, "cme-web kennt das Gespräch nicht", 5)
+    check(not laufende()[0]["recording"], f"läuft ohne Einschalten: {laufende()}")
+    time.sleep(3)
+    d.hangup()
+    keine_aufnahme(vorher)
+    d = waehlen(a, TON)
+    warten(lambda: len(laufende()) == 1, "cme-web kennt das zweite Gespräch nicht", 5)
+    time.sleep(3)
+    schalten(laufende()[0]["id"], True)
+    time.sleep(4)
+    d.hangup()
+    m = neue_aufnahme(vorher)
+    check(3 <= m["duration"] <= 5.5, f"Dauer {m['duration']} s statt etwa 4 s (ab dem Einschalten)")
+    hoert(m, 0, HZ_GERAET, (HZ_AMT,))
+    hoert(m, 1, HZ_AMT, (HZ_GERAET,))
+    return f"ok, {m['duration']} s ab dem Einschalten"
+
+
+@mit_aufzeichnung()
+def r6_uebernehmen(lab):
+    """*8 mitten im Gespräch: eine Aufnahme, durchgehend; danach spricht links das zweite Gerät"""
+    a, b = mit_ton(lab.phone("LABa"), HZ_GERAET), mit_ton(lab.phone("LABb"), HZ_ZWEITES)
+    vorher = aufnahmen()
+    start = time.time()
+    d = waehlen(a, TON)
+    time.sleep(3)
+    halten(d)
+    d2 = b.call("*8")
+    check(d2.wait_state("up") and d.wait_state("ended"), f"*8: {d2.state}, {d2.status}")
+    geholt = time.time() - start
+    time.sleep(4)
+    d2.hangup()
+    gesamt = time.time() - start
+    m = neue_aufnahme(vorher)
+    check(gesamt - 2.5 <= m["duration"] <= gesamt + 1, f"Dauer {m['duration']} s, das Gespräch lief {gesamt:.1f} s")
+    check(m["direction"] == "out", f"Richtung {m['direction']}")
+    hoert(m, 0, HZ_GERAET, (HZ_ZWEITES,), 0.5, 2.5, "vor dem Halten: ")
+    hoert(m, 0, HZ_ZWEITES, (HZ_GERAET,), geholt + 1, None, "nach *8: ")
+    hoert(m, 1, HZ_AMT, (), 0.5, None, "durchgehend: ")
+    keine_aufnahme(aufnahmen(), 3)                 # keine zweite
+    return f"ok, {m['duration']} s"
+
+
+@mit_aufzeichnung()
+def r7_konferenz(lab):
+    """Raum mit „Aufzeichnen“: eine Mono-Datei, Richtung conf"""
+    raeume_weg()
+    raum = raum_anlegen(aufzeichnen=True)
+    try:
+        a, c = mit_ton(lab.phone("LABa"), HZ_GERAET), mit_ton(lab.phone("LABc"), HZ_ZWEITES)
+        vorher = aufnahmen()
+        da = waehlen(a, "300")
+        dc = waehlen(c, "300")
+        warten(lambda: im_raum(raum) == 2, "nicht beide im Raum", 10)
+        time.sleep(5)
+        dc.hangup()
+        da.hangup()
+        warten(lambda: im_raum(raum) == 0, "Raum nicht leer", 10)
+        m = neue_aufnahme(vorher)
+        check(m["direction"] == "conf" and m["internal"] == "300" and m["channels"] == ["Konferenz"], f"JSON: {m}")
+        check(kanaele(m) == 1, f"MP3 mit {kanaele(m)} Kanälen")
+        id_in_ortszeit(m)
+        hoert(m, 0, HZ_GERAET)
+        hoert(m, 0, HZ_ZWEITES)
+        return f"ok, {m['duration']} s"
+    finally:
+        raeume_weg()
+
+
+@mit_aufzeichnung()
+def r8_notruf(lab):
+    """110 und 112 werden nie aufgezeichnet, auch wenn ihre Leitung aufgezeichnet wird"""
+    a = mit_ton(lab.phone("LABa"), HZ_GERAET)
+    vorher = aufnahmen()
+    for nr in ("110", "112"):
+        d = waehlen(a, nr)
+        check(gesehen()[-1][0] == nr, f"Notruf kam an als {gesehen()[-1]}")
+        time.sleep(3)
+        check(laufende() == [], f"{nr}: laufend {laufende()}")
+        d.hangup()
+    keine_aufnahme(vorher)
 
 
 def anrufen(number: str, dauer: float = 600) -> None:

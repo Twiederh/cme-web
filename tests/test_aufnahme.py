@@ -125,7 +125,8 @@ eintritt(a, L)
 T.jetzt = 2000.0
 a.set(ID2, True)
 n, f = ami.gesendet[-1]
-check(n == "MixMonitor" and f["Options"] == "bD" and f["Channel"] == L and f["File"] == f"/var/spool/asterisk/aufnahme/{ID2}.sln16", f"set(on) demand: MixMonitor {f}")
+check(n == "MixMonitor" and f["Channel"] == L and f["File"] == "" and f["Options"] ==
+      f"br(/var/spool/asterisk/aufnahme/{ID2}-r.sln16)t(/var/spool/asterisk/aufnahme/{ID2}-t.sln16)", f"set(on) demand: MixMonitor {f}")
 check(f["Command"] == "/usr/local/bin/aufnahme-fertig '20261216-101600-d4e5f6' 'out' '1' '21' '06151123456'", "Command wie im Wählplan")
 check(a.active()[0]["recording"] is True and a.active()[0]["events"] == [[0.0, True]], "demand: läuft, Nullpunkt jetzt")
 T.jetzt = 2004.0

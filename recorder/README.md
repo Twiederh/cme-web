@@ -66,7 +66,7 @@ Je Gespräch, ID im Format `JJJJMMTT-HHMMSS-xxxxxx`:
 | Datei | Inhalt |
 |---|---|
 | `<id>.sln16` | Stereo, s16le, 16 kHz, verschachtelt: Kanal 0 = extern (von der Leitung), Kanal 1 = intern. Bei Konferenzen mono. |
-| `<id>-r.sln16`, `<id>-t.sln16` | Alternativ je Seite mono: `-r` extern, `-t` intern |
+| `<id>-r.sln16`, `<id>-t.sln16` | Je Seite mono: `-r` extern, `-t` intern. So schreibt es die Anlage (MixMonitor `r()`/`t()`; Asterisk 20.6 kennt die Option `D` nicht) |
 | `<id>.wav` | Konferenz (`richtung` `conf`), mono, sonst wie `.sln16` |
 | `<id>.fertig` | JSON von Asterisk, kommt zuletzt: `{"richtung":"in|out|conf","leitung":"3","intern":"21","extern":"+4930…","format":"D|rt|mono"}` |
 | `<id>.info.json` | optional, von cme-web, hat Vorrang: `{"direction","internal","external","parties":[{"number","name"}],"channels":[…],"events":[[sek, an/aus]…],"start":epoch}` |

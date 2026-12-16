@@ -38,9 +38,10 @@ def einstellungen(b: dict, musik: set[str]) -> dict:
 def profile(r: dict, klasse: Callable[[str], str], aufnahme: tuple[str, str] | None = None) -> str:
     """ConfBridge-Profile (Brücke, Teilnehmer, Moderator) eines Raums.
 
-    aufnahme (nur ohne CME) = (Ordner, Skript): Die Brücke zeichnet auf. Annahme (in Asterisk 20 noch auf der Testanlage zu
-    prüfen): ConfBridge reicht record_command an MixMonitor weiter und hängt an record_file einen Zeitstempel an;
-    ${MIXMONITOR_FILENAME} ist beim Aufruf die wirkliche Datei. Das Skript sucht sie sonst über den Namen konf-<id>*.wav."""
+    aufnahme (nur ohne CME) = (Ordner, Skript): Die Brücke zeichnet auf. Geprüft mit Asterisk 20.6 (Testanlage, Ablauf R7):
+    ConfBridge reicht record_command an MixMonitor weiter und hängt an record_file einen Zeitstempel an
+    (konf-<id>-<epoch>.wav); ${MIXMONITOR_FILENAME} ist beim Aufruf die wirkliche Datei. Das Skript sucht sie sonst über den
+    Namen konf-<id>*.wav."""
     i = r["id"]
     moh = ["music_on_hold_when_empty=yes", f"music_on_hold_class={klasse(r['music'])}"] if r.get("music") \
         else ["music_on_hold_when_empty=no"]

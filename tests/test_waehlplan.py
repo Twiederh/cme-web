@@ -355,7 +355,9 @@ her = fester("herein")
 check("Gosub(aufzeichnen,s,1(in))" in her and her.index("aufzeichnen") < her.index("?eigene,${NUMMER},1)"), "herein ruft aufzeichnen mit in, vor eigene")
 az = fester("aufzeichnen")
 import aufnahme
-check(f"MixMonitor(/var/spool/asterisk/aufnahme/${{AUFNAHME_ID}}.sln16,bD,{aufnahme.BEFEHL})" in az, "MixMonitor mit BEFEHL aus aufnahme.py")
+check(f"MixMonitor(,{aufnahme.optionen('${AUFNAHME_ID}')},{aufnahme.BEFEHL})" in az, "MixMonitor mit Optionen und BEFEHL aus aufnahme.py")
+check(aufnahme.optionen("X") == "br(/var/spool/asterisk/aufnahme/X-r.sln16)t(/var/spool/asterisk/aufnahme/X-t.sln16)",
+      "je Seite eine Datei: r = von der Leitung (extern), t = zur Leitung (intern); Asterisk 20.6 kennt Option D nicht")
 check(aufnahme.EINGANG_ASTERISK == "/var/spool/asterisk/aufnahme", "Eingang wie in aufnahme.py")
 check("UserEvent(AufnahmeBeginn,ID: ${AUFNAHME_ID},Kanal: ${CHANNEL(name)},Richtung: ${AUFNAHME_RICHTUNG},Leitung: ${LEITUNG},"
       "Intern: ${AUFNAHME_INTERN},Extern: ${AUFNAHME_EXTERN},Modus: ${MODUS})" in az, "UserEvent mit den Feldern, die aufnahme.py liest")
@@ -367,6 +369,8 @@ check(az.index('"${MODUS}" != "always"]?melden') < az.index("MixMonitor(") < az.
 check("Progress()" in az and "Wait(0.3)" in az and "Playback(/etc/asterisk/cme/sounds/rec-notice,noanswer)" in az, "Ansage als Early Media")
 check("set(__AUFNAHME_INTERN=${ANLAGE_NR})".lower() in fester("raus").lower(), "raus gibt den Anschluss an den Kanal der Leitung weiter")
 mods = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../asterisk/etc-anlage/modules.conf")).read()
-for modul in ("app_mixmonitor.so", "app_userevent.so", "func_sha1.so"):
+check("STRFTIME(${EPOCH},${ENV(TZ)},%Y%m%d-%H%M%S)" in az,
+      "ID in Ortszeit (TZ des Containers) wie mit CME und bei Konferenzen; Asterisk selbst rechnet in UTC (/etc/localtime)")
+for modul in ("app_mixmonitor.so", "app_userevent.so", "func_sha1.so", "func_env.so"):
     check(f"load => {modul}" in mods, f"{modul} wird geladen")
 print("ok")

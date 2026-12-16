@@ -36,6 +36,15 @@ KANAL_LEITUNG = "PJSIP/leitung-"
 DATEI_ENDUNG = "sln16"
 
 
+def optionen(rid: str) -> str:
+    """Optionen von MixMonitor: nur verbunden (b), je Seite eine Datei. Asterisk 20.6 (Ubuntu 24.04) kennt die Option D
+    (Stereo in einer Datei) nicht und schreibt ohne Meldung Mono. r = was von der Leitung kommt (extern), t = was zu ihr
+    geht (intern). MixMonitor hält beide Dateien zeitgleich (füllt mit Stille auf). Ohne Dateinamen davor gibt es keine
+    zusätzliche Mischung."""
+    pfad = f"{EINGANG_ASTERISK}/{rid}"
+    return f"br({pfad}-r.{DATEI_ENDUNG})t({pfad}-t.{DATEI_ENDUNG})"
+
+
 def nummer(wert) -> str:
     return re.sub(r"[^0-9+]", "", str(wert or ""))[:40]
 
@@ -106,8 +115,8 @@ class Aufnahmen:
             if not self.ami:
                 raise RecError("Keine Verbindung zu Asterisk.")
             if on and not g.gestartet:
-                r = self.ami.action("MixMonitor", Channel=g.kanal, File=f"{EINGANG_ASTERISK}/{g.id}.{DATEI_ENDUNG}",
-                                    Options="bD", Command=befehl(g.id, g.richtung, g.leitung, g.intern, g.extern))
+                r = self.ami.action("MixMonitor", Channel=g.kanal, File="", Options=optionen(g.id),
+                                    Command=befehl(g.id, g.richtung, g.leitung, g.intern, g.extern))
                 gestartet = True
             else:
                 r = self.ami.action("MixMonitorMute", Channel=g.kanal, Direction="both", State="0" if on else "1")

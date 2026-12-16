@@ -6,12 +6,14 @@ Konferenzräumen record_command des Bridge-Profils. Es legt <id>.fertig im Einga
 „Betrieb ohne CME“). Der Recorder liest den Eingang als uid 10001, Asterisk läuft mit derselben uid; die Rechte sind trotzdem
 offen genug (Dateien 0664), falls das mal nicht so ist.
 
-Gespräche (richtung in|out): <id>.sln16 liegt schon da (MixMonitor, Stereo verschachtelt, Format D). Fehlt die Datei, gab es nie
-ein Gespräch in einer Brücke (Voicemail, besetzt): nichts anlegen.
+Gespräche (richtung in|out): Der Wählplan lässt MixMonitor je Seite eine Datei schreiben, <id>-r.sln16 (extern) und
+<id>-t.sln16 (intern), Format rt; Asterisk 20.6 kennt die Option D (Stereo in einer Datei, <id>.sln16) nicht. Liegt
+<id>.sln16 doch da, gilt Format D. Fehlen die Dateien, gab es nie ein Gespräch in einer Brücke (Voicemail, besetzt): nichts
+anlegen.
 
 Konferenzen (richtung conf): <id> ist hier konf-<raum>, kein Gesprächs-ID. ConfBridge schreibt record_file, hängt aber je nach
-Einstellung (record_file_timestamp) einen Zeitstempel an. Annahme, auf der Testanlage zu prüfen: das optionale sechste Argument
-(${MIXMONITOR_FILENAME}) nennt die Datei; sonst gilt die jüngste Datei konf-<raum>*.wav im Eingang. Sie wird auf eine ID im
+Einstellung (record_file_timestamp) einen Zeitstempel an. Das optionale sechste Argument (${MIXMONITOR_FILENAME}) nennt die
+Datei (geprüft mit Asterisk 20.6: konf-<raum>-<epoch>.wav, Ablauf R7); sonst gilt die jüngste Datei konf-<raum>*.wav im Eingang. Sie wird auf eine ID im
 Format JJJJMMTT-HHMMSS-xxxxxx umbenannt (Zeit = Zeitstempel im Dateinamen, sonst Änderungszeit der Datei), erst danach kommt
 .fertig.
 
@@ -89,11 +91,15 @@ def main(argv: list[str]) -> int:
     if richtung not in ("in", "out") or not RE_ID.match(rid):
         print(f"aufnahme-fertig: ungültige Angaben {rid!r} {richtung!r}", file=sys.stderr)
         return 2
-    datei = eingang / f"{rid}.sln16"
-    if not datei.is_file():
+    if (eingang / f"{rid}.sln16").is_file():
+        dateien, form = [eingang / f"{rid}.sln16"], "D"
+    else:
+        dateien, form = [p for p in (eingang / f"{rid}-r.sln16", eingang / f"{rid}-t.sln16") if p.is_file()], "rt"
+    if not dateien:
         return 0                                         # nie in einer Brücke: Voicemail, besetzt, nicht angenommen
-    datei.chmod(0o664)
-    schreibe(eingang, rid, {"richtung": richtung, "leitung": leitung, "intern": intern, "extern": extern, "format": "D"})
+    for p in dateien:
+        p.chmod(0o664)
+    schreibe(eingang, rid, {"richtung": richtung, "leitung": leitung, "intern": intern, "extern": extern, "format": form})
     return 0
 
 
