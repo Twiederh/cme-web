@@ -455,7 +455,18 @@ async function api(path, opts = {}) {
       return;
     }
     const r = await api(`/api/phoneapp/mobiles/${encodeURIComponent(name)}/zugang`);
-    if (!r.ok) { box.innerHTML = `<div class="msg bad"></div>`; $(".msg", box).textContent = r.error || "Fehler"; return; }
+    if (!r.ok) {
+      // Kennwort schon einmal angezeigt (vorhandenes Telefon): kein Fehler, nur auf Wunsch ein neues
+      box.innerHTML = `<div class="hint"></div><div class="actions"><button type="button" class="btn">Neues Kennwort erzeugen</button></div><div class="msg"></div>`;
+      $(".hint", box).textContent = (r.error || "Fehler") + " Ist das Telefon schon eingerichtet, wählen Sie einfach *43.";
+      $("button", box).addEventListener("click", async () => {
+        if (!confirm("Neues Kennwort für " + name + " erzeugen? Das alte gilt dann nicht mehr.")) return;
+        const p = await senden(`/api/phoneapp/mobiles/${encodeURIComponent(name)}/password`, "POST");
+        if (!p.ok) { const m = $(".msg", box); m.className = "msg bad"; m.textContent = p.error || "Fehler"; return; }
+        await zugangZeigen(box, name, art);
+      });
+      return;
+    }
     const z = [["Server", r.server], ["Port", r.port], ["Domain", r.domain], ["Benutzer", r.username], ["Kennwort", r.password]];
     box.innerHTML = `<div class="hint">Diese Zugangsdaten tragen Sie am Telefon ein. Das Kennwort wird nur dieses eine Mal angezeigt.</div>
       <div class="hint">Ein neu angelegtes Gerät kann sich erst nach bis zu 20 Sekunden anmelden.</div>
