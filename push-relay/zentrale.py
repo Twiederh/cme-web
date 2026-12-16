@@ -2,8 +2,8 @@
 
 Installationen ohne eigenen APNs-Schlüssel schicken ihre Pushes hierher; der Dienst schickt sie mit dem eigenen
 APNs-Schlüssel weiter. Jede Installation hat einen eigenen Schlüssel (`cpz1.<id>.<geheim>`), gespeichert wird nur
-sein SHA-256. Je Installation gilt ein Mengenlimit; ein Geräte-Token gehört der Installation, die es zuerst benutzt
-(bis zur Abmeldung, 90 Tage ohne Push oder Sperre der Installation).
+sein SHA-256. Je Installation gilt ein Mengenlimit; ein Geräte-Token gehört der Installation, die ihn zuerst erfolgreich
+zustellt (bis zur Abmeldung, 90 Tage ohne Push oder Sperre der Installation).
 
 Endpunkte (Authorization: Bearer <Schlüssel>)
   POST /v1/push       {"art": "voip"|"alert"|"background", "token", "umgebung", "wechseln", "call" | "payload", "collapse"}
@@ -38,8 +38,10 @@ from aiohttp import web
 
 log = logging.getLogger("zentrale")
 
-SCHLUESSEL_RE = re.compile(r"^cpz1\.([0-9a-f]{8})\.([A-Za-z0-9_-]{43})$")
-TOKEN_RE = re.compile(r"^[0-9a-fA-F]{64,200}$")
+# immer mit fullmatch: "$" ließe ein abschließendes "\n" durch
+SCHLUESSEL_RE = re.compile(r"cpz1\.([0-9a-f]{8})\.([A-Za-z0-9_-]{43})")
+TOKEN_RE = re.compile(r"[0-9a-fA-F]{64,200}")
+_DUMMY_HASH = "0" * 64
 MAX_ANFRAGE = 8 * 1024
 MAX_PAYLOAD = 4096
 CALL_TEXT = {"call-id": 200, "uuid": 80, "enc": 1024, "from-uri": 200, "display-name": 200}
@@ -77,6 +79,7 @@ class Installationen:
     def __init__(self, pfad: Path):
         self.pfad = Path(pfad)
         self._stand = None
+        self._kaputt = None                         # Kennung der zuletzt unlesbaren Fassung (nur einmal melden)
         self._daten: dict[str, dict] = {}
         self._zuletzt: dict[str, float] = {}       # noch nicht geschrieben
         self._geschrieben: dict[str, float] = {}
@@ -93,9 +96,6 @@ class Installationen:
             roh = json.loads(self.pfad.read_text())
         except FileNotFoundError:
             return {}
-        except (OSError, ValueError) as e:
-            log.error("%s unlesbar: %s", self.pfad, e)
-            raise
         return roh if isinstance(roh, dict) else {}
 
     def _laden(self) -> dict[str, dict]:
@@ -104,15 +104,18 @@ class Installationen:
             try:
                 self._daten = self._lesen()
                 self._stand = kennung
-            except (OSError, ValueError):
-                pass    # alter Stand bleibt
+            except (OSError, ValueError) as e:
+                if kennung != self._kaputt:    # alter Stand bleibt; je kaputter Fassung eine Meldung
+                    log.error("%s unlesbar: %s", self.pfad, e)
+                    self._kaputt = kennung
         return self._daten
 
     @contextmanager
-    def _aendern(self):
+    def _aendern(self, warten: bool = True):
+        """Ändern unter Sperre; mit warten=False wirft eine belegte Sperre BlockingIOError."""
         self.pfad.parent.mkdir(parents=True, exist_ok=True)
         with open(self.pfad.with_name(self.pfad.name + ".lock"), "a") as sperre:
-            fcntl.flock(sperre, fcntl.LOCK_EX)
+            fcntl.flock(sperre, fcntl.LOCK_EX if warten else fcntl.LOCK_EX | fcntl.LOCK_NB)
             daten = self._lesen()
             yield daten
             _schreiben(self.pfad, daten)
@@ -148,13 +151,13 @@ class Installationen:
         return self._laden().get(id_)
 
     def pruefen(self, schluessel: str) -> str | None:
-        m = SCHLUESSEL_RE.match(schluessel or "")
+        m = SCHLUESSEL_RE.fullmatch(schluessel or "")
         if not m:
             return None
         e = self._laden().get(m.group(1))
-        if not e or e.get("gesperrt"):
-            return None
-        if not hmac.compare_digest(str(e.get("hash", "")), _hash(schluessel)):
+        # immer hashen und vergleichen, auch bei unbekannter oder gesperrter ID (gleiche Laufzeit)
+        soll = str(e.get("hash", "")) if e and not e.get("gesperrt") else _DUMMY_HASH
+        if not hmac.compare_digest(soll, _hash(schluessel)) or soll == _DUMMY_HASH:
             return None
         return m.group(1)
 
@@ -169,11 +172,13 @@ class Installationen:
         if jetzt - self._geschrieben.get(id_, -math.inf) < BERUEHRT_TAKT:
             return
         try:
-            with self._aendern() as daten:
+            with self._aendern(warten=False) as daten:
                 for i, t in self._zuletzt.items():
                     if i in daten and t > (daten[i].get("zuletzt") or 0):
                         daten[i]["zuletzt"] = int(t)
             self._geschrieben[id_] = jetzt
+        except BlockingIOError:
+            pass    # Kommandozeile ändert gerade: nicht im Event-Loop warten, beim nächsten Mal schreiben
         except (OSError, ValueError) as e:
             log.warning("installationen.json nicht schreibbar: %s", e)
 
@@ -227,13 +232,25 @@ class TokenBesitz:
         return jetzt - float(e.get("zuletzt", 0)) <= self.frist and not self.inst.gesperrt(e.get("id", ""))
 
     def pruefen(self, id_: str, token: str, jetzt: float) -> bool:
-        h = _hash(token.lower())
-        e = self._daten.get(h)
-        if e and e.get("id") != id_ and self._gueltig(e, jetzt):
-            return False
-        self._daten[h] = {"id": id_, "zuletzt": int(jetzt)}
+        """Darf id_ den Token benutzen (frei, abgelaufen, Besitzer gesperrt oder eigener)? Ändert nichts."""
+        e = self._daten.get(_hash(token.lower()))
+        return not (e and e.get("id") != id_ and self._gueltig(e, jetzt))
+
+    def beanspruchen(self, id_: str, token: str, jetzt: float) -> bool:
+        """Nach einer Zustellung (APNs 200): Besitz übernehmen bzw. `zuletzt` auffrischen.
+        Erst hier, damit abgelehnte (z. B. zufällige) Tokens nie gespeichert werden."""
+        if not self.pruefen(id_, token, jetzt):
+            return False    # inzwischen von einer anderen Installation beansprucht
+        self._daten[_hash(token.lower())] = {"id": id_, "zuletzt": int(jetzt)}
         self._geaendert = True
         return True
+
+    def vergessen(self, id_: str, token: str) -> None:
+        """APNs meldet den Token als ungültig (410 Unregistered): Eintrag des Besitzers löschen."""
+        h = _hash(token.lower())
+        if (self._daten.get(h) or {}).get("id") == id_:
+            del self._daten[h]
+            self._geaendert = True
 
     def abmelden(self, id_: str, token: str, jetzt: float | None = None) -> bool | None:
         h = _hash(token.lower())
@@ -269,7 +286,7 @@ class Anfragefehler(ValueError):
 
 
 def _token(wert) -> str:
-    if not isinstance(wert, str) or not TOKEN_RE.match(wert):
+    if not isinstance(wert, str) or not TOKEN_RE.fullmatch(wert):
         raise Anfragefehler("token: 64–200 Hex-Zeichen erwartet")
     return wert.lower()
 
@@ -278,8 +295,8 @@ def pruefe_push(body) -> dict:
     """Prüft die Anfrage an /v1/push; wirft Anfragefehler mit einer kurzen Begründung."""
     if not isinstance(body, dict):
         raise Anfragefehler("JSON-Objekt erwartet")
-    if fremd := set(body) - FELDER:
-        raise Anfragefehler("unbekannte Felder: " + ", ".join(sorted(fremd))[:100])
+    if fremd := set(body) - FELDER:     # Namen nicht wiedergeben (Protokoll): nur die Anzahl
+        raise Anfragefehler(f"{len(fremd)} unbekannte(s) Feld(er)")
     art = body.get("art")
     if art not in ("voip", "alert", "background"):
         raise Anfragefehler("art: voip, alert oder background")
@@ -296,7 +313,7 @@ def pruefe_push(body) -> dict:
         if not isinstance(call, dict):
             raise Anfragefehler("call fehlt")
         if fremd := set(call) - set(CALL_TEXT) - set(CALL_BOOL):
-            raise Anfragefehler("call: unbekannte Felder")
+            raise Anfragefehler(f"call: {len(fremd)} unbekannte(s) Feld(er)")
         for k, laenge in CALL_TEXT.items():
             if k in call and (not isinstance(call[k], str) or len(call[k]) > laenge):
                 raise Anfragefehler(f"call.{k}: Text bis {laenge} Zeichen")
@@ -363,7 +380,6 @@ def build_zentrale_app(cfg, apns, inst: Installationen, limit: Mengenlimit, besi
         if not besitz.pruefen(id_, a["token"], jetzt):
             log.info("%s: Token %s… gehört einer anderen Installation", id_, a["token"][:8])
             return fehler(403, error="token")
-        besitz.speichern()
         inst.beruehrt(id_, jetzt)
         if not apns.configured:
             log.error("%s: APNs nicht konfiguriert", id_)
@@ -384,7 +400,12 @@ def build_zentrale_app(cfg, apns, inst: Installationen, limit: Mengenlimit, besi
             status, text = await senden(sandbox)
         log.info("%s: %s an %s… (%s) -> %s", id_, a["art"], a["token"][:8], "sandbox" if sandbox else "prod", status)
         if status == 200:
+            besitz.beanspruchen(id_, a["token"], uhr())
+            besitz.speichern()
             return web.json_response({"zugestellt": True})
+        if status == 410 or "Unregistered" in text:
+            besitz.vergessen(id_, a["token"])
+            besitz.speichern()
         return fehler(502, error="apns", status=status, body=text[:300])
 
     async def abmelden(request: web.Request) -> web.Response:

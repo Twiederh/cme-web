@@ -171,7 +171,7 @@ async def test_alert():
         assert "apns-collapse-id" not in a["kopf"], a
         # Payload zu groß
         r = await u.push(s, art="alert", payload={"x": "y" * 5000})
-        assert r.status_code in (400, 413), r.text
+        assert r.status_code == 400 and "payload" in r.json()["text"], r.text
 
 
 async def test_limit():
@@ -287,7 +287,7 @@ async def test_anfragen():
         assert r.status_code == 400, r.text
         r = await u.push(s, call={"uuid": "u"})
         assert r.status_code == 400, r.text
-        for tok in ("z" * 64, "a" * 63, "a" * 201, 5):
+        for tok in ("z" * 64, "a" * 63, "a" * 201, 5, "a" * 64 + "\n", "a" * 64 + " "):
             r = await u.push(s, token=tok)
             assert r.status_code == 400, (tok, r.text)
         r = await u.push(s, art="sms")
@@ -325,6 +325,67 @@ async def test_bad_device_token():
         u.cfg.apns_url = "http://127.0.0.1:9"
         r = await u.push(s)
         assert r.status_code == 502, r.text
+
+
+async def test_besitz_erst_nach_zustellung():
+    async with Umgebung() as u:
+        _, a = u.neu("A")
+        _, b = u.neu("B")
+        # APNs lehnt ab: kein Besitz, nichts gemerkt (sonst wüchse tokens.json mit Zufalls-Tokens)
+        u.attrappe.antworten = [(400, '{"reason":"BadDeviceToken"}')]
+        assert (await u.push(a, token=TOK2)).status_code == 502
+        assert u.besitz._daten == {}, u.besitz._daten
+        assert (await u.push(b, token=TOK2)).status_code == 200      # B nicht blockiert
+        # ohne APNs-Schlüssel (503) ebenso kein Besitz
+        # 410 Unregistered: Eintrag des Besitzers fällt weg
+        assert (await u.push(a)).status_code == 200
+        assert (await u.push(b)).status_code == 403
+        u.attrappe.antworten = [(410, '{"reason":"Unregistered"}')]
+        assert (await u.push(a)).status_code == 502
+        assert (await u.push(b)).status_code == 200
+        # fremder Token bei 410 bleibt beim Besitzer
+        assert len(u.besitz._daten) == 2, u.besitz._daten
+    async with Umgebung(apns_schluessel=False) as u:
+        _, a = u.neu("A")
+        assert (await u.push(a)).status_code == 503
+        assert u.besitz._daten == {}
+
+
+async def test_haertung():
+    # Schlüssel mit Zeilenumbruch am Ende: ungültig
+    inst = zentrale.Installationen(Path(tempfile.mkdtemp()) / "installationen.json")
+    id_, s = inst.neu("H")
+    assert inst.pruefen(s) == id_ and inst.pruefen(s + "\n") is None
+    # unbekannte Feldnamen weder im Protokoll noch in der Antwort
+    async with Umgebung() as u:
+        _, s = u.neu()
+        MIT.zeilen.clear()
+        r = await u.push(s, call={"call-id": "c", "Jörg Müller 0711": "x"})
+        assert r.status_code == 400 and "Jörg" not in r.text, r.text
+        r = await u.push(s, **{"Jörg Müller 0711": 1})
+        assert r.status_code == 400 and "Jörg" not in r.text, r.text
+        assert "Jörg" not in "\n".join(MIT.zeilen), MIT.zeilen
+    # kaputte installationen.json: nur einmal ins Protokoll
+    pfad = Path(tempfile.mkdtemp()) / "installationen.json"
+    pfad.write_text("{kaputt")
+    inst = zentrale.Installationen(pfad)
+    MIT.zeilen.clear()
+    for _ in range(3):
+        assert inst.pruefen(s) is None
+    assert sum("unlesbar" in z for z in MIT.zeilen) == 1, MIT.zeilen
+    # beruehrt wartet nicht auf eine belegte Sperre (CLI hält sie), schreibt beim nächsten Mal
+    import fcntl, time as _t
+    pfad = Path(tempfile.mkdtemp()) / "installationen.json"
+    inst = zentrale.Installationen(pfad)
+    id_, _ = inst.neu("L")
+    with open(pfad.with_name(pfad.name + ".lock"), "a") as sperre:
+        fcntl.flock(sperre, fcntl.LOCK_EX)
+        t0 = _t.monotonic()
+        inst.beruehrt(id_, 1000.0)
+        assert _t.monotonic() - t0 < 0.5
+        assert json.loads(pfad.read_text())[id_]["zuletzt"] is None
+    inst.beruehrt(id_, 1001.0)
+    assert json.loads(pfad.read_text())[id_]["zuletzt"] == 1001
 
 
 async def test_apns_url_nur_wenn_gesetzt():
