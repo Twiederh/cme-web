@@ -116,6 +116,12 @@ def register(app, db) -> None:
         return jsonify(ok=True, modus=r["modus"], liste=r["liste"], eigene=eigene(),
                        aktiv=bool(os.environ.get("SIP_PUBLIC_DOMAIN", "").strip()))
 
+    @app.get("/static/domains.js")
+    def domains_js():
+        from pathlib import Path
+        from flask import send_file
+        return send_file(Path(__file__).parent / "static" / "domains.js", mimetype="text/javascript", max_age=0)
+
     @app.get("/api/domains")
     def domains_lesen():
         return antwort()
@@ -123,7 +129,10 @@ def register(app, db) -> None:
     @app.put("/api/domains")
     def domains_speichern():
         try:
-            regel = pruefen_regel(request.get_json(silent=True))
+            roh = request.get_json(silent=True)
+            if not isinstance(roh, dict):
+                raise ValueError("Erwartet wird ein JSON-Objekt mit modus und liste.")
+            regel = pruefen_regel(roh)
         except ValueError as e:
             return jsonify(ok=False, error=str(e)), 400
         db.put("domains", regel)
@@ -132,7 +141,10 @@ def register(app, db) -> None:
 
     @app.post("/api/domains/pruefen")
     def domains_pruefen():
-        text = str((request.get_json(silent=True) or {}).get("adresse") or "").strip()
+        roh = request.get_json(silent=True)
+        if not isinstance(roh, dict):
+            return jsonify(ok=False, error="Erwartet wird ein JSON-Objekt mit adresse."), 400
+        text = str(roh.get("adresse") or "").strip()
         dom = text.rpartition("@")[2]
         try:
             dom = normalisieren(dom)

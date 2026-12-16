@@ -59,4 +59,25 @@ check(j["erlaubt"] is True, "eigene Domain immer erlaubt")
 r = c.post("/api/domains/pruefen", json={"adresse": ""})
 check(r.status_code == 400, "leere Adresse 400")
 
+
+# Fix 1: kein JSON-Objekt -> 400, Regel bleibt
+for kw in ({}, {"data": "quatsch", "content_type": "text/plain"}, {"json": [1]}, {"json": "x"}):
+    r = c.put("/api/domains", **kw)
+    check(r.status_code == 400, f"PUT ohne JSON-Objekt 400 ({list(kw)})")
+check(c.get("/api/domains").get_json()["modus"] == "nur", "Regel nach Fehl-PUT unverändert")
+# Fix 2
+for kw in ({"json": [1]}, {"json": "x"}, {}):
+    r = c.post("/api/domains/pruefen", **kw)
+    check(r.status_code == 400, f"pruefen ohne JSON-Objekt 400 ({list(kw)})")
+# Fix 3: Skript wird ausgeliefert (Flask ohne static_folder)
+r = c.get("/static/domains.js")
+check(r.status_code == 200 and "javascript" in r.mimetype and b"domainKarte" in r.data, "domains.js ausgeliefert")
+check(c.get("/static/anlage.js").status_code == 200, "anlage.js ausgeliefert")
+# Fix 4: ohne Anmeldung
+os.environ.pop("CME_ANMELDUNG")
+app2 = cme_web.create_app(anlage_asterisk.KeineCme())
+c2 = app2.test_client()
+for m, pfad in (("get", "/api/domains"), ("put", "/api/domains"), ("post", "/api/domains/pruefen")):
+    r = getattr(c2, m)(pfad, json={"modus": "alle"})
+    check(r.status_code in (401, 403), f"{m.upper()} {pfad} ohne Anmeldung {r.status_code}")
 print("ok")

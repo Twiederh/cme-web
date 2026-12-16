@@ -34,12 +34,14 @@
           <div><label>&nbsp;</label><button type="button" class="dom-pruefen">Prüfen</button></div></div>
         <div class="msg dom-ergebnis"></div>`;
       const meld = (sel, ok, t) => { const m = el.querySelector(sel); m.className = "msg " + sel.slice(1) + " " + (ok ? "ok" : "bad"); m.textContent = t; };
-      el.querySelectorAll("input[name=dom-modus]").forEach(r => r.addEventListener("change", () => {
+      const warnen = () => {
         const nur = el.querySelector("input[name=dom-modus][value=nur]").checked;
         const leerNeu = nur && !el.querySelector(".dom-liste").value.trim();
         el.querySelector(".dom-msg").className = "msg dom-msg " + (leerNeu ? "bad" : "");
         el.querySelector(".dom-msg").textContent = leerNeu ? "Damit ist jeder Verkehr mit fremden Domains gesperrt." : "";
-      }));
+      };
+      el.querySelectorAll("input[name=dom-modus]").forEach(r => r.addEventListener("change", warnen));
+      el.querySelector(".dom-liste").addEventListener("input", warnen);
       el.querySelector(".dom-speichern").onclick = async (e) => {
         const b = e.currentTarget; b.disabled = true;
         const modus = el.querySelector("input[name=dom-modus]:checked").value;
