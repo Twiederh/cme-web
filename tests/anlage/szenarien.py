@@ -2912,11 +2912,14 @@ def d6_gefaelschte_kopfzeilen(lab):
 
 @adresslauf(mit_amt=True)
 def d7_alias_auf_notruf(lab):
-    """notruf@anlage.test zeigt per Alias auf 110: aufgelegt, nichts beim Amt"""
+    """notruf@anlage.test zeigt per Alias auf 110: Asterisk nimmt den Anruf an [von-adresse] an und weist ihn dort
+    mit 404 ab (kein 110 in [von-adresse]), nichts beim Amt"""
     a, c = lab.phone("LABa"), lab.phone("LABc")
+    vorher = anlage_anrufe()
     gegen_ruft("notruf")
     warten(lambda: gegen_wert("ende"), "die Gegenstelle bekommt keine Antwort", 10)
-    check(not gegen_wert("ende").startswith("ANSWER"), f"Gegenstelle: {gegen_wert('ende')}")
+    check(gegen_wert("ende") == "CHANUNAVAIL|SIP 404 Not Found", f"Gegenstelle: {gegen_wert('ende')!r}")
+    check(anlage_anrufe() > vorher, "der Anruf kam nicht bis Asterisk (abgewiesen von Kamailio oder unterwegs)")
     niemand_klingelt(a, c, sekunden=2)
     check(gesehen() == [] and amt_gespraeche() == 0, f"beim Amt angekommen: {gesehen()}")
     return f"ok, Gegenstelle: {gegen_wert('ende')}"
@@ -2997,6 +3000,9 @@ def main(args: list[str]) -> int:
         return 0
     failed = 0
     for name in args or [n for n in SCENARIOS if AMT or n[0] == "S"]:
+        if os.environ.get("OHNE_EXT") and name[0] == "D":
+            print(f"{name} übersprungen (ohne Zugang von außen)", flush=True)
+            continue
         lab, f = Lab(), SCENARIOS[name]
         try:
             print(f"{name} {f(lab) or 'ok'}", flush=True)

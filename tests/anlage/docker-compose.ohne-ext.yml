@@ -1,0 +1,16 @@
+# Testanlage ohne Zugang von außen (OHNE_EXT=1 tests/anlage/los.sh): wie eine frische Installation ohne Zertifikat,
+# Kamailio mit WITH_ASTERISK, aber ohne WITH_EXT. Die Abläufe D brauchen den Zugang und fallen weg.
+services:
+  anlage-web:
+    environment:
+      SIP_PUBLIC_DOMAIN: ""
+      SIP_GW_NAME: ""
+  anlage-kamailio:
+    entrypoint: !reset null
+    environment:
+      SIP_PUBLIC_DOMAIN: ""
+      SIP_GW_NAME: ""
+      TLS_CERT_DIR: ""
+  anlage-rtpengine:
+    environment:
+      SIP_PUBLIC_IP: ""
