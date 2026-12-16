@@ -32,7 +32,8 @@
   }
 
   function feld(k) {
-    const f = FELDER[k] || { name: k }, w = (U.werte || {})[k] ?? "";
+    const f = FELDER[k] || { name: k };
+    const w = (auftrag && auftrag.werte && k in auftrag.werte ? auftrag.werte[k] : (U.werte || {})[k]) ?? "";   // während des Auftrags: das Gespeicherte
     const nur = (U.nur_anzeige || []).includes(k), dis = auftrag || nur ? "disabled" : "";
     let eingabe;
     if (k === "VM_WHISPER_MODEL") {
@@ -74,8 +75,8 @@
     stellenFuellen(wurzel);
   }
 
-  async function verfolgen(id, form, neueAdresse) {
-    auftrag = { id, form, text: "Wird übernommen …", schritte: [] };
+  async function verfolgen(id, form, neueAdresse, werte) {
+    auftrag = { id, form, werte, text: "Wird übernommen …", schritte: [] };
     zeichnen();
     let fehler = 0;
     for (;;) {
@@ -120,7 +121,9 @@
     }
     if (!j.ok) { meldungen[id] = { ok: false, text: j.error || "Fehler" }; zeichnen(); return; }
     if (!j.auftrag) { meldungen[id] = { ok: true, text: "Nichts geändert." }; zeichnen(); return; }
-    await verfolgen(j.auftrag, id, j.neue_adresse);
+    const sichtbar = { ...werte };
+    delete sichtbar.SMTP_PASSWORD;
+    await verfolgen(j.auftrag, id, j.neue_adresse, sichtbar);
   }
 
   document.addEventListener("submit", (e) => {
