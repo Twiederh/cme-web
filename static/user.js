@@ -168,6 +168,103 @@
       || `<tr><td colspan="5" class="empty">${all.length ? "Keine Treffer." : "Noch keine Einträge."}</td></tr>`;
   }
 
+  // ---------------- Besetztanzeige ----------------
+
+  let BZ = [];
+  const HINWEIS_M365 = "Microsoft 365: Der veröffentlichte Kalender muss „alle Details“ freigeben, sonst greifen Schlagworte nicht. Ohne Titel zählt dann jeder Termin, wenn keine Schlagworte eingetragen sind, sonst keiner.";
+  const hhmm = (t) => new Date(t * 1000).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+  const quelleStatus = (q) => q.ok ? badge("ok", "ok" + (q.stand ? `, Stand ${hhmm(q.stand)}` : ""))
+    : q.fehler ? badge("bad", q.fehler) : badge("neutral", "noch nicht abgerufen");
+
+  function renderBz() {
+    $("#u-bz").hidden = !BZ.length;
+    if (!BZ.length) return;
+    // Eingaben nicht verlieren, wenn neu gezeichnet wird: nur bei Aufruf nach Aktionen, Formulare sind dann leer
+    $("#u-bz-body").innerHTML = BZ.map(n => `
+      ${sub(`Anschluss ${esc(n.nummer)}${n.name ? " – " + esc(n.name) : ""}`)}
+      <div class="body" data-bznr="${esc(n.nummer)}">
+        <label class="check"><input type="checkbox" data-bzunsichtbar ${n.unsichtbar ? "checked" : ""} ${n.unsichtbar_fest ? "disabled" : ""}> Unsichtbar
+          <span class="muted">${n.unsichtbar_fest ? "Vom Administrator festgelegt" : "Andere sehen dann „unbekannt“. Anrufen geht weiter."}</span></label>
+        <h4 style="margin:14px 0 6px;font-size:13px">Kalender für die Besetztanzeige</h4>
+        ${n.quellen.length ? `<table><thead><tr><th>Art</th><th>Host</th><th>Benutzer</th><th>Status</th><th></th></tr></thead><tbody>
+          ${n.quellen.map(q => `<tr><td>${q.art === "caldav" ? "CalDAV" : "ICS-Link"}</td><td class="mono">${esc(q.host)}</td>
+            <td>${esc(q.benutzer || "–")}</td><td>${quelleStatus(q)}</td>
+            <td><button class="small danger" data-bzweg="${esc(q.id)}">Entfernen</button></td></tr>`).join("")}</tbody></table>`
+          : `<div class="empty">Kein Kalender eingetragen.</div>`}
+        <form data-bzquelle style="margin-top:10px" autocomplete="off">
+          <div class="row">
+            <div><label>Quelle hinzufügen</label><select name="art"><option value="ics">ICS-Link</option><option value="caldav">CalDAV</option></select></div>
+            <div><label>Adresse (https://…)</label><input name="url" class="mono" required placeholder="https://kalender.example.org/…"></div></div>
+          <div class="row" data-bzcaldav hidden>
+            <div><label>Benutzer</label><input name="benutzer" autocomplete="off"></div>
+            <div><label>Kennwort</label><input name="kennwort" type="password" autocomplete="new-password"></div></div>
+          <div class="actions"><button class="small" type="submit">Hinzufügen</button></div>
+          <div class="msg"></div></form>
+        <form data-bzschlag style="margin-top:12px">
+          <label>Schlagworte <span class="muted">(durch Komma getrennt; leer = jeder Termin zählt)</span></label>
+          <input name="schlagworte" value="${esc((n.schlagworte || []).join(", "))}" placeholder="Besprechung, Kunde">
+          <div class="actions"><button class="small" type="submit">Speichern</button></div>
+          <div class="msg"></div></form>
+        <div class="hint">${esc(HINWEIS_M365)}</div>
+        <div class="msg" data-bzmsg></div>
+      </div>`).join("");
+  }
+
+  async function ladeBz() {
+    const j = await api("/api/praesenz/mein");
+    BZ = j.ok && Array.isArray(j.nummern) ? j.nummern : [];
+    renderBz();
+  }
+
+  (() => {
+    const wurzel = $("#u-bz");
+    const nr = (el) => el.closest("[data-bznr]").dataset.bznr;
+    const url = (el, rest = "") => `/api/praesenz/mein/${encodeURIComponent(nr(el))}${rest}`;
+    wurzel.addEventListener("change", async (e) => {
+      if (e.target.dataset.bzunsichtbar === undefined) return;
+      const j = await api(url(e.target), { method: "PUT", body: JSON.stringify({ unsichtbar: e.target.checked }) });
+      if (!j.ok) { alert(j.error || "Fehler"); }
+      await ladeBz();
+    });
+    wurzel.addEventListener("change", (e) => {
+      if (e.target.name !== "art") return;
+      e.target.closest("form").querySelector("[data-bzcaldav]").hidden = e.target.value !== "caldav";
+    });
+    wurzel.addEventListener("click", async (e) => {
+      const id = e.target.dataset.bzweg;
+      if (!id) return;
+      if (!confirm("Kalender entfernen?")) return;
+      const j = await api(url(e.target, `/quellen/${encodeURIComponent(id)}`), { method: "DELETE" });
+      if (!j.ok) { alert(j.error || "Fehler"); return; }
+      await ladeBz();
+    });
+    wurzel.addEventListener("submit", async (e) => {
+      const f = e.target;
+      if (f.dataset.bzquelle === undefined && f.dataset.bzschlag === undefined) return;
+      e.preventDefault();
+      const btn = f.querySelector("button[type=submit]"), m = f.querySelector(".msg");
+      const nummer = nr(f);
+      btn.disabled = true;
+      if (f.dataset.bzquelle !== undefined) {
+        const caldav = f.art.value === "caldav";
+        const j = await api(url(f, "/quellen"), { method: "POST", body: JSON.stringify({
+          art: f.art.value, url: f.url.value.trim(), benutzer: caldav ? f.benutzer.value.trim() : "", kennwort: caldav ? f.kennwort.value : "" }) });
+        f.kennwort.value = "";
+        btn.disabled = false;
+        if (!j.ok) { showMsg(m, false, j.error || "Fehler"); return; }
+        await ladeBz();
+        showMsg(document.querySelector(`[data-bznr="${CSS.escape(nummer)}"] [data-bzmsg]`), true, "Kalender hinzugefügt.");
+      } else {
+        const w = f.schlagworte.value.split(",").map(x => x.trim()).filter(Boolean);
+        const j = await api(url(f), { method: "PUT", body: JSON.stringify({ schlagworte: w }) });
+        btn.disabled = false;
+        if (!j.ok) { showMsg(m, false, j.error || "Fehler"); return; }
+        await ladeBz();
+        showMsg(document.querySelector(`[data-bznr="${CSS.escape(nummer)}"] [data-bzmsg]`), true, "Schlagworte gespeichert.");
+      }
+    });
+  })();
+
   // ---------------- Laden ----------------
 
   async function load() {
@@ -181,7 +278,7 @@
     const err = $("#errors");
     err.style.display = j.error ? "block" : "none";
     err.textContent = j.error || "";
-    renderVm(); renderRec(); renderFax(); renderSd(); renderPb();
+    renderVm(); renderRec(); renderFax(); renderSd(); renderPb(); ladeBz();
     clearTimeout(poll);
     if (U.fax.enabled && U.fax.sent.some(x => x.status === "calling")) poll = setTimeout(load, 5000);
   }

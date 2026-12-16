@@ -92,5 +92,38 @@
     }
   });
 
+  // ---------------- Karte „Besetztanzeige“ (Administrator) ----------------
+  let bzKarte = document.getElementById("praesenz-card");
+  if (!bzKarte) {
+    bzKarte = document.createElement("div");
+    bzKarte.id = "praesenz-card";
+    bzKarte.style.borderTop = "1px solid var(--line)";
+    card.after(bzKarte);
+  }
+  async function bzLaden() {
+    const j = await api("/api/praesenz/admin");
+    if (!j.ok) { bzKarte.innerHTML = `<h2>Besetztanzeige</h2><div class="empty">${esc(j.error || "Fehler")}</div>`; return; }
+    bzKarte.className = "card";
+    bzKarte.innerHTML = `<h2>Besetztanzeige</h2>
+      <div class="body"><div class="hint"><b>Verborgen</b>: Der Anschluss steht in keiner Liste „Kollegen“. <b>Fest unsichtbar</b>: Andere sehen immer
+        „unbekannt“, der Benutzer kann es nicht ändern.</div></div>
+      <table><thead><tr><th>Anschluss</th><th>Verborgen</th><th>Fest unsichtbar</th><th></th></tr></thead><tbody>
+      ${j.anschluesse.map(a => `<tr data-bznr="${esc(a.nummer)}"><td>${esc(a.nummer)}${a.name ? " – " + esc(a.name) : ""}</td>
+        <td><input type="checkbox" name="verborgen" ${a.verborgen ? "checked" : ""}></td>
+        <td><input type="checkbox" name="fest" ${a.unsichtbar_fest ? "checked" : ""}></td>
+        <td><button class="small" data-bzsave>Speichern</button> <span class="msg" style="display:inline"></span></td></tr>`).join("")
+        || `<tr><td colspan="4" class="empty">Keine Anschlüsse.</td></tr>`}</tbody></table>`;
+  }
+  bzKarte.addEventListener("click", async (e) => {
+    if (e.target.dataset.bzsave === undefined) return;
+    const tr = e.target.closest("tr"), m = tr.querySelector(".msg");
+    e.target.disabled = true;
+    const j = await api(`/api/praesenz/admin/${encodeURIComponent(tr.dataset.bznr)}`, { method: "PUT",
+      body: JSON.stringify({ verborgen: tr.querySelector("[name=verborgen]").checked, unsichtbar_fest: tr.querySelector("[name=fest]").checked }) });
+    e.target.disabled = false;
+    showMsg(m, !!j.ok, j.ok ? "Gespeichert." : (j.error || "Fehler"));
+  });
+  bzLaden();
+
   load();
 })();
