@@ -1,0 +1,90 @@
+"""Dynamische Traefik-Konfiguration für die Installation (Datei cme.json im Ordner dyn).
+Traefik liest JSON wie YAML; die Datei ist deterministisch (sortierte Schlüssel)."""
+import ipaddress
+import json
+import os
+from pathlib import Path
+
+STANDARD_NETZE = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,fc00::/7"
+CERT = "/data/push/tls/cert.pem"
+KEY = "/data/push/tls/key.pem"
+DATEI = "cme.json"
+
+
+def _pruefen(netze):
+    out = []
+    for n in netze:
+        n = str(n).strip()
+        if not n:
+            continue
+        ipaddress.ip_network(n, strict=False)   # ValueError bei Unsinn
+        out.append(n)
+    if not out:
+        raise ValueError("keine Netze")
+    return out
+
+
+def netze_aus_env():
+    """VERWALTUNG_NETZE (Kommas); ungültige Einträge: ValueError."""
+    return _pruefen(os.environ.get("VERWALTUNG_NETZE", STANDARD_NETZE).split(","))
+
+
+def erzeugen(netz, verwaltung_netze, extern, zertifikat):
+    """netz = erste drei Oktette (z. B. 172.31.0). Gibt den JSON-Text zurück."""
+    liste = _pruefen(verwaltung_netze)
+    web = f"http://{netz}.11:8080"
+    acme = f"http://{netz}.11:8089"
+    kopf = {"contentTypeNosniff": True, "frameDeny": True, "referrerPolicy": "same-origin"}
+    if zertifikat:
+        kopf["stsSeconds"] = 31536000
+    mw = {
+        "cme-kopf": {"headers": kopf},
+        "cme-rate": {"rateLimit": {"average": 10, "burst": 40}},
+        "cme-lan": {"ipAllowList": {"sourceRange": liste}},
+    }
+    web_mw = ["cme-kopf"] if extern else ["cme-lan", "cme-kopf"]
+    basis = {
+        "cme-app": {"rule": "PathPrefix(`/client/v1/`)", "priority": 100,
+                    "middlewares": ["cme-rate", "cme-kopf"], "service": "cme-web"},
+        "cme-web": {"rule": "PathPrefix(`/`)", "priority": 1,
+                    "middlewares": web_mw, "service": "cme-web"},
+    }
+    routers = {"cme-acme": {"rule": "PathPrefix(`/.well-known/acme-challenge/`)", "priority": 200,
+                            "entryPoints": ["web"], "service": "cme-acme"}}
+    for name, r in basis.items():
+        # HTTPS immer (Traefiks eigenes Zertifikat, solange keins da ist)
+        routers[name + "-tls"] = dict(r, entryPoints=["websecure"], tls={})
+        if not zertifikat:
+            routers[name] = dict(r, entryPoints=["web"])   # HTTP normal bedienen (LAN)
+    if zertifikat:
+        routers["cme-umleitung"] = {"rule": "PathPrefix(`/`)", "priority": 1, "entryPoints": ["web"],
+                                    "middlewares": ["cme-https"], "service": "noop@internal"}
+        mw["cme-https"] = {"redirectScheme": {"scheme": "https", "permanent": True}}
+    http = {
+        "routers": routers,
+        "middlewares": mw,
+        "services": {
+            "cme-web": {"loadBalancer": {"servers": [{"url": web}]}},
+            "cme-acme": {"loadBalancer": {"servers": [{"url": acme}]}},
+        },
+    }
+    doc = {"http": http}
+    if zertifikat:
+        doc["tls"] = {"certificates": [{"certFile": CERT, "keyFile": KEY}]}
+    return json.dumps(doc, sort_keys=True, indent=2) + "\n"
+
+
+def schreiben(ziel, **kw):
+    """Schreibt atomar nach ziel (Datei). True, wenn sich der Inhalt geändert hat."""
+    ziel = Path(ziel)
+    text = erzeugen(**kw)
+    try:
+        if ziel.read_text() == text:
+            return False
+    except FileNotFoundError:
+        pass
+    ziel.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ziel.with_name(ziel.name + ".neu")
+    tmp.write_text(text)
+    os.replace(tmp, ziel)
+    return True

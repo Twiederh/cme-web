@@ -1,0 +1,84 @@
+"""Dynamische Traefik-Datei (traefik_dyn.py).
+Start: tests/run.sh test_traefik_dyn"""
+import json, os, sys, tempfile
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import traefik_dyn as t
+
+NETZE = ["10.0.0.0/8", "192.168.0.0/16"]
+
+
+def check(cond, msg):
+    print("✓" if cond else "✗", msg)
+    assert cond, msg
+
+
+def doc(**kw):
+    a = dict(netz="172.31.0", verwaltung_netze=NETZE, extern=False, zertifikat=False)
+    a.update(kw)
+    return json.loads(t.erzeugen(**a))
+
+
+# ohne Zertifikat
+d = doc()
+h = d["http"]
+check("tls" not in d, "ohne Zertifikat keine tls.certificates")
+check(h["services"]["cme-web"]["loadBalancer"]["servers"][0]["url"] == "http://172.31.0.11:8080", "Dienst cme-web")
+check(h["services"]["cme-acme"]["loadBalancer"]["servers"][0]["url"] == "http://172.31.0.11:8089", "Dienst cme-acme")
+check(h["routers"]["cme-app"]["priority"] == 100 and "/client/v1/" in h["routers"]["cme-app"]["rule"], "Router cme-app")
+check(h["routers"]["cme-acme"]["priority"] == 200 and h["routers"]["cme-acme"]["entryPoints"] == ["web"], "Router cme-acme nur web")
+check(h["routers"]["cme-web"]["entryPoints"] == ["web"] and h["routers"]["cme-web-tls"]["entryPoints"] == ["websecure"],
+      "HTTP wird bedient, HTTPS mit eigenem Zertifikat")
+check(h["routers"]["cme-web-tls"]["tls"] == {}, "websecure mit tls")
+check("tls" not in h["routers"]["cme-web"], "web ohne tls")
+check(not any("redirectScheme" in m for m in h["middlewares"].values()), "keine Umleitung auf HTTPS")
+check("stsSeconds" not in h["middlewares"]["cme-kopf"]["headers"], "kein stsSeconds")
+check(h["middlewares"]["cme-rate"]["rateLimit"] == {"average": 10, "burst": 40}, "Ratenbegrenzung")
+check(h["middlewares"]["cme-lan"]["ipAllowList"]["sourceRange"] == NETZE, "erlaubte Netze")
+check(h["routers"]["cme-web"]["middlewares"] == ["cme-lan", "cme-kopf"], "Verwaltung nur aus LAN")
+check("cme-lan" not in h["routers"]["cme-app"]["middlewares"], "cme-app von überall")
+
+# mit Zertifikat
+d = doc(zertifikat=True)
+h = d["http"]
+check(d["tls"]["certificates"] == [{"certFile": "/data/push/tls/cert.pem", "keyFile": "/data/push/tls/key.pem"}], "Zertifikatspfade")
+check("cme-web" not in h["routers"] and "cme-app" not in h["routers"], "web bedient nichts außer ACME und Umleitung")
+u = h["routers"]["cme-umleitung"]
+check(u["entryPoints"] == ["web"] and u["priority"] < h["routers"]["cme-acme"]["priority"], "Umleitung hinter ACME")
+check(h["middlewares"]["cme-https"]["redirectScheme"]["scheme"] == "https", "Umleitung auf https")
+check(h["middlewares"]["cme-kopf"]["headers"]["stsSeconds"] == 31536000, "stsSeconds mit Zertifikat")
+check(h["middlewares"]["cme-kopf"]["headers"]["frameDeny"] is True, "Kopfzeilen")
+
+# Verwaltung von außen
+d = doc(extern=True)
+h = d["http"]
+check("cme-lan" not in h["routers"]["cme-web"]["middlewares"], "extern: cme-web ohne Liste")
+check(h["routers"]["cme-app"] == doc()["http"]["routers"]["cme-app"], "extern: cme-app unverändert")
+
+# Netze
+for schlecht in (["gibtsnicht"], ["10.0.0.0/33"], []):
+    try:
+        t.erzeugen("172.31.0", schlecht, False, False)
+        check(False, f"ungültig {schlecht}")
+    except ValueError:
+        check(True, f"ungültiges Netz {schlecht} -> ValueError")
+os.environ.pop("VERWALTUNG_NETZE", None)
+check("fc00::/7" in t.netze_aus_env(), "Standardnetze")
+os.environ["VERWALTUNG_NETZE"] = "10.1.2.3/8, 192.168.1.0/24"
+check(t.netze_aus_env() == ["10.1.2.3/8", "192.168.1.0/24"], "VERWALTUNG_NETZE aus Umgebung")
+os.environ["VERWALTUNG_NETZE"] = "10.0.0.0/8,mist"
+try:
+    t.netze_aus_env(); check(False, "Umgebung ungültig")
+except ValueError:
+    check(True, "ungültige Umgebung -> ValueError")
+
+# Schreiben
+dd = tempfile.mkdtemp()
+ziel = os.path.join(dd, "dyn", "cme.json")
+kw = dict(netz="172.31.0", verwaltung_netze=NETZE, extern=False, zertifikat=False)
+check(t.schreiben(ziel, **kw) is True, "erstes Schreiben: geändert")
+check(t.schreiben(ziel, **kw) is False, "zweites Schreiben mit gleichen Werten: False")
+check(os.listdir(os.path.dirname(ziel)) == ["cme.json"], "keine Reste der atomaren Datei")
+check(t.schreiben(ziel, **dict(kw, zertifikat=True)) is True, "andere Werte: geändert")
+check(json.load(open(ziel))["tls"]["certificates"], "Datei enthält Zertifikat")
+check(t.erzeugen(**kw) == t.erzeugen(**kw), "deterministisch")
+print("alles ok")
