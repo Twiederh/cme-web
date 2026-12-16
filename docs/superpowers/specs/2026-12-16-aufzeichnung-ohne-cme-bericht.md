@@ -30,7 +30,7 @@ Auf dem Branch `aufzeichnung-ohne-cme`, nicht in `main`, nicht ausgerollt. Das A
 | Prüfung | Ergebnis |
 |---|---|
 | Python-Tests `tests/run.sh` | alle ok (33 Dateien) |
-| Testanlage `tests/anlage/los.sh` | voller Lauf: 93 Abläufe grün, rc=0 (85 vorher plus R1 bis R8) |
+| Testanlage `tests/anlage/los.sh` | voller Lauf: 93 Abläufe grün, rc=0 (85 vorher plus R1 bis R8); nach den Korrekturen 94 Abläufe grün, rc=0 (mit R9) |
 | CME-Ausgabe vorher/nachher | identisch (Fixtures) |
 | Oberfläche im Browser (Testanlage) | Leitungen-Karte, Speichern, Ansage per Text, Häkchen im Raum, keine Konsolenfehler |
 
@@ -43,6 +43,14 @@ Abläufe R1 bis R8 (gegen simuliertes Amt, Töne gemessen mit ffmpeg):
 - R6: `*8` mitten im Gespräch: eine Aufnahme mit durchgehendem Ton.
 - R7: Konferenzraum mit „Aufzeichnen“: Mono-MP3, `direction` conf, beide Töne.
 - R8: 110 und 112 (nur simuliertes Amt): nichts aufgezeichnet.
+- R9: Amt über die aufgezeichnete Leitung in einen Raum ohne „Aufzeichnen“: keine Aufnahme mit dem Ton aus dem Raum, Gespräch zeigt „aus“.
+
+## Korrekturen nach der Abschlussprüfung
+- **Konferenzraum über eine aufgezeichnete Leitung** (wichtig): MixMonitor am Kanal der Leitung lief im Raum weiter und zeichnete die ganze Konferenz auf, auch in Räumen ohne „Aufzeichnen“ und im Modus `demand`, ohne Ansage für die anderen. Jetzt meldet `[conf-<id>]` (nur ohne CME und nur bei eingeschalteter Aufzeichnung, `konferenz.kontext(..., vorher=)`) `UserEvent AufnahmeRaum` und ruft `StopMixMonitor()` vor Ansage, PIN und ConfBridge. Entscheidung: auch in Räumen mit „Aufzeichnen“, denn die zeichnet die Brücke vollständig auf; die Leitung ergäbe sonst eine zweite Datei derselben Konferenz unter dem Namen eines Teilnehmers. `aufnahme.py` schreibt `info.json` sofort (der Recorder wartet nur 5 s darauf), das Gespräch bleibt in der Liste mit „aus“, Ein/Aus wird abgelehnt („Im Konferenzraum wird hier nicht aufgezeichnet …“). Kommt der Kanal ohne Wählplan in einen Raum (`ConfbridgeJoin`, etwa Übergabe mit Rückfrage), schickt cme-web `StopMixMonitor` über AMI. Mit CME bleibt `[conf-<id>]` gleich (Fixture). Ablauf R9.
+- **Ansage an, aber keine Datei:** Speichern im Tab Aufzeichnung mit Aufzeichnung, Ansage und mindestens einer Leitung oder einem Raum mit „Aufzeichnen“ liest den Standardtext vor (Stimme/Tempo der letzten Ansage); scheitert das, 400 und nichts gespeichert. Ebenso beim Speichern eines Raums mit „Aufzeichnen“ im Tab Anlage.
+- **Recorder:** `eingang_pcm` liest nichts mehr ganz in den Speicher. `-r`/`-t` werden kopiert und per `truncate` auf die größere Länge gebracht, Stereo in 1-MB-Blöcken getrennt, die Konferenz-WAV wandelt ffmpeg direkt in eine Datei. SIPREC unverändert (Fixture).
+- **Probehören** ohne CME über `/api/anlage/sprache/probe` (vorher 404 auf `/api/vmapps/tts/preview`).
+- **Kleinigkeiten:** Stimme und Tempo gehen an die Sprachausgabe; ohne CME ist die Abschrift standardmäßig aus; `info.json` nur, wenn MixMonitor lief und der Kanal verbunden war (nicht bei verpassten Anrufen, Voicemail), ohne leere `internal`/`external` (der Recorder nimmt dann `.fertig`), Namen fehlertolerant.
 
 ## Nicht geprüft (offen)
 - **Echte Leitung und echte Geräte** (Deutsche Giganetz, Tischtelefone, Apps): nur gegen das simulierte Amt und Test-Telefone.
@@ -52,10 +60,10 @@ Abläufe R1 bis R8 (gegen simuliertes Amt, Töne gemessen mit ffmpeg):
 - Dreierkonferenz aus dem Gespräch, eigene Wartemusik, Aufzeichnung von Menü und Voicemail: nicht Teil.
 
 ## Bekannte Grenzen und zurückgestellte Kleinigkeiten
-- Recorder: `eingang_pcm` lädt Stereo ganz in den Speicher (lange Konferenzen); bei einem Fehler in der Auswertung sind die Rohdaten weg (wie SIPREC); ein spätes `.fertig` nach der Auswertung bleibt bis zum Aufräumen nach 24 h.
+- Recorder: bei einem Fehler in der Auswertung sind die Rohdaten weg (wie SIPREC); ein spätes `.fertig` nach der Auswertung bleibt bis zum Aufräumen nach 24 h.
 - Nach einem Neustart von cme-web kennt es laufende Aufnahmen nicht mehr; der Recorder wertet sie mit den Angaben aus `.fertig` aus, Namen und Ereignisse fehlen dann. Bei einer neuen AMI-Verbindung ist die Buchführung leer.
-- `info.json` kann leeres `internal`/`external` schreiben und überschreibt dann Angaben aus `.fertig`; `namen()` ohne `try` (Fehler verliert `info.json`); `set()` hält die Sperre während der AMI-Aktion; bei Übernahme wird `intern` überschrieben (Entwurf: erster Anschluss).
+- `set()` hält die Sperre während der AMI-Aktion; bei Übernahme wird `intern` überschrieben (Entwurf: erster Anschluss).
 - Eingehend ist `intern` beim Beginn leer und wird erst beim Verbinden eingetragen. `cme-recording.json` wird beim Löschen einer Leitung nur in der DB bereinigt.
-- `recording.py` (ohne CME): Ansage hochladen fehlt, Sprachwahl/Tempo gehen nicht an den Treiber, ein Fehler in `apply` nach dem Speichern ergibt 500; Test „Vorwahl nicht geprüft“ beweist nichts.
+- `recording.py` (ohne CME): Ansage hochladen fehlt, ein Fehler in `apply` nach dem Speichern ergibt 500; Test „Vorwahl nicht geprüft“ beweist nichts.
 - Oberfläche: Test für `/api/anlage` `aufzeichnung.immer` fehlt; der Hinweis im Raumformular ist erst nach Neuladen aktuell.
 - Testanlage: Stille-Schwelle −60 dB knapp (gemessen −55 bis −74 dB), `los.sh` baut das Recorder-Image bei jedem Lauf, der Recorder hat kein `depends_on`, ein Traceback („Bad file descriptor“) im Test-Telefon ist harmlos.

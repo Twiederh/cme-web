@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-16-aufzeichnung-ohne-cme-design.md`
 
+**Umsetzung abweichend:** `r()`/`t()` statt `bD` (Asterisk 20.6 kennt `D` nicht), siehe Bericht `docs/superpowers/specs/2026-12-16-aufzeichnung-ohne-cme-bericht.md`.
+
 ## Global Constraints
 
 - Projektsprache Deutsch: UI-Texte, Protokoll, Kommentare, Commit-Messages. Commits enden mit `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
