@@ -63,7 +63,9 @@ def p8() -> bytes:
 class Umgebung:
     """Zentrale in-process: eigener Datenordner, gestellte Uhr, APNs-Attrappe."""
 
-    def __init__(self, apns_schluessel=True):
+    def __init__(self, apns_schluessel=True, ports=zentrale.ERREICHBAR_PORTS, proxy_netze=None):
+        self.ports = ports
+        self.proxy_netze = proxy_netze
         self.daten = Path(tempfile.mkdtemp())
         self.jetzt = [1_800_000_000.0]
         self.apns_schluessel = apns_schluessel
@@ -72,6 +74,8 @@ class Umgebung:
         self.attrappe = Attrappe()
         await self.attrappe.start()
         self.cfg = relay.Config(data_dir=str(self.daten), rolle="zentral", apns_url=self.attrappe.url)
+        if self.proxy_netze is not None:
+            self.cfg.proxy_netze = self.proxy_netze
         self.apns = relay.APNs(self.cfg)
         if self.apns_schluessel:
             self.apns.keys.save(p8(), "ABCDE12345", "TEAM123456", "production")
@@ -79,7 +83,7 @@ class Umgebung:
         self.limit = zentrale.Mengenlimit(self.cfg.limit_minute)
         self.besitz = zentrale.TokenBesitz(self.daten / "tokens.json", self.cfg.token_tage, self.inst)
         app = zentrale.build_zentrale_app(self.cfg, self.apns, self.inst, self.limit, self.besitz,
-                                          uhr=lambda: self.jetzt[0])
+                                          uhr=lambda: self.jetzt[0], ports=self.ports)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         site = web.TCPSite(self.runner, "127.0.0.1", 0)
@@ -398,6 +402,45 @@ async def test_apns_url_nur_wenn_gesetzt():
     assert relay.APNs(cfg)._basis(True) == "http://127.0.0.1:1"
     assert relay.Config().limit_minute == 120 and relay.Config().token_tage == 90
     assert relay.Config().proxy_netze == ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"]
+
+
+async def test_erreichbar():
+    import socket
+    offen = socket.socket()
+    offen.bind(("127.0.0.1", 0))
+    offen.listen(5)
+    zu = socket.socket()
+    zu.bind(("127.0.0.1", 0))
+    p_offen, p_zu = offen.getsockname()[1], zu.getsockname()[1]
+    zu.close()
+    try:
+        kopf = lambda s, **extra: {"Authorization": f"Bearer {s}", **extra}
+        async with Umgebung(ports=(p_offen, p_zu)) as u:
+            _, s = u.neu()
+            assert (await u.c.post("/v1/erreichbar")).status_code == 401
+            r = await u.c.post("/v1/erreichbar", headers=kopf(s), json={"ip": "192.0.2.9", "ports": [1]})
+            assert r.status_code == 200, r.text
+            assert r.json() == {"ip": "127.0.0.1", "ports": {str(p_offen): True, str(p_zu): False}}, r.text
+            r = await u.c.post("/v1/erreichbar", headers=kopf(s))
+            assert r.status_code == 429 and int(r.headers["Retry-After"]) >= 1, r.text
+            # zählt nicht zum Push-Limit
+            assert (await u.push(s)).status_code == 200
+            u.jetzt[0] += 61
+            r = await u.c.post("/v1/erreichbar", headers=kopf(s, **{"X-Forwarded-For": "198.51.100.1, 127.0.0.1"}))
+            assert r.status_code == 200 and r.json()["ip"] == "127.0.0.1", r.text
+            u.jetzt[0] += 61
+            # fremder Proxy-Eintrag vorn wird ignoriert, nur der letzte (vom eigenen Proxy) zählt
+            r = await u.c.post("/v1/erreichbar", headers=kopf(s, **{"X-Forwarded-For": "127.0.0.1, 203.0.113.5"}))
+            assert r.json()["ip"] == "203.0.113.5", r.text
+            u.jetzt[0] += 61
+            r = await u.c.post("/v1/erreichbar", headers=kopf(s, **{"X-Forwarded-For": "kein-ip"}))
+            assert r.json()["ip"] == "127.0.0.1", r.text
+        async with Umgebung(ports=(p_offen,), proxy_netze=[]) as u:
+            _, s = u.neu()
+            r = await u.c.post("/v1/erreichbar", headers=kopf(s, **{"X-Forwarded-For": "203.0.113.5"}))
+            assert r.json() == {"ip": "127.0.0.1", "ports": {str(p_offen): True}}, r.text
+    finally:
+        offen.close()
 
 
 async def alle():

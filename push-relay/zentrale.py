@@ -9,6 +9,7 @@ Endpunkte (Authorization: Bearer <Schlüssel>)
   POST /v1/push       {"art": "voip"|"alert"|"background", "token", "umgebung", "wechseln", "call" | "payload", "collapse"}
   POST /v1/abmelden   {"token"}
   GET  /v1/ich        {"id", "name"}
+  POST /v1/erreichbar Körper leer; prüft TCP-Ports (80, 443, 5060, 5061) der Adresse des Aufrufers → {"ip", "ports"}
   GET  /health        ohne Anmeldung
 
 Dateien in RELAY_DATA_DIR: installationen.json (Kommandozeile und Dienst), tokens.json (nur der Dienst).
@@ -22,6 +23,7 @@ import asyncio
 import fcntl
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import math
@@ -49,6 +51,8 @@ CALL_BOOL = ("video", "cancel")
 FELDER = {"art", "token", "umgebung", "wechseln", "call", "payload", "collapse"}
 BERUEHRT_TAKT = 60
 SPEICHER_TAKT = 30
+ERREICHBAR_PORTS = (80, 443, 5060, 5061)
+ERREICHBAR_PAUSE = 60
 
 
 def _hash(text: str) -> str:
@@ -336,8 +340,40 @@ def pruefe_push(body) -> dict:
     return ergebnis
 
 
+def aufrufer_ip(request: web.Request, proxy_netze: list) -> str:
+    """Adresse des Aufrufers. `X-Forwarded-For` (letzter Eintrag, den der eigene Proxy angehängt hat) gilt nur,
+    wenn die Verbindung aus `proxy_netze` kommt; sonst und bei ungültigem Wert die Adresse der Verbindung."""
+    remote = request.remote or ""
+    try:
+        adresse = ipaddress.ip_address(remote)
+        vertraut = any(adresse in ipaddress.ip_network(n, strict=False) for n in proxy_netze)
+    except ValueError:
+        return remote
+    if vertraut:
+        eintraege = [e.strip() for e in request.headers.get("X-Forwarded-For", "").split(",") if e.strip()]
+        if eintraege:
+            try:
+                return str(ipaddress.ip_address(eintraege[-1]))
+            except ValueError:
+                pass
+    return remote
+
+
+async def pruefe_ports(ip: str, ports: tuple, zeitlimit: float = 3.0) -> dict:
+    """Versucht gleichzeitig eine TCP-Verbindung zu jedem Port; nur zu `ip`, sonst nichts."""
+    async def eins(port: int) -> bool:
+        try:
+            _, schreiber = await asyncio.wait_for(asyncio.open_connection(ip, port), zeitlimit)
+        except (OSError, asyncio.TimeoutError):
+            return False
+        schreiber.close()
+        return True
+    ergebnis = await asyncio.gather(*(eins(p) for p in ports))
+    return dict(zip(ports, ergebnis))
+
+
 def build_zentrale_app(cfg, apns, inst: Installationen, limit: Mengenlimit, besitz: TokenBesitz,
-                       uhr: Callable[[], float] = time.time) -> web.Application:
+                       uhr: Callable[[], float] = time.time, ports: tuple = ERREICHBAR_PORTS) -> web.Application:
     app = web.Application(client_max_size=MAX_ANFRAGE)
 
     def fehler(code: int, **inhalt) -> web.Response:
@@ -432,6 +468,23 @@ def build_zentrale_app(cfg, apns, inst: Installationen, limit: Mengenlimit, besi
             return fehler(401, error="schluessel")
         return web.json_response({"id": id_, "name": (inst.eintrag(id_) or {}).get("name", "")})
 
+    letzte_pruefung: dict[str, float] = {}
+
+    async def erreichbar(request: web.Request) -> web.Response:
+        # nur die Adresse des Aufrufers, nie etwas aus dem Körper (sonst Portscanner im Internet)
+        id_ = anmelden(request)
+        if not id_:
+            return fehler(401, error="schluessel")
+        jetzt = uhr()
+        warte = ERREICHBAR_PAUSE - (jetzt - letzte_pruefung.get(id_, -math.inf))
+        if warte > 0:
+            return web.json_response({"error": "limit"}, status=429, headers={"Retry-After": str(math.ceil(warte))})
+        letzte_pruefung[id_] = jetzt
+        ip = aufrufer_ip(request, cfg.proxy_netze)
+        offen = await pruefe_ports(ip, ports)
+        log.info("%s: Ports geprüft: %s", id_, ",".join(str(p) for p, o in offen.items() if o) or "keiner offen")
+        return web.json_response({"ip": ip, "ports": {str(p): o for p, o in offen.items()}})
+
     async def health(_: web.Request) -> web.Response:
         return web.json_response({"ok": True, "apns": apns.configured, "rolle": "zentral"})
 
@@ -449,6 +502,7 @@ def build_zentrale_app(cfg, apns, inst: Installationen, limit: Mengenlimit, besi
     app.router.add_post("/v1/push", push)
     app.router.add_post("/v1/abmelden", abmelden)
     app.router.add_get("/v1/ich", ich)
+    app.router.add_post("/v1/erreichbar", erreichbar)
     app.router.add_get("/health", health)
     return app
 
