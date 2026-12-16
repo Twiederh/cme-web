@@ -148,6 +148,58 @@ def test_fehler_loescht_intervalle():
     check(p.zustand("22")[0] == "frei", "nach Fehler nicht im Termin")
 
 
+class Strom:
+    """Antwort mit iter_content; `stuecke` wird lazy erzeugt, `geschlossen` merkt close()."""
+    status_code = 200
+
+    def __init__(self, erzeuger):
+        self.erzeuger, self.geschlossen, self.gelesen = erzeuger, False, 0
+
+    def iter_content(self, chunk_size=1):
+        for s in self.erzeuger():
+            self.gelesen += 1
+            yield s
+
+    def close(self):
+        self.geschlossen = True
+
+
+def test_gesamtfrist_und_groesse():
+    uhr = [0.0]
+    K._uhr = lambda: uhr[0]
+    try:
+        # tröpfelt: jedes Stück kostet 1 s, nie ein Socket-Timeout
+        def tropf():
+            while True:
+                uhr[0] += 1.0
+                yield b"BEGIN:VCALENDAR\r\n"
+        s = Strom(tropf)
+        p, _ = neu(Fake(s))
+        r = p.kalender_quelle_neu("22", "ics", URL, "", "")
+        check(r["status"] == "Zeitüberschreitung", "Gesamtfrist erzwungen")
+        check(s.gelesen <= 17 and s.geschlossen, "vor dem Ende abgebrochen, Antwort geschlossen (%d)" % s.gelesen)
+        check(not p._kal_laeuft, "kein Platz belegt")
+        # zu groß
+        uhr[0] = 0.0
+        def gross():
+            while True:
+                yield b"x" * (4 * 1024 * 1024)
+        s = Strom(gross)
+        p, _ = neu(Fake(s))
+        r = p.kalender_quelle_neu("22", "ics", URL, "", "")
+        check(r["status"] == "Kalender zu groß", "Größe begrenzt")
+        check(s.gelesen <= 6 and s.geschlossen, "vor dem Ende abgebrochen (%d)" % s.gelesen)
+        # normal mit Strom
+        uhr[0] = 0.0
+        s = Strom(lambda: iter([ics((T0 - 600, T0 + 600))]))
+        p, _ = neu(Fake(s))
+        check(p.kalender_quelle_neu("22", "ics", URL, "", "")["status"] == "ok" and s.geschlossen, "Strom ok")
+        kw = p.http.aufrufe[0][2]
+        check(kw.get("stream") is True, "stream=True")
+    finally:
+        K._uhr = time.monotonic
+
+
 def test_langsam_blockiert_nicht():
     p, _ = neu(Fake(Antwort(200, ics((T0 - 600, T0 + 1800)))))
     p.kalender_quelle_neu("22", "ics", URL, "", "")

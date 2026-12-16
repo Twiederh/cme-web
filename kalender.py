@@ -3,6 +3,7 @@
 Titel, Ort und Teilnehmer werden nur im Speicher dieser Funktionen gelesen und
 nie zurückgegeben, gespeichert oder protokolliert."""
 import os
+import time
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -126,6 +127,7 @@ def termin_bis(intervalle_, jetzt):
 # ---- Abruf (ICS per GET, CalDAV per REPORT) ---------------------------------
 ABRUF_ZEITLIMIT = 15
 MAX_BYTES = 20 * 1024 * 1024
+_uhr = time.monotonic  # Tests ersetzen die Uhr
 _REPORT = (
     '<?xml version="1.0" encoding="utf-8"?>'
     '<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
@@ -147,8 +149,32 @@ def _pruefe_status(r):
         raise KalenderFehler("Nicht gefunden (404)")
     if not 200 <= code < 300:
         raise KalenderFehler("Fehler %s" % code)
-    if len(r.content or b"") > MAX_BYTES:
-        raise KalenderFehler("Kalender zu groß")
+
+
+def _lesen(r):
+    """Body mit Gesamtfrist und Größengrenze lesen (stream), Antwort danach schließen."""
+    ende = _uhr() + ABRUF_ZEITLIMIT
+    try:
+        if not hasattr(r, "iter_content"):
+            teile = [r.content or b""]
+            if len(teile[0]) > MAX_BYTES:
+                raise KalenderFehler("Kalender zu groß")
+            return teile[0]
+        teile, gesamt = [], 0
+        for stueck in r.iter_content(chunk_size=65536):
+            if _uhr() > ende:
+                raise KalenderFehler("Zeitüberschreitung")
+            gesamt += len(stueck)
+            if gesamt > MAX_BYTES:
+                raise KalenderFehler("Kalender zu groß")
+            teile.append(stueck)
+        if _uhr() > ende:
+            raise KalenderFehler("Zeitüberschreitung")
+        return b"".join(teile)
+    finally:
+        close = getattr(r, "close", None)
+        if close:
+            close()
 
 
 def _caldav_zusammen(xml_bytes):
@@ -191,14 +217,15 @@ def holen(quelle, klartext_url, kennwort, von, bis, http=None):
         if quelle.get("art") == "caldav":
             r = http.request("REPORT", klartext_url, data=(_REPORT % (_utc(von), _utc(bis))).encode(),
                              headers={"Depth": "1", "Content-Type": "application/xml; charset=utf-8"},
-                             auth=auth, timeout=ABRUF_ZEITLIMIT)
+                             auth=auth, timeout=ABRUF_ZEITLIMIT, stream=True)
             _pruefe_status(r)
-            return _caldav_zusammen(r.content)
-        r = http.get(klartext_url, auth=auth, timeout=ABRUF_ZEITLIMIT)
+            return _caldav_zusammen(_lesen(r))
+        r = http.get(klartext_url, auth=auth, timeout=ABRUF_ZEITLIMIT, stream=True)
         _pruefe_status(r)
-        if b"BEGIN:VCALENDAR" not in (r.content or b""):
+        inhalt = _lesen(r)
+        if b"BEGIN:VCALENDAR" not in inhalt:
             raise KalenderFehler("Kein Kalender")
-        return r.content
+        return inhalt
     except KalenderFehler:
         raise
     except requests.Timeout:
