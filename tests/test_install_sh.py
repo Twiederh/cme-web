@@ -232,8 +232,9 @@ attrappe("curl", 'echo "$*" >>"$CURL_LOG"\n'
                  'url="${@: -1}"\n'
                  'case "$url" in\n'
                  '  https://ghcr.io/token*) echo \'{"token":"t0k"}\' ;;\n'
-                 '  */healthz) exit 0 ;;\n'
+                 '  */healthz) [ -n "$HEALTH_KAPUTT" ] && exit 7; exit 0 ;;\n'
                  '  *) [ -n "$REG_KAPUTT" ] && { echo -n 000; exit 7; }\n'
+                 '     [ -n "$REG_CODE" ] && { echo -n "$REG_CODE"; exit 0; }\n'
                  '     case "$url" in https://ghcr.io/*) [[ "$*" == *"Authorization: Bearer t0k"* ]] || { echo -n 401; exit 0; } ;; esac\n'
                  '     pfad="${url#*/v2/}"; repo="${pfad%/manifests/*}"; tag="${pfad##*/manifests/}"\n'
                  '     if [ -e "$FAKE_REG/$repo/$tag" ]; then echo -n 200; else echo -n 404; fi ;;\n'
@@ -278,6 +279,11 @@ r = lauf("waehle_version", CME_QUELLE=quelle_v, FAKE_REG=TMP / "reg-lokal", CURL
 check(r.stdout.strip() == MITTE, "waehle_version: eigene Registry (IMAGE_PREFIX) entscheidet")
 r = lauf("waehle_version", CME_QUELLE=quelle_v, FAKE_REG=reg, CURL_LOG=curl_log, REG_KAPUTT=1)
 check(r.returncode != 0 and "nicht erreichbar" in r.stderr and not r.stdout, "waehle_version: Registry weg → Abbruch")
+for code, prefix in (("429", "ghcr.io/twiederh"), ("401", "localhost:5000/twiederh"), ("403", "ghcr.io/twiederh"),
+                     ("500", "ghcr.io/twiederh")):
+    r = lauf("waehle_version", CME_QUELLE=quelle_v, FAKE_REG=reg, CURL_LOG=curl_log, REG_CODE=code, IMAGE_PREFIX=prefix)
+    check(r.returncode != 0 and f"HTTP {code}" in r.stderr and "nicht erreichbar" in r.stderr and not r.stdout,
+          f"waehle_version: Registry antwortet {code} → Abbruch statt ältere Version")
 (quelle_v / "versionen.json").write_text('{"message": "API rate limit exceeded"}')
 r = lauf("waehle_version", CME_QUELLE=quelle_v, FAKE_REG=reg, CURL_LOG=curl_log)
 check(r.returncode != 0 and "Unerwartete Antwort" in r.stderr, "waehle_version: Fehlerantwort von GitHub → Abbruch")
@@ -296,6 +302,7 @@ check(r.returncode != 0, "waehle_version: höchstens 20 Commits zurück")
 attrappe("docker", 'echo "$*" >>"$DOCKER_LOG"\n'
                    'case "$1" in\n'
                    '  ps) echo "${DOCKER_PS:-}" ;;\n'
+                   '  compose) [ "$2" = version ] && [ -n "$DOCKER_OHNE_COMPOSE" ] && exit 1 ;;\n'
                    '  volume) [ "$2" = inspect ] && [ -z "$VOLUME_DA" ] && exit 1 ;;\n'
                    '  run) if [ -z "$VOLUME_DA" ]; then cat; else cat >/dev/null; printf "%s" "$EINMAL_ALT"; fi ;;\n'
                    'esac\nexit 0\n')
@@ -361,6 +368,74 @@ check(f"{compose_kopf} up -d --remove-orphans" in dlog, "Hauptablauf: zweiter La
 check(not any(z.startswith("volume create") for z in dlog), "Hauptablauf: vorhandenes Volume bleibt")
 r = haupt_lauf(VOLUME_DA=1, EINMAL_ALT="Abc23456789x")
 check("Einmal-Passwort: Abc23456789x" in r.stdout + r.stderr, "Hauptablauf: noch gültiges Einmal-Passwort erneut genannt")
+aus = r.stdout + r.stderr
+check(f"{log_datei}" in aus and "nach dem ersten Anmelden löschen" in aus, "Hauptablauf: Hinweis, das Protokoll zu löschen")
+check(log_datei.read_text().rstrip().endswith(aus.rstrip().splitlines()[-1]),
+      "Hauptablauf: Protokoll vollständig, wenn das Skript endet (wartet auf tee)")
+
+# Zweiter Lauf: zu wenig RAM/Platz nur Warnung; erster Lauf: Abbruch
+r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage, CME_MEMINFO=meminfo(1015000),
+               DF_FREI=5000000)
+aus = r.stdout + r.stderr
+check(r.returncode == 0 and "WARNUNG: Zu wenig Arbeitsspeicher" in aus and "WARNUNG: Zu wenig Platz" in aus,
+      f"Hauptablauf: zweiter Lauf warnt bei RAM/Platz nur ({aus[-300:]})")
+r = haupt_lauf(CME_ZIEL=TMP / "anlage-klein", CME_MEMINFO=meminfo(1015000))
+check(r.returncode != 0 and "FEHLER: Zu wenig Arbeitsspeicher" in r.stdout + r.stderr, "Hauptablauf: erster Lauf bricht ab")
+
+# Verwaltung antwortet nicht: Hinweis auf erneuten Aufruf
+r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage, HEALTH_KAPUTT=1,
+               CME_GESUND_WARTEN=0)
+aus = r.stdout + r.stderr
+check(r.returncode != 0 and "Erneuter Aufruf von install.sh zeigt das Einmal-Passwort wieder" in aus,
+      "Hauptablauf: healthz-Zeitüberschreitung mit Hinweis")
+
+# Zwei gleichzeitige Läufe: der zweite bricht ab
+import fcntl
+with open(anlage / ".install.lock", "w") as sperre:
+    fcntl.flock(sperre, fcntl.LOCK_EX)
+    r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage)
+check(r.returncode != 0 and "läuft bereits" in r.stdout + r.stderr, "Hauptablauf: Sperre gegen zweiten Lauf")
+
+# --- Fremde Docker-Installationen ----------------------------------------------------------------------------
+attrappe("snap", '[ "$1 $2" = "list docker" ] && [ -n "$SNAP_DOCKER" ] && { echo "docker 24.0.5 2915 latest/stable"; exit 0; }\n'
+                 'exit 1\n')
+attrappe("dpkg", 'case "$1" in\n'
+                 '  --print-architecture) echo amd64 ;;\n'
+                 '  -s) [[ " $DPKG_DA " == *" $2 "* ]] || exit 1; echo "Package: $2"; echo "Status: install ok installed" ;;\n'
+                 'esac\nexit 0\n')
+attrappe("apt-get", 'echo "$*" >>"$APT_LOG"\nexit 0\n')
+attrappe("gpg", 'echo "${GNUPGHOME:-}" >>"$GPG_LOG"\nexit 0\n')
+apt_log, gpg_log = TMP / "apt.log", TMP / "gpg.log"
+fremd = dict(CME_OS_RELEASE=deb12, DOCKER_OHNE_COMPOSE=1, APT_LOG=apt_log, GPG_LOG=gpg_log, CURL_LOG=curl_log,
+             DOCKER_LOG=TMP / "docker.log")
+for art, mehr, text in (("Snap", {"SNAP_DOCKER": 1}, "Docker aus Snap"),
+                        ("docker.io", {"DPKG_DA": "docker.io"}, "docker.io"),
+                        ("podman-docker", {"DPKG_DA": "podman-docker"}, "podman-docker")):
+    apt_log.write_text("")
+    r = lauf("docker_installieren", **fremd, **mehr)
+    check(r.returncode != 0 and text in r.stderr and "entfernen" in r.stderr and "docker-compose-plugin" in r.stderr,
+          f"docker_installieren: {art} erkannt, Abbruch mit Anleitung ({r.stderr.strip()[:200]})")
+    check(apt_log.read_text() == "", f"docker_installieren: bei {art} nichts installiert")
+apt_log.write_text("")
+gpg_log.write_text("")
+r = lauf("docker_installieren", **fremd, DPKG_DA="docker.io-doc")
+check("update" in apt_log.read_text(), "docker_installieren: ohne fremde Installation geht es los")
+g = gpg_log.read_text().strip()
+check(g.startswith("/") and ".gnupg" not in g and not Path(g).exists(), f"docker_installieren: gpg mit eigenem, danach gelöschtem GNUPGHOME ({g!r})")
+check("unerwarteten Fingerabdruck" in r.stderr, "docker_installieren: falscher Schlüssel → Abbruch")
+
+# --- ss/ip fehlen --------------------------------------------------------------------------------------------
+leer = TMP / "bin-leer"
+leer.mkdir()
+ohne = f"{leer}:/usr/local/bin:/usr/bin:/bin"
+for f in ("pruefe_ports", "host_ip", "freies_netz"):
+    r = lauf(f, PATH=ohne)
+    check(r.returncode != 0 and "iproute2" in r.stderr, f"{f}: ohne ss/ip klare Meldung")
+(leer / "apt-get").symlink_to(ATTRAPPEN / "apt-get")
+(leer / "curl").symlink_to(ATTRAPPEN / "curl")
+apt_log.write_text("")
+r = lauf("hilfsprogramme", PATH=ohne, APT_LOG=apt_log)
+check(r.returncode == 0 and "iproute2" in apt_log.read_text(), "hilfsprogramme: installiert iproute2, wenn ss/ip fehlen")
 
 # --- Aufruf ---------------------------------------------------------------------------------------------------
 r = lauf("main")

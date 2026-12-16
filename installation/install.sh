@@ -21,6 +21,7 @@
 #   CME_PRUEFUNG_ARCH=0 Prüfung auf x86-64 abschalten (Test auf arm64)
 #   CME_OS_RELEASE      Pfad statt /etc/os-release;  CME_MEMINFO  Pfad statt /proc/meminfo
 #   CME_LOG             Protokoll (/var/log/cme-anlage-install.log)
+#   CME_GESUND_WARTEN   Sekunden bis cme-web /healthz beantworten muss (300)
 #
 # Einzelne Schritte für Tests: bash install.sh --nur <funktion> [argumente]
 set -euo pipefail
@@ -40,7 +41,7 @@ HOECHSTENS_COMMITS=20
 ALPHABET=ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789
 RAM_MIN_KB=1800000            # „2 GB“: Server mit 2 GB melden etwas weniger als 2 GiB
 PLATZ_MIN_KB=10000000         # 10 GB unter /opt
-GESUND_WARTEN=300             # s bis cme-web /healthz beantwortet
+GESUND_WARTEN=${CME_GESUND_WARTEN:-300}   # s bis cme-web /healthz beantwortet
 DOCKER_SCHLUESSEL=9DC858229FC7DD38854AE2D88D81803C0EBFCD88   # Fingerabdruck des Docker-Repository-Schlüssels
 UA=cme-anlage-install
 # Ports der Anlage (Entwurf §4.1 und installation/docker-compose.yml)
@@ -52,6 +53,7 @@ EIGENE_PROZESSE=(docker-proxy kamailio rtpengine python3 python)
 
 meldung() { printf '%s\n' "$*" >&2; }
 fehler() { printf 'FEHLER: %s\n' "$*" >&2; exit 1; }
+warnung() { printf 'WARNUNG: %s\n' "$*" >&2; }
 
 # ---------------------------------------------------------------------------------------------------------------
 # 1. Prüfen
@@ -83,14 +85,22 @@ os_wert() {
     printf '%s' "$z"
 }
 
+# pruefe_ressourcen [warnen]: mit „warnen“ (zweiter Lauf, die Anlage gibt es schon) nur Warnungen statt Abbruch
 pruefe_ressourcen() {
-    local ram platz ort
+    local ram platz ort mangel=fehler
+    [ "${1:-}" = warnen ] && mangel=warnung
     ram=$(awk '/^MemTotal:/ {print $2}' "$CME_MEMINFO")
-    [ "${ram:-0}" -ge "$RAM_MIN_KB" ] || fehler "Zu wenig Arbeitsspeicher: $((${ram:-0} / 1024)) MB, nötig sind mindestens 2 GB."
+    [ "${ram:-0}" -ge "$RAM_MIN_KB" ] || $mangel "Zu wenig Arbeitsspeicher: $((${ram:-0} / 1024)) MB, nötig sind mindestens 2 GB."
     ort=$CME_ZIEL
     while [ ! -d "$ort" ]; do ort=$(dirname "$ort"); done
     platz=$(df -Pk "$ort" | awk 'NR == 2 {print $4}')
-    [ "${platz:-0}" -ge "$PLATZ_MIN_KB" ] || fehler "Zu wenig Platz unter $ort: $((${platz:-0} / 1024 / 1024)) GB frei, nötig sind mindestens 10 GB."
+    [ "${platz:-0}" -ge "$PLATZ_MIN_KB" ] || $mangel "Zu wenig Platz unter $ort: $((${platz:-0} / 1024 / 1024)) GB frei, nötig sind mindestens 10 GB."
+}
+
+# ss und ip (Paket iproute2) braucht die Prüfung der Ports und Netze: iproute_noetig ss|ip
+iproute_noetig() {
+    command -v "$1" >/dev/null 2>&1 \
+        || fehler "$1 fehlt. Bitte das Paket iproute2 installieren (apt-get install iproute2) und erneut starten."
 }
 
 # Läuft die Anlage schon (zweiter Lauf)? Dann dürfen ihre eigenen Prozesse auf den Ports sitzen.
@@ -101,6 +111,7 @@ anlage_laeuft() {
 
 pruefe_ports() {
     local eigene=0 belegt=() proto zeile port prozess p
+    iproute_noetig ss
     anlage_laeuft && eigene=1
     for proto in tcp udp; do
         while IFS= read -r zeile; do
@@ -149,8 +160,9 @@ docker_installieren() {
         meldung "Docker mit Compose ist vorhanden."
         return 0
     fi
+    fremdes_docker
     meldung "Docker wird aus dem offiziellen Repository installiert …"
-    local id codename arch fpr
+    local id codename arch fpr gpgdir
     id=$(os_wert ID)
     codename=$(os_wert VERSION_CODENAME)
     export DEBIAN_FRONTEND=noninteractive
@@ -159,7 +171,10 @@ docker_installieren() {
     install -m 0755 -d /etc/apt/keyrings
     curl -fsSL "https://download.docker.com/linux/$id/gpg" -o /etc/apt/keyrings/docker.asc.neu \
         || fehler "Der Schlüssel des Docker-Repositorys lässt sich nicht laden."
-    fpr=$(gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc.neu 2>/dev/null | awk -F: '/^fpr:/ {print $10; exit}')
+    gpgdir=$(mktemp -d)        # eigener Schlüsselbund, nichts im Schlüsselbund von root
+    fpr=$(GNUPGHOME=$gpgdir gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc.neu 2>/dev/null \
+        | awk -F: '/^fpr:/ {print $10; exit}') || true
+    rm -rf "$gpgdir"
     if [ "$fpr" != "$DOCKER_SCHLUESSEL" ]; then
         rm -f /etc/apt/keyrings/docker.asc.neu
         fehler "Der Schlüssel des Docker-Repositorys hat einen unerwarteten Fingerabdruck (${fpr:-keiner})."
@@ -176,8 +191,30 @@ docker_installieren() {
     docker_bereit || fehler "Docker ist installiert, aber 'docker compose' funktioniert nicht."
 }
 
+# Docker aus anderer Quelle (Snap, Distributionspaket, Podman): nie darüber installieren
+fremdes_docker() {
+    local gefunden=""
+    if command -v snap >/dev/null 2>&1 && snap list docker >/dev/null 2>&1; then
+        gefunden="Docker aus Snap (snap list docker)"
+    fi
+    local paket
+    for paket in docker.io podman-docker; do
+        if dpkg -s "$paket" 2>/dev/null | grep -q '^Status: install ok installed'; then
+            gefunden="${gefunden:+$gefunden, }Paket $paket"
+        fi
+    done
+    [ -z "$gefunden" ] && return 0
+    meldung "Gefunden: $gefunden – ohne Compose v2 ('docker compose' fehlt)."
+    meldung "Diese Installation ersetzt das Skript nicht selbst. Bitte entweder"
+    meldung "  - die vorhandene Installation entfernen (snap remove docker bzw. apt-get remove docker.io podman-docker)"
+    meldung "    und install.sh erneut starten (es installiert Docker dann aus download.docker.com), oder"
+    meldung "  - docker-compose-plugin aus dem offiziellen Docker-Repository einrichten, so dass 'docker compose' geht."
+    fehler "Fremde Docker-Installation: $gefunden. Bitte entfernen oder docker-compose-plugin einrichten."
+}
+
 hilfsprogramme() {
     local fehlt=()
+    { command -v ss >/dev/null 2>&1 && command -v ip >/dev/null 2>&1; } || fehlt+=(iproute2)
     command -v curl >/dev/null 2>&1 || fehlt+=(curl ca-certificates)
     command -v python3 >/dev/null 2>&1 || fehlt+=(python3)
     [ "${#fehlt[@]}" -eq 0 ] && return 0
@@ -215,8 +252,11 @@ compose_adresse() {
 }
 
 declare -A REGISTRY_TOKEN=()
+REGISTRY_FEHLER=""
 
-# Gibt es <IMAGE_PREFIX>/<name>:<tag>? 0 ja, 1 nein, 2 Registry nicht erreichbar
+# Gibt es <IMAGE_PREFIX>/<name>:<tag>? 0 ja, 1 nein (nur 404), 2 Registry nicht erreichbar oder verweigert
+# (Grund in REGISTRY_FEHLER: HTTP-Code bzw. Netzfehler). Nur 404 heißt „fehlt“, sonst würde z. B. eine
+# Ratenbegrenzung (429) still zu einer älteren Version führen.
 bild_da() {
     local name=$1 tag=$2 prefix host pfad repo schema=https code antwort
     prefix=${IMAGE_PREFIX:-$STANDARD_PREFIX}
@@ -228,9 +268,10 @@ bild_da() {
     local kopf=(-H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json")
     if [ "$host" = ghcr.io ]; then
         if [ -z "${REGISTRY_TOKEN[$repo]:-}" ]; then
-            antwort=$(curl -fsS -A "$UA" --max-time 20 "https://ghcr.io/token?scope=repository:$repo:pull") || return 2
+            antwort=$(curl -fsS -A "$UA" --max-time 20 "https://ghcr.io/token?scope=repository:$repo:pull") \
+                || { REGISTRY_FEHLER="kein Token von ghcr.io"; return 2; }
             REGISTRY_TOKEN[$repo]=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])' <<<"$antwort") \
-                || return 2
+                || { REGISTRY_FEHLER="unerwartete Token-Antwort von ghcr.io"; return 2; }
         fi
         kopf+=(-H "Authorization: Bearer ${REGISTRY_TOKEN[$repo]}")
     fi
@@ -238,9 +279,11 @@ bild_da() {
         "$schema://$host/v2/$repo/manifests/$tag") || true
     case "$code" in
         2??) return 0 ;;
-        4??) return 1 ;;
-        *) return 2 ;;
+        404) return 1 ;;
+        000 | "") REGISTRY_FEHLER="keine Verbindung" ;;
+        *) REGISTRY_FEHLER="HTTP $code" ;;
     esac
+    return 2
 }
 
 # Neuester Commit auf main (höchstens 20 zurück), für den alle Images existieren; gibt den SHA aus.
@@ -261,7 +304,7 @@ print("\n".join([s for s in shas if re.fullmatch(r"[0-9a-f]{40}", s)][:int(sys.a
         for name in "${BILDER[@]}"; do
             rc=0
             bild_da "$name" "$sha" || rc=$?
-            [ "$rc" = 2 ] && fehler "Registry ${IMAGE_PREFIX:-$STANDARD_PREFIX} nicht erreichbar."
+            [ "$rc" = 2 ] && fehler "Registry ${IMAGE_PREFIX:-$STANDARD_PREFIX} nicht erreichbar ($REGISTRY_FEHLER bei $name:${sha:0:7}). Später erneut versuchen."
             if [ "$rc" = 1 ]; then
                 meldung "  ${sha:0:7}: $name fehlt noch"
                 continue 2
@@ -287,6 +330,7 @@ compose_holen() {
 
 host_ip() {
     local ip
+    iproute_noetig ip
     ip=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)
     [ -n "$ip" ] || fehler "Keine Standardroute gefunden: Die Adresse des Servers lässt sich nicht bestimmen."
     printf '%s\n' "$ip"
@@ -302,6 +346,7 @@ ip_zahl() {
 freies_netz() {
     local netze=() z n laenge l maske netz x kand
     local -a belegt=()
+    iproute_noetig ip
     while read -r z; do
         n=$(awk '{ if ($1 ~ /^[0-9]+\./) print $1; else if ($2 ~ /^[0-9]+\./) print $2 }' <<<"$z")
         [ -n "$n" ] && netze+=("$n")
@@ -465,21 +510,42 @@ gesund_warten() {
     return 1
 }
 
+TEE_PID=""
+
+# Am Ende (auch bei Abbruch) die Ausgabe zurückstellen und auf tee warten: sonst landen die letzten Zeilen
+# (Einmal-Passwort) hinter dem Prompt oder fehlen im Protokoll.
+protokoll_schliessen() {
+    local rc=$?
+    if [ -n "$TEE_PID" ]; then
+        exec 1>&3 2>&4 3>&- 4>&-
+        wait "$TEE_PID" 2>/dev/null || true
+    fi
+    exit "$rc"
+}
+
 main() {
     mkdir -p "$(dirname "$CME_LOG")"
-    touch "$CME_LOG"
+    (umask 077; touch "$CME_LOG")
     chmod 0600 "$CME_LOG"          # enthält das Einmal-Passwort
+    exec 3>&1 4>&2
     exec > >(tee -a "$CME_LOG") 2>&1
+    TEE_PID=$!
+    trap protokoll_schliessen EXIT
     meldung "== Installation der Anlage, $(date -Iseconds) =="
 
     pruefe_system
-    pruefe_ressourcen
-    pruefe_ports
-    docker_installieren
-    hilfsprogramme
-
     mkdir -p "$CME_ZIEL"
     chmod 0755 "$CME_ZIEL"
+    exec 9>"$CME_ZIEL/.install.lock"
+    flock -n 9 || fehler "install.sh läuft bereits (Sperre $CME_ZIEL/.install.lock). Bitte das Ende abwarten."
+    if [ -f "$CME_ZIEL/.env" ]; then
+        pruefe_ressourcen warnen
+    else
+        pruefe_ressourcen
+    fi
+    hilfsprogramme
+    pruefe_ports
+    docker_installieren
     IMAGE_PREFIX=${IMAGE_PREFIX:-$(env_wert IMAGE_PREFIX)}
     IMAGE_PREFIX=${IMAGE_PREFIX:-$STANDARD_PREFIX}
     local tag host netz web_port passwort
@@ -508,7 +574,7 @@ main() {
     web_port=${web_port:-8080}
     meldung "Warte auf die Verwaltung (höchstens $((GESUND_WARTEN / 60)) min) …"
     gesund_warten "http://$host:$web_port/healthz" \
-        || fehler "Die Verwaltung antwortet nicht. Protokoll: docker compose -p $PROJEKT logs web"
+        || fehler "Die Verwaltung antwortet nicht. Protokoll: docker compose -p $PROJEKT logs web. Erneuter Aufruf von install.sh zeigt das Einmal-Passwort wieder."
 
     meldung ""
     meldung "Die Anlage läuft."
@@ -526,11 +592,12 @@ main() {
     fi
     meldung "  Ports für Telefone und Apps (Firewall des Anbieters): TCP/UDP 5062, UDP 5080, UDP 40000-40399;"
     meldung "  später für Zertifikat und Zugang von außen: TCP 80, 443, 5061."
-    meldung "  Protokoll dieser Installation: $CME_LOG"
+    meldung "  Protokoll dieser Installation: $CME_LOG (enthält das Einmal-Passwort)."
+    meldung "  Bitte nach dem ersten Anmelden löschen: rm $CME_LOG"
 }
 
 NUR_ERLAUBT=(pruefe_system pruefe_ressourcen pruefe_ports waehle_version schreibe_env einmal_passwort freies_netz
-             host_ip env_wert version_schreiben compose_holen einmal_passwort_ablegen)
+             host_ip env_wert version_schreiben compose_holen einmal_passwort_ablegen docker_installieren hilfsprogramme)
 
 if [ "${1:-}" = --nur ]; then
     f=${2:-}
