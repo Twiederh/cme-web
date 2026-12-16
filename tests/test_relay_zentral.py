@@ -459,6 +459,19 @@ async def test_erreichbar():
     assert zentrale.aufrufer_ip(Anfrage("::ffff:10.1.2.3", "203.0.113.5"), netze) == "203.0.113.5"
     assert zentrale.aufrufer_ip(Anfrage("10.1.2.3", "::ffff:127.0.0.1"), netze) == "10.1.2.3"
     assert zentrale.aufrufer_ip(Anfrage("198.51.100.7", "203.0.113.5"), netze) == "198.51.100.7"
+    # zwei Proxys (NPM im LAN, dann Traefik): von rechts nach links alle Proxy-Adressen übersprungen
+    netze = ["192.168.0.0/16", "172.16.0.0/12"]
+    traefik = "172.20.0.2"
+    assert zentrale.aufrufer_ip(Anfrage(traefik, "203.0.113.5, 192.168.1.2"), netze) == "203.0.113.5"
+    # gefälschter Eintrag des Aufrufers links davon zählt nicht
+    assert zentrale.aufrufer_ip(Anfrage(traefik, "198.51.100.9, 203.0.113.5, 192.168.1.2"), netze) == "203.0.113.5"
+    # gefälschte interne Adresse wird übersprungen, nie geprüft: dann gilt die Verbindung
+    assert zentrale.aufrufer_ip(Anfrage(traefik, "192.168.5.5, 192.168.1.2"), netze) == traefik
+    # erster Eintrag außerhalb unbrauchbar: Verbindung, nicht der Eintrag weiter links
+    for schlecht in ("kein-ip", "127.0.0.1", "169.254.1.1", "0.0.0.0", "240.0.0.1"):
+        xff = f"203.0.113.5, {schlecht}, 192.168.1.2"
+        assert zentrale.aufrufer_ip(Anfrage(traefik, xff), netze) == traefik, schlecht
+    assert zentrale.aufrufer_ip(Anfrage(traefik, ""), netze) == traefik
 
 
 # ---------------------------------------------------------------------------

@@ -1443,8 +1443,9 @@ route[PUSH] {
 				+ "&uid=" + $(var(inst){s.escape.param})
 				+ "&video=" + $var(video);
 #!ifdef WITH_ASTERISK
-			# App kann verschlüsselte Namen (cme-enc=1): der Relay verschlüsselt, wenn er einen Schlüssel hat
-			$var(url) = $var(url) + "&enc=" + $(var(addr){uri.param,cme-enc});
+			# App kann verschlüsselte Namen (cme-enc=1): der Relay verschlüsselt, wenn er einen Schlüssel hat.
+			# Nur der feste Wert geht in die URL, nie der rohe Parameter der App.
+			if ($(var(addr){uri.param,cme-enc}) == "1") { $var(url) = $var(url) + "&enc=1"; }
 #!endif
 			$var(rc) = http_client_query("$var(url)", "$var(res)");
 			xlog("L_INFO", "Push an $(var(prid){s.substr,0,12}): HTTP $var(rc) $var(res)\n");

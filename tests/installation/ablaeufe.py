@@ -876,7 +876,7 @@ def i13_gesperrt(web, eigen):
     pruefe(len(attrappe()) == z["pushes"], "I13", "Attrappe hat nach dem Sperren noch einen Push bekommen")
     schritt("I13", f"Installation gesperrt: nächster Push {status} (Zentrale {d.get('status')}), nichts bei APNs")
 
-    # Gesundheit ist nicht der Schlüssel: neue Wache (cme-web neu gestartet) prüft /health → weiter ok
+    # Die Wache prüft nach /health auch den Schlüssel (GET /v1/ich): nach dem Neustart meldet sie ihn als gesperrt
     start = inspect("cme-anlage-web", "{{.State.StartedAt}}")
     rc, out = befehl(["docker", "restart", "cme-anlage-web"], frist=120)
     pruefe(rc == 0 and inspect("cme-anlage-web", "{{.State.StartedAt}}") != start, "I13", f"Neustart cme-web: {out}")
@@ -890,12 +890,15 @@ def i13_gesperrt(web, eigen):
         stand.update(d.get("zustand") or {})
         return s == 200 and d.get("gesetzt") is True and stand.get("ok") is not None
     pruefe(warten(geprueft, 60, takt=2), "I13", f"Wache prüft nach dem Neustart nicht: {stand}")
+    pruefe(stand.get("ok") is False and stand.get("fehler") == "Schlüssel ungültig oder gesperrt", "I13",
+           f"Wache meldet den gesperrten Schlüssel nicht: {stand}")
     s, ids, zeilen = setup_zeilen(web)
-    pruefe(s == 200 and ids == SETUP_ZEILEN_ZENTRALE and zeilen["push_zentrale"]["state"] == "ok"
+    pruefe(s == 200 and ids == SETUP_ZEILEN_ZENTRALE and zeilen["push_zentrale"]["state"] == "warn"
+           and "Schlüssel ungültig oder gesperrt" in zeilen["push_zentrale"]["detail"]
            and zeilen["push"]["state"] == "ok", "I13",
            f"/api/setup nach dem Sperren: {ids} push={zeilen.get('push')} push_zentrale={zeilen.get('push_zentrale')}")
-    schritt("I13", "nach dem Sperren und erneuter Prüfung der Wache: push und push_zentrale weiter ok "
-            "(Gesundheit der Zentrale, nicht der Schlüssel)")
+    schritt("I13", "nach dem Sperren meldet die Wache den Schlüssel als gesperrt (Zeile push_zentrale WARN, "
+            "nach 600 s BAD)")
 
 
 def main():

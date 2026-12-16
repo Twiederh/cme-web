@@ -4,7 +4,8 @@ push_zentrale.py - Zentraler Push-Dienst (Installation B4, nur ohne CME)
 Installationen ohne eigenen APNs-Schlüssel wecken iPhones über den zentralen Push-Dienst (PUSH_ZENTRALE_URL). cme-web
 verwaltet den Schlüssel der Installation (DB-Dokument push-zentrale {"schluessel", "name", "meldung_an"}) und legt ihn
 für den örtlichen Relay in <PHONEAPP_DATA_DIR>/zentrale/zentrale.json ab (0600, atomar). Die Wache prüft den Dienst
-alle PRUEF_TAKT s (GET /health), meldet einen Ausfall ab AUSFALL_MELDEN s einmal per Mail und lässt die Zentrale alle
+alle PRUEF_TAKT s (GET /health, dann GET /v1/ich mit dem Schlüssel: merkt so auch einen gesperrten Schlüssel), meldet
+einen Ausfall ab AUSFALL_MELDEN s einmal per Mail und lässt die Zentrale alle
 PORT_TAKT s die Ports von außen prüfen (POST /v1/erreichbar). Der Schlüssel geht nie in Antworten, Protokoll oder Mail.
 """
 
@@ -35,6 +36,8 @@ PORT_TAKT = 3600            # s zwischen zwei Prüfungen der Ports von außen
 AUSFALL_MELDEN = 600        # s Ausfall, bis eine Mail hinausgeht
 ZEITLIMIT = 5               # s je Anfrage an die Zentrale
 BETREFF = "Telefonanlage: zentraler Push-Dienst nicht erreichbar"
+BETREFF_SCHLUESSEL = "Telefonanlage: Schlüssel für den zentralen Push-Dienst ungültig"
+SCHLUESSEL_UNGUELTIG = "Schlüssel ungültig oder gesperrt"     # Fehlertext der Wache (setupstatus.py, phoneapp.js)
 
 
 class PushZentraleFehler(ValueError):
@@ -158,6 +161,15 @@ class Wache:
             return "meldet sich nicht bereit"
         if j.get("apns") is not True:
             return "kein Zugang zu APNs"
+        # /health kennt den Schlüssel nicht: ein gesperrter fiele sonst erst beim nächsten Push auf (502)
+        try:
+            status, _ = self.abruf("GET", self.url + "/v1/ich", _dokument(self.db).get("schluessel", ""), ZEITLIMIT)
+        except OSError as e:
+            return f"nicht erreichbar ({_netzfehler(e)})"
+        if status in (401, 403):
+            return SCHLUESSEL_UNGUELTIG
+        if status != 200:
+            return f"HTTP {status} beim Prüfen des Schlüssels"
         return ""
 
     def pruefen(self, jetzt: float) -> None:
@@ -190,12 +202,18 @@ class Wache:
         an = str(_dokument(self.db).get("meldung_an", "")).strip() or str(self.db.get("cme-acme", {}).get("email", "")).strip()
         if not an:
             return False
-        text = (f"Der zentrale Push-Dienst ({self.url}) ist seit {time.strftime('%d.%m.%Y %H:%M', time.localtime(seit))} "
-                f"nicht erreichbar.\nFehler: {fehler}\n\n"
-                "Folge: iPhones werden für Anrufe nicht mehr geweckt. Sie klingeln nur bei laufender App oder "
-                "im WLAN mit Local Push.\n")
+        zeit = time.strftime('%d.%m.%Y %H:%M', time.localtime(seit))
+        if fehler == SCHLUESSEL_UNGUELTIG:
+            betreff = BETREFF_SCHLUESSEL
+            text = (f"Der zentrale Push-Dienst ({self.url}) lehnt seit {zeit} den Schlüssel dieser Anlage ab "
+                    "(ungültig oder gesperrt). Bitte im Tab Softphone einen neuen Schlüssel eintragen.\n\n")
+        else:
+            betreff = BETREFF
+            text = f"Der zentrale Push-Dienst ({self.url}) ist seit {zeit} nicht erreichbar.\nFehler: {fehler}\n\n"
+        text += ("Folge: iPhones werden für Anrufe nicht mehr geweckt. Sie klingeln nur bei laufender App oder "
+                 "im WLAN mit Local Push.\n")
         try:
-            self.senden([an], BETREFF, text)
+            self.senden([an], betreff, text)
         except Exception as e:      # SMTP weg: beim nächsten Takt noch einmal
             log.warning("Mail zum Ausfall des Push-Dienstes nicht gesendet: %s", e)
             return False

@@ -17,6 +17,9 @@
 #   docker exec cme-push-zentrale python3 relay.py installation liste
 # Optional: RELAY_LIMIT_MINUTE (120 Pushes je Installation und Minute), RELAY_TOKEN_TAGE (90),
 #   RELAY_PROXY_NETZE (Absender, deren X-Forwarded-For gilt; Standard private Netze, also auch Traefik im Netz proxy).
+#   RELAY_PROXY_NETZE muss jeden Proxy davor abdecken (z. B. Nginx Proxy Manager im LAN und Traefik): Der Dienst
+#   liest X-Forwarded-For von rechts nach links und überspringt alle Adressen aus diesen Netzen; die erste andere
+#   gilt als Aufrufer. Fehlt ein Proxy, prüft /v1/erreichbar die Ports des Proxys statt der Installation.
 name: push-zentrale
 
 services:

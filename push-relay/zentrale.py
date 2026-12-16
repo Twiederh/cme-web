@@ -350,23 +350,29 @@ def _ip(text: str):
 
 
 def aufrufer_ip(request: web.Request, proxy_netze: list) -> str:
-    """Adresse des Aufrufers. `X-Forwarded-For` (letzter Eintrag, den der eigene Proxy angehängt hat) gilt nur,
-    wenn die Verbindung aus `proxy_netze` kommt und die Adresse nicht loopback, link-local, multicast,
-    unspecified oder reserviert ist; sonst und bei ungültigem Wert die Adresse der Verbindung."""
+    """Adresse des Aufrufers. `X-Forwarded-For` gilt nur, wenn die Verbindung aus `proxy_netze` kommt: von rechts
+    nach links werden alle Einträge aus `proxy_netze` übersprungen (weitere Proxys davor, etwa NPM vor Traefik), der
+    erste Eintrag außerhalb ist der Aufrufer. Ist er keine Adresse oder loopback, link-local, multicast, unspecified
+    oder reserviert, oder liegen alle Einträge in `proxy_netze`, gilt die Adresse der Verbindung."""
     remote = request.remote or ""
     adresse = _ip(remote)
     if adresse is None:
         return remote
     try:
-        vertraut = any(adresse in ipaddress.ip_network(n, strict=False) for n in proxy_netze)
+        netze = [ipaddress.ip_network(n, strict=False) for n in proxy_netze]
     except ValueError:
-        vertraut = False
-    if vertraut:
+        netze = []
+    if any(adresse in n for n in netze):
         eintraege = [e.strip() for e in request.headers.get("X-Forwarded-For", "").split(",") if e.strip()]
-        xff = _ip(eintraege[-1]) if eintraege else None
-        if xff is not None and not (xff.is_loopback or xff.is_link_local or xff.is_multicast
-                                    or xff.is_unspecified or xff.is_reserved):
-            return str(xff)
+        for eintrag in reversed(eintraege):
+            xff = _ip(eintrag)
+            if xff is None:
+                break
+            if any(xff in n for n in netze):
+                continue
+            if not (xff.is_loopback or xff.is_link_local or xff.is_multicast or xff.is_unspecified or xff.is_reserved):
+                return str(xff)
+            break
     return str(adresse)
 
 

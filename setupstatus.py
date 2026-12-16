@@ -687,9 +687,11 @@ def evaluate_anlage(env: dict, cert: dict | None, name: str, dns: tuple[str, str
             zeile("push_zentrale", "Dienste", "Zentraler Push-Dienst", OK, "Erreichbar.", tab="softphone")
         else:
             seit = seit if isinstance(seit, (int, float)) else jetzt
+            fehler = zentrale.get("fehler") or "unbekannt"
+            # push_zentrale.SCHLUESSEL_UNGUELTIG: der Dienst ist da, lehnt aber den Schlüssel ab
+            was = fehler if fehler == "Schlüssel ungültig oder gesperrt" else f"nicht erreichbar: {fehler}"
             zeile("push_zentrale", "Dienste", "Zentraler Push-Dienst", WARN if jetzt - seit < 600 else BAD,
-                  f"Seit {time.strftime('%H:%M', time.localtime(seit))} nicht erreichbar: {zentrale.get('fehler') or 'unbekannt'}",
-                  tab="softphone")
+                  f"Seit {time.strftime('%H:%M', time.localtime(seit))} {was}", tab="softphone")
     mail = bool(env.get("VM_SMTP_HOST", "").strip() and env.get("VM_SMTP_USER", "").strip())
     zeile("smtp", "Dienste", "E-Mail-Versand (Voicemail, Aufzeichnung)", OK if mail else INFO,
           "Mailserver eingetragen." if mail else "Kein Mailserver eingetragen: Voicemails und Aufnahmen kommen nicht per Mail.")

@@ -71,7 +71,8 @@ for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}):
     assert antwort.count("route(PUSH_CANCEL);") == 2
 
     # Push (B4): cme-enc der App geht an den Relay, nur im Weckruf, nicht im Abbruch-Push
-    assert '$var(url) = $var(url) + "&enc=" + $(var(addr){uri.param,cme-enc});' in r["route[PUSH]"]
+    assert 'if ($(var(addr){uri.param,cme-enc}) == "1") { $var(url) = $var(url) + "&enc=1"; }' in r["route[PUSH]"]
+    assert not any('"&enc=" +' in z for z in r["route[PUSH]"])     # nie der rohe Wert der App
     assert not any("&enc=" in z for z in r["route[PUSH_CANCEL]"])
 
     # SIP-Adressen von außen sind abgeschaltet: die erste Anweisung ist die Ablehnung

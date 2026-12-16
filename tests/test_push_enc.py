@@ -233,6 +233,21 @@ assert pushenc.instanz_id(job["instanz"]) == job["instanz"]
 vorher = set(outbox.glob("*.json"))
 assert c.delete("/api/phoneapp/mobiles/Tisch", headers={"X-CME-Request": "1"}).status_code == 200
 assert set(outbox.glob("*.json")) == vorher
+# Instanz auch ohne TLS gemerkt (kein Schlüssel): Löschen gibt das VoIP-Token über die Instanz frei
+U4 = "44444444-5555-4666-8777-888888888888"
+m = db.get("cme-phoneapp-mobile", {})
+m["DREIapp"] = {"number": "21", "password": "Abc123def456ghl"}
+db.put("cme-phoneapp-mobile", m)
+j = info("DREIapp", U4.upper(), tls=False)
+assert "push_key" not in j and "push_key_id" not in j, j
+m = db.get("cme-phoneapp-mobile", {})["DREIapp"]
+assert m["instanz"] == U4 and "push_key" not in m, m
+assert json.loads(geraete.read_text()) == {U3: k2}    # ohne Schlüssel nicht in geraete.json
+vorher = set(outbox.glob("*.json"))
+assert c.delete("/api/phoneapp/mobiles/DREIapp", headers={"X-CME-Request": "1"}).status_code == 200
+neu = [json.loads(f.read_text()) for f in set(outbox.glob("*.json")) - vorher]
+assert len(neu) == 1 and neu[0]["art"] == "abmelden" and neu[0]["instanz"] == U4 and neu[0]["tokens"] == [], neu
+
 # geleertes Volume: beim Start schreibt cme-web die Datei neu
 geraete.unlink()
 cme_web.create_app(anlage_asterisk.KeineCme())

@@ -217,6 +217,11 @@ if not ohne_flask:
     for dt in (600, 7200):
         x = ea(zentrale=aus, jetzt=seit + dt)["push_zentrale"]
         check(x["state"] == "bad" and x["detail"] == f"Seit {hhmm} nicht erreichbar: HTTP 503", f"Zentrale {dt} s weg: BAD ({x})")
+    gesperrt = {**aus, "fehler": "Schlüssel ungültig oder gesperrt"}
+    x = ea(zentrale=gesperrt, jetzt=seit + 10)["push_zentrale"]
+    check(x["state"] == "warn" and x["detail"] == f"Seit {hhmm} Schlüssel ungültig oder gesperrt", f"Schlüssel gesperrt: WARN ({x})")
+    x = ea(zentrale=gesperrt, jetzt=seit + 600)["push_zentrale"]
+    check(x["state"] == "bad", f"Schlüssel gesperrt 600 s: BAD ({x})")
     x = ea(zentrale=Z, jetzt=1000)["ports"]
     check(x["state"] == "info" and x["detail"] == "Noch nicht geprüft.", "Ports noch nicht geprüft")
     offen = {"80": True, "443": True, "5060": True, "5061": True}

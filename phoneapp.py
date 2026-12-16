@@ -294,7 +294,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
 
     def push_key_info(name: str) -> dict:
         """/client/v1/info (ohne CME, nur Apps): push_key nur über TLS (Traefik, https) und mit gültiger Instanz –
-        beim ersten Mal erzeugt; push_key_id (erste 8 Hex-Zeichen von SHA-256 des Schlüssels), wenn einer da ist."""
+        beim ersten Mal erzeugt; push_key_id (erste 8 Hex-Zeichen von SHA-256 des Schlüssels), wenn einer da ist.
+        Die Instanz merkt sich cme-web auch ohne TLS: Beim Löschen des Geräts gibt der Auftrag „abmelden“ damit das
+        VoIP-Token bei der Zentrale frei (der Relay kennt es nur über die Instanz)."""
         inst = instanz_id(request.args.get("instance", ""))
         tls = bool(request.environ.get(auth.UEBER_TRAEFIK)) and request.scheme == "https"
         with lock:
@@ -303,9 +305,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             if key is None or m[key].get("art") == "telefon":
                 return {}
             v = m[key]
-            if tls and inst:
+            if inst:
                 changed = False
-                if not v.get("push_key"):
+                if tls and not v.get("push_key"):
                     v["push_key"] = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
                     changed = True
                 if v.get("instanz") != inst:
@@ -317,7 +319,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                     changed = True
                 if changed:
                     mobile_save(m)
-                    print(f"Softphone: Push-Schlüssel für {key} ({inst})", flush=True)
+                    if v.get("push_key"):
+                        print(f"Softphone: Push-Schlüssel für {key} ({inst})", flush=True)
             schluessel = v.get("push_key", "")
         if not schluessel:
             return {}
