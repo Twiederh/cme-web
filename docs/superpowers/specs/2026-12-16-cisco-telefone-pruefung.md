@@ -78,9 +78,46 @@ Gefunden:
 - Die Abmeldung einer Leitung könnte Kamailio als „verspätete Abmeldung“ übergehen: Alle Leitungen tragen dieselbe
   `+sip.instance`, htable `reg` merkt sich je Instanz nur die Call-ID der letzten Anmeldung.
 
+## Shared Line: Anzeige und Tasten (16.12. abends, Prüfstand)
+
+Das 8845 abonniert je Leitung `Event: dialog`. Der Prüfstand (`/dialog/<zustand>`) schickt dazu NOTIFYs, ohne echtes Gespräch.
+
+- **Ohne die Cisco-Erweiterung zeigt das 8845 nichts** (nur bei `early` ein kleines Symbol oben). Nötig ist das Format der
+  CME (mitgeschnitten am 16.12., Abo von cme-web auf die -283):
+  ```xml
+  <dialog-info xmlns="urn:ietf:params:xml:ns:dialog-info"
+      xmlns:call="urn:x-cisco:parmams:xml:ns:dialog-info:dialog:callinfo-dialog" ... version="6" notify-state="partial"
+      entity="sip:<nummer>@<host>">
+    <dialog id="…" call-id="…" local-tag="…" remote-tag="…" direction="recipient">
+      <state>confirmed</state><call:instance>1</call:instance><call:orientation>From</call:orientation>
+      <call:lock>unlocked</call:lock>
+      <local><identity display="…">sip:<nummer>@…</identity>
+        <target uri="sip:<nummer>@…"><param pname="+sip.rendering" pval="no"/></target></local>   <!-- nur gehalten -->
+      <remote><identity display="Anrufer">sip:<nummer des anrufers>@…</identity></remote>
+    </dialog></dialog-info>
+  ```
+  (`parmams` ist Ciscos Schreibweise, so übernehmen.)
+- Damit zeigt das 8845:
+  - `early`: rote LED an der Leitung, „<Name> Remote“;
+  - `confirmed`: dazu den Softkey **„Aufschalten“**;
+  - `confirmed` mit `pval="no"`: die LED blinkt (gehalten), grüner Softkey **„Forts.“**.
+- **„Forts.“** schickt `INVITE sip:<anrufer>@…` mit `Replaces: <call-id>;to-tag=<local-tag>;from-tag=<remote-tag>`,
+  wie die Apps beim Übernehmen.
+- **„Aufschalten“** schickt `INVITE sip:<anrufer>@…` mit `Join: <call-id>;from-tag=<remote-tag>;to-tag=<local-tag>`
+  (RFC 3911) und `Call-Info: <urn:x-cisco-remotecc:cbarge>`. Asterisk (pjsip) kennt `Join` nicht.
+- Neustart des Telefons aus der Anlage: `kamcmd tm.t_uac_start NOTIFY <Contact> . . "<From/To/Event: service-control …>" "<action=restart…>"`
+  über die bestehende Verbindung von Kamailio geht (16.12.). Direkt geht es nicht, das 8845 öffnet keinen eigenen TCP-Port.
+
+Möglicher Weg für die Anlage: Kamailio leitet `SUBSCRIBE Event: dialog` der Tischtelefone an cme-web weiter (wie heute die
+Anmeldemeldungen an Port 5074). cme-web kennt über AMI (`halten.py`) jedes Gespräch einer Nummer: klingelt, verbunden,
+gehalten, mit Call-ID und Tags des Zweigs Asterisk ↔ Gerät, und schickt die NOTIFYs im Format oben über Kamailio
+(Record-Route des Abos). „Forts.“ ergibt dann ein INVITE mit Replaces auf den Zweig des haltenden Geräts. Das nimmt
+Asterisk schon heute an (Übernehmen App ↔ App). Zu prüfen: Kamailio lässt das INVITE an `<anrufer>` mit Replaces nicht
+nach draußen laufen (heute: Replaces nur auf Gespräche derselben Nummer), Aufschalten weglassen oder per ConfBridge.
+
 ## Offen
 1. Mehrere Leitungen: ein Anmeldename für mehrere Nummern in Kamailio (und cme-web: Gerät mit Leitungen).
-2. Shared Line: dialog-NOTIFYs liefern und prüfen, was das 8845 daraus macht (belegt, gehalten, Übernehmen per Taste).
+2. Shared Line: dialog-NOTIFYs aus der Anlage liefern (Weg oben), „Forts.“ gegen Asterisk prüfen, Aufschalten entscheiden.
 3. Softkeys mit remotecc (Konferenz, Parken): nachbauen, durch eigene Softkey-Datei ersetzen oder weglassen.
 4. Sprache Deutsch ohne CME-Locale-Installer, Firmware-Ablage, HTTPS-Bereitstellung mit eigener ITL (Kennwort nicht im Klartext).
 5. Gespräche intern zwischen 8845 und App, Weiterleiten/Verbinden am 8845, DTMF im Ansagemenü.
