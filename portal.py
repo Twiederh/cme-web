@@ -28,6 +28,7 @@ from pathlib import Path
 from flask import jsonify, redirect, request, send_file
 
 from db import open_db
+from praesenz import normal as praesenz_normal
 
 BASE = Path(__file__).resolve().parent
 RE_NUM = re.compile(r"^\+?[0-9*#]{1,32}$")
@@ -133,6 +134,11 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     def always(m, nums):  # noqa: ARG001
         return True
 
+    def chk_nummer(m, nums):
+        """Besetztanzeige: die Nummer im Pfad gehört dem Benutzer (letzte 8 Ziffern wie phoneapp.tail)"""
+        n = praesenz_normal(m.group(1))
+        return bool(n) and n in {praesenz_normal(x) for x in nums}
+
     RULES = [
         ("GET", r"/api/voicemail/audio/(\d+)/[A-Za-z]+/(?:msg\d{4}|m\d+-[0-9a-f]+)", chk_box),
         ("DELETE", r"/api/voicemail/messages/(\d+)/[A-Za-z]+/(?:msg\d{4}|m\d+-[0-9a-f]+)", chk_box),
@@ -148,6 +154,10 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         ("POST", r"/api/phonebook/entries", always),
         ("PUT", r"/api/phonebook/entries/[0-9A-Za-z]{1,40}", always),
         ("DELETE", r"/api/phonebook/entries/[0-9A-Za-z]{1,40}", always),
+        ("GET", r"/api/praesenz/mein", always),
+        ("PUT", r"/api/praesenz/mein/(\+?[0-9]{1,20})", chk_nummer),
+        ("POST", r"/api/praesenz/mein/(\+?[0-9]{1,20})/quellen", chk_nummer),
+        ("DELETE", r"/api/praesenz/mein/(\+?[0-9]{1,20})/quellen/[0-9a-f]{1,16}", chk_nummer),
     ]
     OPEN_PREFIX = ("/static/", "/login", "/logout", "/auth/", "/healthz", "/ipphone/")
     OPEN_EXACT = {"/me", "/api/me", "/api/user", "/api/auth/info"}

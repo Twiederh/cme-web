@@ -34,6 +34,7 @@ from flask import Response, jsonify, request, send_file
 
 import auth
 import domains
+import praesenz_web
 from db import open_db
 
 BASE = Path(__file__).resolve().parent
@@ -407,6 +408,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     app.config["SIP_ALIASES"] = write_sip_aliases
     app.config["SIP_DOMAINS"] = sip_domains
     domains.register(app, db)
+    praesenz_web.register(app, db, cfgdir, demo)
 
     def mobile_account(name: str) -> dict:
         """{"number", "password"} des Mobilgeraets (Gross-/Kleinschreibung egal) oder {}"""
@@ -1300,12 +1302,21 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                 queue_push(t["token"], t.get("env", "prod"), payload)
             print(f"Softphone: Lobby {ev.get('room')} -> {ext} ({len(targets)} Mobilgerät(e))", flush=True)
 
+    def praesenz_geaendert() -> None:
+        with events_cv:
+            events_cv.notify_all()
+    app.config["PRAESENZ"].beobachter.append(praesenz_geaendert)
+
     @app.get("/client/v1/events")
     def client_events():
-        """Long-Poll: neue Ereignisse der Nebenstelle seit `since`; wartet bis zu `wait` s (max. 25)"""
+        """Long-Poll: neue Ereignisse der Nebenstelle seit `since`; wartet bis zu `wait` s (max. 25).
+        Mit `praesenz=<Stand>` endet das Warten auch, wenn sich die Besetztanzeige geändert hat; die Antwort nennt
+        immer den aktuellen Stand (`praesenz`). Präsenz läuft über einen eigenen Zähler, nicht über den Ereignispuffer."""
         ext = tail(ext_arg())
+        pz = app.config["PRAESENZ"]
         try:
             since = int(request.args.get("since", "0"))
+            pstand = int(request.args["praesenz"]) if "praesenz" in request.args else None
             wait = min(max(float(request.args.get("wait", "25")), 0), 25)
         except ValueError:
             raise AppError("since/wait ungültig.")
@@ -1314,13 +1325,13 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             return [e for e in events if e["id"] > since and e["ext"] == ext and time.time() - e["time"] < 600]
         with events_cv:
             if since <= 0:                       # erster Aufruf: nur den Stand holen, nichts Altes melden
-                return jsonify(ok=True, events=[], last=event_seq[0])
+                return jsonify(ok=True, events=[], last=event_seq[0], praesenz=pz.stand)
             found = mine()
             if not found and wait:
-                events_cv.wait_for(lambda: bool(mine()), timeout=wait)
+                events_cv.wait_for(lambda: bool(mine()) or (pstand is not None and pz.stand != pstand), timeout=wait)
                 found = mine()
             return jsonify(ok=True, events=[{k: v for k, v in e.items() if k != "ext"} for e in found],
-                           last=max([since, event_seq[0]]))
+                           last=max([since, event_seq[0]]), praesenz=pz.stand)
 
     # fuer sharedline.py: Mobilgeraete-Pools anmelden, Passwoerter der Apps pruefen, gehaltene Gespräche melden
     app.config["PHONEAPP_MOBILE"] = {"prefix": MOBILE_PREFIX, "pools": app_pools, "credentials": device_credentials,
