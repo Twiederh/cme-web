@@ -49,8 +49,38 @@ Grundlage der Konfiguration: die Datei der CME (`more flash:/its/SEP5006AB818C20
 - Sprachpakete und Firmware: `.cop.sgn` von Cisco, mit `stripsgn` entpacken; Sprachdatei 8845: `sl-bev-sip.jar`,
   Töne: `g3-tones.xml`.
 
+## Gespräche über die Testanlage ohne CME (16.12. abends)
+
+Das 8845 (Konfiguration vom Prüfstand, nur HTTP) an der Testanlage 192.168.11.111: Kamailio TCP 5062, Asterisk dahinter,
+Gerät `LAB8845a` (Art „telefon“) auf Anschluss 21, zusammen mit Gigaset N610 und zwei Apps. Mitschnitt auf der Testanlage.
+
+| Ablauf | Ergebnis |
+|---|---|
+| Anmeldung mit Digest (`authName` = Gerät, `<name>` = Nummer 21) | ok, Kamailio: „angemeldet: LAB8845a (21) … tcp“ |
+| Nachrichtenanzeige (`message-summary` nach der Anmeldung) | ok, das 8845 zeigt die Voicemail an |
+| Ausgehend `*43` (Echotest) | ok, Ton in beide Richtungen |
+| Eingehend von draußen auf 21, klingelt parallel mit Gigaset und Apps, am 8845 angenommen | ok, G.722 (das 8845 nimmt PT 9 aus dem Angebot) |
+| Halten am 8845 | ok: re-INVITE `a=sendonly` mit `Call-Info: <urn:x-cisco-remotecc:hold>`, Asterisk antwortet `recvonly` |
+| Übernehmen des gehaltenen Gesprächs an einem anderen Gerät | ok, das 8845 bekommt BYE mit Ursache 16 |
+| Hinweis-Anruf „Gehalten: …“ (`*8`) klingelt am 8845, dort angenommen | ok, Gespräch zurück am 8845 |
+
+Gefunden:
+- **Der Digest gilt für das Gerät, nicht für die Leitung.** Mit zwei Leitungen (eigene `authName`/`authPassword` je Leitung)
+  schickt das 8845 für alle Anfragen (REGISTER beider Leitungen, REFER) den Anmeldenamen der **letzten** Leitung.
+  Kamailio lehnte Leitung 1 ab („LAB8845b gehört nicht zu 21“). Für Telefone mit mehreren Leitungen muss ein
+  Anmeldename zu mehreren Nummern passen (heute htable `num` = genau eine Nummer je Anmeldename).
+- **`SUBSCRIBE Event: dialog` lehnt Asterisk ab** („No registered subscribe handler for event dialog“). Das 8845 sieht also
+  nicht, wenn ein anderes Gerät auf 21 spricht oder hält; Übernehmen geht über den Hinweis-Anruf und `*8` wie beim Gigaset.
+  Für die Anzeige der Shared Line müsste jemand dialog-NOTIFYs liefern (Asterisk-Hints mit `res_pjsip_exten_state` oder
+  Kamailio `presence_dialoginfo`), noch nicht geprüft, wie das 8845 sie darstellt.
+- Die Alarm-REFER beim Start (`application/x-cisco-alarm+xml`, außerhalb eines Dialogs) beantwortet Kamailio mit 407 und
+  dann 403 „Nur im Gespraech“. Stört nicht, sollte aber direkt mit 202 beantwortet werden (wie im Prüfstand).
+- Die Abmeldung einer Leitung könnte Kamailio als „verspätete Abmeldung“ übergehen: Alle Leitungen tragen dieselbe
+  `+sip.instance`, htable `reg` merkt sich je Instanz nur die Call-ID der letzten Anmeldung.
+
 ## Offen
-1. Gespräche gegen Asterisk (pjsip) über Kamailio: ein- und ausgehend, Codec G.722, Halten, Weiterleiten.
-2. Shared Line: Was muss im dialog-NOTIFY stehen, damit das 8845 „belegt“/„gehalten“ der anderen Geräte zeigt und Übernehmen anbietet?
+1. Mehrere Leitungen: ein Anmeldename für mehrere Nummern in Kamailio (und cme-web: Gerät mit Leitungen).
+2. Shared Line: dialog-NOTIFYs liefern und prüfen, was das 8845 daraus macht (belegt, gehalten, Übernehmen per Taste).
 3. Softkeys mit remotecc (Konferenz, Parken): nachbauen, durch eigene Softkey-Datei ersetzen oder weglassen.
 4. Sprache Deutsch ohne CME-Locale-Installer, Firmware-Ablage, HTTPS-Bereitstellung mit eigener ITL (Kennwort nicht im Klartext).
+5. Gespräche intern zwischen 8845 und App, Weiterleiten/Verbinden am 8845, DTMF im Ansagemenü.
