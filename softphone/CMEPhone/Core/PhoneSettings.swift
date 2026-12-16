@@ -287,7 +287,16 @@ final class PhoneSettings: ObservableObject {
     var accountFingerprint: String {
         [extensionNumber, displayName, cmeHost, password, authUser, "\(useGateway)", gatewayHost, "\(gatewayPort)",
          transport.rawValue, audioCodecs.map { "\($0.mime)\($0.enabled)" }.joined(), "\(videoEnabled)",
-         "\(ciscoLineMode)", cmeIP, poolDeviceName, deviceLabel].joined(separator: "|")
+         "\(ciscoLineMode)", cmeIP, poolDeviceName, deviceLabel, pushSchluesselMarke].joined(separator: "|")
+    }
+
+    /// Mit Push-Schlüssel meldet sich iOS mit cme-enc=1 an: Ändert sich das, ist eine Neuanmeldung nötig.
+    private var pushSchluesselMarke: String {
+        #if os(iOS)
+        return "enc\(PushSchluessel.vorhanden)"
+        #else
+        return ""
+        #endif
     }
 
     /// Werte aus cme-web übernehmen (GET /client/v1/info).
@@ -325,6 +334,17 @@ final class PhoneSettings: ObservableObject {
             deskPhoneUser = d.user ?? "cmephone"
             deskPhonePassword = pw
         }
+        #if os(iOS)
+        // Push-Schlüssel (nur ohne CME): neuer Schlüssel ersetzt den alten; kennt cme-web keinen oder einen
+        // anderen, wird der eigene gelöscht – die App meldet sich dann ohne cme-enc=1 an (Klartext-Push).
+        if let k = info.pushKey, !k.isEmpty {
+            PushSchluessel.speichern(k)
+        } else if let id = info.pushKeyID, id == PushSchluessel.id {
+            // passt, behalten
+        } else if PushSchluessel.vorhanden {
+            PushSchluessel.loeschen()
+        }
+        #endif
         loading = false
         save()
         return before != accountFingerprint

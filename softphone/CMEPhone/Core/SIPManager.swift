@@ -355,6 +355,8 @@ final class SIPManager: ObservableObject {
                 let provider = "apns"
                 #endif
                 uriParams = "cme-srtp=1;pn-provider=\(provider);pn-prid=\(tok):voip;pn-param=\(Self.teamID).de.wiederhol.cmephone.voip"
+                // Mit Push-Schlüssel (nur ohne CME): Name und Nummer im Push verschlüsselt (push-relay, Kamailio liest cme-enc)
+                if PushSchluessel.vorhanden { uriParams! += ";cme-enc=1" }
             } else {
                 log("Noch kein VoIP-Token – Anmeldung ohne Push")
             }
@@ -1017,8 +1019,18 @@ final class SIPManager: ObservableObject {
     fileprivate func incomingPush(_ payload: [AnyHashable: Any]) {
         let aps = payload["aps"] as? [String: Any] ?? [:]
         let callId = aps["call-id"] as? String ?? payload["call-id"] as? String ?? UUID().uuidString
-        let from = payload["from-uri"] as? String ?? ""
-        let name = payload["display-name"] as? String ?? ""
+        var from = payload["from-uri"] as? String ?? ""
+        var name = payload["display-name"] as? String ?? ""
+        if let enc = payload["enc"] as? String, !enc.isEmpty {
+            // Verschlüsselt (cme-enc=1): Scheitert es (veralteter Schlüssel), trotzdem melden – als „Unbekannt“,
+            // sonst beendet iOS die App
+            if let klar = PushSchluessel.entschluesseln(enc, callId: callId) {
+                from = klar.fromURI; name = klar.name
+            } else {
+                from = ""; name = ""
+                log("Push nicht entschlüsselbar (\(callId.prefix(8)))")
+            }
+        }
         let handle = from.isEmpty ? "Unbekannt" : Self.user(of: from)
         let cancel = (aps["cancel"] as? Bool ?? false) || (payload["cancel"] as? Bool ?? false)
         // iOS verlangt zu jedem VoIP-Push einen CallKit-Anruf – auch zum Abbruch (gleiche UUID: kein zweiter Anruf)
@@ -1316,7 +1328,7 @@ final class SIPManager: ObservableObject {
         String(cString: strerror(err)) + " (\(err))"
     }
 
-    static var sipInstanceUUID: String {
+    nonisolated static var sipInstanceUUID: String {
         let key = "sipInstanceUUID"
         if let u = UserDefaults.standard.string(forKey: key) { return u }
         let u = UUID().uuidString.lowercased()
