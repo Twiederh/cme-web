@@ -5,7 +5,7 @@
 #
 # Pflicht in .env (schreibt der Installer, ohne sie bricht `docker compose` ab):
 #   IMAGE_TAG      Commit-SHA der Version (nie latest)
-#   NETZ           erste drei Stellen des internen /24-Netzes, z. B. 172.31.0 (.10 asterisk, .11 web, .12 sprache, .13 agent)
+#   NETZ           erste drei Stellen des internen /24-Netzes, z. B. 172.31.0 (.10 asterisk, .11 web, .12 sprache, .13 agent, .14 traefik)
 #   HOST_IP        LAN-Adresse des Docker-Hosts
 #   AMI_SECRET     Passwort für Asterisks AMI (cme-web <-> Asterisk), lang und zufällig
 #   AGENT_TOKEN    Bearer-Token zwischen cme-web und Agent
@@ -14,7 +14,11 @@
 #   abschrift), WEB_PORT (8080), SIP_DOMAIN (anlage.local), CME_PUBLIC_URL, CME_SECRET_KEY, SMTP_HOST, SMTP_PORT,
 #   SMTP_USER, SMTP_PASSWORD, SMTP_FROM, APNS_TEAM_ID, WHISPER_URL (setzt B3 beim Einschalten von „abschrift“,
 #   http://whisper:9000), KAMAILIO_LOG_LEVEL, VM_WHISPER_MODEL (small).
-# Ports auf dem Host: TCP WEB_PORT, UDP 5074 (Anmeldungen der Apps), TCP/UDP 5062 (Geräte), UDP 5064, 5066, 5068,
+# Weitere Variablen (optional): VERWALTUNG_NETZE (Netze, aus denen die Verwaltung erreichbar ist; leer = private Netze),
+#   SIP_GW_NAME, SIP_PUBLIC_DOMAIN (setzt cme-web über den Agent nach der Zertifikatsausstellung), TRAEFIK_IMAGE,
+#   SIP_PUBLIC_IP (öffentliche Adresse für rtpengine, nur nötig, wenn SIP_GW_NAME über 1.1.1.1 nicht auflösbar ist;
+#   nur von Hand in .env).
+# Ports auf dem Host: TCP 80 und 443 (Traefik), TCP WEB_PORT, UDP 5074 (Anmeldungen der Apps), TCP/UDP 5062 (Geräte), UDP 5064, 5066, 5068,
 # 5080, 40000-40399. Der Agent hat keinen Port auf dem Host (nur ${NETZ}.13:9095 im internen Netz).
 name: cme
 
@@ -32,9 +36,17 @@ services:
       CME_PUBLIC_URL: ${CME_PUBLIC_URL:-}
       CME_SECRET_KEY: ${CME_SECRET_KEY:-}
       VM_HOST_IP: ${HOST_IP}
+      HOST_IP: ${HOST_IP}                   # Absender HOST_IP (Server selbst, SSH-Tunnel) zählt als Verwaltungsnetz
       VM_AMI_HOST: ${NETZ:?NETZ = Netz der Anlage, z. B. 172.31.0}.10
       VM_AMI_SECRET: ${AMI_SECRET:?AMI_SECRET setzen}
       PHONEAPP_DATA_DIR: /data/push
+      SIP_GW_NAME: ${SIP_GW_NAME:-}          # setzt cme-web nach dem Zertifikat über den Agent (der erzeugt web dabei neu)
+      SIP_PUBLIC_DOMAIN: ${SIP_PUBLIC_DOMAIN:-}
+      TRAEFIK_IP: ${NETZ}.14                # nur von dort gilt X-Forwarded-For (Einmal-/Eigen-Modus)
+      VERWALTUNG_NETZE: ${VERWALTUNG_NETZE:-}
+      # Nur für den Ende-zu-Ende-Test (Pebble als CA), im Betrieb leer: ACME-Adresse für lego und CA, der lego traut
+      CME_ACME_SERVER: ${CME_ACME_SERVER:-}
+      LEGO_CA_CERTIFICATES: ${LEGO_CA_CERTIFICATES:-}
       VM_SPOOL_DIR: /data/voicemail
       VM_SMTP_HOST: ${SMTP_HOST:-}         # Mailserver: Sprachnachrichten und QR-Code per E-Mail
       VM_SMTP_PORT: ${SMTP_PORT:-587}
@@ -54,6 +66,7 @@ services:
     volumes:
       - config:/data/asterisk
       - softphone:/data/push
+      - traefik:/data/traefik               # dynamische Konfiguration für Traefik (dyn/cme.yml)
       - spool:/data/voicemail
       - aufnahmen:/data/aufnahme
       - recordings:/data/recordings
@@ -62,6 +75,41 @@ services:
         ipv4_address: ${NETZ}.11
     depends_on:
       - asterisk
+
+  # Reverse-Proxy vor cme-web: HTTPS mit dem Zertifikat aus dem Volume softphone (tls/), Verwaltung nur aus den
+  # Netzen in VERWALTUNG_NETZE, /client/v1/ (Apps) von überall. Statische Datei: installation/traefik/traefik.yml.
+  traefik:
+    image: ${TRAEFIK_IMAGE:-traefik:v3.3.5}
+    container_name: cme-anlage-traefik
+    restart: unless-stopped
+    # Als uid 10001 (wie cme-web): liest key.pem (0600, gehört cme-web) ohne Root-Rechte; Ports 80/443 über die
+    # Netz-Sysctl statt NET_BIND_SERVICE (Capabilities wirken für Nicht-root-Benutzer nicht).
+    user: "10001:10001"
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
+    ports:
+      # nur IPv4: Auf IPv6 nähme docker-proxy an, und cme-web sähe die Gateway-Adresse des Netzes statt des Clients.
+      # IPv6 von außen erst mit enable_ipv6 im Netz anlage (später).
+      - "0.0.0.0:80:80"
+      - "0.0.0.0:443:443"
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping", "--ping.entryPoint=ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    environment:
+      TZ: Europe/Berlin
+    volumes:
+      - ./traefik/traefik.yml:/etc/traefik/traefik.yml:ro
+      - traefik:/data/traefik:ro
+      - softphone:/data/push:ro             # Zertifikat: /data/push/tls/cert.pem und key.pem
+    networks:
+      anlage:
+        ipv4_address: ${NETZ}.14
+    depends_on:
+      - web
 
   asterisk:
     image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-voicemail:${IMAGE_TAG:?IMAGE_TAG = Commit-SHA der Version}
@@ -168,6 +216,8 @@ services:
       HOST_IP: ${HOST_IP}
       CME_IP: ${NETZ}.10
       SIP_DOMAIN: ${SIP_DOMAIN:-anlage.local}
+      SIP_GW_NAME: ${SIP_GW_NAME:-}          # mit Zertifikat: Kamailio hört auch von außen (TLS 5061)
+      SIP_PUBLIC_DOMAIN: ${SIP_PUBLIC_DOMAIN:-}
       KAMAILIO_LOG_LEVEL: ${KAMAILIO_LOG_LEVEL:-2}
       TZ: Europe/Berlin
     volumes:
@@ -184,6 +234,11 @@ services:
     restart: unless-stopped
     environment:
       HOST_IP: ${HOST_IP}
+      # Zugang von außen: öffentliche Adresse fürs SDP (leer = SIP_GW_NAME über 1.1.1.1 auflösen); SIP_GW_NAME und
+      # SIP_PUBLIC_DOMAIN setzt cme-web nach dem Zertifikat (der Agent erzeugt rtpengine dabei neu)
+      SIP_GW_NAME: ${SIP_GW_NAME:-}
+      SIP_PUBLIC_DOMAIN: ${SIP_PUBLIC_DOMAIN:-}
+      SIP_PUBLIC_IP: ${SIP_PUBLIC_IP:-}
       TZ: Europe/Berlin
 
   relay:
@@ -231,13 +286,14 @@ networks:
     ipam:
       config:
         - subnet: ${NETZ}.0/24
-          ip_range: ${NETZ}.128/25   # freie Adressen nur oben, die festen (.10 bis .13) bleiben frei
+          ip_range: ${NETZ}.128/25   # freie Adressen nur oben, die festen (.10 bis .14) bleiben frei
 
 volumes:
   config:
   asterisk:
   spool:
   softphone:
+  traefik:
   kamailio:
   aufnahmen:
   recordings:

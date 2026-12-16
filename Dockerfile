@@ -17,7 +17,7 @@ RUN apt-get update \
 COPY requirements.txt .
 RUN pip install -r requirements.txt \
  && useradd --system --uid 10001 --create-home cme \
- && mkdir -p /data/push && chown cme /data/push
+ && mkdir -p /data/push /data/traefik && chown cme /data/push /data/traefik
 
 # Spracherkennung (sprache_dienst.py, Ansagemenüs): kleines deutsches Vosk-Modell (Apache 2.0, 16 kHz, ~45 MB),
 # beim Bau geladen und gegen die SHA-256 geprüft. Zur Laufzeit braucht der Dienst kein Internet.
@@ -38,6 +38,8 @@ RUN docker --version && docker compose version
 COPY *.py ./
 COPY static ./static
 COPY jigasi_g722 ./jigasi_g722
+# Vorlage für den Dienste-Agent: legt traefik/traefik.yml der Installation an, wenn sie fehlt (Update von B1)
+COPY installation/traefik/traefik.yml ./installation/traefik/traefik.yml
 
 USER cme
 EXPOSE 8080 8081

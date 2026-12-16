@@ -79,7 +79,8 @@ check(r.returncode != 0 and "Zu wenig Platz" in r.stderr, "pruefe_ressourcen: 5 
 
 # --- pruefe_ports --------------------------------------------------------------------------------------------
 # ss -Hlntp / -Hlnup: Zeilen aus SS_TCP / SS_UDP (Dateien); docker ps: Anlage läuft, wenn DOCKER_PS gesetzt
-attrappe("ss", 'case "$1" in *t*) f="$SS_TCP" ;; *) f="$SS_UDP" ;; esac\n[ -n "$f" ] && cat "$f"\nexit 0\n')
+attrappe("ss", 'case "$1" in *t*) f="$SS_TCP" ;; *) f="$SS_UDP" ;; esac\n'
+               '[ -n "$SS_RC" ] && { echo "ss: invalid option -- H"; exit "$SS_RC"; }\n[ -n "$f" ] && cat "$f"\nexit 0\n')
 attrappe("docker", 'echo "$*" >>"${DOCKER_LOG:-/dev/null}"\n'
                    'case "$1" in ps) echo "${DOCKER_PS:-}" ;; esac\nexit 0\n')
 
@@ -104,8 +105,23 @@ check(r.returncode != 0, "pruefe_ports: belegte Ports → Abbruch")
 for t in ("TCP 443 (nginx)", "TCP 8080 (java)", "UDP 40100 (rtpengine)", "Ports belegt"):
     check(t in r.stderr, f"pruefe_ports: Meldung nennt {t}")
 
+udp_5067 = ss("udp-5067", ['UNCONN 0 0 0.0.0.0:5067 0.0.0.0:* users:(("asterisk",pid=600,fd=9))'])
+r = lauf("pruefe_ports", SS_TCP=tcp_frei, SS_UDP=udp_5067)
+check(r.returncode != 0 and "UDP 5067 (asterisk)" in r.stderr, "pruefe_ports: UDP 5067 (SIP von außen) belegt → Abbruch")
+udp_v6 = ss("udp-v6", ['UNCONN 0 0 [::]:5060 [::]:* users:(("baresip",pid=601,fd=9))'])
+r = lauf("pruefe_ports", SS_TCP=tcp_frei, SS_UDP=udp_v6)
+check(r.returncode != 0 and "UDP 5060 (baresip)" in r.stderr, "pruefe_ports: UDP über IPv6 erkannt")
+r = lauf("pruefe_ports", SS_TCP=tcp_frei, SS_UDP=udp_frei, SS_RC=1)
+check(r.returncode != 0 and "Portprüfung (TCP) gescheitert" in r.stderr and "Ports frei" not in r.stderr,
+      "pruefe_ports: ss scheitert → Abbruch statt „Ports frei“")
+
 # Zweiter Lauf: Anlage läuft, ihre Prozesse sitzen auf den Ports
-tcp_anlage = ss("tcp-anlage", ['LISTEN 0 4096 192.168.1.5:8080 0.0.0.0:* users:(("docker-proxy",pid=3000,fd=4))',
+tcp_80 = ss("tcp-80", ['LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("apache2",pid=800,fd=4))'])
+r = lauf("pruefe_ports", SS_TCP=tcp_80, SS_UDP=udp_frei)
+check(r.returncode != 0 and "TCP 80 (apache2)" in r.stderr, "pruefe_ports: Port 80 belegt → Abbruch")
+tcp_anlage = ss("tcp-anlage", ['LISTEN 0 4096 0.0.0.0:80 0.0.0.0:* users:(("docker-proxy",pid=2999,fd=4))',
+                               'LISTEN 0 4096 0.0.0.0:443 0.0.0.0:* users:(("docker-proxy",pid=2998,fd=4))',
+                               'LISTEN 0 4096 192.168.1.5:8080 0.0.0.0:* users:(("docker-proxy",pid=3000,fd=4))',
                                'LISTEN 0 128 192.168.1.5:5062 0.0.0.0:* users:(("kamailio",pid=3100,fd=8))',
                                'LISTEN 0 128 127.0.0.1:8092 0.0.0.0:* users:(("python3",pid=3200,fd=3))'])
 udp_anlage = ss("udp-anlage", ['UNCONN 0 0 192.168.1.5:5062 0.0.0.0:* users:(("kamailio",pid=3100,fd=7))',
@@ -190,6 +206,7 @@ for k, v in geheim.items():
     check(re.fullmatch(r"[0-9a-f]{64}", v) is not None, f"schreibe_env: {k} 64 Hex-Zeichen")
 check(len(set(geheim.values())) == 3, "schreibe_env: Geheimnisse verschieden")
 check("CME_WEB_PASS" not in werte, "schreibe_env: kein CME_WEB_PASS (Einmal-Passwort-Anmeldung)")
+check("TRAEFIK_IMAGE" not in werte, "schreibe_env: ohne TRAEFIK_IMAGE kein Eintrag (Compose nimmt das feste Tag)")
 # Compose verlangt diese Werte (${…:?}); alle da
 compose = (ROOT / "installation" / "docker-compose.yml").read_text()
 for k in sorted(set(re.findall(r"\$\{([A-Z_]+):\?", compose))):
@@ -216,6 +233,13 @@ r = lauf("env_wert", "SMTP_PASSWORD")
 check(r.stdout == "ge heim$#x", f"env_wert liest Werte des Agent ({r.stdout!r})")
 r = lauf("env_wert", "COMPOSE_PROFILES")
 check(r.stdout == "sprache", "env_wert: COMPOSE_PROFILES")
+r = lauf("schreibe_env", SHA1, "192.168.1.5", "172.30.3", CME_ZIEL=TMP / "traefik-bild",
+         TRAEFIK_IMAGE="172.28.250.2:5000/traefik:v3.3.5")
+check(r.returncode == 0 and agent.env_lesen(TMP / "traefik-bild" / ".env").get("TRAEFIK_IMAGE")
+      == "172.28.250.2:5000/traefik:v3.3.5", "schreibe_env: TRAEFIK_IMAGE (Testhilfe) landet in .env")
+r = lauf("schreibe_env", SHA1, "192.168.1.5", "172.30.3", CME_ZIEL=TMP / "traefik-bild", TRAEFIK_IMAGE="anderes:1")
+check(agent.env_lesen(TMP / "traefik-bild" / ".env").get("TRAEFIK_IMAGE") == "172.28.250.2:5000/traefik:v3.3.5",
+      "schreibe_env: vorhandenes TRAEFIK_IMAGE bleibt")
 r = lauf("schreibe_env", "", "", "", CME_ZIEL=TMP / "leer")
 check(r.returncode != 0 and not (TMP / "leer" / ".env").exists(), "schreibe_env: ohne IMAGE_TAG keine halbe .env")
 
@@ -235,6 +259,17 @@ check(r.returncode == 0 and (ziel / "docker-compose.yml").read_text().startswith
       "compose_holen: Datei aus CME_QUELLE/<sha>/")
 r = lauf("compose_holen", SHA2, CME_QUELLE=quelle)
 check(r.returncode != 0 and "nicht erreichbar" in r.stderr, "compose_holen: fehlende Version → Abbruch")
+
+(quelle / SHA1 / "traefik.yml").write_text("entryPoints:\n  web: {}\n")
+r = lauf("traefik_holen", SHA1, CME_QUELLE=quelle)
+check(r.returncode == 0 and (ziel / "traefik" / "traefik.yml").read_text().startswith("entryPoints:"),
+      "traefik_holen: Datei aus CME_QUELLE/<sha>/ nach traefik/traefik.yml")
+r = lauf("traefik_holen", SHA2, CME_QUELLE=quelle)
+check(r.returncode != 0 and "nicht erreichbar" in r.stderr, "traefik_holen: fehlende Version → Abbruch")
+(quelle / SHA1 / "traefik.yml").write_text("<html>")
+r = lauf("traefik_holen", SHA1, CME_QUELLE=quelle)
+check(r.returncode != 0 and "Unerwarteter Inhalt" in r.stderr and (ziel / "traefik" / "traefik.yml").read_text().startswith("entryPoints:"),
+      "traefik_holen: unbrauchbarer Inhalt → Abbruch, alte Datei bleibt")
 
 # --- einmal_passwort -----------------------------------------------------------------------------------------
 gesehen = set()
@@ -329,7 +364,8 @@ for name in agent.BILDER:
     (reg / "twiederh" / name / NEU).touch()
 (quelle_v / "versionen.json").write_text(json.dumps([{"sha": NEU}, {"sha": MITTE}]))
 (quelle_v / NEU).mkdir()
-(quelle_v / NEU / "docker-compose.yml").write_text("name: cme\nservices:\n  web: {}\n")
+(quelle_v / NEU / "docker-compose.yml").write_text("name: cme\nservices:\n  web: {}\n  traefik: {}\n")
+(quelle_v / NEU / "traefik.yml").write_text("entryPoints:\n  web: {}\n")
 haupt = dict(CME_ZIEL=TMP / "anlage", CME_QUELLE=quelle_v, FAKE_REG=reg, CURL_LOG=curl_log, DOCKER_LOG=TMP / "docker.log",
              CME_LOG=TMP / "log" / "install.log", CME_OS_RELEASE=deb12, CME_MEMINFO=meminfo(4000000),
              SS_TCP=tcp_frei, SS_UDP=udp_frei, IP_GET="1.1.1.1 via 192.168.1.1 dev eth0 src 192.168.1.5",
@@ -350,6 +386,7 @@ werte = agent.env_lesen(anlage / ".env")
 check(werte["IMAGE_TAG"] == NEU and werte["NETZ"] == "172.30.3" and werte["HOST_IP"] == "192.168.1.5",
       "Hauptablauf: .env mit Version, Netz, Adresse")
 check((anlage / "docker-compose.yml").read_text().startswith("name: cme"), "Hauptablauf: Compose-Datei der Version")
+check((anlage / "traefik" / "traefik.yml").read_text().startswith("entryPoints:"), "Hauptablauf: Traefik-Konfiguration der Version")
 check((anlage / "version").read_text().startswith(NEU + "\n"), "Hauptablauf: version")
 pw = re.search(r"Einmal-Passwort: (\S+)", aus)
 check(pw is not None and len(pw.group(1)) == 12 and all(c in ALPHABET for c in pw.group(1)),
@@ -378,7 +415,7 @@ env_vorher = (anlage / ".env").read_bytes()
 (anlage / "agent").chmod(0o755)
 (anlage / "sicherungen" / "20260101-120000-aaaaaaa.tar.gz").write_bytes(b"x")
 (anlage / "sicherungen" / "20260101-120000-aaaaaaa.tar.gz").chmod(0o644)
-(anlage / "docker-compose.yml").write_text("name: cme\nservices:\n  web: {} # eigene Änderung\n")
+(anlage / "docker-compose.yml").write_text("name: cme\nservices:\n  web: {} # eigene Änderung\n  traefik: {}\n")
 (TMP / "docker.log").write_text("")
 curl_log.write_text("")
 r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage)
@@ -386,6 +423,7 @@ aus = r.stdout + r.stderr
 check(r.returncode == 0, f"Hauptablauf: zweiter Lauf ({aus[-400:]})")
 check((anlage / ".env").read_bytes() == env_vorher, "Hauptablauf: zweiter Lauf lässt .env Byte für Byte gleich")
 check("eigene Änderung" in (anlage / "docker-compose.yml").read_text(), "Hauptablauf: Compose-Datei bleibt")
+check((anlage / "traefik" / "traefik.yml").read_text().startswith("entryPoints:"), "Hauptablauf: Traefik-Konfiguration bleibt")
 check("Einmal-Passwort:" not in aus and "eigenen Passwort" in aus, "Hauptablauf: kein neues Einmal-Passwort")
 check("manifests" not in curl_log.read_text(), "Hauptablauf: zweiter Lauf sucht keine Version")
 dlog = (TMP / "docker.log").read_text().splitlines()
@@ -417,6 +455,32 @@ aus = r.stdout + r.stderr
 check(f"{log_datei}" in aus and "nach dem ersten Anmelden löschen" in aus, "Hauptablauf: Hinweis, das Protokoll zu löschen")
 check(log_datei.read_text().rstrip().endswith(aus.rstrip().splitlines()[-1]),
       "Hauptablauf: Protokoll vollständig, wenn das Skript endet (wartet auf tee)")
+check("UDP 5067" in aus and "TCP 80 und 443" in aus, "Hauptablauf: Abschlussmeldung nennt UDP 5067")
+check("ssh -L" not in aus, "Hauptablauf: private Adresse ohne SSH-Tunnel-Hinweis")
+
+# traefik/traefik.yml ist ein Ordner (Docker legt ihn an, wenn traefik ohne die Datei startete: Update von B1)
+(anlage / "traefik" / "traefik.yml").unlink()
+(anlage / "traefik" / "traefik.yml").mkdir()
+(anlage / "traefik" / "traefik.yml" / "leer").write_text("")
+(TMP / "docker.log").write_text("")
+r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage)
+dlog = (TMP / "docker.log").read_text().splitlines()
+check(r.returncode == 0 and (anlage / "traefik" / "traefik.yml").is_file()
+      and (anlage / "traefik" / "traefik.yml").read_text().startswith("entryPoints:"),
+      f"Hauptablauf: Ordner traefik.yml durch die Datei der Version ersetzt ({(r.stdout + r.stderr)[-300:]})")
+check(f"{compose_kopf} up -d --force-recreate --no-deps traefik" in dlog
+      and dlog.index(f"{compose_kopf} up -d --force-recreate --no-deps traefik") > dlog.index(f"{compose_kopf} up -d --remove-orphans"),
+      "Hauptablauf: danach traefik neu erzeugt (hing den Ordner ein)")
+(TMP / "docker.log").write_text("")
+r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage)
+check(r.returncode == 0 and "--force-recreate" not in (TMP / "docker.log").read_text(),
+      "Hauptablauf: Datei vorhanden → traefik nicht neu erzeugt")
+
+# Öffentliche Adresse (VPS): Hinweis auf den SSH-Tunnel
+r = haupt_lauf(CME_ZIEL=TMP / "anlage-vps", IP_GET="1.1.1.1 via 203.0.113.1 dev eth0 src 203.0.113.7")
+aus = r.stdout + r.stderr
+check(r.returncode == 0 and "ssh -L 8080:203.0.113.7:8080" in aus and "http://localhost:8080" in aus,
+      f"Hauptablauf: öffentliche Adresse → SSH-Tunnel-Hinweis ({aus[-500:]})")
 
 # Zweiter Lauf: zu wenig RAM/Platz nur Warnung; erster Lauf: Abbruch
 r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage, CME_MEMINFO=meminfo(1015000),
@@ -499,4 +563,13 @@ check(r.returncode == 0 and "iproute2" in apt_log.read_text(), "hilfsprogramme: 
 # --- Aufruf ---------------------------------------------------------------------------------------------------
 r = lauf("main")
 check(r.returncode != 0 and "Unbekannte Funktion" in r.stderr, "--nur: nur freigegebene Funktionen")
+# B1-Stand: Compose-Datei ohne Dienst traefik, keine traefik.yml: zweiter Lauf holt sie nicht
+(anlage / "docker-compose.yml").write_text("name: cme\nservices:\n  web: {}\n")
+(anlage / "traefik" / "traefik.yml").unlink()
+r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage)
+check(r.returncode == 0 and not (anlage / "traefik" / "traefik.yml").exists(), "B1-Stand: zweiter Lauf holt traefik.yml nicht")
+(anlage / "docker-compose.yml").write_text("name: cme\nservices:\n  web: {}\n  traefik: {}\n")
+r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage)
+check(r.returncode == 0 and (anlage / "traefik" / "traefik.yml").exists(), "Stand mit Dienst traefik: zweiter Lauf holt traefik.yml nach")
+
 print("alle Prüfungen bestanden")

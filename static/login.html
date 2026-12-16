@@ -53,6 +53,8 @@
       <form id="local">
         <label for="u">Benutzer</label><input id="u" name="username" autocomplete="username" required>
         <label for="p">Passwort</label><input id="p" name="password" type="password" autocomplete="current-password" required>
+        <div id="code-wrap" hidden><label for="c">Code aus der Authenticator-App</label>
+          <input id="c" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></div>
         <button class="primary" type="submit">Anmelden</button>
       </form>
     </details>
@@ -110,9 +112,14 @@ document.getElementById("local").addEventListener("submit", async (e) => {
   const f = e.target;
   const r = await fetch("/auth/local", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ username: f.username.value, password: f.password.value, next }),
+    body: JSON.stringify({ username: f.username.value, password: f.password.value, next,
+                           ...(f.code.value.trim() ? { code: f.code.value.trim() } : {}) }),
   });
   const j = await r.json().catch(() => ({}));
+  if (!j.ok && j.totp) {   // von außen: zweiter Faktor verlangt, Passwort war richtig
+    document.getElementById("code-wrap").hidden = false;
+    showErr(j.error || ""); f.code.value = ""; f.code.focus(); return;
+  }
   if (j.ok && j.passwort_setzen) { altesPasswort = f.password.value; showErr(""); zeigeNeu(); }
   else if (j.ok) location.replace(j.next || "/");
   else { showErr(j.error || "Anmeldung fehlgeschlagen"); f.password.value = ""; f.password.focus(); }

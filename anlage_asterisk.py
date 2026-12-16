@@ -23,6 +23,7 @@ from flask import abort, jsonify, request, send_file
 import db
 import konferenz
 import menue
+import traefik_dyn
 import waehlplan
 from db import open_db
 from geheim import Geheim
@@ -851,6 +852,35 @@ def aufnahme_registrieren(app, an: AsteriskAnlage, demo: bool, cfgdir: Path, ver
         "raeume_aufzeichnen": lambda: any(r.get("aufzeichnen") for r in an.daten().konferenzen)})
 
 
+def gateway_namen_setzen(cfgdir: Path, domains: list[str], client=None) -> bool:
+    """Nach einem Zertifikat: SIP_GW_NAME und SIP_PUBLIC_DOMAIN = erster Name, über den Agent (er legt Kamailio neu an,
+    dann startet es mit WITH_EXT). Nur bei Abweichung von der Umgebung von cme-web (kommt aus .env), sonst würde jede Verlängerung Gespräche abbrechen
+    (ein erneuertes Zertifikat übernimmt Kamailio selbst). True, wenn der Agent gerufen wurde."""
+    if not domains:
+        return False
+    name = domains[0]
+    if name.startswith("*."):               # Platzhalter taugt nicht als Name des Gateways
+        return False
+    if client is None:
+        url = os.environ.get("AGENT_URL", "").strip()
+        if not url:
+            return False
+        import dienste
+        client = dienste.Client(url, os.environ.get("AGENT_TOKEN", ""))
+    if name == os.environ.get("SIP_GW_NAME") and name == os.environ.get("SIP_PUBLIC_DOMAIN"):
+        return False        # web wird mit den Werten aus .env erzeugt: stimmen sie, ist alles gesetzt
+    client.aufruf("PUT", "/umgebung", {"SIP_GW_NAME": name, "SIP_PUBLIC_DOMAIN": name}, zeitlimit=180)
+    return True
+
+
+def acme_haken_setzen(cfgdir: Path) -> None:
+    """Nach jedem Zertifikat (und beim Start): erst die Datei für Traefik, zuletzt das Gateway (der Agent erzeugt dabei
+    auch cme-web neu, alles davor muss also schon erledigt sein)"""
+    import acme
+    acme.nach_ausstellung[:] = [lambda _domains: traefik_dyn.aktualisieren(cfgdir),
+                                lambda domains: gateway_namen_setzen(cfgdir, domains)]
+
+
 def register(app, router, demo: bool, cfgdir: Path) -> None:
     """Ersetzt im Betrieb ohne CME den größten Teil von cme_web.create_app"""
     import acme
@@ -870,6 +900,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     portal.register(app, router, demo, cfgdir)
     phoneapp.register(app, router, demo, cfgdir)
     acme.register(app, demo, cfgdir, Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push")))
+    traefik_dyn.aktualisieren(cfgdir)    # Installation: Router und Zertifikat für Traefik (sonst nichts)
+    acme_haken_setzen(cfgdir)
     mobil, postfaecher = app.config["PHONEAPP_MOBILE"], app.config["VOICEMAIL"]
     app_gemeldet = mobil["app_registered"]
 
@@ -899,6 +931,10 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     @app.get("/static/dienste.js")
     def anlage_dienste_js():            # ohne AGENT_URL gibt es die API nicht, die Datei meldet das und bleibt still
         return send_file(BASE / "static" / "dienste.js", mimetype="text/javascript", max_age=0)
+
+    @app.get("/static/zugriff.js")
+    def anlage_zugriff_js():            # Karte „Anmeldung und Zugriff“; ohne eigenes Passwort gibt es die API nicht (404)
+        return send_file(BASE / "static" / "zugriff.js", mimetype="text/javascript", max_age=0)
 
     @app.get("/static/menue.js")
     def anlage_menue_js():      # Editor der Ansagemenüs; mit CME liefert ihn vmapps aus

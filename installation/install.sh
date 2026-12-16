@@ -14,11 +14,12 @@
 # Umgebung (vor allem für Tests):
 #   CME_ZIEL            Installationsordner (/opt/cme-anlage)
 #   CME_QUELLE          Verzeichnis oder URL statt GitHub: <CME_QUELLE>/versionen.json (Antwort der GitHub-API
-#                       /commits) und <CME_QUELLE>/<sha>/docker-compose.yml – wie im Agent (agent.py)
+#                       /commits) und <CME_QUELLE>/<sha>/docker-compose.yml und traefik.yml – wie im Agent (agent.py)
 #   IMAGE_PREFIX        Registry und Namensraum der Images (ghcr.io/twiederh). Ob ein Image existiert, fragt das
 #                       Skript immer bei dieser Registry (HEAD auf das Manifest), auch mit CME_QUELLE; ghcr.io anonym
 #                       mit Token, andere ohne Anmeldung. AGENT_REGISTRY_HTTP=1: http statt https (lokale Registry).
 #   CME_PRUEFUNG_ARCH=0 Prüfung auf x86-64 abschalten (Test auf arm64)
+#   TRAEFIK_IMAGE       anderes Traefik-Image (Test: Spiegel in der lokalen Registry); landet in .env
 #   CME_OS_RELEASE      Pfad statt /etc/os-release;  CME_MEMINFO  Pfad statt /proc/meminfo
 #   CME_LOG             Protokoll (/var/log/cme-anlage-install.log)
 #   CME_GESUND_WARTEN   Sekunden bis cme-web /healthz beantworten muss (300)
@@ -47,7 +48,7 @@ UA=cme-anlage-install
 # Ports der Anlage (Entwurf §4.1 und installation/docker-compose.yml); dazu TCP WEB_PORT (8080)
 PORTS_TCP=(80 443 5060 5061 5062 8092)
 WEB_PORT_PRUEFEN=8080
-PORTS_UDP=(5060 5062 5064 5066 5068 5074 5080)
+PORTS_UDP=(5060 5062 5064 5066 5067 5068 5074 5080)   # 5067: SIP über UDP von außen (Kamailio mit Zertifikat)
 PORTS_UDP_BEREICH=(40000 40399)
 # Prozesse der Anlage, die beim zweiten Lauf schon auf ihren Ports sitzen dürfen
 EIGENE_PROZESSE=(docker-proxy kamailio rtpengine python3 python)
@@ -111,13 +112,15 @@ anlage_laeuft() {
 }
 
 pruefe_ports() {
-    local eigene=0 belegt=() proto zeile port prozess p
+    local eigene=0 belegt=() proto zeile port prozess p liste
     WEB_PORT_PRUEFEN=$(env_wert WEB_PORT)          # .env gilt (zweiter Lauf), sonst Umgebung wie in schreibe_env
     WEB_PORT_PRUEFEN=${WEB_PORT_PRUEFEN:-${WEB_PORT:-8080}}
     [[ $WEB_PORT_PRUEFEN =~ ^[0-9]{1,5}$ ]] || fehler "Ungültiger WEB_PORT: $WEB_PORT_PRUEFEN"
     iproute_noetig ss
     anlage_laeuft && eigene=1
     for proto in tcp udp; do
+        # -l zeigt bei UDP die gebundenen (UNCONN) Sockets. Scheitert ss (zu alt für -H), nicht „Ports frei“ melden.
+        liste=$(ss -Hln"${proto:0:1}"p 2>&1) || fehler "Portprüfung (${proto^^}) gescheitert: ss -Hln${proto:0:1}p meldet: ${liste:0:200}"
         while IFS= read -r zeile; do
             [ -n "$zeile" ] || continue
             port=$(awk '{print $4}' <<<"$zeile")
@@ -131,7 +134,7 @@ pruefe_ports() {
                 done
             fi
             belegt+=("${proto^^} $port (${prozess:-unbekannter Prozess})")
-        done < <(ss -Hln"${proto:0:1}"p 2>/dev/null)
+        done <<<"$liste"
     done
     if [ "${#belegt[@]}" -gt 0 ]; then
         meldung "Diese Ports braucht die Anlage, sie sind belegt:"
@@ -265,6 +268,14 @@ compose_adresse() {
     fi
 }
 
+traefik_adresse() {
+    if [ -n "$CME_QUELLE" ]; then
+        printf '%s/%s/traefik.yml' "${CME_QUELLE%/}" "$1"
+    else
+        printf 'https://raw.githubusercontent.com/%s/%s/installation/traefik/traefik.yml' "$GITHUB_REPO" "$1"
+    fi
+}
+
 declare -A REGISTRY_TOKEN=()
 REGISTRY_FEHLER=""
 
@@ -335,6 +346,17 @@ compose_holen() {
     adresse=$(compose_adresse "$sha")
     quelle_holen "$adresse" >"$ziel.neu" || { rm -f "$ziel.neu"; fehler "Compose-Datei der Version ${sha:0:7} nicht erreichbar ($adresse)."; }
     grep -q '^services:' "$ziel.neu" || { rm -f "$ziel.neu"; fehler "Unerwarteter Inhalt statt der Compose-Datei ($adresse)."; }
+    chmod 0644 "$ziel.neu"
+    mv "$ziel.neu" "$ziel"
+}
+
+# Statische Konfiguration von Traefik nach <CME_ZIEL>/traefik/traefik.yml (der Stack bindet sie ein)
+traefik_holen() {
+    local sha=$1 ziel="$CME_ZIEL/traefik/traefik.yml" adresse
+    adresse=$(traefik_adresse "$sha")
+    mkdir -p "$CME_ZIEL/traefik"
+    quelle_holen "$adresse" >"$ziel.neu" || { rm -f "$ziel.neu"; fehler "Traefik-Konfiguration der Version ${sha:0:7} nicht erreichbar ($adresse)."; }
+    grep -q '^entryPoints:' "$ziel.neu" || { rm -f "$ziel.neu"; fehler "Unerwarteter Inhalt statt der Traefik-Konfiguration ($adresse)."; }
     chmod 0644 "$ziel.neu"
     mv "$ziel.neu" "$ziel"
 }
@@ -432,7 +454,7 @@ schreibe_env() {
     local tag=$1 host=$2 netz=$3 datei="$CME_ZIEL/.env" k neu
     mkdir -p "$CME_ZIEL"
     local schluessel=(IMAGE_PREFIX IMAGE_TAG CME_ZIEL HOST_IP NETZ SIP_DOMAIN WEB_PORT COMPOSE_PROFILES
-                      AMI_SECRET CME_SECRET_KEY AGENT_TOKEN)
+                      AMI_SECRET CME_SECRET_KEY AGENT_TOKEN TRAEFIK_IMAGE)
     declare -A wert=(
         [IMAGE_PREFIX]=${IMAGE_PREFIX:-$STANDARD_PREFIX} [IMAGE_TAG]=$tag [CME_ZIEL]=$CME_ZIEL [HOST_IP]=$host
         [NETZ]=$netz [SIP_DOMAIN]=$host [WEB_PORT]=${WEB_PORT:-8080} [COMPOSE_PROFILES]=""
@@ -448,6 +470,8 @@ schreibe_env() {
         env_hat "$k" && continue
         case "$k" in
             AMI_SECRET | CME_SECRET_KEY | AGENT_TOKEN) env_zeile "$k" "$(geheimnis)" >>"$neu" ;;
+            # Testhilfe (Traefik aus einer lokalen Registry): nur wenn gesetzt, sonst gilt das feste Tag der Compose-Datei
+            TRAEFIK_IMAGE) [ -z "${TRAEFIK_IMAGE:-}" ] || env_zeile "$k" "$TRAEFIK_IMAGE" >>"$neu" ;;
             IMAGE_TAG | HOST_IP | NETZ | SIP_DOMAIN)
                 [ -n "${wert[$k]}" ] || { rm -f "$neu"; fehler "Wert für $k fehlt."; }
                 env_zeile "$k" "${wert[$k]}" >>"$neu" ;;
@@ -593,6 +617,15 @@ main() {
         meldung "Version: ${tag:0:7}"
     fi
     [ -f "$CME_ZIEL/docker-compose.yml" ] || compose_holen "$tag"
+    if [ -d "$CME_ZIEL/traefik/traefik.yml" ] && [ ! -L "$CME_ZIEL/traefik/traefik.yml" ]; then
+        # Ordner statt Datei: legt Docker an, wenn traefik ohne die Datei gestartet wurde (Update von B1 durch den
+        # Agent von B1); der Container hängt ihn dann ein, deshalb unten up -d mit --force-recreate für traefik
+        rm -rf "$CME_ZIEL/traefik/traefik.yml"
+        TRAEFIK_NEU_ERZEUGEN=1
+    fi
+    if [ ! -f "$CME_ZIEL/traefik/traefik.yml" ] && grep -q '^  traefik:' "$CME_ZIEL/docker-compose.yml"; then
+        traefik_holen "$tag"      # Stände vor B2 (Compose-Datei ohne Dienst traefik) brauchen sie nicht
+    fi
     host=$(env_wert HOST_IP)
     [ -n "$host" ] || host=$(host_ip)
     netz=$(env_wert NETZ)
@@ -607,6 +640,9 @@ main() {
     passwort=$(einmal_passwort_ablegen)
     meldung "Starte die Anlage …"
     compose up -d --remove-orphans || fehler "Die Anlage lässt sich nicht starten ('docker compose -p $PROJEKT ps' zeigt den Stand)."
+    if [ "${TRAEFIK_NEU_ERZEUGEN:-0}" = 1 ]; then
+        compose up -d --force-recreate --no-deps traefik || fehler "Traefik lässt sich nicht neu erzeugen ('docker compose -p $PROJEKT logs traefik')."
+    fi
     web_port=$(env_wert WEB_PORT)
     web_port=${web_port:-8080}
     meldung "Warte auf die Verwaltung (höchstens $((GESUND_WARTEN / 60)) min) …"
@@ -618,8 +654,10 @@ main() {
     if ist_privat "$host"; then
         meldung "  Verwaltung:    http://$host:$web_port"
     else
-        meldung "  Verwaltung:    http://$host:$web_port – öffentliche Adresse: Port $web_port in der Firewall des"
-        meldung "                 Anbieters nur für die eigene Adresse öffnen oder per SSH-Tunnel zugreifen."
+        meldung "  Verwaltung:    öffentliche Adresse $host – Zugriff per SSH-Tunnel:"
+        meldung "                   ssh -L 8080:$host:$web_port <benutzer>@$host"
+        meldung "                 dann im Browser http://localhost:8080 (Port $web_port in der Firewall des Anbieters"
+        meldung "                 geschlossen lassen; von außen lehnt die Verwaltung ohne HTTPS ab)."
     fi
     if [ -n "$passwort" ]; then
         meldung "  Benutzer:      admin"
@@ -628,13 +666,14 @@ main() {
         meldung "  Anmeldung mit dem eigenen Passwort (unverändert)."
     fi
     meldung "  Ports für Telefone und Apps (Firewall des Anbieters): TCP/UDP 5062, UDP 5080, UDP 40000-40399;"
-    meldung "  später für Zertifikat und Zugang von außen: TCP 80, 443, 5061."
+    meldung "  für Zertifikat und Zugang von außen: TCP 80 und 443 (Traefik); sobald ein Zertifikat da ist"
+    meldung "  TCP 5060 und 5061 (SIP über TCP und TLS) und UDP 5067 (SIP über UDP, am Router UDP 5060 → 5067)."
     meldung "  Protokoll dieser Installation: $CME_LOG (enthält das Einmal-Passwort)."
     meldung "  Bitte nach dem ersten Anmelden löschen: rm $CME_LOG"
 }
 
 NUR_ERLAUBT=(pruefe_system pruefe_ressourcen pruefe_ports waehle_version schreibe_env einmal_passwort freies_netz
-             host_ip env_wert version_schreiben compose_holen einmal_passwort_ablegen docker_installieren hilfsprogramme)
+             host_ip env_wert version_schreiben compose_holen traefik_holen einmal_passwort_ablegen docker_installieren hilfsprogramme)
 
 if [ "${1:-}" = --nur ]; then
     f=${2:-}
