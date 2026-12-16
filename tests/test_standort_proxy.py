@@ -5,6 +5,8 @@ d = tempfile.mkdtemp()
 os.environ.update(ANLAGE="asterisk", CME_ANMELDUNG="offen", CME_DEMO="", VM_CONFIG_DIR=d + "/cfg", PHONEAPP_DATA_DIR=d + "/push",
                   VM_SPOOL_DIR=d + "/spool", VM_HOST_IP="192.168.1.110", SIP_DOMAIN="anlage.test", VM_AMI_SECRET="probe", SIP_GW_NAME="",
                   NOTRUF_TEST="9110", IMAGE_TAG="abc123")
+os.environ.pop("WG_ZENTRALE_PUB", None)
+ZPUB = Path(d) / "push" / "wg" / "zentrale.pub"      # schreibt der Dienst wg der Zentrale
 os.environ.pop("CME_HOST", None)
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
@@ -58,6 +60,21 @@ for schlecht in ("abc", "", None, 5, "A" * 44, "A" * 42 + "B=", base64.b64encode
         check(True, f"Schlüssel {str(schlecht)[:10]!r} abgelehnt")
 check(conn.execute("SELECT proxy FROM standort WHERE id = 1").fetchone()[0] == 0, "nach Fehlern nichts gespeichert")
 
+# --- Tunnel der Zentrale noch nicht bereit: zentrale.pub fehlt oder ist leer ---
+for inhalt in (None, "", "\n"):
+    if inhalt is not None:
+        ZPUB.parent.mkdir(parents=True, exist_ok=True)
+        ZPUB.write_text(inhalt)
+    try:
+        standort_proxy.einrichten(conn, 1, schluessel(1))
+        check(False, f"zentrale.pub {inhalt!r}: abgelehnt")
+    except standort_proxy.TunnelNichtBereit as e:
+        check("noch nicht bereit" in str(e), f"zentrale.pub {inhalt!r}: abgelehnt")
+r = c.post("/api/anlage/standort/1/proxy", json={"wg_pub": schluessel(1)})
+check(r.status_code == 503 and "Tunnel der Zentrale" in r.get_json()["error"], f"POST ohne zentrale.pub: 503 {r.get_json()}")
+check(conn.execute("SELECT proxy FROM standort WHERE id = 1").fetchone()[0] == 0, "ohne zentrale.pub nichts gespeichert")
+ZPUB.write_text(schluessel(42) + "\n")
+
 # --- Adressen und Token ---
 s2 = put("standort", "neu", name="Lager", vorwahl="06187")["id"]
 s3 = put("standort", "neu", name="Laden", vorwahl="06181")["id"]
@@ -65,7 +82,8 @@ a = standort_proxy.einrichten(conn, 1, schluessel(1))
 b = standort_proxy.einrichten(conn, s2, schluessel(2))
 check((a["wg_ip"], b["wg_ip"]) == ("10.99.0.2", "10.99.0.3"), f"Adressen {a['wg_ip']} {b['wg_ip']}")
 check(len(a["token"]) == 64 and int(a["token"], 16) >= 0 and a["token"] != b["token"], "Token 64 hex, verschieden")
-check(a["zentrale_wg_ip"] == "10.99.0.1" and a["sip_domain"] == "anlage.test" and "zentrale_pub" in a, "Antwort vollständig")
+check(a["zentrale_wg_ip"] == "10.99.0.1" and a["sip_domain"] == "anlage.test" and a["zentrale_pub"] == schluessel(42),
+      "Antwort vollständig, Schlüssel der Zentrale aus zentrale.pub")
 alles = " ".join(str(v) for r in conn.execute("SELECT * FROM standort") for v in tuple(r))
 check(a["token"] not in alles and b["token"] not in alles, "Token nirgends in der Tabelle")
 check(standort_proxy.zu_token(conn, a["token"]) == 1 and standort_proxy.zu_token(conn, b["token"]) == s2, "zu_token findet")

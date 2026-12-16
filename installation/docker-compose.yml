@@ -19,7 +19,9 @@
 #   SIP_PUBLIC_IP (öffentliche Adresse für rtpengine, nur nötig, wenn SIP_GW_NAME über 1.1.1.1 nicht auflösbar ist;
 #   nur von Hand in .env), PUSH_ZENTRALE_URL (zentraler Push-Dienst für Installationen ohne eigenen APNs-Schlüssel,
 #   Standard https://push.wiederhol.de; nur von Hand in .env, nicht über den Agent).
-# Ports auf dem Host: TCP 80 und 443 (Traefik), TCP WEB_PORT, UDP 5074 (Anmeldungen der Apps), TCP/UDP 5062 (Geräte), UDP 5064, 5066, 5068,
+#   STANDORTE (1 = Dienst wg läuft, Tunnel zu Standort-Proxys), WG_NETZ (Tunnelnetz, Standard 10.99.0); beide setzt
+#   künftig cme-web über den Agent.
+# Ports auf dem Host: TCP 80 und 443 (Traefik), TCP WEB_PORT, UDP 51820 (wg, nur mit Standorten), UDP 5074 (Anmeldungen der Apps), TCP/UDP 5062 (Geräte), UDP 5064, 5066, 5068,
 # 5080, 40000-40399. Der Agent hat keinen Port auf dem Host (nur ${NETZ}.13:9095 im internen Netz).
 name: cme
 
@@ -62,6 +64,7 @@ services:
       SPRACHE_HOST: ${NETZ}.12
       VM_REC_DIR: /data/recordings          # fertige Aufnahmen (Recorder)
       AUFNAHME_EINGANG: /data/aufnahme      # Eingang des Recorders: hier legt cme-web <id>.info.json ab
+      WG_NETZ: ${WG_NETZ:-10.99.0}          # Tunnelnetz der Standort-Proxys (wie Dienst wg)
       AGENT_URL: http://${NETZ}.13:9095     # Dienste-Agent (Status, Protokoll, Neustart, Module, Update, Sicherung)
       AGENT_TOKEN: ${AGENT_TOKEN:?AGENT_TOKEN setzen}
       TZ: Europe/Berlin
@@ -256,6 +259,25 @@ services:
       TZ: Europe/Berlin
     volumes:
       - softphone:/data
+
+  # Tunnel zu den Standort-Proxys (WireGuard, UDP 51820 im Host-Netz, wg0 = ${WG_NETZ}.1). Schlüssel und Peers im
+  # Volume softphone (wg/, peers.conf schreibt cme-web). Ohne Standorte (STANDORTE nicht 1) beendet sich der Dienst
+  # sofort mit Exit 0 und bleibt aus (restart: on-failure); den ersten Standort schaltet cme-web über den Agent ein.
+  wg:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-kamailio:${IMAGE_TAG:?IMAGE_TAG = Commit-SHA der Version}
+    container_name: cme-anlage-wg
+    entrypoint: ["/usr/local/bin/wg.sh", "zentrale"]
+    network_mode: host
+    cap_add: [NET_ADMIN]
+    restart: on-failure
+    environment:
+      STANDORTE: ${STANDORTE:-}
+      WG_NETZ: ${WG_NETZ:-10.99.0}
+      TZ: Europe/Berlin
+    volumes:
+      - softphone:/data/push
+    depends_on:
+      - web   # erst cme-web: es füllt das leere Volume softphone (Besitzer uid 10001)
 
   # Dienste-Agent (agent.py): einziger Dienst mit Zugriff auf Docker. Läuft als root (docker.sock, .env mit 0600).
   # Das Installationsverzeichnis liegt unter demselben Pfad im Container wie auf dem Host, damit `docker compose`

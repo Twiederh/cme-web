@@ -9,6 +9,8 @@
   const zeit = (s) => { const d = new Date(s); return isNaN(d) ? "" : d.toLocaleString("de-DE"); };
   const mb = (n) => (n / 1048576).toFixed(1).replace(".", ",") + " MB";
   const kurz = (sha) => String(sha || "").slice(0, 7);
+  // Dienst wg (Tunnel zu Standort-Proxys) beendet sich ohne Standorte mit Exit 0: kein Fehler
+  const ruht = (d) => d.dienst === "wg" && d.zustand === "exited" && /\(0\)/.test(d.status || "");
 
   function render() {
     if (!D) return;
@@ -43,7 +45,7 @@
     <h3>Dienste</h3><div class="body">${st.dienste_fehler ? `<div class="msg bad">${esc(st.dienste_fehler)}</div>` : ""}
       <table><thead><tr><th>Dienst</th><th>Zustand</th><th>Seit</th><th></th></tr></thead><tbody>
       ${dienste.map(d => `<tr><td class="mono">${esc(d.dienst)}</td>
-        <td>${badge(d.zustand === "running" && (!d.gesundheit || d.gesundheit === "healthy") ? "ok" : "bad", [d.zustand, d.gesundheit].filter(Boolean).join(", "))}${d.neustarts ? ` <span class="muted">${esc(d.neustarts)} Neustarts</span>` : ""}</td>
+        <td>${ruht(d) ? badge("ok", "aus (keine Standorte)") : badge(d.zustand === "running" && (!d.gesundheit || d.gesundheit === "healthy") ? "ok" : "bad", [d.zustand, d.gesundheit].filter(Boolean).join(", "))}${d.neustarts ? ` <span class="muted">${esc(d.neustarts)} Neustarts</span>` : ""}</td>
         <td>${esc(d.start ? zeit(d.start) : "")}</td>
         <td><button type="button" class="small" data-d="neustart" data-dienst="${esc(d.dienst)}" ${dis}>Neustart</button>
           <button type="button" class="small" data-d="protokoll" data-dienst="${esc(d.dienst)}">Protokoll</button></td></tr>`).join("")}</tbody></table>

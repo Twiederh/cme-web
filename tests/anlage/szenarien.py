@@ -2984,6 +2984,46 @@ def d9_klingelt_laenger(lab):
     return f"ok, angenommen nach {time.time() - start:.0f} s"
 
 
+# --- Standort-Proxy (Abläufe P): nur mit STANDORT (los.sh setzt es und koppelt den zweiten Standort) ---
+STANDORT_WG = Path("/standort-wg")      # Volume von standort-wg (WG_DATA)
+
+
+def tunnel() -> dict:
+    """los.sh pingt aus dem Netzwerkraum des Standorts die Zentrale (10.99.0.1) und liest den letzten Handshake"""
+    datei = STANDORT_WG / "pruefung"
+    datei.unlink(missing_ok=True)
+    print("TUNNELPRUEFEN", flush=True)
+    warten(datei.exists, "los.sh beantwortet TUNNELPRUEFEN nicht", 15)
+    return dict(z.split("=", 1) for z in datei.read_text().split() if "=" in z)
+
+
+def tunnel_wird(ping: str, sekunden: float) -> dict:
+    ende = time.time() + sekunden
+    while (t := tunnel())["ping"] != ping:
+        check(time.time() < ende, f"Tunnel: Ping {t['ping']} statt {ping} nach {sekunden:.0f} s ({t})")
+        time.sleep(1)
+    return t
+
+
+@scenario
+def p0_tunnel(lab):
+    """Tunnel Zentrale <-> Standort steht, Abruf der Standortdaten läuft, Tunnel aus und wieder an"""
+    t = tunnel_wird("ok", 30)
+    check(t.get("handshake", "0").isdigit() and int(t["handshake"]) > 0, f"kein Handshake in wg show ({t})")
+    notruf = STANDORT_WG / "notruf.json"
+    warten(notruf.exists, "notruf.json fehlt nach 70 s", 70)
+    daten = json.loads(notruf.read_text())
+    check(daten.get("ok") is True and "absender" in daten, f"notruf.json: {daten}")
+    check(notruf.stat().st_mode & 0o777 == 0o600, f"notruf.json mit Rechten {notruf.stat().st_mode & 0o777:o}")
+    try:
+        print("TUNNELAUS", flush=True)
+        tunnel_wird("fehler", 10)
+    finally:
+        print("TUNNELAN", flush=True)
+    tunnel_wird("ok", 20)
+    return f"ok, Handshake {time.time() - int(t['handshake']):.0f} s alt"
+
+
 def anrufen(number: str, dauer: float = 600) -> None:
     lab = Lab()
     try:
@@ -3061,6 +3101,9 @@ def main(args: list[str]) -> int:
     for name in args or [n for n in SCENARIOS if AMT or n[0] == "S"]:
         if os.environ.get("OHNE_EXT") and name[0] == "D":
             print(f"{name} übersprungen (ohne Zugang von außen)", flush=True)
+            continue
+        if not os.environ.get("STANDORT") and name[0] == "P":
+            print(f"{name} übersprungen (ohne zweiten Standort, STANDORT nicht gesetzt)", flush=True)
             continue
         lab, f = Lab(), SCENARIOS[name]
         try:

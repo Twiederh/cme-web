@@ -2,6 +2,7 @@
 import json
 import os
 import time
+from pathlib import Path
 import urllib.error
 import urllib.request
 
@@ -14,6 +15,11 @@ TELEFONE = {"LABgig": "21"}
 # Adressen <name>@anlage.test (Tab Benutzer, Abläufe D). notruf zeigt absichtlich auf 110: Ein Anruf von draußen
 # darf trotzdem nie den Notruf erreichen (Ablauf D7).
 ADRESSEN = {"anna@anlage.test": "21", "notruf@anlage.test": "110"}
+# Zweiter Standort mit Proxy (Abläufe P): Kopplung wie später die Oberfläche (T2). los.sh gibt den öffentlichen
+# Schlüssel des Proxys als STANDORT_PUB, standort.json landet im Volume, das standort-wg unter /data/wg sieht.
+STANDORT_NAME = "Außenstelle"
+STANDORT_WG = Path("/standort-wg")
+STANDORT_ID = 0
 
 
 def ruf(methode: str, pfad: str, daten=None, schluessel: str = "") -> dict:
@@ -56,6 +62,9 @@ def einrichten() -> tuple[str, dict[str, tuple[str, str]]]:
         time.sleep(1)
     else:
         raise RuntimeError(ruf("GET", "/api/anlage")["meldung"])
+    if os.environ.get("STANDORT_PUB"):
+        global STANDORT_ID
+        STANDORT_ID = standort_koppeln()
     key = ruf("GET", "/api/phoneapp")["token"]
     kennwort = {}
     for name, nr in GERAETE.items():
@@ -66,3 +75,29 @@ def einrichten() -> tuple[str, dict[str, tuple[str, str]]]:
             ruf("POST", f"/api/phoneapp/mobiles/{name}/password", {})
         kennwort[name] = (nr, ruf("GET", f"/api/phoneapp/mobiles/{name}/zugang")["password"])
     return key, kennwort
+
+
+def standort_koppeln() -> int:
+    """Standort „Außenstelle“ anlegen und mit dem Proxy koppeln; standort.json für standort-wg. Gibt die ID zurück."""
+    da = ruf("GET", "/api/anlage")
+    sid = next((x["id"] for x in da["standorte"] if x["name"] == STANDORT_NAME), None)
+    if sid is None:
+        sid = ruf("PUT", "/api/anlage/standort/neu", {"name": STANDORT_NAME, "vorwahl": "6181", "notruf_leitung": None})["id"]
+    for _ in range(60):                       # der Dienst wg der Zentrale legt seinen Schlüssel beim Start ab
+        try:
+            k = ruf("POST", f"/api/anlage/standort/{sid}/proxy", {"wg_pub": os.environ["STANDORT_PUB"]})
+            break
+        except RuntimeError as e:
+            if ": 503 " not in str(e):
+                raise
+            time.sleep(1)
+    else:
+        raise RuntimeError("Tunnel der Zentrale nicht bereit (zentrale.pub fehlt)")
+    kopplung = {"zentrale_url": WEB, "token": k["token"], "wg_ip": k["wg_ip"], "zentrale_pub": k["zentrale_pub"],
+                "zentrale_wg_ip": k["zentrale_wg_ip"], "endpunkt": f"{HOST_IP}:51820", "sip_domain": k["sip_domain"]}
+    tmp = STANDORT_WG / ".standort.json.tmp"
+    tmp.unlink(missing_ok=True)
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+        json.dump(kopplung, f)
+    tmp.replace(STANDORT_WG / "standort.json")
+    return sid

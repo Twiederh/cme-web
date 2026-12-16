@@ -47,7 +47,7 @@ from pathlib import Path
 from socketserver import ThreadingMixIn
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
-DIENSTE = ("web", "asterisk", "kamailio", "rtpengine", "relay", "sprache", "recorder", "whisper", "traefik", "agent")
+DIENSTE = ("web", "asterisk", "kamailio", "rtpengine", "relay", "wg", "sprache", "recorder", "whisper", "traefik", "agent")
 MODULE = {"sprache": "sprache", "aufzeichnung": "recorder", "abschrift": "whisper"}
 WHISPER_URL = "http://whisper:9000"      # in die .env, solange das Modul abschrift an ist
 UMGEBUNG_ERLAUBT = ("SIP_DOMAIN", "CME_PUBLIC_URL", "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD",
@@ -388,10 +388,14 @@ class Agent:
         """Dienste, die mit diesen Einstellungen laufen sollen, ohne den Agent selbst. Dienste aus Profilen nur,
         wenn das Modul an ist: Ein ausdrücklich genannter Dienst würde sein Profil sonst einschalten."""
         dienste = [d for d in KERN if d != "agent" and (d != "traefik" or self._hat_dienst("traefik"))]
+        # wg (Tunnel zu Standort-Proxys) beendet sich ohne Standorte selbst; ältere Versionen kennen ihn nicht
+        if self._hat_dienst("wg"):
+            dienste.insert(dienste.index("relay") + 1, "wg")
         return dienste + [MODULE[m] for m in self._module(env)]
 
     def _hat_dienst(self, name):
-        """Kennt die Compose-Datei, die gerade gilt, diesen Dienst? (Versionen vor B2 haben traefik nicht.)"""
+        """Kennt die Compose-Datei, die gerade gilt, diesen Dienst? (Versionen vor B2 haben traefik nicht, vor dem
+        Standort-Proxy wg nicht.)"""
         try:
             text = self.compose_datei.read_text(encoding="utf-8")
         except OSError:

@@ -1,6 +1,9 @@
 # Testanlage auf einem Rechner ohne LAN-Adresse (Docker Desktop): alles im internen Netz, HOST_IP = ${NETZ}.20.
 # Nur zusammen mit docker-compose.anlage.yml, siehe los.sh. Die Dienste des Host-Netzes teilen sich einen Netzwerkraum,
 # dort laufen auch cme-web (Kamailio erreicht es unter HOST_IP) und die Test-Telefone.
+# Zweiter Standort (Standort-Proxy): Netz standort (${STANDORT_NETZ}.0/24, das LAN des Standorts), Netzwerkraum
+# standort-netz (.2 im LAN, ${NETZ}.40 im Netz anlage als „Internet“) mit dem Tunnel standort-wg, Fritz!Box-Attrappe .30.
+# Images heißen nach dem Projekt (PROJEKT, Standard anlagetest): parallele Läufe bauen sich nichts gegenseitig um.
 name: anlagetest
 
 services:
@@ -13,10 +16,12 @@ services:
     networks:
       anlage:
         ipv4_address: ${NETZ:-172.30.77}.20
+      standort:                 # hier binden die Test-Telefone des Standorts (hinter dem Proxy)
+        ipv4_address: ${STANDORT_NETZ:-172.30.81}.20
 
   anlage-web:
     build: .
-    image: anlagetest-web
+    image: ${PROJEKT:-anlagetest}-web
     container_name: !reset null
     network_mode: service:netz
     networks: !reset null
@@ -29,13 +34,13 @@ services:
                                   # während der Ansage bricht sie hörbar früher ab (Ablauf M10)
   anlage-asterisk:
     build: ./asterisk
-    image: anlagetest-asterisk
+    image: ${PROJEKT:-anlagetest}-asterisk
     container_name: !reset null
     ports: !reset []
     cpuset: "0"                 # ein Kern: Wettläufe in Asterisk fallen auf (Ablauf A14)
   anlage-kamailio:
     build: ./kamailio
-    image: anlagetest-kamailio
+    image: ${PROJEKT:-anlagetest}-kamailio
     container_name: !reset null
     network_mode: !override service:netz
     # Zugang von außen (WITH_EXT, Abläufe D): selbstsigniertes Zertifikat für sip.anlage.test bei jedem Start
@@ -46,24 +51,32 @@ services:
       TLS_CERT_DIR: /tls
   anlage-rtpengine:
     build: ./rtpengine
-    image: anlagetest-rtpengine
+    image: ${PROJEKT:-anlagetest}-rtpengine
     container_name: !reset null
     network_mode: !override service:netz
     environment:
       SIP_PUBLIC_IP: ${HOST_IP}        # Schnittstelle "ext" für Anrufe nach/von draußen (Abläufe D), ohne DNS-Abfrage
+  wg:                           # Tunnel der Zentrale, im Netzwerkraum der Anlage wie Kamailio
+    image: ${PROJEKT:-anlagetest}-kamailio
+    container_name: !reset null
+    network_mode: !override service:netz
+    restart: "no"
+    environment:
+      STANDORTE: "1"
+    depends_on: [anlage-kamailio]
   anlage-relay:
     build: ./push-relay
-    image: anlagetest-relay
+    image: ${PROJEKT:-anlagetest}-relay
     container_name: !reset null
     network_mode: !override service:netz
 
   anlage-recorder:
     build: ./recorder
-    image: anlagetest-recorder
+    image: ${PROJEKT:-anlagetest}-recorder
     container_name: !reset null
 
   amt:                          # simuliertes Amt
-    image: anlagetest-asterisk
+    image: ${PROJEKT:-anlagetest}-asterisk
     entrypoint: ["sh", "/amt/start.sh"]
     environment:
       AMI_SECRET: ${AMI_SECRET}
@@ -79,7 +92,7 @@ services:
       anlage:
         ipv4_address: ${NETZ:-172.30.77}.30
   gegenstelle:                  # Gegenstelle draußen per TLS (Abläufe D): fremd.test, gesperrt.test, a.gesperrt.test, badgesperrt.test
-    image: anlagetest-asterisk
+    image: ${PROJEKT:-anlagetest}-asterisk
     entrypoint: ["sh", "/gegenstelle/start.sh"]
     environment:
       AMI_SECRET: ${AMI_SECRET}
@@ -93,8 +106,41 @@ services:
     networks:
       anlage:
         ipv4_address: ${NETZ:-172.30.77}.32
+  standort-netz:                # Netzwerkraum des Standort-Proxys
+    image: python:3.12-slim
+    command: sleep infinity
+    init: true
+    cap_add: [NET_ADMIN]
+    networks:
+      anlage:
+        ipv4_address: ${NETZ:-172.30.77}.40
+      standort:
+        ipv4_address: ${STANDORT_NETZ:-172.30.81}.2
+  standort-wg:                  # Tunnel des Standorts (wg.sh standort), wartet auf standort.json von einrichten.py
+    image: ${PROJEKT:-anlagetest}-kamailio
+    entrypoint: ["/usr/local/bin/wg.sh", "standort"]
+    network_mode: service:standort-netz
+    cap_add: [NET_ADMIN]
+    environment:
+      WG_DATA: /data/wg
+      TZ: Europe/Berlin
+    volumes:
+      - standort-wg:/data/wg
+    depends_on: [anlage-kamailio, standort-netz]
+  fritz:                        # Fritz!Box-Attrappe im LAN des Standorts (Konto fritz1, Digest für REGISTER und INVITE)
+    image: ${PROJEKT:-anlagetest}-asterisk
+    entrypoint: ["sh", "/fritz/start.sh"]
+    environment:
+      AMI_SECRET: ${AMI_SECRET}
+      TZ: Europe/Berlin
+    volumes:
+      - ./tests/anlage/fritz:/fritz:ro
+    depends_on: [anlage-asterisk]
+    networks:
+      standort:
+        ipv4_address: ${STANDORT_NETZ:-172.30.81}.30
   sprache:                      # Spracherkennung (Vosk), aus dem cme-web-Image, Adresse wie im Stack (.12)
-    image: anlagetest-web
+    image: ${PROJEKT:-anlagetest}-web
     container_name: !reset null
     depends_on: [anlage-web]
   fremd:                        # fremdes Gerät im selben Netz
@@ -110,7 +156,7 @@ services:
         ipv4_address: ${NETZ:-172.30.77}.31
 
   test:
-    image: anlagetest-recorder    # python:3.12-slim mit ffmpeg: Abläufe R prüfen die Aufnahmen (Pegel je Kanal)
+    image: ${PROJEKT:-anlagetest}-recorder    # python:3.12-slim mit ffmpeg: Abläufe R prüfen die Aufnahmen (Pegel je Kanal)
     network_mode: service:netz
     profiles: [test]
     working_dir: /anlage
@@ -123,8 +169,21 @@ services:
       GEGENSTELLE: ${NETZ:-172.30.77}.32
       SPRACHE: ${NETZ:-172.30.77}.12:9091
       AMT_KENNWORT: ${AMI_SECRET}
+      STANDORT_NETZ: ${STANDORT_NETZ:-172.30.81}
+      FRITZ: ${STANDORT_NETZ:-172.30.81}.30
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
       - ./tests/anlage:/anlage:ro
       - recordings:/recordings:ro   # fertige Aufnahmen
       - aufnahmen:/eingang:ro       # Eingang des Recorders: bleibt nach jedem Gespräch leer
+      - standort-wg:/standort-wg    # Kopplung: einrichten.py schreibt standort.json, P0 liest notruf.json
+
+networks:
+  standort:                     # LAN des zweiten Standorts
+    ipam:
+      config:
+        - subnet: ${STANDORT_NETZ:-172.30.81}.0/24
+          ip_range: ${STANDORT_NETZ:-172.30.81}.128/25
+
+volumes:
+  standort-wg:

@@ -51,6 +51,10 @@ def _schluessel_ok(wg_pub: object) -> bool:
         return False
 
 
+class TunnelNichtBereit(RuntimeError):
+    """Der Dienst wg der Zentrale hat seinen Schlüssel noch nicht geschrieben"""
+
+
 def zentrale_pub() -> str:
     """Öffentlicher Schlüssel der Zentrale: schreibt der Dienst wg beim ersten Start (leer, solange es ihn nicht gibt)"""
     datei = Path(os.environ.get("WG_ZENTRALE_PUB", "").strip()
@@ -65,6 +69,9 @@ def einrichten(conn, standort_id: int, wg_pub: str) -> dict:
     """Proxy für den Standort einrichten (oder neu koppeln: neuer Schlüssel und Token, gleiche Tunneladresse)"""
     if not _schluessel_ok(wg_pub):
         raise ValueError("Ungültiger WireGuard-Schlüssel.")
+    pub = zentrale_pub()
+    if not pub:
+        raise TunnelNichtBereit("Tunnel der Zentrale noch nicht bereit (Dienst wg läuft nicht oder startet noch).")
     conn.execute("BEGIN IMMEDIATE")
     try:
         zeile = conn.execute("SELECT id, proxy, wg_ip FROM standort WHERE id = ?", (standort_id,)).fetchone()
@@ -84,7 +91,7 @@ def einrichten(conn, standort_id: int, wg_pub: str) -> dict:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
-    return {"wg_ip": wg_ip, "token": token, "zentrale_pub": zentrale_pub(),
+    return {"wg_ip": wg_ip, "token": token, "zentrale_pub": pub,
             "zentrale_wg_ip": f"{_netz()}.{ZENTRALE_ADRESSE}", "sip_domain": os.environ.get("SIP_DOMAIN", "").strip()}
 
 
@@ -192,6 +199,8 @@ def register(app, an) -> None:
             return jsonify(ok=False, error=str(e.args[0])), 404
         except ValueError as e:
             return jsonify(ok=False, error=str(e)), 400
+        except TunnelNichtBereit as e:
+            return jsonify(ok=False, error=str(e)), 503
         schreiben()
         return jsonify(ok=True, **antwort), 200, {"Cache-Control": "no-store"}
 

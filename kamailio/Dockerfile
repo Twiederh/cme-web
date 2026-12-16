@@ -7,12 +7,16 @@ RUN apt-get update \
       kamailio kamailio-extra-modules kamailio-utils-modules kamailio-json-modules kamailio-tls-modules \
       ca-certificates python3 \
       fail2ban nftables \
+      wireguard-tools iproute2 iputils-ping \
  && rm -rf /var/lib/apt/lists/*
 
 COPY kamailio.cfg.template /usr/local/share/kamailio/kamailio.cfg.template
 COPY passwd2htable.py /usr/local/bin/passwd2htable.py
 COPY acme2pem.py /usr/local/bin/acme2pem.py
 COPY entrypoint.sh /usr/local/bin/kamailio-entrypoint
-RUN chmod +x /usr/local/bin/kamailio-entrypoint
+# Dienst wg (Tunnel Zentrale <-> Standort-Proxy) läuft aus diesem Image: wg.sh zentrale | wg.sh standort
+COPY wg.sh /usr/local/bin/wg.sh
+COPY standort_abruf.py /usr/local/bin/standort_abruf.py
+RUN chmod +x /usr/local/bin/kamailio-entrypoint /usr/local/bin/wg.sh
 
 ENTRYPOINT ["/usr/local/bin/kamailio-entrypoint"]

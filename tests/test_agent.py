@@ -159,7 +159,7 @@ def compose(w, *args):
 
 
 # --- feste Listen ---
-check(agent.DIENSTE == ("web", "asterisk", "kamailio", "rtpengine", "relay", "sprache", "recorder", "whisper",
+check(agent.DIENSTE == ("web", "asterisk", "kamailio", "rtpengine", "relay", "wg", "sprache", "recorder", "whisper",
                         "traefik", "agent"), "DIENSTE")
 check(agent.MODULE == {"sprache": "sprache", "aufzeichnung": "recorder", "abschrift": "whisper"}, "MODULE")
 check(agent.UMGEBUNG_ERLAUBT == ("SIP_DOMAIN", "CME_PUBLIC_URL", "SMTP_HOST", "SMTP_PORT", "SMTP_USER",
@@ -237,6 +237,13 @@ check(w.env()["COMPOSE_PROFILES"] == "sprache,abschrift", ".env: COMPOSE_PROFILE
 check((w.ziel / ".env").read_text() == env_vorher.replace("COMPOSE_PROFILES=\n", "COMPOSE_PROFILES=sprache,abschrift\n")
       + "WHISPER_URL=http://whisper:9000\n", ".env: übrige Zeilen unverändert, Abschrift an: WHISPER_URL gesetzt")
 KERN_OHNE_AGENT = ["web", "asterisk", "kamailio", "rtpengine", "relay", "traefik"]
+# Dienst wg (Standort-Proxy) nur, wenn die geltende Compose-Datei ihn kennt
+_alt = (w.ziel / "docker-compose.yml").read_bytes()
+(w.ziel / "docker-compose.yml").write_bytes(_alt + b"  wg: {}\n")
+check(w.agent._dienste_ohne_agent({}) == ["web", "asterisk", "kamailio", "rtpengine", "relay", "wg", "traefik"],
+      "Compose mit wg: wg nach relay in der Dienstliste")
+(w.ziel / "docker-compose.yml").write_bytes(_alt)
+check(w.agent._dienste_ohne_agent({}) == KERN_OHNE_AGENT, "Compose ohne wg: Dienstliste wie bisher")
 check(w.docker_aufrufe()[-1] == compose(w, "up", "-d", "--remove-orphans", "--no-deps", *KERN_OHNE_AGENT, "sprache",
                                         "whisper"), "Module: up -d --remove-orphans --no-deps mit Dienstliste")
 s, _ = w.anfrage("PUT", "/module", {"an": ["sprache"]})

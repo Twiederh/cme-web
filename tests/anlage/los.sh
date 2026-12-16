@@ -6,22 +6,26 @@
 #   OHNE_EXT=1 tests/anlage/los.sh S1 A1   Kamailio ohne Zugang von außen (kein WITH_EXT, wie eine Installation
 #                                  ohne Zertifikat), Abläufe D fallen weg. Ein voller Lauf fährt danach von selbst
 #                                  S1 S4 S12 A1 E1 in diesem Modus (OHNE_KURZ).
+#   PROJEKT=anlagetest-st NETZ=172.30.82 STANDORT_NETZ=172.30.83 tests/anlage/los.sh P0
+#                                  zweiter Lauf neben einem anderen: eigenes Compose-Projekt, eigene Images,
+#                                  eigene Netze und Protokolle (Standard anlagetest, 172.30.78, 172.30.81)
 SKRIPT=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")   # absolut: der volle Lauf ruft sich nach dem cd selbst auf
 cd "$(dirname "$0")/../.." || exit 1
 # Protokolle je Modus: der angehängte Lauf ohne Zugang von außen überschreibt die des vollen Laufs nicht
-LOGS=/tmp/anlagetest${OHNE_EXT:+-ohne-ext}
-export NETZ=172.30.78 HOST_IP=172.30.78.20 SIP_DOMAIN=anlage.test
+PROJEKT=${PROJEKT:-anlagetest} NETZ=${NETZ:-172.30.78} STANDORT_NETZ=${STANDORT_NETZ:-172.30.81}
+export PROJEKT NETZ STANDORT_NETZ HOST_IP="$NETZ.20" SIP_DOMAIN=anlage.test
+LOGS=/tmp/$PROJEKT${OHNE_EXT:+-ohne-ext}
 export CME_WEB_USER=- CME_WEB_PASS=-      # verlangt die Compose-Datei, im Test ohne Anmeldung
 AMI_SECRET=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); export AMI_SECRET
 OHNE_KURZ="S1 S4 S12 A1 E1"
-dc() { docker compose --project-directory . -p anlagetest -f docker-compose.anlage.yml -f tests/anlage/docker-compose.test.yml \
+dc() { docker compose --project-directory . -p "$PROJEKT" -f docker-compose.anlage.yml -f tests/anlage/docker-compose.test.yml \
   ${OHNE_EXT:+-f tests/anlage/docker-compose.ohne-ext.yml} "$@"; }
 # Kamailio-Vorlage ohne CME mit und ohne WITH_EXT: kamailio -c (Syntax, Module, Routen). Nicht in tests/run.sh,
 # dessen Image hat kein Kamailio; hier ist das Image der Testanlage schon gebaut.
 kamailio_pruefen() {
   for ext in 0 1; do
     if aus=$(docker run --rm --network none --entrypoint sh -e ANLAGE=asterisk -e HOST_IP="$HOST_IP" -e CME_IP="$NETZ.10" \
-        -e SIP_DOMAIN="$SIP_DOMAIN" -e EXT="$ext" anlagetest-kamailio -c '
+        -e SIP_DOMAIN="$SIP_DOMAIN" -e EXT="$ext" "$PROJEKT-kamailio" -c '
         if [ "$EXT" = 1 ]; then
           mkdir -p /tls && openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=sip.anlage.test \
             -keyout /tls/key.pem -out /tls/cert.pem 2>/dev/null || exit 1
@@ -46,8 +50,19 @@ weg
 trap 'exit 130' INT TERM
 dc up -d --build --quiet-pull >"$LOGS-start.log" 2>&1 || { tail -30 "$LOGS-start.log"; exit 1; }
 kamailio_pruefen || exit 1
+# Kopplung des zweiten Standorts (bis T2 das über die Oberfläche macht): öffentlicher Schlüssel des Proxys an einrichten.py
+for _ in $(seq 30); do
+  STANDORT_PUB=$(dc exec -T standort-wg cat /data/wg/public.key 2>/dev/null) && [ -n "$STANDORT_PUB" ] && break
+  sleep 1
+done
+[ -n "${STANDORT_PUB:-}" ] || { echo "standort-wg: kein öffentlicher Schlüssel"; dc logs standort-wg | tail -10; exit 1; }
+# Tunnel prüfen (Ablauf P0): Ping zur Zentrale und letzter Handshake, Ergebnis in das Volume, das der Test liest
+tunnel_pruefen() {
+  dc exec -T standort-wg sh -c '{ if ping -c1 -W2 10.99.0.1 >/dev/null 2>&1; then echo ping=ok; else echo ping=fehler; fi
+    echo "handshake=$(wg show wg0 latest-handshakes | awk "{print \$2}")"; } >/data/wg/.pruefung.tmp && mv /data/wg/.pruefung.tmp /data/wg/pruefung'
+}
 rcdatei=$(mktemp)
-{ dc run --rm -T ${OHNE_EXT:+-e OHNE_EXT=1} test python -u szenarien.py "$@"; echo $? >"$rcdatei"; } | while IFS= read -r zeile; do
+{ dc run --rm -T ${OHNE_EXT:+-e OHNE_EXT=1} -e STANDORT=1 -e STANDORT_PUB="$STANDORT_PUB" test python -u szenarien.py "$@"; echo $? >"$rcdatei"; } | while IFS= read -r zeile; do
   case "$zeile" in
     NEUSTART) dc kill anlage-asterisk; dc start anlage-asterisk ;;
     NEUANLEGEN) dc rm -sf anlage-asterisk; dc up -d --no-deps anlage-asterisk ;;   # wie bei einem Deployment
@@ -57,6 +72,10 @@ rcdatei=$(mktemp)
     SPRACHEAUS) dc stop sprache ;;
     SPRACHEKILL) dc kill sprache ;;
     SPRACHEAN) dc start sprache ;;
+    TUNNELAUS) printf 'table inet cme-test {\n chain aus { type filter hook output priority 0; udp dport 51820 drop; }\n chain ein { type filter hook input priority 0; udp sport 51820 drop; }\n}\n' | dc exec -T standort-wg nft -f - ;;
+    TUNNELAN) dc exec -T standort-wg nft delete table inet cme-test ;;
+    TUNNELPRUEFEN) tunnel_pruefen ;;
+    KAMAILIONEU) dc restart anlage-kamailio ;;
     *) echo "$zeile" >&3 ;;
   esac >/dev/null 2>&1 </dev/null
 done 3>&1

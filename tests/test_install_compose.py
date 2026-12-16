@@ -85,7 +85,8 @@ check(dienste == set(agent.DIENSTE), f"Dienstnamen wie agent.DIENSTE ({sorted(di
 
 # Zuordnung Dienst (Installation) -> Dienst (anlage.yml)
 ALT = {"web": "anlage-web", "asterisk": "anlage-asterisk", "kamailio": "anlage-kamailio",
-       "rtpengine": "anlage-rtpengine", "relay": "anlage-relay", "sprache": "sprache", "recorder": "anlage-recorder"}
+       "rtpengine": "anlage-rtpengine", "relay": "anlage-relay", "sprache": "sprache", "recorder": "anlage-recorder",
+       "wg": "wg"}
 # Abweichungen: nur Anmeldung (Einmal-Passwort statt CME_WEB_PASS) und der Agent
 ERLAUBT_NEU = {"web": {"AGENT_URL", "AGENT_TOKEN", "TRAEFIK_IP", "VERWALTUNG_NETZE", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN",
                        "CME_ACME_SERVER", "LEGO_CA_CERTIFICATES",     # beide nur im Ende-zu-Ende-Test gesetzt
@@ -165,6 +166,19 @@ check(k_env["SIP_GW_NAME"] == "${SIP_GW_NAME:-}" and k_env["SIP_PUBLIC_DOMAIN"] 
       "kamailio: SIP_GW_NAME und SIP_PUBLIC_DOMAIN leer, solange kein Zertifikat da ist")
 check(not any(str(v).startswith("traefik:") for d_, s_ in neu["services"].items() if d_ not in ("web", "traefik")
               for v in s_.get("volumes", [])), "Volume traefik nur in web und traefik")
+
+# Tunnel zu den Standort-Proxys: aus dem Kamailio-Image, ohne Standorte aus (Exit 0, kein Neustart)
+for datei, dienste_ in (("neu", neu), ("alt", alt)):
+    g = dienste_["services"]["wg"]
+    check(g["entrypoint"] == ["/usr/local/bin/wg.sh", "zentrale"] and "/cme-kamailio:" in g["image"], f"wg ({datei}): wg.sh zentrale aus cme-kamailio")
+    check(g["network_mode"] == "host" and g["cap_add"] == ["NET_ADMIN"] and g["restart"] == "on-failure",
+          f"wg ({datei}): Host-Netz, NET_ADMIN, restart on-failure")
+    check(g["environment"] == {"STANDORTE": "${STANDORTE:-}", "WG_NETZ": "${WG_NETZ:-10.99.0}", "TZ": "Europe/Berlin"},
+          f"wg ({datei}): STANDORTE leer, WG_NETZ mit Standard")
+    check(g["volumes"] == ["softphone:/data/push"] and "ports" not in g and "profiles" not in g, f"wg ({datei}): Volume softphone, keine Ports, kein Profil")
+    check(dienste_["services"][ALT["web"] if datei == "alt" else "web"]["environment"]["WG_NETZ"] == "${WG_NETZ:-10.99.0}",
+          f"web ({datei}): WG_NETZ wie wg")
+check("wg" not in agent.KERN and "STANDORTE" not in agent.UMGEBUNG_ERLAUBT, "wg: kein Kerndienst, STANDORTE in T1 nicht über den Agent")
 
 # statische Traefik-Konfiguration: Text prüfen (kein YAML-Parser im Testimage)
 tt = open(os.path.join(ROOT, "installation", "traefik", "traefik.yml"), encoding="utf-8").read()

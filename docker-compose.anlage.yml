@@ -39,6 +39,7 @@ services:
       SPRACHE_HOST: ${NETZ:-172.30.77}.12
       VM_REC_DIR: /data/recordings          # fertige Aufnahmen (Recorder)
       AUFNAHME_EINGANG: /data/aufnahme      # Eingang des Recorders: hier legt cme-web <id>.info.json ab
+      WG_NETZ: ${WG_NETZ:-10.99.0}          # Tunnelnetz der Standort-Proxys (wie Dienst wg)
       TZ: Europe/Berlin
     volumes:
       - config:/data/asterisk
@@ -166,6 +167,25 @@ services:
       TZ: Europe/Berlin
     volumes:
       - softphone:/data
+
+  # Tunnel zu den Standort-Proxys (WireGuard, UDP 51820 im Host-Netz, wg0 = ${WG_NETZ}.1). Schlüssel und Peers im
+  # Volume softphone (wg/, peers.conf schreibt cme-web). Ohne Standorte (STANDORTE nicht 1) beendet sich der Dienst
+  # sofort mit Exit 0 und bleibt aus (restart: on-failure).
+  wg:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-kamailio:${IMAGE_TAG:-latest}
+    container_name: anlage-wg
+    entrypoint: ["/usr/local/bin/wg.sh", "zentrale"]
+    network_mode: host
+    cap_add: [NET_ADMIN]
+    restart: on-failure
+    environment:
+      STANDORTE: ${STANDORTE:-}
+      WG_NETZ: ${WG_NETZ:-10.99.0}
+      TZ: Europe/Berlin
+    volumes:
+      - softphone:/data/push
+    depends_on:
+      - anlage-web   # erst cme-web: es füllt das leere Volume softphone (Besitzer uid 10001)
 
 networks:
   anlage:
