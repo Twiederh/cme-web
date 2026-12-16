@@ -64,9 +64,12 @@ def erzeugen(netz, verwaltung_netze, extern, zertifikat):
     mw = {
         "cme-kopf": {"headers": kopf},
         "cme-rate": {"rateLimit": {"average": 10, "burst": 40}},
+        # Verwaltung lädt beim Seitenaufbau Dutzende Skripte und Abfragen: großzügiger; Anmeldeversuche von außen
+        # bremst cme-web selbst (Fehlversuchssperre).
+        "cme-rate-web": {"rateLimit": {"average": 50, "burst": 200}},
         "cme-lan": {"ipAllowList": {"sourceRange": liste}},
     }
-    web_mw = ["cme-rate", "cme-kopf"] if extern else ["cme-lan", "cme-rate", "cme-kopf"]
+    web_mw = ["cme-rate-web", "cme-kopf"] if extern else ["cme-lan", "cme-rate-web", "cme-kopf"]
     basis = {
         "cme-app": {"rule": "PathPrefix(`/client/v1/`)", "priority": 100,
                     "middlewares": ["cme-rate", "cme-kopf"], "service": "cme-web"},

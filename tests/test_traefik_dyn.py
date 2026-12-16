@@ -34,9 +34,11 @@ check("tls" not in h["routers"]["cme-web"], "web ohne tls")
 check(not any("redirectScheme" in m for m in h["middlewares"].values()), "keine Umleitung auf HTTPS")
 check("stsSeconds" not in h["middlewares"]["cme-kopf"]["headers"], "kein stsSeconds")
 check(h["middlewares"]["cme-rate"]["rateLimit"] == {"average": 10, "burst": 40}, "Ratenbegrenzung")
+check(h["middlewares"]["cme-rate-web"]["rateLimit"] == {"average": 50, "burst": 200}, "Verwaltung: großzügigere Ratenbegrenzung")
+check(h["routers"]["cme-app"]["middlewares"][0] == "cme-rate", "App-Schnittstelle: strenge Ratenbegrenzung")
 check(h["middlewares"]["cme-lan"]["ipAllowList"]["sourceRange"] == NETZE, "erlaubte Netze")
-check(h["routers"]["cme-web"]["middlewares"] == ["cme-lan", "cme-rate", "cme-kopf"], "Verwaltung nur aus LAN, mit Ratenbegrenzung")
-check(h["routers"]["cme-web-tls"]["middlewares"] == ["cme-lan", "cme-rate", "cme-kopf"], "HTTPS ebenso")
+check(h["routers"]["cme-web"]["middlewares"] == ["cme-lan", "cme-rate-web", "cme-kopf"], "Verwaltung nur aus LAN, mit Ratenbegrenzung")
+check(h["routers"]["cme-web-tls"]["middlewares"] == ["cme-lan", "cme-rate-web", "cme-kopf"], "HTTPS ebenso")
 check("cme-lan" not in h["routers"]["cme-app"]["middlewares"], "cme-app von überall")
 
 # mit Zertifikat
@@ -53,7 +55,7 @@ check(h["middlewares"]["cme-kopf"]["headers"]["frameDeny"] is True, "Kopfzeilen"
 # Verwaltung von außen
 d = doc(extern=True)
 h = d["http"]
-check(h["routers"]["cme-web"]["middlewares"] == ["cme-rate", "cme-kopf"], "extern: cme-web ohne Liste, mit Ratenbegrenzung")
+check(h["routers"]["cme-web"]["middlewares"] == ["cme-rate-web", "cme-kopf"], "extern: cme-web ohne Liste, mit Ratenbegrenzung")
 check(h["routers"]["cme-app"] == doc()["http"]["routers"]["cme-app"], "extern: cme-app unverändert")
 
 # Gateway-Adresse des Docker-Netzes (docker-proxy, z. B. IPv6-Clients) nie in der Liste
