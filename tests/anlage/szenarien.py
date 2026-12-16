@@ -978,6 +978,30 @@ def a12_zwei_leitungen_verbinden(lab):
     check(not any(g[0] == "+4930123456" for g in gesehen()), "Anrufer von draußen telefoniert über die Anlage nach draußen")
 
 
+# ---------- Echotest *43 (Testanruf des Einrichtungsassistenten) ----------
+
+@scenario
+def e1_echotest(lab):
+    a = lab.phone("LABa")
+    d = a.call("*43")
+    check(d.wait_state("up", 5), f"*43: {d.state}, Status {d.status}")
+    got = d.hears()
+    check(got == {a.tone}, f"LABa hört {sorted(got)} statt sich selbst")
+    d.hangup()
+
+
+@amtslauf
+def e2_echotest_von_draussen(lab):
+    """Ein Anrufer von draußen, den ein Gerät auf *43 weitergibt, bekommt kein Echo und kein Gespräch"""
+    a = lab.phone("LABa")
+    amt_ruft()
+    da = a.wait_incoming()
+    da.answer()
+    echo(da)
+    check(da.refer("*43") in (202, 403), "REFER")
+    warten(lambda: amt_gespraeche() == 0, "Anrufer von draußen hängt noch am Echotest", 5)
+
+
 # ---------- Voicemail (V1 und V2 stehen oben) ----------
 
 PIN = {"21": "0471", "30": "5555"}
