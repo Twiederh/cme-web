@@ -261,6 +261,47 @@ def test_eingang_ohne_info_neustart_cme_web():
           "Teilnehmer aus .fertig")
 
 
+def test_eingang_ohne_ganzen_speicher():
+    """Befund 3: Gespräche können lang sein. Der Eingang wird nicht als Ganzes gelesen (read_bytes), die Konferenz-WAV
+    nicht über eine Pipe gewandelt; die Kanäle sind trotzdem gleich lang (aufgefüllt mit Stille)."""
+    neu()
+    gelesen, pipes = [], []
+    orig_rb, orig_ff = Path.read_bytes, recorder.ffmpeg
+
+    def rb(self):
+        if self.parent == recorder.EINGANG and self.suffix in (".sln16", ".wav"):
+            gelesen.append(self.name)
+        return orig_rb(self)
+
+    def ff(args, data=None, timeout=900):
+        if "pipe:1" in args:
+            pipes.append(args)
+        return orig_ff(args, data, timeout)
+    Path.read_bytes, recorder.ffmpeg = rb, ff
+    try:
+        tmp = Path(tempfile.mkdtemp(prefix="rec-pcm-"))
+        eingang_legen(ID, {f"{ID}-r.sln16": pcm(sinus(2)), f"{ID}-t.sln16": pcm(sinus(1, 880))})
+        pcms, fehler = recorder.eingang_pcm(ID, {"richtung": "out"}, tmp)
+        check(not fehler and [p.stat().st_size for p in pcms] == [64000, 64000], f"rt: zwei gleich lange Kanäle {fehler}")
+        check(orig_rb(pcms[0])[32000:] == b"\0" * 32000 and orig_rb(pcms[1]) == pcm(sinus(2)), "links intern aufgefüllt, rechts extern")
+        tmp2 = Path(tempfile.mkdtemp(prefix="rec-pcm-"))
+        eingang_legen(ID2, {f"{ID2}.sln16": stereo(sinus(2), [7] * 32000)})
+        pcms, fehler = recorder.eingang_pcm(ID2, {"richtung": "in"}, tmp2)
+        check(not fehler and orig_rb(pcms[0]) == pcm([7] * 32000) and orig_rb(pcms[1]) == pcm(sinus(2)), "Stereo: Kanäle getrennt")
+        wav = subprocess.run(["ffmpeg", "-v", "error", "-f", "s16le", "-ar", "16000", "-ac", "1", "-i", "pipe:0", "-f", "wav", "pipe:1"],
+                             input=pcm(sinus(2)), capture_output=True, check=True).stdout
+        tmp3 = Path(tempfile.mkdtemp(prefix="rec-pcm-"))
+        (recorder.EINGANG / "20261216-101700-a0a0a0.wav").write_bytes(wav)
+        pcms, fehler = recorder.eingang_pcm("20261216-101700-a0a0a0", {"richtung": "conf"}, tmp3)
+        check(not fehler and len(pcms) == 1 and abs(pcms[0].stat().st_size - 64000) <= 64, f"Konferenz-WAV {fehler}")
+        tmp4 = Path(tempfile.mkdtemp(prefix="rec-pcm-"))
+        pcms, fehler = recorder.eingang_pcm("20261216-101800-b0b0b0", {"richtung": "out"}, tmp4)
+        check(pcms == [] and fehler == "keine Sprachdatei", "nichts da")
+    finally:
+        Path.read_bytes, recorder.ffmpeg = orig_rb, orig_ff
+    check(gelesen == [] and pipes == [], f"nichts ganz in den Speicher gelesen {gelesen} {pipes}")
+
+
 if __name__ == "__main__":
     for name, f in list(globals().items()):
         if name.startswith("test_") and callable(f):

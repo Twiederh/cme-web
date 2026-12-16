@@ -2561,6 +2561,41 @@ def r8_notruf(lab):
     keine_aufnahme(vorher)
 
 
+@mit_aufzeichnung()
+def r9_raum_ueber_leitung(lab):
+    """Amt über die aufgezeichnete Leitung 1 in Raum 300 ohne „Aufzeichnen“: Die Konferenz (LABa) kommt in keine
+    Aufnahme. Die Aufnahme der Leitung endet vor dem Raum (StopMixMonitor); verbunden war die Leitung vorher nicht."""
+    raeume_weg()
+    raum = raum_anlegen()
+    try:
+        a = mit_ton(lab.phone("LABa"), HZ_GERAET)
+        vorher = aufnahmen()
+        da = waehlen(a, "300")
+        ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "300"})
+        amt_spielt()
+        warten(lambda: im_raum(raum) == 2, "Anruf vom Amt kommt nicht in den Raum", 15)
+        warten(lambda: len(laufende()) == 1, "cme-web kennt das Gespräch der Leitung nicht", 5)
+        check(not laufende()[0]["recording"], f"im Raum läuft die Aufnahme der Leitung: {laufende()}")
+        time.sleep(6)
+        amt_legt_auf()
+        da.hangup()
+        warten(lambda: im_raum(raum) == 0, "Raum nicht leer", 10)
+        time.sleep(8)                              # der Recorder wartet bis 5 s auf info.json
+        neu = aufnahmen() - vorher
+        for rid in neu:                            # vor dem Raum darf eine Aufnahme entstehen, ohne die Konferenz
+            m = json.loads((AUFNAHMEN / f"{rid}.json").read_text())
+            check(m["duration"] < 3, f"Aufnahme {rid} mit {m['duration']} s: die Konferenz ist drin")
+            if m["duration"] >= 1.5:
+                for k in range(kanaele(m)):
+                    q = pegel(m, k, HZ_GERAET)
+                    check(q < LEISE, f"Aufnahme {rid}: Kanal {k} mit dem Ton aus dem Raum ({q:.0f} dB)")
+        eingang_leer()
+        return f"ok, {len(neu)} Aufnahme(n), ohne die Konferenz"
+    finally:
+        ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "21"})
+        raeume_weg()
+
+
 def anrufen(number: str, dauer: float = 600) -> None:
     lab = Lab()
     try:

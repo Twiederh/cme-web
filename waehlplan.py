@@ -44,6 +44,7 @@ AUFLEGEN = ["Playback(vm-goodbye)", "Hangup()"]
 HINWEIS = "/etc/asterisk/cme/sounds/rec-notice"    # Ansage "Das Gespräch wird aufgezeichnet" (cme-web schreibt rec-notice.wav)
 AUFNAHME_DATEI = "/var/spool/asterisk/aufnahme"    # Eingang des Recorders, so sieht Asterisk ihn (aufnahme.EINGANG_ASTERISK)
 FERTIG = "/usr/local/bin/aufnahme-fertig"          # asterisk/aufnahme-fertig
+RAUM_EVENT = "UserEvent(AufnahmeRaum,Kanal: ${CHANNEL(name)})"     # aufnahme.py schließt die Datei der Leitung ab
 
 
 def text(name: str) -> str:
@@ -211,8 +212,12 @@ def extensions(d: Daten) -> str:
         list(d.menues), [x["nummer"] for x in [*d.anschluesse, *d.gruppen]], lambda a: aktion_anlage(a, d),
         lambda m: f"/etc/asterisk/cme/sounds/menue-{m['id']}" if m.get("ansage") else "beep",
         vorspann=["Set(CHANNEL(language)=de)"], namen=namen(d), satz=satz)
+    # Aufzeichnung an: Die Aufnahme einer Leitung (MixMonitor an ihrem Kanal) endet vor jedem Raum. Sonst zeichnete sie die
+    # ganze Konferenz auf, ohne Häkchen und ohne Ansage für die anderen. Räume mit „Aufzeichnen“ zeichnet die Brücke auf.
+    raum_stopp = [RAUM_EVENT, "StopMixMonitor()"] if aufnahme_modus(d) else None
     for r in d.konferenzen:
-        out += konferenz.kontext({**r, "name": text(r["name"])}, hinweis=HINWEIS if raum_aufzeichnen(d, r) and hinweis_an(d) else None)
+        out += konferenz.kontext({**r, "name": text(r["name"])}, hinweis=HINWEIS if raum_aufzeichnen(d, r) and hinweis_an(d) else None,
+                                 vorher=raum_stopp)
     for l in d.leitungen:
         out += ["", f"[von-leitung-{l['id']}]"]
         if l["gerufen"] == "to":            # "Name" <sip:+49…@host>

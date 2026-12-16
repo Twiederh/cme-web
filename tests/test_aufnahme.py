@@ -208,4 +208,110 @@ except Exception as e:
     check("Text" in str(e), f"leerer Text: {e}")
 a.apply({})
 check(a.geladen == [1], "apply lädt den Wählplan")
+# --- Konferenzraum über eine aufgezeichnete Leitung (Befund 1): Die Datei endet vor dem Raum, danach nichts mehr
+ID5 = "20261216-103000-111111"
+a, ami = neu()
+T.jetzt = 4000.0
+beginn(a, ID5, "always", "in", "", "+4930999")
+eintritt(a, L)
+eintritt(a, G, nr="22")
+T.jetzt = 4005.0
+a.ereignis({"Event": "BridgeLeave", "Channel": L, "BridgeUniqueid": "b1"})
+a.ereignis({"Event": "UserEvent", "UserEvent": "AufnahmeRaum", "Kanal": L})
+f5 = eingang / f"{ID5}.info.json"
+check(f5.exists(), "Raum: info.json sofort (Asterisk beendet die Datei mit StopMixMonitor)")
+info = json.loads(f5.read_text())
+check(info["events"] == [[0.0, True]] and info["start"] == 4000.0 and info["internal"] == "22", f"Raum: info.json bis zum Raum {info}")
+check(a.active()[0]["recording"] is False, "Raum: Gespräch läuft weiter, ohne Aufnahme")
+n = len(ami.gesendet)
+for an in (True, False):
+    try:
+        a.set(ID5, an)
+        check(False, "Ein/Aus im Raum")
+    except RecError as e:
+        check("Konferenzraum" in str(e) and len(ami.gesendet) == n, f"Ein/Aus im Raum abgelehnt, keine AMI-Aktion: {e}")
+f5.unlink()
+ami.vars["PJSIP/kamailio-0005"] = {"ANLAGE_NR": "23"}
+eintritt(a, L, "konf")
+eintritt(a, "PJSIP/kamailio-0005", "konf", nr="23")
+auflegen(a)
+check(not f5.exists() and a.active() == [], "Raum: nach dem Auflegen keine zweite info.json")
+
+# Raum ohne vorheriges Gespräch (Rufnummer → Raum): keine Datei, auch nicht nach dem Auflegen
+ID6 = "20261216-103100-222222"
+a, ami = neu()
+beginn(a, ID6)
+a.ereignis({"Event": "UserEvent", "UserEvent": "AufnahmeRaum", "Kanal": L})
+eintritt(a, L, "konf")
+auflegen(a)
+check(not (eingang / f"{ID6}.info.json").exists(), "Raum direkt: keine info.json")
+
+# demand: später einschalten geht im Raum nicht
+ID7 = "20261216-103200-333333"
+a, ami = neu()
+beginn(a, ID7, "demand")
+a.ereignis({"Event": "UserEvent", "UserEvent": "AufnahmeRaum", "Kanal": L})
+eintritt(a, L, "konf")
+try:
+    a.set(ID7, True)
+    check(False, "demand im Raum")
+except RecError as e:
+    check("Konferenzraum" in str(e) and not ami.gesendet, f"demand: Einschalten im Raum abgelehnt {e}")
+auflegen(a)
+check(not (eingang / f"{ID7}.info.json").exists(), "demand im Raum: keine info.json")
+
+# ohne Wählplan in den Raum (ConfbridgeJoin, z. B. Übergabe mit Rückfrage): cme-web beendet die Aufnahme selbst
+ID8 = "20261216-103300-444444"
+a, ami = neu()
+T.jetzt = 5000.0
+beginn(a, ID8)
+eintritt(a, L)
+eintritt(a, G, nr="22")
+T.jetzt = 5004.0
+a.ereignis({"Event": "ConfbridgeJoin", "Channel": L, "Conference": "cme-4"})
+check(ami.gesendet[-1] == ("StopMixMonitor", {"Channel": L}), f"ConfbridgeJoin: StopMixMonitor über AMI {ami.gesendet}")
+check((eingang / f"{ID8}.info.json").exists() and a.active()[0]["recording"] is False, "ConfbridgeJoin: info.json, Aufnahme aus")
+n = len(ami.gesendet)
+a.ereignis({"Event": "ConfbridgeJoin", "Channel": L, "Conference": "cme-4"})
+check(len(ami.gesendet) == n, "zweites ConfbridgeJoin: nichts mehr")
+a.ereignis({"Event": "ConfbridgeJoin", "Channel": "PJSIP/kamailio-0099", "Conference": "cme-4"})
+check(len(ami.gesendet) == n, "fremder Kanal im Raum: nichts")
+auflegen(a)
+
+# --- info.json nur, wenn es eine Datei gibt (Befund 7)
+ID9 = "20261216-103400-555555"
+a, ami = neu()
+beginn(a, ID9)                                   # always, aber nie verbunden (verpasst, Voicemail)
+auflegen(a)
+check(not (eingang / f"{ID9}.info.json").exists(), "nie verbunden: keine info.json")
+ID10 = "20261216-103500-666666"
+
+
+def kaputt():
+    raise RuntimeError("Datenbank weg")
+
+
+a, ami = neu()
+a.namen = kaputt
+beginn(a, ID10, "always", "out", "", "")
+eintritt(a, L)
+auflegen(a)
+info = json.loads((eingang / f"{ID10}.info.json").read_text())
+check("internal" not in info and "external" not in info, f"leere Nummern stehen nicht in info.json (der Recorder nimmt .fertig) {info}")
+check(info["parties"] == [] and info["channels"] == ["Intern", "Extern"], f"Namen nicht lesbar: trotzdem info.json {info}")
+
+# --- Ansage mit Stimme und Tempo (Befund 5)
+a, ami = neu()
+try:
+    a.notice("Hallo", "gibt-es-nicht", 1.0)
+    check(False, "unbekannte Stimme")
+except Exception as e:
+    check("Stimme" in str(e), f"Stimme geht an die Sprachausgabe: {e}")
+try:
+    a.notice("Hallo", "de_DE-thorsten-medium", 3)
+    check(False, "Tempo")
+except Exception as e:
+    check("Tempo" in str(e), f"Tempo geht an die Sprachausgabe: {e}")
+a.notice("Hallo", "de_DE-thorsten-medium", 1.2)
+check(a.notice_exists(), "Ansage mit Stimme und Tempo")
 print("alle Tests ok")

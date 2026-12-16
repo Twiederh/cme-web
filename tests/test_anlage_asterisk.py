@@ -736,6 +736,17 @@ an.db.put("cme-recording", {"enabled": True, "mode": "always", "notice": True, "
 an.schreiben()
 check("record_file=/var/spool/asterisk/aufnahme/konf-%d.wav" % rid in cb.read_text(), "Aufzeichnung an: Profil mit record_file")
 check("Playback(/etc/asterisk/cme/sounds/rec-notice)" not in ext.read_text(), "ohne Ansage-WAV keine Ansage im Raum")
+# Befund 2: Raum mit Aufzeichnen, Ansage an, aber keine WAV -> Standardansage wird erzeugt
+wav = an.sounds / "rec-notice.wav"
+ok("konferenz", str(rid), name="Besprechung", number="300", pin="1234", mpin="0987", max=10, music="default", aufzeichnen=True)
+check(wav.exists() and "Playback(/etc/asterisk/cme/sounds/rec-notice)" in ext.read_text(), "Raum mit Aufzeichnen: Standardansage erzeugt und gespielt")
+wav.unlink()
+r = c.put("/api/recording/settings", json={"enabled": True, "mode": "always", "notice": True, "leitungen": [], "transcript": False,
+                                           "mail": False, "retention_days": 90, "min_secs": 3, "emails": {}, "default_email": ""})
+check(r.status_code == 200 and wav.exists(), f"Tab Aufzeichnung kennt die Räume mit Aufzeichnen {r.get_json()}")
+wav.unlink()
+an.db.put("cme-recording", {"enabled": True, "mode": "always", "notice": True, "leitungen": []})
+an.schreiben()
 ok("konferenz", str(rid), name="Besprechung", number="300", pin="1234", mpin="0987", max=10, music="default")
 check(raeume()[rid]["aufzeichnen"] is True, "ohne Angabe bleibt aufzeichnen")
 ok("konferenz", str(rid), name="Besprechung", number="300", pin="1234", mpin="0987", max=10, music="default", aufzeichnen=False)
@@ -873,4 +884,10 @@ check(g["settings"]["enabled"] is False and [n["number"] for n in g["numbers"]] 
       f"Standard: aus; Rufnummern = Anschlüsse {g['numbers']}")
 an.halten.auch.alle()
 check(c.get("/api/recording").get_json()["active"] == [], "neue Verbindung zu Asterisk leert die Buchführung")
+# Befund 4: „Probehören“ im Tab Aufzeichnung ohne CME geht an die Sprachausgabe der Anlage (vmapps gibt es hier nicht)
+js = open(os.path.join(ROOT, "static", "recording.js"), encoding="utf-8").read()
+check('R.anlage ? "/api/anlage/sprache/probe" : "/api/vmapps/tts/preview"' in js, "recording.js: Probehören ohne CME über die Anlage")
+check(c.post("/api/vmapps/tts/preview", json={"text": "x"}).status_code == 404, "vmapps gibt es ohne CME nicht")
+r = c.post("/api/anlage/sprache/probe", json={"text": "Dieses Gespräch wird aufgezeichnet.", "voice": "de_DE-thorsten-medium", "speed": "1.0"})
+check(r.status_code == 200 and r.data[:4] == b"RIFF", f"Probehören mit dem Formular des Tabs (Tempo als Text) {r.status_code}")
 os._exit(0)

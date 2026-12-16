@@ -102,13 +102,16 @@ from flask import Flask
 class FakeTreiber:
     def __init__(self):
         self.gesetzt, self.angewandt, self.ansagen, self.laufend = [], [], [], []
-        self.ansage_da = False
+        self.ansage_da, self.kaputt = False, False
 
     def status(self): return {"online": True, "time": time.time(), "active": self.laufend}
     def active(self): return self.laufend
     def set(self, rid, on): self.gesetzt.append((rid, on))
     def leitungen(self): return [{"id": 1, "name": "Amt", "aktiv": True}, {"id": 2, "name": "Zweit", "aktiv": False}]
-    def notice(self, text): self.ansagen.append(text); self.ansage_da = True
+    def notice(self, text, voice=None, speed=None):
+        if self.kaputt:
+            raise RuntimeError("Piper fehlt")
+        self.ansagen.append((text, voice, speed)); self.ansage_da = True
     def notice_exists(self): return self.ansage_da
     def apply(self, s): self.angewandt.append(json.loads(json.dumps(s)))
 
@@ -117,11 +120,12 @@ cfg2 = Path(d) / "cfg-anlage"
 cfg2.mkdir()
 (cfg2 / "sounds").mkdir()
 fake = FakeTreiber()
+RAEUME = {"aufzeichnen": False}
 app2 = Flask("anlage")
 recording.register_anlage(app2, False, {
     "cfgdir": cfg2, "db": open_db(cfg2), "treiber": fake, "numbers": lambda: [{"number": "21", "name": "Eins"}, {"number": "22", "name": "Zwei"}],
     "mail_ready": True, "vm_emails": lambda: {"21": "name@example.com"}, "tts_info": lambda: {"available": True, "voices": []},
-    "own": lambda: ["+4961871234"]})
+    "own": lambda: ["+4961871234"], "raeume_aufzeichnen": lambda: RAEUME["aufzeichnen"]})
 c2 = app2.test_client()
 Rdir = Path(d) / "rec"
 Rdir.mkdir(exist_ok=True)
@@ -130,6 +134,7 @@ g = c2.get("/api/recording").get_json()
 check(g["ok"] and g["anlage"] is True and g["router"] is None and g["leitungen"] == fake.leitungen(), "GET: anlage, router null, leitungen")
 check(set(out["get"]) | {"anlage", "leitungen"} == set(g), f"GET: dieselben Schlüssel wie mit CME plus anlage und leitungen {set(g) ^ set(out['get'])}")
 check(g["settings"]["enabled"] is False and g["settings"]["leitungen"] == [], "Standard: aus, keine Leitungen")
+check(g["settings"]["transcript"] is False, "Standard ohne CME: keine Abschrift (kein whisper im Stack der Anlage)")
 check(set(out["get"]["settings"]) | {"leitungen"} == set(g["settings"]), "settings: dieselben Schlüssel plus leitungen")
 check(g["settings"]["internal"] == ["21", "22"] and g["settings"]["own"] == ["+4961871234"]
       and g["settings"]["vm_emails"] == {"21": "name@example.com"}, "Rufnummern an den Recorder weitergegeben")
@@ -137,6 +142,30 @@ check(g["notice"] == {"exists": False} and g["vm_emails"] == {"21": "name@exampl
 
 OK2 = {"enabled": True, "transcript": True, "mail": True, "emails": {"21": "name@example.com"}, "default_email": "",
        "retention_days": 30, "min_secs": 5, "notice": True, "prefix": "5", "mode": "demand", "leitungen": [2, "1", 2]}
+# Befund 2: Ansage an, aber keine Datei -> Standardtext vorlesen; geht das nicht, wird nicht gespeichert
+fake.kaputt = True
+r = c2.put("/api/recording/settings", json=OK2)
+check(r.status_code == 400 and "Ansage" in r.get_json()["error"] and "Piper fehlt" in r.get_json()["error"] and fake.angewandt == []
+      and open_db(cfg2).get("cme-recording", {}).get("enabled") is not True, f"Ansage nicht erzeugbar: abgelehnt {r.get_json()}")
+fake.kaputt = False
+r = c2.put("/api/recording/settings", json={**OK2, "notice": False})
+check(r.status_code == 200 and fake.ansagen == [], "Ansage aus: keine erzeugt")
+r = c2.put("/api/recording/settings", json={**OK2, "enabled": False})
+check(r.status_code == 200 and fake.ansagen == [], "Aufzeichnung aus: keine erzeugt")
+r = c2.put("/api/recording/settings", json={**OK2, "leitungen": []})
+check(r.status_code == 200 and fake.ansagen == [], "keine Leitung und kein Raum: keine erzeugt")
+RAEUME["aufzeichnen"] = True
+r = c2.put("/api/recording/settings", json={**OK2, "leitungen": []})
+check(r.status_code == 200 and fake.ansagen == [(recording.DEFAULT_NOTICE, "de_DE-thorsten-medium", 1.0)],
+      f"Raum mit Aufzeichnen: Standardansage erzeugt {fake.ansagen}")
+check(c2.get("/api/recording").get_json()["settings"]["notice_tts"]["text"] == recording.DEFAULT_NOTICE, "Standardtext gemerkt")
+RAEUME["aufzeichnen"] = False
+fake.ansage_da, fake.angewandt = False, []
+r = c2.put("/api/recording/settings", json=OK2)
+check(r.status_code == 200 and len(fake.ansagen) == 2, "Leitung gewählt: Standardansage erzeugt")
+r = c2.put("/api/recording/settings", json=OK2)
+check(len(fake.ansagen) == 2, "Ansage da: nicht noch einmal")
+fake.ansagen, fake.angewandt = [], []
 r = c2.put("/api/recording/settings", json={**OK2, "leitungen": [1, 9]})
 check(r.status_code == 400 and r.get_json()["error"] == "Unbekannte Leitung: 9" and fake.angewandt == [], f"unbekannte Leitung {r.get_json()}")
 r = c2.put("/api/recording/settings", json={**OK2, "leitungen": ["x"]})
@@ -175,7 +204,8 @@ check(c2.post("/api/recording/notice").status_code == 405 and c2.get("/ipphone/r
 
 # Ansage nur als Text
 r = c2.post("/api/recording/notice/tts", json={"text": "  Dieses Gespräch  wird aufgezeichnet. ", "voice": "de_DE-thorsten-medium", "speed": 1.0})
-check(r.get_json() == {"ok": True} and fake.ansagen == ["Dieses Gespräch wird aufgezeichnet."], "Ansage an den Treiber")
+check(r.get_json() == {"ok": True} and fake.ansagen == [("Dieses Gespräch wird aufgezeichnet.", "de_DE-thorsten-medium", 1.0)],
+      f"Ansage mit Stimme und Tempo an den Treiber {fake.ansagen}")
 check(c2.get("/api/recording").get_json()["settings"]["notice_tts"]["text"] == "Dieses Gespräch wird aufgezeichnet."
       and c2.get("/api/recording").get_json()["notice"]["exists"], "Ansagetext gemerkt")
 check(c2.post("/api/recording/notice/tts", json={"text": " "}).status_code == 400, "Text fehlt")

@@ -10,6 +10,12 @@ dabei, wertet er trotzdem aus, dann nur mit den Angaben aus .fertig.
 Im Modus demand startet der Wählplan keine Aufnahme (UserEvent mit Modus demand, die Datei fehlt noch). Erst set(id, True)
 startet sie über AMI. Im Modus always läuft sie ab dem Beginn und set(id, False) schaltet nur stumm.
 
+Konferenzräume: Der Kontext [conf-<id>] meldet UserEvent AufnahmeRaum und beendet die Aufnahme der Leitung mit
+StopMixMonitor, bevor der Anrufer den Raum betritt; sonst zeichnete MixMonitor am Kanal der Leitung die ganze Konferenz
+auf, ohne Häkchen und ohne Ansage für die anderen. Räume mit „Aufzeichnen“ zeichnet die Brücke selbst auf. Hier wird die
+Datei bis dahin abgeschlossen (info.json sofort), Ein/Aus ist danach abgelehnt. Kommt der Kanal ohne Wählplan in einen
+Raum (ConfbridgeJoin, etwa nach einer Übergabe mit Rückfrage), beendet cme-web die Aufnahme über AMI.
+
 Befehl am Ende der Aufnahme: Der Wählplan nimmt BEFEHL als dritten Parameter von MixMonitor und setzt vorher die Variablen
 AUFNAHME_ID, AUFNAHME_RICHTUNG, LEITUNG, AUFNAHME_INTERN und AUFNAHME_EXTERN (nur gefilterte Werte, ID aus [0-9a-f-],
 Nummern aus [0-9+]). Asterisk setzt sie beim Start des Befehls ein; leere Werte bleiben durch die Anführungszeichen ein
@@ -68,6 +74,7 @@ class Gespraech:
         self.recording = modus == "always"
         self.bruecke = ""                       # Brücke, in der der Kanal der Leitung gerade ist
         self.verbunden = False                  # war der Kanal schon in einer Brücke (Option b: Datei beginnt dort)
+        self.raum = False                       # im Konferenzraum: Aufnahme beendet, info.json geschrieben
         self.events: list[list] = [[0.0, True]] if modus == "always" else []
 
     def numbers(self) -> list[str]:
@@ -110,6 +117,8 @@ class Aufnahmen:
             g = self.gespraeche.get(rid)
             if g is None:
                 raise RecError("Das Gespräch ist schon beendet.")
+            if g.raum:
+                raise RecError("Im Konferenzraum wird hier nicht aufgezeichnet (nur Räume mit „Aufzeichnen“).")
             if bool(on) == g.recording:
                 return
             if not self.ami:
@@ -135,9 +144,9 @@ class Aufnahmen:
         gewaehlt = {int(x) for x in self.db.get("cme-recording", {}).get("leitungen") or []}
         return [{"id": int(l["id"]), "name": l["name"], "aktiv": int(l["id"]) in gewaehlt} for l in self.leitungen_aus()]
 
-    def notice(self, text: str) -> None:
-        """Ansage vorlesen (wie die Ansagen der Menüs) nach sounds/rec-notice.wav"""
-        t, voice, speed = self.sprache.eingabe({"text": text})
+    def notice(self, text: str, voice: str | None = None, speed: float | None = None) -> None:
+        """Ansage vorlesen (wie die Ansagen der Menüs, mit Stimme und Tempo) nach sounds/rec-notice.wav"""
+        t, voice, speed = self.sprache.eingabe({"text": text, "voice": voice, "speed": speed})
         wav = self.sprache.fuer_telefon(self.sprache.vorlesen(t, voice, speed))
         self.ansage.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.ansage.with_name(f".{self.ansage.name}.tmp")
@@ -171,6 +180,25 @@ class Aufnahmen:
                 self._brueckenwechsel(e.get("BridgeUniqueid", ""), e.get("Channel", ""), weg=True)
         elif art == "Hangup":
             self._ende(e.get("Channel", ""))
+        elif art == "UserEvent" and e.get("UserEvent") == "AufnahmeRaum":
+            self._raum(e.get("Kanal", ""), stoppen=False)       # StopMixMonitor kommt aus dem Wählplan
+        elif art == "ConfbridgeJoin":
+            self._raum(e.get("Channel", ""), stoppen=True)
+
+    def _raum(self, kanal: str, stoppen: bool) -> None:
+        """Der Kanal der Leitung betritt einen Konferenzraum: Datei abschließen, danach nichts mehr aufzeichnen"""
+        with self.lock:
+            fertig = [g for g in self.gespraeche.values() if g.kanal == kanal and not g.raum]
+            for g in fertig:
+                g.raum = True
+                g.recording = False         # kein Ereignis: Die Datei endet hier (sonst hieße sie „teilweise“)
+        for g in fertig:
+            if stoppen and g.gestartet and self.ami:
+                r = self.ami.action("StopMixMonitor", Channel=g.kanal)
+                if r.get("Response") != "Success":
+                    print(f"Aufnahme {g.id}: StopMixMonitor im Raum gescheitert ({r.get('Message', '')})", flush=True)
+            if g.gestartet and g.verbunden:
+                self._info(g)
 
     def _beginn(self, e: dict) -> None:
         rid, kanal = e.get("ID", ""), e.get("Kanal", "")
@@ -222,7 +250,7 @@ class Aufnahmen:
         self._gegenseite(g, anderen)
 
     def _gegenseite(self, g: Gespraech, kanaele: list[str]) -> None:
-        if g.richtung != "in":
+        if g.richtung != "in" or g.raum:
             return
         for k in kanaele:
             if k.startswith(KANAL_LEITUNG):
@@ -241,17 +269,25 @@ class Aufnahmen:
             for g in fertig:
                 del self.gespraeche[g.id]
         for g in fertig:
-            if g.gestartet:                 # demand ohne Einschalten: keine Datei, nichts im Eingang
+            # Datei nur, wenn MixMonitor lief und der Kanal verbunden war (Option b); nicht bei verpassten Anrufen,
+            # Voicemail oder demand ohne Einschalten. Im Raum steht info.json schon da.
+            if g.gestartet and g.verbunden and not g.raum:
                 self._info(g)
 
     def _info(self, g: Gespraech) -> None:
-        namen = self.namen()
+        try:
+            namen = self.namen()
+            namen = namen if isinstance(namen, dict) else {}
+        except Exception as ex:  # noqa: BLE001 – Datenbank; die Aufnahme soll trotzdem ausgewertet werden
+            print(f"Aufnahme {g.id}: Namen nicht lesbar ({type(ex).__name__}: {ex})", flush=True)
+            namen = {}
         parties = [{"number": n, "name": namen.get(n, "")} for n in g.numbers()]
         info = {"direction": g.richtung, "internal": g.intern, "external": g.extern, "parties": parties,
                 "channels": [namen.get(g.intern) or g.intern or "Intern", g.extern or "Extern"],
                 "events": g.events or [[0.0, True]], "start": round(g.nullpunkt or g.start, 1)}
-        if not g.richtung:
-            del info["direction"]
+        for k in ("direction", "internal", "external"):    # leer: der Recorder nimmt die Angaben aus .fertig
+            if not info[k]:
+                del info[k]
         try:
             self.eingang.mkdir(parents=True, exist_ok=True)
             tmp = self.eingang / f".{g.id}.info.json.tmp"

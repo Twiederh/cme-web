@@ -337,9 +337,17 @@ check(cba.index("record_conference") < cba.index("[cme-4-user]"), "Aufnahme steh
 check("record_" not in confbridge(replace(mit_raum(raum), aufnahme=einst)), "Raum ohne aufzeichnen: keine Aufnahme")
 check("record_" not in confbridge(replace(mit_raum(raum_a), aufnahme={**einst, "enabled": False})), "Aufzeichnung aus: keine Aufnahme")
 check("record_" not in confbridge(replace(mit_raum(raum_a), aufnahme={**einst, "mode": "demand"})), "Modus demand: Räume nicht")
+RAUM_STOPP = [" same => n,UserEvent(AufnahmeRaum,Kanal: ${CHANNEL(name)})", " same => n,StopMixMonitor()"]
 k4 = kontexte(extensions(dra))["conf-4"]
-check(k4[:3] == ["exten => s,1,Answer()", " same => n,Wait(0.5)", " same => n,Playback(/etc/asterisk/cme/sounds/rec-notice)"],
-      f"Ansage vor dem Betreten: {k4[:3]}")
+check(k4[:5] == ["exten => s,1,Answer()", " same => n,Wait(0.5)", *RAUM_STOPP, " same => n,Playback(/etc/asterisk/cme/sounds/rec-notice)"],
+      f"Aufnahme der Leitung endet, dann Ansage vor dem Betreten: {k4[:5]}")
+# Befund 1: Die Aufnahme der Leitung (MixMonitor am Kanal) endet vor jedem Raum, sonst zeichnete sie die Konferenz auf
+for name, dx in (("ohne Häkchen", replace(mit_raum(raum), aufnahme=einst)),
+                 ("demand", replace(mit_raum(raum_a), aufnahme={**einst, "mode": "demand"}))):
+    kx = kontexte(extensions(dx))["conf-4"]
+    check(kx[2:4] == RAUM_STOPP and all("ConfBridge" not in z for z in kx[:4]), f"{name}: StopMixMonitor vor ConfBridge {kx[:5]}")
+check("StopMixMonitor" not in extensions(mit_raum(raum)) and "AufnahmeRaum" not in extensions(mit_raum(raum)),
+      "Aufzeichnung aus: Raum wie bisher")
 check("rec-notice" not in extensions(replace(dra, aufnahme={**einst, "ansage": False})), "ohne WAV keine Ansage im Raum")
 check("rec-notice" not in extensions(replace(dra, aufnahme={**einst, "notice": False})), "Ansage aus: keine im Raum")
 check("rec-notice" not in extensions(replace(mit_raum(raum), aufnahme=einst)), "Raum ohne aufzeichnen: keine Ansage")

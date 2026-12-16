@@ -65,15 +65,17 @@ def _ziffern(wert) -> str:
     return re.sub(r"[^0-9+]", "", str(wert or ""))
 
 
-def kontext(r: dict, hinweis: str | None = None) -> list[str]:
+def kontext(r: dict, hinweis: str | None = None, vorher: list[str] | None = None) -> list[str]:
     """Zeilen des Kontexts [conf-<id>] (beginnt mit Leerzeile und Namen). hinweis (nur ohne CME) = Ansage ohne Endung, die
-    vor dem Betreten läuft, wenn der Raum aufgezeichnet wird."""
+    vor dem Betreten läuft, wenn der Raum aufgezeichnet wird. vorher (nur ohne CME) = Anwendungen nach dem Annehmen, vor
+    Ansage und PIN (Ende der Aufnahme einer Leitung)."""
     i = r["id"]
     user = f"ConfBridge(cme-{i},cme-{i}-bridge,cme-{i}-user,cme-user-menu)"
     admin = f"ConfBridge(cme-{i},cme-{i}-bridge,cme-{i}-admin,cme-admin-menu)"
     out = ["", f"; {r['name']}", f"[conf-{i}]",
            "exten => s,1,Answer()",
            " same => n,Wait(0.5)"]
+    out += [f" same => n,{x}" for x in vorher or []]
     if hinweis:
         out.append(f" same => n,Playback({hinweis})")
     if not r.get("pin") and not r.get("mpin"):

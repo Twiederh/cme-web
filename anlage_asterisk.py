@@ -212,6 +212,21 @@ class AsteriskAnlage:
         return {"enabled": bool(s.get("enabled", False)), "mode": "demand" if s.get("mode") == "demand" else "always",
                 "notice": bool(s.get("notice", True)), "leitungen": ids, "ansage": (self.sounds / "rec-notice.wav").exists()}
 
+    def ansage_fuer_raum(self) -> None:
+        """Ein Raum soll aufzeichnen, die Ansage „wird aufgezeichnet“ ist an, ihre Datei fehlt aber: Standardtext vorlesen.
+        Sonst gingen die Teilnehmer ohne Hinweis in den aufgezeichneten Raum. Geht das nicht, wird nicht gespeichert."""
+        a = self.aufnahme_daten()
+        if not (a["enabled"] and a["mode"] == "always" and a["notice"]) or a["ansage"] or not self.aufnahmen:
+            return
+        import recording
+        tts = self.db.get("cme-recording", {}).get("notice_tts")
+        tts = tts if isinstance(tts, dict) else {}
+        try:
+            self.aufnahmen.notice(recording.DEFAULT_NOTICE, tts.get("voice"), tts.get("speed"))
+        except Exception as e:  # noqa: BLE001 – Piper und ffmpeg
+            raise AnlageError(f"Die Ansage „wird aufgezeichnet“ fehlt und lässt sich nicht erzeugen ({e}). "
+                              "Ansage im Tab Aufzeichnung anlegen oder ausschalten.") from None
+
     def ansage_datei(self, mid: int) -> Path:
         """Mit CME heißen die Ansagen im selben Ordner ivr-<id>.wav (vmapps), deshalb ein eigener Name"""
         return self.sounds / f"menue-{mid}.wav"
@@ -832,7 +847,8 @@ def aufnahme_registrieren(app, an: AsteriskAnlage, demo: bool, cfgdir: Path, ver
         "numbers": lambda: [{"number": a["nummer"], "name": a["name"]} for a in an.daten().anschluesse],
         "own": lambda: [r["e164"] for r in an.daten().rufnummern],
         "vm_emails": postfach_adressen, "mail_ready": demo or bool(os.environ.get("VM_SMTP_USER")),
-        "tts_info": an.sprache.info, "host_ip": an.host_ip})
+        "tts_info": an.sprache.info, "host_ip": an.host_ip,
+        "raeume_aufzeichnen": lambda: any(r.get("aufzeichnen") for r in an.daten().konferenzen)})
 
 
 def register(app, router, demo: bool, cfgdir: Path) -> None:
@@ -937,6 +953,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         if not isinstance(b, dict):
             raise AnlageError("Ungültige Anfrage.")
         try:
+            if art == "konferenz" and b.get("aufzeichnen") is True:
+                an.ansage_fuer_raum()
             mehr = an.speichern(art, key, b)
             if art == "menue":
                 # Erst Menü und Wählplan, dann die Ansage. Scheitert sie, bleibt das Menü mit der alten Ansage oder dem Piepton.

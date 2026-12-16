@@ -336,7 +336,8 @@
       const f = $("#f-rec-tts"), m = $("#m-rec-tts");
       t.disabled = true; showMsg(m, true, "Wird gesprochen …");
       try {
-        const r = await fetch("/api/vmapps/tts/preview", { method: "POST", headers: { "Content-Type": "application/json" },
+        // ohne CME gibt es vmapps nicht, die Sprachausgabe der Anlage nimmt denselben Inhalt
+        const r = await fetch(R.anlage ? "/api/anlage/sprache/probe" : "/api/vmapps/tts/preview", { method: "POST", headers: { "Content-Type": "application/json" },
                                                            body: JSON.stringify(ttsBody(f)) });
         if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || `HTTP ${r.status}`); }
         play(URL.createObjectURL(await r.blob()));

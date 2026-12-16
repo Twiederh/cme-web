@@ -945,45 +945,44 @@ def eingang_wiederaufnehmen() -> None:
 
 
 def eingang_pcm(rid: str, fertig: dict, tmp: Path) -> tuple[list[Path], str]:
-    """Dateien eines Gesprächs -> (PCM-Kanäle links zuerst, Fehlertext). Links intern, rechts extern."""
-    def lesen(name: str) -> bytes | None:
+    """Dateien eines Gesprächs -> (PCM-Kanäle links zuerst, Fehlertext). Links intern, rechts extern.
+    Gespräche können Stunden dauern: Die Dateien werden kopiert bzw. stückweise getrennt, nie ganz gelesen; die Kanäle
+    werden auf die größere Länge mit Stille aufgefüllt (truncate, wie beim SIPREC-Weg)."""
+    def da(name: str) -> Path | None:
         p = EINGANG / name
-        if p.exists():
-            return p.read_bytes()
-        return None
+        return p if p.exists() else None
 
-    def mono_wav(name: str) -> bytes | None:
-        p = EINGANG / name
-        if not p.exists():
-            return None
-        return ffmpeg(["-i", str(p), "-f", "s16le", "-ac", "1", "-ar", str(EINGANG_RATE), "pipe:1"])
-
-    kanaele: list[bytes] = []
     if fertig["richtung"] == "conf":
-        mono = lesen(f"{rid}.sln16")
-        if mono is None:
-            mono = mono_wav(f"{rid}.wav")
-        if mono is None:
-            return [], "keine Sprachdatei"
-        kanaele = [mono]
-    else:
-        st = lesen(f"{rid}.sln16")
-        if st is not None:
-            a = array("h")
-            a.frombytes(st[:len(st) // 4 * 4])
-            extern, intern = a[0::2].tobytes(), a[1::2].tobytes()
+        out = tmp / "ch0.s16"
+        if src := da(f"{rid}.sln16"):
+            shutil.copyfile(src, out)
+        elif src := da(f"{rid}.wav"):
+            ffmpeg(["-i", str(src), "-f", "s16le", "-ac", "1", "-ar", str(EINGANG_RATE), str(out)])
         else:
-            extern, intern = lesen(f"{rid}-r.sln16"), lesen(f"{rid}-t.sln16")
-            if extern is None and intern is None:
+            return [], "keine Sprachdatei"
+        pcms = [out]
+    else:
+        pcms = [tmp / "ch0.s16", tmp / "ch1.s16"]          # intern, extern
+        if src := da(f"{rid}.sln16"):                       # Stereo: links extern, rechts intern
+            with open(src, "rb") as f, open(pcms[0], "wb") as intern, open(pcms[1], "wb") as extern:
+                while block := f.read(1 << 20):
+                    a = array("h")
+                    a.frombytes(block[:len(block) // 4 * 4])   # Blockgröße durch 4 teilbar: nur am Ende ein Rest
+                    extern.write(a[0::2].tobytes())
+                    intern.write(a[1::2].tobytes())
+        else:
+            r, t = da(f"{rid}-r.sln16"), da(f"{rid}-t.sln16")
+            if r is None and t is None:
                 return [], "keine Sprachdatei"
-            extern, intern = extern or b"", intern or b""
-        kanaele = [intern, extern]
-    n = max(len(k) for k in kanaele) // 2 * 2
-    pcms = []
-    for i, k in enumerate(kanaele):
-        p = tmp / f"ch{i}.s16"
-        p.write_bytes(k.ljust(n, b"\0"))
-        pcms.append(p)
+            for src, out in ((t, pcms[0]), (r, pcms[1])):
+                if src:
+                    shutil.copyfile(src, out)
+                else:
+                    out.write_bytes(b"")
+    n = max(p.stat().st_size for p in pcms) // 2 * 2
+    for p in pcms:
+        with open(p, "r+b") as f:
+            f.truncate(n)
     return pcms, ""
 
 

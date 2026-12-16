@@ -54,12 +54,13 @@ class RecError(ValueError):
 
 
 def standard_einstellungen(anlage: bool = False) -> dict:
-    """Voreinstellungen. Ohne CME ist die Aufzeichnung aus und es sind keine Leitungen gewaehlt."""
+    """Voreinstellungen. Ohne CME ist die Aufzeichnung aus, es sind keine Leitungen gewaehlt und es gibt keine Abschrift
+    (im Stack der Anlage laeuft kein whisper, WHISPER_URL ist leer)."""
     s = {"enabled": True, "transcript": True, "mail": False, "emails": {}, "default_email": "",
          "retention_days": 90, "min_secs": 3, "notice": True, "prefix": "8199", "notice_tts": None,
          "peers": [], "internal": [], "own": [], "mode": "always"}
     if anlage:
-        s.update(enabled=False, leitungen=[])
+        s.update(enabled=False, leitungen=[], transcript=False)
     return s
 
 
@@ -948,6 +949,18 @@ def register_anlage(app, demo: bool, ctx: dict) -> None:
         s.update(mode=mode, enabled=bool(b.get("enabled")), transcript=bool(b.get("transcript")), mail=bool(b.get("mail")),
                  emails=allg["emails"], default_email=allg["default_email"], retention_days=allg["retention_days"],
                  min_secs=allg["min_secs"], notice=bool(b.get("notice")), leitungen=ids)
+        # Ansage an, aber noch keine Datei: Der Waehlplan spielte dann nichts, aufgezeichnet wuerde ohne Hinweis.
+        # Deshalb den Standardtext vorlesen; geht das nicht, wird nicht gespeichert.
+        if (s["enabled"] and s["notice"] and (ids or ctx.get("raeume_aufzeichnen", lambda: False)())
+                and not t.notice_exists()):
+            tts = s.get("notice_tts") if isinstance(s.get("notice_tts"), dict) else {}
+            voice, speed = str(tts.get("voice") or "de_DE-thorsten-medium"), tts.get("speed") or 1.0
+            try:
+                t.notice(DEFAULT_NOTICE, voice, speed)
+            except Exception as e:
+                raise RecError(f"Die Ansage „wird aufgezeichnet“ fehlt und lässt sich nicht erzeugen ({e}). "
+                               "Ohne Ansage wird nicht gespeichert; Ansage ausschalten oder später erneut versuchen.")
+            s["notice_tts"] = {"text": DEFAULT_NOTICE, "voice": voice, "speed": speed}
         save(s)
         return jsonify(ok=True, router_change=False, notice_router=None)
 
@@ -962,7 +975,7 @@ def register_anlage(app, demo: bool, ctx: dict) -> None:
         if len(text) > 1500:
             raise RecError("Höchstens 1500 Zeichen.")
         try:
-            t.notice(text)
+            t.notice(text, str(b.get("voice") or "de_DE-thorsten-medium"), b.get("speed") or 1.0)
         except Exception as e:
             raise RecError(f"Die Ansage lässt sich nicht erzeugen: {e}")
         s = settings()
