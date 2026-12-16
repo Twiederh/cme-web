@@ -132,6 +132,67 @@ check(S.cert_row(ENV, {"names": ["gw.example.de"], "days": 10})["state"] == "war
 r = by(S.evaluate(ENV, None, "TimeoutError: x"))
 check(r["cme"]["state"] == "bad" and "cme-ext" not in r, "ohne running-config keine CME-Prüfung")
 
+# Betrieb ohne CME (evaluate_anlage)
+try:
+    import flask  # noqa: F401
+    ohne_flask = False
+except ImportError:
+    ohne_flask = True
+if not ohne_flask:
+    G = 1024 ** 3
+    LEI = {"id": 1, "name": "Amt", "kennwort_lesbar": True, "minuten": 60, "gerufen": "fest", "transport": "tls", "ausland": 0}
+    STO = {"id": 1, "name": "Haus", "notruf_leitung": 1}
+
+    def ea(**kw):
+        a = dict(env={"VM_SMTP_HOST": "m", "VM_SMTP_USER": "u"}, cert={"days": 80, "issuer": "LE"}, name="gw.example.de",
+                 dns=("", ""), leitungen=[LEI], zustand={1: "angemeldet"}, standorte=[STO], intern=False, apns=True,
+                 agent={"version": "0123456789abcdef"}, agent_fehler="", frei=10 * G, abgeschlossen=True)
+        a.update(kw)
+        return {r["id"]: r for r in S.evaluate_anlage(**a)}
+
+    r = ea()
+    check(list(r) == ["einrichtung", "cert", "dns", "ports", "leitung", "notruf", "push", "smtp", "agent", "platz"], "Reihenfolge")
+    check(all(x["state"] in ("ok", "off") for x in r.values()) and r["ports"]["state"] == "off", "alles in Ordnung")
+    check(r["agent"]["detail"] == "Version 0123456", "Agent: Version")
+    x = ea(abgeschlossen=False)["einrichtung"]
+    check(x["state"] == "info" and x["link"] == "/einrichtung", "Einrichtung offen -> INFO mit Link")
+    check("link" not in r["einrichtung"], "kein Link, wenn abgeschlossen")
+    check(ea(cert=None)["cert"]["state"] == "warn" and ea(cert=None)["cert"]["detail"] ==
+          "Noch kein Zertifikat: Der Browser warnt, Apps erreichen die Anlage von außen nicht.", "Zertifikat fehlt")
+    check(ea(cert={"days": -1})["cert"]["state"] == "bad", "Zertifikat abgelaufen")
+    check(ea(cert={"days": 20})["cert"]["state"] == "warn" and ea(cert={"days": 21})["cert"]["state"] == "ok", "Zertifikat Grenze 21")
+    x = ea(name="")["dns"]
+    check(x["state"] == "info" and x["detail"] == "Noch kein Name eingerichtet.", "ohne Name")
+    x = ea(dns=("gw.example.de ist nicht auflösbar (kein A-Eintrag).", ""))["dns"]
+    check(x["state"] == "warn" and "nicht auflösbar" in x["detail"], "DNS-Warnung")
+    check(ea(dns=None)["dns"]["state"] == "info", "DNS nicht geprüft")
+    check(r["ports"]["detail"] == "Prüfung von außen braucht den zentralen Push-Dienst als Gegenstelle (noch nicht verfügbar).",
+          "Ports")
+    x = ea(leitungen=[], standorte=[], intern=True)
+    check(x["leitung"]["state"] == "warn" and x["leitung"]["detail"] ==
+          "Nur intern eingerichtet: keine Leitung nach draußen, 110 und 112 gehen nicht.", "nur intern")
+    check(ea(leitungen=[], standorte=[])["leitung"]["state"] == "bad", "keine Leitung")
+    for z in ("abgelehnt", "nicht erreichbar"):
+        x = ea(zustand={1: z})
+        check(x["leitung"]["state"] == "bad" and x["leitung"]["detail"] == f"Leitung Amt: {z}.", f"Leitung {z}")
+        check(x["notruf"]["state"] == "bad", f"Notrufleitung {z}")
+    check(ea(zustand={1: "meldet sich an"})["leitung"]["state"] == "ok", "meldet sich an ist kein Ausfall")
+    x = ea(standorte=[{**STO, "notruf_leitung": None}])["notruf"]
+    check(x["state"] == "bad" and "keine Notrufleitung" in x["detail"], "Standort ohne Notrufleitung")
+    check(ea(zustand={})["notruf"]["state"] == "warn" and "unbekannt" in ea(zustand={})["notruf"]["detail"], "Zustand unbekannt -> WARN")
+    check(r["notruf"]["state"] == "ok", "Notruf in Ordnung")
+    x = ea(leitungen=[{**LEI, "kennwort_lesbar": False}])["leitung"]
+    check(x["state"] == "bad" and "Kennwort" in x["detail"], "Kennwort nicht lesbar")
+    check(ea(dns=("", "gw.example.de: öffentliche Adresse"))["dns"]["hint"] == "gw.example.de: öffentliche Adresse", "DNS-Hinweis")
+    check(ea(cert={"days": 0})["cert"]["state"] == "warn", "Zertifikat Tag 0")
+    check([ea(frei=v)["platz"]["state"] for v in (2 * G - 1, 2 * G, 5 * G - 1, 5 * G)] == ["bad", "warn", "warn", "ok"], "Platzgrenzen")
+    check(ea(apns=False)["push"]["state"] == "info", "ohne APNs")
+    check(ea(env={"VM_SMTP_HOST": "m"})["smtp"]["state"] == "info" and r["smtp"]["state"] == "ok", "SMTP")
+    check(ea(agent=None)["agent"]["state"] == "off", "ohne Agent")
+    x = ea(agent=None, agent_fehler="Der Dienste-Agent ist nicht erreichbar.")["agent"]
+    check(x["state"] == "bad" and "nicht erreichbar" in x["detail"], "Agent-Fehler")
+    check([ea(frei=v)["platz"]["state"] for v in (None, G, 3 * G, 6 * G)] == ["info", "bad", "warn", "ok"], "Platz")
+
 # Web-Teil (nur mit Flask, z. B. im Container cme-web)
 try:
     import flask  # noqa: F401

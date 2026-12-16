@@ -31,7 +31,7 @@ def kontexte(text):
 
 k = kontexte(extensions(daten()))
 nummern = [m.group(1) for z in k["von-geraet"] if (m := re.match(r"exten => ([^,]+),1,", z))]
-check(sorted(nummern) == sorted(["21", "22", "30", "*8", "uebernehmen", "110", "112", "*98", "_*98X!", "_+X.", "_0X.", "_[1-9]XXXX!", "_11X"]), f"je Nummer ein Eintrag: {nummern}")
+check(sorted(nummern) == sorted(["21", "22", "30", "*8", "uebernehmen", "110", "112", "*98", "_*98X!", "*43", "_+X.", "_0X.", "_[1-9]XXXX!", "_11X"]), f"je Nummer ein Eintrag: {nummern}")
 t = "\n".join(k["von-geraet"])
 check("Dial(PJSIP/21@kamailio,60," in t, "Anschluss klingelt an allen Geräten über Kamailio")
 check("Dial(PJSIP/21@kamailio&PJSIP/22@kamailio,25," in t, "Gruppe klingelt gemeinsam, eigene Dauer")
@@ -381,4 +381,27 @@ check("STRFTIME(${EPOCH},${ENV(TZ)},%Y%m%d-%H%M%S)" in az,
       "ID in Ortszeit (TZ des Containers) wie mit CME und bei Konferenzen; Asterisk selbst rechnet in UTC (/etc/localtime)")
 for modul in ("app_mixmonitor.so", "app_userevent.so", "func_sha1.so", "func_env.so"):
     check(f"load => {modul}" in mods, f"{modul} wird geladen")
+
+# Echotest *43: nur in [von-geraet], fester Kontext [echotest] mit Prüfung des Anrufers
+from waehlplan import ECHOTEST
+check(ECHOTEST == "*43", "Nummer des Echotests")
+check(sum(z == "exten => *43,1,Goto(echotest,s,1)" for z in kontexte(extensions(daten()))["von-geraet"]) == 1, "*43 genau einmal in von-geraet")
+vg = kontexte(extensions(daten()))["von-geraet"]
+check(vg.index("exten => _*98X!,1,Goto(abfragen,${EXTEN:3},1)") + 1 == vg.index("exten => *43,1,Goto(echotest,s,1)"), "*43 direkt nach den *98-Zeilen")
+for name, kk in (("anlage", anlage()), ("menues", kontexte(text_m)), ("raum", kr)):
+    for ctx, zeilen in kk.items():
+        if ctx != "von-geraet":
+            check("*43" not in "\n".join(zeilen), f"{name}: kein *43 in [{ctx}]")
+et = fest.split("[echotest]")[1].split("\n[")[0].splitlines()
+et = [z for z in et if z and not z.startswith(";")]
+check(et[0] == 'exten => s,1,GotoIf($["${CHANNEL(name):0:14}" = "PJSIP/leitung-"]?verboten)',
+      f"Kanal einer Leitung legt sofort auf, ohne Ereignis (wie [pruefen]): {et[0]}")
+check(et[1] == " same => n,Gosub(anrufer,s,1)" and et[2].startswith(' same => n,GotoIf($["${ANLAGE_NR}" = ""]?verboten)'), f"Anrufer prüfen: {et[1:3]}")
+t = "\n".join(et)
+check(t.index("Hangup(21)") > t.index("Echo()") and t.index("(verboten)") > t.index("Echo()"), "verboten steht hinter dem Echo")
+check(t.index("Answer()") > t.index("GotoIf") and t.index("Set(TIMEOUT(absolute)=120)") > t.index("Answer()")
+      and t.index("UserEvent(Echotest,Nummer: ${ANLAGE_NR},Geraet: ${GERAET})") > t.index("Answer()") and t.index("Echo()") > t.index("UserEvent"),
+      "erst Prüfung, dann Answer, Zeitgrenze, Ereignis, Echo")
+for modul in ("app_echo.so", "app_userevent.so", "func_timeout.so"):
+    check(f"load => {modul}" in mods, f"{modul} wird geladen (Echotest)")
 print("ok")

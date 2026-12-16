@@ -978,6 +978,30 @@ def a12_zwei_leitungen_verbinden(lab):
     check(not any(g[0] == "+4930123456" for g in gesehen()), "Anrufer von draußen telefoniert über die Anlage nach draußen")
 
 
+# ---------- Echotest *43 (Testanruf des Einrichtungsassistenten) ----------
+
+@scenario
+def e1_echotest(lab):
+    a = lab.phone("LABa")
+    d = a.call("*43")
+    check(d.wait_state("up", 5), f"*43: {d.state}, Status {d.status}")
+    got = d.hears()
+    check(got == {a.tone}, f"LABa hört {sorted(got)} statt sich selbst")
+    d.hangup()
+
+
+@amtslauf
+def e2_echotest_von_draussen(lab):
+    """Ein Anrufer von draußen, den ein Gerät auf *43 weitergibt, bekommt kein Echo und kein Gespräch"""
+    a = lab.phone("LABa")
+    amt_ruft()
+    da = a.wait_incoming()
+    da.answer()
+    echo(da)
+    check(da.refer("*43") in (202, 403), "REFER")
+    warten(lambda: amt_gespraeche() == 0, "Anrufer von draußen hängt noch am Echotest", 5)
+
+
 # ---------- Voicemail (V1 und V2 stehen oben) ----------
 
 PIN = {"21": "0471", "30": "5555"}
@@ -1066,6 +1090,37 @@ def v3_niemand_nimmt_an(lab):
     check(da.wait_state("ended", 9), "LABa klingelt weiter")
     dauer = time.time() - start
     check(4.5 < dauer < 7, f"geklingelt {dauer:.1f} s statt 5 s")
+    im_postfach(dc)
+    aufsprechen(dc)
+    stand_wird("21", (1, 0))
+
+
+@mit_postfach("21")
+def e3_modul_voicemail(lab):
+    """Modul Voicemail aus: niemand nimmt ab, der Anruf endet nach der Klingeldauer des Anschlusses (60 s, nicht die 5 s
+    des Postfachs) ohne Postfach; wieder an: nach der Klingeldauer des Postfachs meldet es sich"""
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    ruf("PUT", "/api/module/voicemail", {"an": False})
+    try:
+        dc = c.call("21")
+        da, start = a.wait_incoming(), time.time()
+        check(da, "LABa klingelt nicht")
+        check(not da.wait_state("ended", 8), "LABa hört nach der Postfach-Zeit auf, obwohl das Modul aus ist")
+        check(dc.state != "up", "Anrufer im Postfach, obwohl das Modul aus ist")
+        check(da.wait_state("ended", 60), "LABa klingelt endlos")
+        dauer = time.time() - start
+        check(55 < dauer < 66, f"geklingelt {dauer:.1f} s statt 60 s")
+        check(dc.wait_state("ended", 3), f"Anrufer wartet weiter ({dc.state})")
+        check(dc.state == "ended" and dc.status != 200, f"Anruf wurde angenommen ({dc.state}, Status {dc.status})")
+        check(stand("21") == (0, 0), "Nachricht im Postfach")
+    finally:
+        ruf("PUT", "/api/module/voicemail", {"an": True})
+    postfach("21")
+    dc = c.call("21")
+    da, start = a.wait_incoming(), time.time()
+    check(da, "LABa klingelt nicht")
+    check(da.wait_state("ended", 9), "LABa klingelt weiter")
+    check(4.5 < time.time() - start < 7, "Klingeldauer nicht die des Postfachs")
     im_postfach(dc)
     aufsprechen(dc)
     stand_wird("21", (1, 0))

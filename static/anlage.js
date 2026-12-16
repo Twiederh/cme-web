@@ -35,14 +35,27 @@ async function api(path, opts = {}) {
   document.head.appendChild(style);
   const panels = [...document.querySelectorAll("section.tab-panel")], nav = $("nav.tabs");
   nav.innerHTML = panels.map(p => `<button type="button" data-tab="${p.id.slice(4)}">${esc(p.dataset.label)}</button>`).join("");
+  const weg = new Set();       // Tabs ausgeschalteter Module (data-modul), nicht erreichbar und nicht in der Reiterleiste
+  const frei = (x) => !weg.has(x.id);
   const show = () => {
-    const p = panels.find(p => p.id === "tab-" + location.hash.slice(1)) || panels[0];
+    const p = panels.find(p => p.id === "tab-" + location.hash.slice(1) && frei(p)) || panels.find(frei);
     panels.forEach(x => { x.hidden = x !== p; });
     nav.querySelectorAll("button").forEach(b => b.classList.toggle("active", "tab-" + b.dataset.tab === p.id));
   };
   nav.addEventListener("click", (e) => { if (e.target.dataset.tab) location.hash = e.target.dataset.tab; });
   addEventListener("hashchange", show);
   show();
+  // Module aus: Karten und Tabs mit data-modul verschwinden (m: {id: bool} aus /api/anlage)
+  window.modulSichtbar = (m) => {
+    document.querySelectorAll("[data-modul]").forEach(el => {
+      const aus = m[el.dataset.modul] === false;
+      if (el.classList.contains("tab-panel")) {
+        aus ? weg.add(el.id) : weg.delete(el.id);
+        nav.querySelector(`button[data-tab="${el.id.slice(4)}"]`).hidden = aus;
+      } else el.hidden = aus;
+    });
+    show();
+  };
   (async () => {
     const [meta, me] = await Promise.all([api("/api/meta"), api("/api/me")]);
     $("#demo").hidden = !meta.demo;
@@ -104,6 +117,7 @@ async function api(path, opts = {}) {
 
   const postfach = (nr) => D.postfaecher.find(p => p.nummer === nr);
   const formPostfach = (nr, gruppe) => {
+    if (D.module && D.module.voicemail === false) return "";       // Modul Voicemail aus
     const p = postfach(nr) || { eingeschaltet: false, sekunden: 25, email: "", neu: 0, alt: 0 }, neu = !postfach(nr);
     const mail = `<div><label>E-Mail (freiwillig)</label><input name="email" type="email" maxlength="200" value="${esc(p.email)}">
         ${D.mail ? "" : '<div class="hint">E-Mail-Versand ist nicht eingerichtet.</div>'}</div>`;
@@ -326,6 +340,7 @@ async function api(path, opts = {}) {
     const [j, sl] = await Promise.all([api("/api/anlage"), api("/api/sharedline")]);
     if (!j.ok) { hinweis(j.error || "Fehler beim Laden"); return; }
     D = j;
+    modulSichtbar(j.module || {});
     APPS = Object.fromEntries((sl.apps || []).map(a => [a.name.toLowerCase(), a]));
     hinweis(j.meldung);
     render();
@@ -439,6 +454,8 @@ async function api(path, opts = {}) {
     if (art === "geraet") await (gart === "telefon" ? zugang(gname) : qr(gname));
   });
 
+  window.anlageLaden = load;
+  addEventListener("hashchange", () => { if (location.hash === "#anlage" && !offen) load(); });
   load();
   // Anmeldungen auffrischen, solange niemand ein Formular offen hat. Meldet sich gerade eine Leitung an, öfter.
   let takt = 0;

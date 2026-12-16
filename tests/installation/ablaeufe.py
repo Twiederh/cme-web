@@ -6,7 +6,8 @@ Reihenfolge: I1 Installation, I3 Passwort (vor I2: ohne eigenes Passwort lässt 
 Anschluss für I2 braucht sie), I2 zweiter Lauf, I4 Modul, I5 Update, I6 kaputtes Update, I7 Zurück, I8 (Server-Seite;
 die Netz-Seite prüft los.sh von einem anderen Container aus), I9 vorbereiten (VERWALTUNG_NETZE ohne das äußere Netz).
 Dann prüft los.sh I9 von außen (tests/installation/pruefer.py) und ruft `ablaeufe.py i10` auf: I10 Zertifikat per
-HTTP-01, I11 vorbereiten (zweiter Faktor, Verwaltung von außen an); zuletzt I11 von außen.
+HTTP-01, I11 vorbereiten (zweiter Faktor, Verwaltung von außen an); zuletzt I11 von außen und `ablaeufe.py i12`:
+I12 Einrichtungsassistent bis zum Echotest (Test-Telefon aus tests/anlage/sipclient.py, im Server unter /anlage).
 Zwischen den Aufrufen liegt der Stand in ZUSTAND (eigenes Passwort, Geheimnis des zweiten Faktors; nur im Test).
 """
 import http.cookiejar
@@ -110,26 +111,40 @@ def warten(bedingung, frist, takt=3):
 
 # -- cme-web -----------------------------------------------------------------------------------------------------
 
+class _OhneUmleitung(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None             # urllib meldet die Umleitung dann als HTTPError mit Code 30x
+
+
+def _json(roh: bytes) -> dict:
+    try:
+        return json.loads(roh or b"{}")
+    except ValueError:
+        return {}               # z. B. eine HTML-Seite
+
+
 class Web:
     def __init__(self):
         self.basis = f"http://{env()['HOST_IP']}:{env().get('WEB_PORT') or 8080}"
         self.neu()
 
     def neu(self):
-        self.oeffner = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        self.kekse = http.cookiejar.CookieJar()
+        self.oeffner = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.kekse))
+        self.direkt = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.kekse), _OhneUmleitung())
 
-    def ruf(self, methode, pfad, daten=None):
+    def ruf(self, methode, pfad, daten=None, umleiten=True):
+        """(Status, JSON oder {}); umleiten=False: einer Umleitung nicht folgen, dann {"location": …}"""
         r = urllib.request.Request(self.basis + pfad, method=methode,
                                    data=None if daten is None else json.dumps(daten).encode(),
                                    headers={"Content-Type": "application/json"})
         try:
-            with self.oeffner.open(r, timeout=40) as a:
-                return a.status, json.loads(a.read() or b"{}")
+            with (self.oeffner if umleiten else self.direkt).open(r, timeout=40) as a:
+                return a.status, _json(a.read())
         except urllib.error.HTTPError as e:
-            try:
-                return e.code, json.loads(e.read() or b"{}")
-            except ValueError:
-                return e.code, {}
+            if 300 <= e.code < 400:
+                return e.code, {"location": e.headers.get("Location", "")}
+            return e.code, _json(e.read())
 
     def gesund(self):
         try:
@@ -575,12 +590,114 @@ def i11_vorbereiten(web, eigen):
             "Traefik-Datei ohne Sperrliste")
 
 
+# -- B3: Einrichtungsassistent ----------------------------------------------------------------------------------
+
+SETUP_ZEILEN = ["einrichtung", "cert", "dns", "ports", "leitung", "notruf", "push", "smtp", "agent", "platz"]
+
+
+def i12(web, eigen):
+    sys.path.insert(0, "/anlage")
+    from sipclient import Phone
+
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I12", f"Anmeldung: {s} {d}")
+    s, d = web.ruf("GET", "/", umleiten=False)
+    pruefe(s == 302 and d.get("location", "").endswith("/einrichtung"), "I12", f"GET / vor der Einrichtung: {s} {d}")
+    s, d = web.ruf("GET", "/api/einrichtung")
+    pruefe(s == 200 and d.get("installation") is True and d["stand"]["abgeschlossen"] is False, "I12",
+           f"Stand am Anfang: {s} {d}")
+    erf = {x["id"]: x["erfuellt"] for x in d["schritte"]}
+    pruefe(erf.get("name") is True, "I12", f"Schritt name nicht erfüllt trotz Zertifikat aus I10: {d['schritte']}")
+    schritt("I12", "GET / → 302 auf /einrichtung, Assistent offen, Name erfüllt (Zertifikat aus I10)")
+
+    s, d = web.ruf("GET", "/api/setup")
+    zeilen = {z["id"]: z for z in d.get("rows", [])}
+    pruefe(s == 200 and [z["id"] for z in d.get("rows", [])] == SETUP_ZEILEN, "I12", f"/api/setup: {s} {list(zeilen)}")
+    pruefe(zeilen["agent"]["state"] == "ok", "I12", f"Zeile agent: {zeilen['agent']}")
+    pruefe(zeilen["platz"]["state"] in ("ok", "warn"), "I12", f"Zeile platz: {zeilen['platz']}")
+    pruefe(zeilen["ports"]["state"] == "off", "I12", f"Zeile ports: {zeilen['ports']}")
+    schritt("I12", f"/api/setup: {len(zeilen)} Zeilen, Agent ok, Platz {zeilen['platz']['state']}, Ports aus")
+
+    def setzen(schritt_, zustand, wahl=None):
+        s, d = web.ruf("PUT", f"/api/einrichtung/schritt/{schritt_}",
+                       {"zustand": zustand, **({"wahl": wahl} if wahl else {})})
+        pruefe(s == 200 and d["stand"]["schritte"][schritt_] == zustand, "I12", f"Schritt {schritt_}: {s} {d}")
+        return d["stand"]
+
+    setzen("name", "erledigt")
+    st = setzen("anbindung", "erledigt", "intern")
+    pruefe(st["anbindung"] == "intern", "I12", f"Anbindung: {st}")
+    pruefe("21" in web.anschluesse(), "I12", "Anschluss 21 (aus I2) fehlt")
+    s, d = web.ruf("PUT", "/api/users/test@example.de", {"numbers": ["21"]})
+    pruefe(s == 200 and d.get("ok"), "I12", f"Benutzer anlegen: {s} {d}")
+    setzen("nummern", "erledigt")
+    for an in (False, True):
+        s, d = web.ruf("PUT", "/api/module/voicemail", {"an": an})
+        pruefe(s == 200 and d.get("ok"), "I12", f"Modul voicemail {'an' if an else 'aus'}: {s} {d}")
+    setzen("module", "erledigt")
+    st = setzen("push", "uebersprungen")
+    pruefe(not st["abgeschlossen"], "I12", "abgeschlossen vor dem Testanruf")
+    schritt("I12", "Schritte name, anbindung (intern), nummern (Benutzer mit 21), module (voicemail aus und an), "
+            "push übersprungen")
+
+    s, d = web.ruf("POST", "/api/phoneapp/mobiles", {"name": "EINapp", "dn": "21", "art": "app"})
+    pruefe(s == 200, "I12", f"App EINapp anlegen: {s} {d}")
+    s, d = web.ruf("POST", "/api/phoneapp/mobiles/EINapp/onboarding", {})
+    pruefe(s == 200 and "<svg" in (d.get("svg") or ""), "I12", f"QR-Code für EINapp: {s} {str(d)[:300]}")
+    s, d = web.ruf("POST", "/api/phoneapp/mobiles", {"name": "EINtest", "dn": "21", "art": "telefon"})
+    pruefe(s == 200, "I12", f"Telefon EINtest anlegen: {s} {d}")
+    s, z = web.ruf("GET", "/api/phoneapp/mobiles/EINtest/zugang")
+    pruefe(s == 200 and z.get("password") and z.get("number") == "21", "I12", f"Zugang EINtest: {s}")
+    s, d = web.ruf("POST", "/api/einrichtung/testanruf", {"geraet": "EINtest"})
+    pruefe(s == 200 and d.get("nummer") == "*43", "I12", f"Testanruf vorbereiten: {s} {d}")
+    schritt("I12", "App EINapp mit QR-Code, Telefon EINtest mit Zugang, Testanruf vorbereitet (*43)")
+
+    host = env()["HOST_IP"]
+    tel = Phone("EINtest", "21", z["password"], (host, 5062), z.get("domain") or env().get("SIP_DOMAIN", ""), host, 0, 0x11)
+    try:
+        # Kamailio liest neue Kennwörter nur alle 20 s ein (kamailio/entrypoint.sh): bis dahin 401, wie ein Telefon
+        # gleich nach dem Eintragen der Zugangsdaten
+        status = []
+        pruefe(warten(lambda: status.append(tel.register()) or status[-1] == 200, 45, takt=3), "I12",
+               f"EINtest nicht angemeldet ({status})")
+
+        def angemeldet():
+            s, d = web.ruf("GET", "/api/sharedline")
+            return s == 200 and any(a.get("name") == "EINtest" and a.get("state") == "angemeldet" for a in d.get("apps", []))
+        pruefe(warten(angemeldet, 30, takt=1), "I12", f"EINtest in /api/sharedline nicht angemeldet: {web.ruf('GET', '/api/sharedline')}")
+        gespraech = tel.call("*43")
+        pruefe(gespraech.wait_state("up", 5), "I12", f"*43: {gespraech.state}, Status {gespraech.status}")
+        gehoert = gespraech.hears()
+        pruefe(gehoert == {0x11}, "I12", f"EINtest hört {sorted(gehoert)} statt sich selbst (Echo)")
+        stand = {}
+
+        def echo():
+            s, d = web.ruf("GET", "/api/einrichtung/testanruf")
+            stand.update(d)
+            return s == 200 and d.get("geraet") == "EINtest" and d.get("echo") is not None
+        pruefe(warten(echo, 5, takt=0.5), "I12", f"Echotest nicht erkannt: {stand}")
+        gespraech.hangup()
+    finally:
+        tel.close()
+    s, d = web.ruf("GET", "/api/einrichtung")
+    pruefe(s == 200 and d["stand"]["abgeschlossen"] is True and d["stand"]["schritte"]["testanruf"] == "erledigt", "I12",
+           f"nach dem Echotest: {s} {d.get('stand')}")
+    s, d = web.ruf("GET", "/", umleiten=False)
+    pruefe(s == 200, "I12", f"GET / nach der Einrichtung: {s} {d}")
+    schritt("I12", "EINtest angemeldet, *43 verbunden, hört sich selbst, Echotest erkannt, Assistent abgeschlossen, "
+            "GET / → 200")
+
+
 def main():
     beginn = time.monotonic()
     teil = sys.argv[1] if len(sys.argv) > 1 else ""
     try:
         if teil == "i11_nach":
             i11_nach()
+            return 0
+        if teil == "i12":
+            i12(Web(), json.loads(ZUSTAND.read_text())["passwort"])
+            print(f"Ablauf I12 grün nach {time.monotonic() - beginn:.0f} s", flush=True)
             return 0
         if teil == "i10":
             eigen = json.loads(ZUSTAND.read_text())["passwort"]

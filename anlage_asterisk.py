@@ -18,11 +18,12 @@ import threading
 import time
 from pathlib import Path
 
-from flask import abort, jsonify, request, send_file
+from flask import abort, jsonify, redirect, request, send_file
 
 import db
 import konferenz
 import menue
+import modul
 import traefik_dyn
 import waehlplan
 from db import open_db
@@ -102,20 +103,45 @@ def _name(d: dict) -> str:
     return name
 
 
-def hinweise(d: waehlplan.Daten, zustand: dict, verbraucht: dict) -> list[dict]:
-    """Was an Leitungen und Notruf nicht stimmt (bad, warn) oder zu wissen ist (info), Wichtiges zuerst"""
-    out = []
-    def melde(stufe, text):
-        out.append({"stufe": stufe, "text": text})
-    kaputt = {}                                   # Leitung -> warum sie nicht geht
+def leitungen_kaputt(d: waehlplan.Daten, zustand: dict) -> dict:
+    """Leitung -> warum sie nicht geht"""
+    kaputt = {}
     for l in d.leitungen:
-        i, name = l["id"], l["name"]
+        i = l["id"]
         if not l["kennwort_lesbar"]:
             kaputt[i] = "Das gespeicherte Kennwort ist nicht mehr lesbar. Bitte das Kennwort neu eingeben."
         elif zustand.get(i) == "abgelehnt":
             kaputt[i] = "abgelehnt. Die Gegenstelle nimmt die Anmeldung nicht an, bitte Benutzername und Kennwort prüfen."
         elif zustand.get(i) == "nicht erreichbar":
             kaputt[i] = "nicht erreichbar. Bitte Server, Port und Transport prüfen."
+    return kaputt
+
+
+def notruf_pruefung(d: waehlplan.Daten, zustand: dict) -> list[tuple[str, str]]:
+    """(Stufe bad|warn, Text) je Standort, dessen Notrufleitung fehlt, nicht geht oder unbekannt ist"""
+    kaputt, out = leitungen_kaputt(d, zustand), []
+    for s in d.standorte:
+        i = s["notruf_leitung"]
+        name = next((l["name"] for l in d.leitungen if l["id"] == i), "")
+        if i is None:
+            out.append(("bad", f"Standort {s['name']}: keine Notrufleitung gewählt. 110 und 112 gehen über irgendeine Leitung und können "
+                               "bei der falschen Leitstelle ankommen."))
+        elif i in kaputt:
+            out.append(("bad", f"Standort {s['name']}: Die Notrufleitung {name} geht nicht. 110 und 112 gehen über eine andere Leitung, "
+                               "falls es eine gibt."))
+        elif not zustand.get(i):
+            out.append(("warn", f"Standort {s['name']}: Der Zustand der Notrufleitung {name} ist unbekannt."))
+    return out
+
+
+def hinweise(d: waehlplan.Daten, zustand: dict, verbraucht: dict) -> list[dict]:
+    """Was an Leitungen und Notruf nicht stimmt (bad, warn) oder zu wissen ist (info), Wichtiges zuerst"""
+    out = []
+    def melde(stufe, text):
+        out.append({"stufe": stufe, "text": text})
+    kaputt = leitungen_kaputt(d, zustand)
+    for l in d.leitungen:
+        i, name = l["id"], l["name"]
         if i in kaputt:
             melde("bad", f"Leitung {name}: {kaputt[i]}")
         if verbraucht.get(i, 0) >= l["minuten"] * 60:
@@ -130,17 +156,8 @@ def hinweise(d: waehlplan.Daten, zustand: dict, verbraucht: dict) -> list[dict]:
     if not d.leitungen:
         melde("bad", "Es gibt keine Leitung nach draußen, auch 110 und 112 sind nicht erreichbar.")
     else:
-        for s in d.standorte:
-            i = s["notruf_leitung"]
-            name = next((l["name"] for l in d.leitungen if l["id"] == i), "")
-            if i is None:
-                melde("bad", f"Standort {s['name']}: keine Notrufleitung gewählt. 110 und 112 gehen über irgendeine Leitung und können "
-                             "bei der falschen Leitstelle ankommen.")
-            elif i in kaputt:
-                melde("bad", f"Standort {s['name']}: Die Notrufleitung {name} geht nicht. 110 und 112 gehen über eine andere Leitung, "
-                             "falls es eine gibt.")
-            elif not zustand.get(i):
-                melde("warn", f"Standort {s['name']}: Der Zustand der Notrufleitung {name} ist unbekannt.")
+        for stufe, text in notruf_pruefung(d, zustand):
+            melde(stufe, text)
         ohne = [f"{a['nummer']} {a['name']}" for a in d.anschluesse if not a["abgehend"]]
         if ohne:
             melde("info", f"Ohne abgehende Nummer, nach draußen geht nur der Notruf: {', '.join(ohne)}.")
@@ -346,11 +363,13 @@ class AsteriskAnlage:
         """Dateien für Asterisk schreiben. Es lädt nur neu, was sich geändert hat oder das letzte Mal scheiterte."""
         with self.lock:
             try:
+                # ausgeschaltete Module: ihre Daten bleiben, gehen aber nicht in den Wählplan (Leitungen betrifft das nicht)
+                d = modul.fuer_waehlplan(self.daten(), modul.aus(self.db))
                 for name, text, rechte in (
                         ("pjsip_anlage.conf", waehlplan.pjsip(self.daten(klartext=True), self.host_ip), 0o640),
-                        ("mailboxes.conf", waehlplan.mailboxes(self.daten()), 0o640),
-                        ("confbridge_anlage.conf", waehlplan.confbridge(self.daten()), 0o644),
-                        ("extensions_anlage.conf", waehlplan.extensions(self.daten()), 0o644)):
+                        ("mailboxes.conf", waehlplan.mailboxes(d), 0o640),
+                        ("confbridge_anlage.conf", waehlplan.confbridge(d), 0o644),
+                        ("extensions_anlage.conf", waehlplan.extensions(d), 0o644)):
                     datei = self.dir / name
                     if datei.exists() and datei.read_text(encoding="utf-8") == text:
                         continue
@@ -676,6 +695,7 @@ class AsteriskAnlage:
     def speichern(self, art: str, key: str, b: dict) -> dict:
         with self.lock:
             d, c, neu = self.daten(), self.db.anlage(), b.get("neu") is True
+            modul.pruefen(modul.aus(self.db), art, b, d)
             if art == "leitung":
                 return self._leitung(c, d, key, b)
             if art == "menue":
@@ -814,16 +834,22 @@ class AsteriskAnlage:
 
 
 class Mithoerer:
-    """Gibt die Ereignisse des gemeinsamen AMI-Stroms (halten.py) an Nachrichtenanzeige und Aufnahmen weiter"""
+    """Gibt die Ereignisse des gemeinsamen AMI-Stroms (halten.py) an Nachrichtenanzeige, Aufnahmen und den Echotest
+    des Einrichtungsassistenten weiter"""
 
-    def __init__(self, lampe: Lampe, aufnahmen):
-        self.lampe, self.aufnahmen = lampe, aufnahmen
+    def __init__(self, lampe: Lampe, aufnahmen, echo=None):
+        self.lampe, self.aufnahmen, self.echo = lampe, aufnahmen, echo
 
     def handle(self, event: dict) -> None:
         try:
             self.aufnahmen.ereignis(event)
         except Exception as e:  # noqa: BLE001   die Nachrichtenanzeige und das Halten gehen weiter
             print(f"Aufnahmen: {type(e).__name__}: {e}", flush=True)
+        if self.echo:
+            try:
+                self.echo.handle(event)
+            except Exception as e:  # noqa: BLE001   wie oben
+                print(f"Echotest: {type(e).__name__}: {e}", flush=True)
         self.lampe.handle(event)
 
     def alle(self) -> None:
@@ -918,6 +944,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
 
     @app.errorhandler(AnlageError)
     @app.errorhandler(menue.MenueFehler)
+    @app.errorhandler(modul.ModulFehler)
     def on_err(e):
         return jsonify(ok=False, error=str(e)), 400
 
@@ -926,11 +953,22 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         return send_file(BASE / "static" / "anlage.js", mimetype="text/javascript", max_age=0)
 
     import dienste
-    dienste.aus_umgebung(app)           # Karte „Dienste und Updates“ nur mit AGENT_URL (installation/)
+    agent_url = os.environ.get("AGENT_URL", "").strip()
+    abgleichen = modul.register(app, an, dienste.Client(agent_url, os.environ.get("AGENT_TOKEN", "")) if agent_url else None)
+    import setupstatus
+    setupstatus.register_anlage(app, an, cfgdir)    # Tab „Einrichtung“
+    import einrichtung
+    # Assistent: im Installationsstack leitet / dorthin um, bis er abgeschlossen ist (Testanlage: nie)
+    assistent = einrichtung.register(app, an, cfgdir, installation=bool(agent_url))
+    dienste.aus_umgebung(app, abgleichen)   # Karte „Dienste und Updates“ nur mit AGENT_URL (installation/)
 
     @app.get("/static/dienste.js")
     def anlage_dienste_js():            # ohne AGENT_URL gibt es die API nicht, die Datei meldet das und bleibt still
         return send_file(BASE / "static" / "dienste.js", mimetype="text/javascript", max_age=0)
+
+    @app.get("/static/module.js")
+    def anlage_module_js():             # Tab „Module“ (Karte auch im Einrichtungsassistenten)
+        return send_file(BASE / "static" / "module.js", mimetype="text/javascript", max_age=0)
 
     @app.get("/static/zugriff.js")
     def anlage_zugriff_js():            # Karte „Anmeldung und Zugriff“; ohne eigenes Passwort gibt es die API nicht (404)
@@ -942,6 +980,10 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
 
     @app.get("/")
     def index():
+        # Die Anmeldung (auth.require_login) kommt vorher: Erst mit eigenem Passwort geht es hier weiter
+        # ?anlage=1: Links aus dem Assistenten in die Tabs führen nicht wieder in den Assistenten
+        if agent_url and request.args.get("anlage") != "1" and not assistent.stand()["abgeschlossen"]:
+            return redirect("/einrichtung")
         # eigene Startseite, nur Kopf und Stile aus der Oberfläche der CME
         kopf = (BASE / "static" / "index.html").read_text(encoding="utf-8").split("</head>", 1)[0]
         return (kopf.replace("<title>CME Telefonanlage</title>", "<title>Telefonanlage</title>") + "</head>\n"
@@ -950,7 +992,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
 
     @app.get("/api/anlage")
     def anlage_get():
-        d = an.daten()
+        d, weg = an.daten(), modul.aus(an.db)
         zustand, verbraucht = an.zustand(d.leitungen), an.verbraucht() if d.leitungen else {}
         mit_sprache = any(m.get("sprache") for m in d.menues)      # sonst den Dienst gar nicht fragen
         erkennung = menue.erkennung() if mit_sprache else None
@@ -959,7 +1001,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                        leitungen=[{**l, "zustand": zustand.get(l["id"], ""),
                                    "verbraucht": verbraucht.get(l["id"], 0)} for l in d.leitungen],
                        hinweise=hinweise(d, zustand, verbraucht), vorgaben=LEITUNG_ARTEN,
-                       einstellungen=an.einstellungen(), aufzeichnung={"immer": waehlplan.aufnahme_modus(d) == "always"}, meldung=" ".join([an.meldung, *db.problems()]).strip(),
+                       einstellungen=an.einstellungen(), module={k: k not in weg for k in modul.MODULE}, aufzeichnung={"immer": waehlplan.aufnahme_modus(d) == "always"}, meldung=" ".join([an.meldung, *db.problems()]).strip(),
                        postfaecher=an.postfaecher(d), konferenzen=an.konferenzen_aussen(d), menues=[menue_aussen(m, unbekannt.get(m["id"], [])) for m in d.menues],
                        sprache={**an.sprache.info(), "erkennung": erkennung}, mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),
                        anschluesse=[{**a, "geraete": an.geraete(a["nummer"])} for a in d.anschluesse])
@@ -1062,7 +1104,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         an.lampe = Lampe(verbindung, lambda nr: an.nachrichtenstand(postfaecher["boxes"](nr)), an.telefone,
                          lambda box: [a["nummer"] for a in an.daten().anschluesse if box in postfaecher["boxes"](a["nummer"])], host)
         an.halten = Halten(verbindung, app.config["PHONEAPP_MOBILE"]["notify_held"], os.environ.get("SIP_DOMAIN", "").strip(),
-                           host, klingeln=lambda: an.einstellungen()["hinweis_ruf"], auch=Mithoerer(an.lampe, an.aufnahmen))
+                           host, klingeln=lambda: an.einstellungen()["hinweis_ruf"], auch=Mithoerer(an.lampe, an.aufnahmen, einrichtung.Echotest(assistent)))
         an.halten.start()
     if not demo:
         threading.Thread(target=an.nachholen, daemon=True, name="anlage").start()

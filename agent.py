@@ -49,6 +49,7 @@ from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 DIENSTE = ("web", "asterisk", "kamailio", "rtpengine", "relay", "sprache", "recorder", "whisper", "traefik", "agent")
 MODULE = {"sprache": "sprache", "aufzeichnung": "recorder", "abschrift": "whisper"}
+WHISPER_URL = "http://whisper:9000"      # in die .env, solange das Modul abschrift an ist
 UMGEBUNG_ERLAUBT = ("SIP_DOMAIN", "CME_PUBLIC_URL", "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD",
                     "SMTP_FROM", "WHISPER_URL", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN", "VERWALTUNG_NETZE")
 KERN = ("web", "asterisk", "kamailio", "rtpengine", "relay", "traefik", "agent")   # ohne Profil, laufen immer
@@ -1039,8 +1040,14 @@ class Agent:
         an = list(dict.fromkeys(an))
 
         def arbeit():
-            vorher = self._module(env_lesen(self.env_datei))
-            env_setzen(self.env_datei, {"COMPOSE_PROFILES": ",".join(an)})
+            env = env_lesen(self.env_datei)
+            vorher = self._module(env)
+            werte = {"COMPOSE_PROFILES": ",".join(an)}
+            # Recorder und cme-web schreiben nur mit WHISPER_URL eine Abschrift; nur bei Änderung schreiben
+            whisper = WHISPER_URL if "abschrift" in an else ""
+            if (env.get("WHISPER_URL") or "") != whisper:
+                werte["WHISPER_URL"] = whisper
+            env_setzen(self.env_datei, werte)
             dienste = self._dienste_ohne_agent(env_lesen(self.env_datei))
             status = self._ausfuehren(self.compose("up", "-d", "--remove-orphans", "--no-deps", *dienste), "Start")
             # Dienste ausgeschalteter Module: --remove-orphans entfernt sie je nach Compose-Version nicht.

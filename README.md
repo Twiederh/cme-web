@@ -204,7 +204,7 @@ Oben im Tab stehen Hinweise, solange etwas fehlt, zum Beispiel eine Notrufleitun
 
 ## Installation auf einem eigenen Server
 
-Stand B2 (16.12.): Ein Befehl richtet die Anlage ohne CME auf einem leeren Server ein, mit Traefik, Zertifikat und zweitem Faktor für die Verwaltung von außen. Der Assistent kommt mit B3.
+Stand B3 (16.12.): Ein Befehl richtet die Anlage ohne CME auf einem leeren Server ein, mit Traefik, Zertifikat, zweitem Faktor für die Verwaltung von außen und einem Assistenten bis zum ersten Anruf.
 
 ```
 curl -fsSL https://raw.githubusercontent.com/Twiederh/cme-web/main/installation/install.sh | sudo bash
@@ -226,6 +226,16 @@ curl -fsSL https://raw.githubusercontent.com/Twiederh/cme-web/main/installation/
 - **Verwaltung von außen:** Karte „Anmeldung und Zugriff“. Aus (Standard) lehnt cme-web Anmeldungen von öffentlichen Adressen ab. Einschalten geht nur mit Zertifikat, eingerichtetem zweitem Faktor (Authenticator-App, TOTP, 6 Ziffern) und Passwort. Dann braucht jede Anmeldung von außen Passwort und Code; ein Code gilt nur einmal. Nach 10 falschen Passwörtern oder 5 falschen Codes von außen ist die Anmeldung von außen 15 min gesperrt (für alle, das LAN nie). Sitzungen über OIDC gelten von außen nie. Über HTTPS trägt das Sitzungs-Cookie `Secure`. Ein neues Passwort beendet alle anderen Sitzungen von außen. Anmeldungen von außen laufen über einen eigenen Traefik-Router `/auth/` mit Ratenbegrenzung 10/40; während der Sperre antwortet cme-web sofort mit 429, die Pause von 1 s nach einem Fehlversuch gibt es für höchstens 4 Anfragen gleichzeitig.
 - **Ports neu:** TCP 80, 443 (Traefik), TCP 5060, 5061, UDP 5067 (Kamailio, erst nach dem ersten Zertifikat).
 
+**Assistent, Module und Status (B3):** Nach dem eigenen Passwort öffnet die Anlage `/einrichtung`. Der Assistent führt durch sechs Schritte, jeder lässt sich überspringen und später wiederholen:
+1. **Name und Zertifikat:** Name, DNS-Prüfung, Zertifikat ausstellen (wie die Karte Zertifikat).
+2. **Anbindung:** Leitung zu einem Anbieter oder nur intern.
+3. **Nummern und Benutzer:** Anschlüsse, Rufnummern, Benutzer.
+4. **Module:** ein oder aus, siehe unten.
+5. **Push:** noch ohne Funktion (kommt mit B4).
+6. **Testanruf:** Der Assistent legt ein Gerät samt Zugang an (bei einer App als QR-Code). Ist das Telefon schon eingerichtet, genügt `*43`; „Neues Kennwort erzeugen“ macht einen neuen Zugang. Nach der Anmeldung (bis zu 20 Sekunden) `*43` wählen: Man hört sich selbst, der Assistent erkennt den Anruf und schließt ab. `*43` gibt es auch später als Echotest an jedem Gerät mit Anschluss.
+
+Der Tab **Module** schaltet Voicemail, Ansagemenü, Konferenzen und Telefonbuch (Daten bleiben beim Ausschalten, Karten verschwinden; was noch benutzt wird, lässt sich nicht ausschalten) sowie Spracherkennung, Aufzeichnung und Abschrift (eigene Container, über den Agent, mit Angabe von RAM und Platz). Der Tab **Einrichtung** zeigt den Stand aller Schritte (Zertifikat, DNS, Ports, Leitung, Notruf, Push, Mail, Agent, Platz). Die Zeile Ports ist bis B4 nur ein Platzhalter.
+
 **Die Verwaltung gehört nicht ins offene Internet.** Port 8080 in der Firewall des Anbieters gesperrt lassen. Auf einem Server mit öffentlicher Adresse (VPS) per SSH-Tunnel arbeiten: `ssh -L 8080:<HOST_IP>:8080 <benutzer>@<server>`, dann im Browser `http://localhost:8080`. Die Anfragen kommen dann von `HOST_IP` und zählen als Verwaltungsnetz. Das Skript nennt den Befehl bei einer öffentlichen Adresse.
 
 **Zweiter Lauf:** Das Skript lässt sich jederzeit erneut starten. Es repariert und ergänzt (auch einen Ordner `traefik/traefik.yml`, den Docker anlegt, wenn Traefik ohne die Datei startete), ändert aber weder Geheimnisse in `.env` noch Daten und sucht keine neue Version. Ist das Einmal-Passwort noch nicht ersetzt, nennt es dasselbe erneut. Solange der Dienste-Agent einen Auftrag (Update, Zurück, Sicherung) ausführt, bricht es ab.
@@ -234,7 +244,7 @@ curl -fsSL https://raw.githubusercontent.com/Twiederh/cme-web/main/installation/
 - „Update auf diese Version“ sichert zuerst, spielt dann die neuen Images ein und prüft `/healthz`. Wird die Anlage nicht binnen 5 min gesund, geht sie selbst mit der Sicherung auf die alte Version zurück.
 - „Zurück zur vorigen Version“ spielt die Sicherung von vor dem Update ein. **Was seitdem geändert wurde (Anschlüsse, Nachrichten, Einstellungen), geht dabei verloren. Auch das Passwort von `admin` ist danach wieder das von damals.**
 - Sicherungen liegen in `/opt/cme-anlage/sicherungen/<Datum>-<Zeit>-<sha7>.tar.gz` (Volumes `config softphone kamailio asterisk spool`, dazu `.env` und `docker-compose.yml`; keine Aufnahmen). Die letzten 5 bleiben, dazu die Sicherung des letzten Updates (für „Zurück“). Sie enthalten alle Geheimnisse aus `.env` und sind nur für root lesbar (Ordner 0700, Dateien 0600).
-- Module mit eigenem Container (Spracherkennung, Aufzeichnung, Abschrift) schaltet der Agent über Compose-Profile; eine Oberfläche dafür kommt mit B3.
+- Module mit eigenem Container (Spracherkennung, Aufzeichnung, Abschrift) schaltet der Agent über Compose-Profile, im Tab „Module“.
 
 Laufende Gespräche brechen bei einem Update ab.
 

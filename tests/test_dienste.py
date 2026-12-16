@@ -100,7 +100,10 @@ anlage_asterisk.ami_verbindung = lambda: type("A", (), {"command": lambda s, c: 
 anlage_asterisk.Halten.start = lambda self: None
 app = cme_web.create_app(anlage_asterisk.KeineCme())
 c = app.test_client()
+app.config["MODULE_ABGLEICH"].join(5)     # modul.py fragt beim Start einmal /status
+gesehen.clear()
 check(c.get("/static/dienste.js").status_code == 200, "dienste.js wird ausgeliefert")
+c.post("/api/einrichtung/abschliessen", json={})     # mit AGENT_URL leitet / sonst auf den Assistenten um
 check('id="dienste-card"' in c.get("/").get_data(as_text=True) and "/static/dienste.js" in c.get("/").get_data(as_text=True),
       "Startseite hat Karte und Skript")
 
@@ -151,7 +154,8 @@ check(c.get("/api/dienste/auftrag/..%2Fstatus").status_code == 404 and c.get("/a
       "Auftragskennung wird geprüft")
 check(c.put("/api/dienste/module", json={"an": ["gibtsnicht"]}).status_code == 400 and not gesehen, "Module: unbekanntes Modul abgelehnt")
 r = c.put("/api/dienste/module", json={"an": ["sprache", "abschrift"]})
-check(r.status_code == 200 and gesehen[-1][:2] == ("PUT", "/module") and gesehen[-1][3] == {"an": ["sprache", "abschrift"]}, "Module weitergereicht")
+check(r.status_code == 200 and gesehen[-2][:2] == ("PUT", "/module") and gesehen[-2][3] == {"an": ["sprache", "abschrift"]}, "Module weitergereicht")
+check(gesehen[-1][:2] == ("GET", "/status"), "danach gleicht modul.py seinen Stand ab")
 
 # falsches Token: Meldung statt Durchreichen von 401 (sonst meldet die Seite „abgemeldet“)
 dienste_falsch = Flask("falsch")
