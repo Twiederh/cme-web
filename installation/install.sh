@@ -44,8 +44,9 @@ PLATZ_MIN_KB=10000000         # 10 GB unter /opt
 GESUND_WARTEN=${CME_GESUND_WARTEN:-300}   # s bis cme-web /healthz beantwortet
 DOCKER_SCHLUESSEL=9DC858229FC7DD38854AE2D88D81803C0EBFCD88   # Fingerabdruck des Docker-Repository-Schlüssels
 UA=cme-anlage-install
-# Ports der Anlage (Entwurf §4.1 und installation/docker-compose.yml)
-PORTS_TCP=(80 443 5060 5061 5062 8080 8092)
+# Ports der Anlage (Entwurf §4.1 und installation/docker-compose.yml); dazu TCP WEB_PORT (8080)
+PORTS_TCP=(80 443 5060 5061 5062 8092)
+WEB_PORT_PRUEFEN=8080
 PORTS_UDP=(5060 5062 5064 5066 5068 5074 5080)
 PORTS_UDP_BEREICH=(40000 40399)
 # Prozesse der Anlage, die beim zweiten Lauf schon auf ihren Ports sitzen dürfen
@@ -111,6 +112,9 @@ anlage_laeuft() {
 
 pruefe_ports() {
     local eigene=0 belegt=() proto zeile port prozess p
+    WEB_PORT_PRUEFEN=$(env_wert WEB_PORT)          # .env gilt (zweiter Lauf), sonst Umgebung wie in schreibe_env
+    WEB_PORT_PRUEFEN=${WEB_PORT_PRUEFEN:-${WEB_PORT:-8080}}
+    [[ $WEB_PORT_PRUEFEN =~ ^[0-9]{1,5}$ ]] || fehler "Ungültiger WEB_PORT: $WEB_PORT_PRUEFEN"
     iproute_noetig ss
     anlage_laeuft && eigene=1
     for proto in tcp udp; do
@@ -140,6 +144,7 @@ pruefe_ports() {
 port_noetig() {
     local proto=$1 port=$2 p
     if [ "$proto" = tcp ]; then
+        [ "$port" = "$WEB_PORT_PRUEFEN" ] && return 0
         for p in "${PORTS_TCP[@]}"; do [ "$port" = "$p" ] && return 0; done
     else
         for p in "${PORTS_UDP[@]}"; do [ "$port" = "$p" ] && return 0; done
@@ -430,7 +435,7 @@ schreibe_env() {
                       AMI_SECRET CME_SECRET_KEY AGENT_TOKEN)
     declare -A wert=(
         [IMAGE_PREFIX]=${IMAGE_PREFIX:-$STANDARD_PREFIX} [IMAGE_TAG]=$tag [CME_ZIEL]=$CME_ZIEL [HOST_IP]=$host
-        [NETZ]=$netz [SIP_DOMAIN]=$host [WEB_PORT]=8080 [COMPOSE_PROFILES]=""
+        [NETZ]=$netz [SIP_DOMAIN]=$host [WEB_PORT]=${WEB_PORT:-8080} [COMPOSE_PROFILES]=""
     )
     neu=$(umask 077; mktemp "$CME_ZIEL/.env.XXXXXX")
     if [ -f "$datei" ]; then
@@ -458,6 +463,26 @@ version_schreiben() {
     printf '%s\n%s\n' "$1" "$(date -Iseconds)" >"$CME_ZIEL/.version.neu"
     chmod 0644 "$CME_ZIEL/.version.neu"
     mv "$CME_ZIEL/.version.neu" "$CME_ZIEL/version"
+}
+
+# Ordner des Dienste-Agents: Sicherungen (mit .env, also allen Geheimnissen) und Auftragsdaten nur für root,
+# auch wenn es sie schon gibt.
+agent_ordner() {
+    install -d -m 0700 "$CME_ZIEL/sicherungen" "$CME_ZIEL/agent"
+    chmod 0700 "$CME_ZIEL/sicherungen" "$CME_ZIEL/agent"
+    find "$CME_ZIEL/sicherungen" -maxdepth 1 -type f -exec chmod 0600 {} +
+}
+
+# Wartet oder läuft beim Dienste-Agent ein Auftrag (Update, Zurück, Sicherung), nichts anfassen: Beide würden
+# zugleich Compose-Datei, .env und Dienste ändern. Ein alter Stand zählt nur, solange der Agent läuft.
+pruefe_agent_auftrag() {
+    local datei="$CME_ZIEL/agent/auftraege.json"
+    [ -f "$datei" ] || return 0
+    command -v docker >/dev/null 2>&1 || return 0
+    [ -n "$(docker ps -q --filter "label=com.docker.compose.project=$PROJEKT" \
+        --filter label=com.docker.compose.service=agent 2>/dev/null)" ] || return 0
+    grep -Eq '"zustand": "(läuft|wartet)"' "$datei" || return 0
+    fehler "Der Dienste-Agent führt gerade einen Auftrag aus (Update, Zurück oder Sicherung). Bitte das Ende abwarten (Tab Anlage, Karte „Dienste und Updates“) und install.sh dann erneut starten."
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -547,6 +572,7 @@ main() {
     chmod 0755 "$CME_ZIEL"
     exec 9>"$CME_ZIEL/.install.lock"
     flock -n 9 || fehler "install.sh läuft bereits (Sperre $CME_ZIEL/.install.lock). Bitte das Ende abwarten."
+    pruefe_agent_auftrag
     if [ -f "$CME_ZIEL/.env" ]; then
         pruefe_ressourcen warnen
     else
@@ -573,6 +599,7 @@ main() {
     [ -n "$netz" ] || netz=$(freies_netz)
     schreibe_env "$tag" "$host" "$netz"
     version_schreiben "$tag"
+    agent_ordner
     meldung "Anlage in $CME_ZIEL, Netz $netz.0/24, Adresse $host"
 
     meldung "Lade die Images …"

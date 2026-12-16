@@ -117,6 +117,25 @@ check(r.returncode != 0 and "UDP 5062 (kamailio)" in r.stderr, "pruefe_ports: oh
 r = lauf("pruefe_ports", SS_TCP=tcp_nginx, SS_UDP=udp_anlage, DOCKER_PS="0123456789ab")
 check(r.returncode != 0 and "TCP 443 (nginx)" in r.stderr, "pruefe_ports: fremder Prozess auch beim zweiten Lauf")
 
+# WEB_PORT (Umgebung oder .env) statt 8080
+tcp_8080 = ss("tcp-8080", ['LISTEN 0 511 [::]:8080 [::]:* users:(("java",pid=77,fd=9))'])
+tcp_9000 = ss("tcp-9000", ['LISTEN 0 511 [::]:9000 [::]:* users:(("java",pid=77,fd=9))'])
+r = lauf("pruefe_ports", SS_TCP=tcp_8080, SS_UDP=udp_frei, WEB_PORT=9000)
+check(r.returncode == 0, f"pruefe_ports: WEB_PORT=9000, 8080 darf belegt sein ({r.stderr.strip()})")
+r = lauf("pruefe_ports", SS_TCP=tcp_9000, SS_UDP=udp_frei, WEB_PORT=9000)
+check(r.returncode != 0 and "TCP 9000 (java)" in r.stderr, "pruefe_ports: WEB_PORT=9000 belegt → Abbruch")
+mit_port = TMP / "ziel-port"
+mit_port.mkdir()
+(mit_port / ".env").write_text("WEB_PORT=9000\n")
+r = lauf("pruefe_ports", SS_TCP=tcp_9000, SS_UDP=udp_frei, CME_ZIEL=mit_port)
+check(r.returncode != 0 and "TCP 9000 (java)" in r.stderr, "pruefe_ports: WEB_PORT aus .env")
+r = lauf("pruefe_ports", SS_TCP=tcp_8080, SS_UDP=udp_frei, CME_ZIEL=mit_port)
+check(r.returncode == 0, "pruefe_ports: WEB_PORT aus .env, 8080 frei für anderes")
+r = lauf("pruefe_ports", SS_TCP=tcp_9000, SS_UDP=udp_frei, CME_ZIEL=mit_port, WEB_PORT=8080)
+check(r.returncode != 0 and "TCP 9000" in r.stderr, "pruefe_ports: .env geht vor der Umgebung (die ändert .env nicht)")
+r = lauf("pruefe_ports", SS_TCP=tcp_frei, SS_UDP=udp_frei, WEB_PORT="80x")
+check(r.returncode != 0 and "WEB_PORT" in r.stderr, "pruefe_ports: ungültiger WEB_PORT abgelehnt")
+
 # --- host_ip, freies_netz ------------------------------------------------------------------------------------
 attrappe("ip", 'case "$*" in\n'
                '  "-4 route get 1.1.1.1") [ -n "$IP_GET" ] && echo "$IP_GET" ;;\n'
@@ -348,11 +367,17 @@ check(f"-v cme_config:/data/asterisk" in lauf_run and f"ghcr.io/twiederh/cme-web
 check(pw.group(1) not in "\n".join(dlog), "Hauptablauf: Passwort nicht in den Argumenten von docker")
 check(any(z.startswith("volume create --label com.docker.compose.project=cme") for z in dlog),
       "Hauptablauf: Volume mit Compose-Kennzeichen angelegt")
+for ordner in ("sicherungen", "agent"):
+    check(stat.S_IMODE((anlage / ordner).stat().st_mode) == 0o700, f"Hauptablauf: Ordner {ordner} 0700")
 log_datei = TMP / "log" / "install.log"
 check(log_datei.exists() and stat.S_IMODE(log_datei.stat().st_mode) == 0o600, "Hauptablauf: Protokoll nur für root")
 
 # Zweiter Lauf auf der laufenden Anlage: .env und Compose-Datei bleiben, kein neues Passwort
 env_vorher = (anlage / ".env").read_bytes()
+(anlage / "sicherungen").chmod(0o755)
+(anlage / "agent").chmod(0o755)
+(anlage / "sicherungen" / "20260101-120000-aaaaaaa.tar.gz").write_bytes(b"x")
+(anlage / "sicherungen" / "20260101-120000-aaaaaaa.tar.gz").chmod(0o644)
 (anlage / "docker-compose.yml").write_text("name: cme\nservices:\n  web: {} # eigene Änderung\n")
 (TMP / "docker.log").write_text("")
 curl_log.write_text("")
@@ -366,6 +391,26 @@ check("manifests" not in curl_log.read_text(), "Hauptablauf: zweiter Lauf sucht 
 dlog = (TMP / "docker.log").read_text().splitlines()
 check(f"{compose_kopf} up -d --remove-orphans" in dlog, "Hauptablauf: zweiter Lauf startet mit up -d")
 check(not any(z.startswith("volume create") for z in dlog), "Hauptablauf: vorhandenes Volume bleibt")
+check(all(stat.S_IMODE((anlage / o).stat().st_mode) == 0o700 for o in ("sicherungen", "agent"))
+      and stat.S_IMODE((anlage / "sicherungen" / "20260101-120000-aaaaaaa.tar.gz").stat().st_mode) == 0o600,
+      "Hauptablauf: zweiter Lauf setzt bestehende Ordner auf 0700, Sicherungen auf 0600")
+
+# Zweiter Lauf, während der Agent einen Auftrag ausführt: Abbruch vor jeder Änderung
+auftraege = anlage / "agent" / "auftraege.json"
+for zustand in ("läuft", "wartet"):
+    auftraege.write_text(json.dumps([{"id": "111111111111", "art": "update", "zustand": zustand}], ensure_ascii=False, indent=1))
+    (TMP / "docker.log").write_text("")
+    r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage)
+    aus = r.stdout + r.stderr
+    check(r.returncode != 0 and "Auftrag" in aus and (anlage / ".env").read_bytes() == env_vorher
+          and "pull" not in (TMP / "docker.log").read_text(), f"Hauptablauf: Auftrag {zustand} → Abbruch ohne Änderung")
+auftraege.write_text(json.dumps([{"id": "111111111111", "art": "update", "zustand": "fertig"}], ensure_ascii=False, indent=1))
+r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage)
+check(r.returncode == 0, "Hauptablauf: abgeschlossene Aufträge stören nicht")
+auftraege.write_text(json.dumps([{"id": "111111111111", "art": "update", "zustand": "läuft"}], ensure_ascii=False, indent=1))
+r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="", SS_TCP=tcp_frei, SS_UDP=udp_frei)
+check(r.returncode == 0, f"Hauptablauf: Agent läuft nicht → alter Stand „läuft“ hindert die Reparatur nicht ({(r.stdout + r.stderr)[-300:]})")
+auftraege.unlink()
 r = haupt_lauf(VOLUME_DA=1, EINMAL_ALT="Abc23456789x")
 check("Einmal-Passwort: Abc23456789x" in r.stdout + r.stderr, "Hauptablauf: noch gültiges Einmal-Passwort erneut genannt")
 aus = r.stdout + r.stderr
