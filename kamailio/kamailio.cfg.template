@@ -1022,6 +1022,13 @@ route[TO_EXT_OUT] {
 		exit;
 	}
 	$var(lo) = $sht(alias=>$var(rk));
+	$var(pdom) = $rd;
+	route(DOMAIN_PRUEFEN);
+	if ($var(dok) == 0) {
+		xlog("L_INFO", "Domain nicht erlaubt: $var(pdom) ($var(dgrund))\n");
+		sl_send_reply("403", "Domain nicht erlaubt");
+		exit;
+	}
 	route(EXT_OUT_ID);
 	$sht(ext=>$ci) = 3;
 	$sht(xo=>$ci) = $si;
@@ -1067,6 +1074,13 @@ route[CME_TO_EXT] {
 	} else {
 		xlog("L_WARN", "Rückruf an $var(to): keine Adresse für $fU im Tab Benutzer\n");
 		sl_send_reply("403", "Keine Adresse fuer draussen");
+		exit;
+	}
+	$var(pdom) = $(var(to){s.select,1,@});
+	route(DOMAIN_PRUEFEN);
+	if ($var(dok) == 0) {
+		xlog("L_INFO", "Domain nicht erlaubt: $var(pdom) ($var(dgrund))\n");
+		sl_send_reply("403", "Domain nicht erlaubt");
 		exit;
 	}
 	record_route();
@@ -1181,6 +1195,44 @@ route[EXT_CHECK] {
 	force_rport();
 }
 
+# Domain-Regel des Administrators (Tab Softphone, sip-aliases "@m nur|ausser", "@x <eintrag>"; Modus „alle“ = kein
+# @m): darf mit $var(pdom) telefoniert werden? Ergebnis $var(dok) 1/0, $var(dgrund) fürs Protokoll. Eigene Domains
+# (${PUBLIC_DOMAIN}, ${EXT_NAME}, weitere SIP-Domains "@d", ${SIP_DOMAIN}) sind immer erlaubt. "*.example.com" trifft
+# nur Unterdomains, nie example.com selbst; "*.<eine Ebene>" gibt es nicht (cme-web lehnt es ab).
+route[DOMAIN_PRUEFEN] {
+	$var(dok) = 1;
+	$var(dgrund) = "";
+	if ($sht(alias=>@m) == $null) return;
+	if ($var(pdom) != "") {
+		$var(pdom) = $(var(pdom){s.tolower}{re.subst,/\.$//});
+	}
+	$var(dk) = "@d=" + $var(pdom);
+	if ($var(pdom) == "${PUBLIC_DOMAIN}" || $var(pdom) == "${EXT_NAME}" || $var(pdom) == "${SIP_DOMAIN}"
+	    || $sht(alias=>$var(dk)) != $null) {
+		return;
+	}
+	$var(hit) = 0;
+	$var(dk) = "@x=" + $var(pdom);
+	if ($sht(alias=>$var(dk)) != $null) {
+		$var(hit) = 1;
+	}
+	$var(rest) = $var(pdom);
+	while ($var(hit) == 0 && $var(rest) =~ "\.") {
+		$var(rest) = $(var(rest){re.subst,/^[^.]*\.//});
+		$var(dk) = "@x=*." + $var(rest);
+		if ($var(rest) =~ "\." && $sht(alias=>$var(dk)) != $null) {
+			$var(hit) = 1;
+		}
+	}
+	if ($sht(alias=>@m) == "nur") {
+		$var(dok) = $var(hit);
+		$var(dgrund) = "nicht in der Liste";
+	} else {
+		$var(dok) = 1 - $var(hit);
+		$var(dgrund) = "in der Liste";
+	}
+}
+
 # Neue Anfragen von draußen: Anrufe an <name>@${PUBLIC_DOMAIN} zur CME; über TLS auch die Apps (FROM_APP)
 route[FROM_OUTSIDE] {
 	if (is_method("OPTIONS") && ($rU == $null || $rU == "")) {
@@ -1192,9 +1244,23 @@ route[FROM_OUTSIDE] {
 	if (($rd == "${PUBLIC_DOMAIN}" || $rd == "${EXT_NAME}" || $sht(alias=>$var(dk)) != $null) && $rU != $null) {
 		$var(ck) = "=" + $(rU{s.tolower});
 		if ($sht(conf=>$var(ck)) != $null) {
+			$var(pdom) = $fd;
+			route(DOMAIN_PRUEFEN);
+			if ($var(dok) == 0) {
+				xlog("L_INFO", "Domain nicht erlaubt: $var(pdom) ($var(dgrund))\n");
+				sl_send_reply("403", "Domain nicht erlaubt");
+				exit;
+			}
 			route(FROM_EXT_CONF);
 		}
 		if ($sht(alias=>$(rU{s.tolower})) != $null) {
+			$var(pdom) = $fd;
+			route(DOMAIN_PRUEFEN);
+			if ($var(dok) == 0) {
+				xlog("L_INFO", "Domain nicht erlaubt: $var(pdom) ($var(dgrund))\n");
+				sl_send_reply("403", "Domain nicht erlaubt");
+				exit;
+			}
 			route(FROM_EXT);
 		}
 	}

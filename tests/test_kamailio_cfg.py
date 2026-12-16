@@ -80,6 +80,43 @@ for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}):
         assert r[f"route[{n}]"][0].startswith('sl_send_reply("403"'), n
         assert r[f"route[{n}]"][1] == "exit;", n
 
+# --- Domain-Regeln (alle Betriebsarten mit Zugang von außen) ---
+for gesetzt in ({"WITH_EXT"}, {"WITH_ASTERISK", "WITH_EXT"}, set(), {"WITH_ASTERISK"}):
+    zeilen = auswerten(NEU, gesetzt | {"WITH_EXT"})
+    r = routen(zeilen)
+    pr = r["route[DOMAIN_PRUEFEN]"]
+    assert "route(F2B);" not in pr
+    text = "\n".join(pr)
+    assert '$var(dok) = 1;' in text and '$sht(alias=>@m) == $null' in text
+    assert "{s.tolower}" in text and "{re.subst,/\\.$//}" in text, "Eingabe normalisieren"
+    assert '"${PUBLIC_DOMAIN}"' in text and '"${EXT_NAME}"' in text and '"@d="' in text, "eigene Domains"
+    assert '"@x="' in text and '"@x=*."' in text and text.count("while (") == 1
+
+    def pruefe(route, vor, domain):
+        inhalt = r[f"route[{route}]"]
+        aufrufe = [i for i, z in enumerate(inhalt) if z == "route(DOMAIN_PRUEFEN);"]
+        assert aufrufe, route
+        for i in aufrufe:
+            assert inhalt[i - 1] == f"$var(pdom) = {domain};", (route, inhalt[i - 1])
+            assert inhalt[i + 1] == "if ($var(dok) == 0) {", route
+            block = inhalt[i + 1:inhalt.index("}", i + 1)]
+            assert 'sl_send_reply("403", "Domain nicht erlaubt");' in block and "exit;" in block, route
+            assert "route(F2B);" not in block, route
+            assert not any("$fU" in z or "$rU" in z or "$fu" in z or "$ru" in z for z in block), "nur die Domain"
+        for v in vor:
+            for j, z in enumerate(inhalt):
+                if z == v:
+                    assert any(i < j for i in aufrufe), (route, v)
+        return aufrufe
+
+    pruefe("FROM_OUTSIDE", ("route(FROM_EXT);", "route(FROM_EXT_CONF);"), "$fd")
+    pruefe("TO_EXT_OUT", ("route(EXT_OUT_ID);",), "$rd")
+    if "WITH_ASTERISK" not in gesetzt:
+        cte = r["route[CME_TO_EXT]"]
+        a = pruefe("CME_TO_EXT", ("route(EXT_OUT_ID);", "route(RELAY);", "record_route();"),
+                   "$(var(to){s.select,1,@})")
+        assert cte.index("$var(to) = $sht(xn=>$var(tk));") < a[0]
+
 # entrypoint.sh schaltet um
 sh = (ROOT / "kamailio/entrypoint.sh").read_text()
 assert "#!define WITH_ASTERISK" in sh
