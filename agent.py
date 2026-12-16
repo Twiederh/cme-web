@@ -96,6 +96,11 @@ EINSPIELEN_SH = ("set -e\n"
 # $1 = Name der Sicherung.
 SICHERN_SH = 'umask 077 && exec tar -czf "/z/$1" -C /q .'
 
+# Statische Konfiguration von Traefik im eigenen Image (Dockerfile): legt der Agent beim Start an, wenn sie fehlt
+# (Update von B1 auf B2 durch den Agent von B1, der die Datei nicht kennt)
+TRAEFIK_VORLAGE = Path(__file__).resolve().parent / "installation" / "traefik" / "traefik.yml"
+TRAEFIK_CONTAINER = "cme-anlage-traefik"
+
 SICHERUNG_NAME = re.compile(r"\d{8}-\d{6}-[0-9a-z]{1,12}\.tar\.gz")
 SHA = re.compile(r"[0-9a-f]{40}")
 AUFTRAG_ID = re.compile(r"[0-9a-f]{12}")
@@ -606,6 +611,12 @@ class Agent:
         self._schritt(aid, "Dienste starten")
         self._muss(self.compose("up", "-d", *self._dienste_ohne_agent(env_lesen(self.env_datei))),
                    "Start der Dienste")
+        if not self._hat_dienst("traefik"):
+            # Version ohne Traefik (vor B2): Compose kennt den Dienst nicht mehr und ließe ihn auf 80/443 weiterlaufen
+            self._schritt(aid, "Traefik entfernen")
+            rc, out = self.docker(["rm", "-f", TRAEFIK_CONTAINER])
+            if rc != 0 and "No such container" not in out:
+                self._schritt(aid, f"Traefik nicht entfernt: {_ende(out, 200)}")
 
     def _gesund_warten(self, aid):
         netz = env_lesen(self.env_datei).get("NETZ", "")
@@ -725,7 +736,11 @@ class Agent:
         else:
             if traefik != alt_traefik and self._hat_dienst("traefik"):
                 self._schritt(aid, "Traefik neu erzeugen")
-                self.docker(self.compose("up", "-d", "--force-recreate", "--no-deps", "traefik"))
+                rc, out = self.docker(self.compose("up", "-d", "--force-recreate", "--no-deps", "traefik"))
+                if rc != 0:      # die neue Version läuft gesund; nicht zurück, aber sichtbar im Auftrag
+                    self._schritt(aid, f"Traefik nicht neu erzeugt: {_ende(out, 200)}")
+                    self._aendern(aid, meldung="Die neue Version läuft, Traefik wurde aber nicht neu erzeugt "
+                                               f"(Port 80/443): {_ende(out, 200)}. Neustart von traefik versuchen.")
             self._vorige_schreiben({"tag": alt_tag, "sicherung": name, "version": sha, "unterbrochen": False})
             # Neue Version läuft gesund: Ein Fehler in den letzten Schritten darf sie nicht mehr zurückspielen.
             self._eingegriffen = False
@@ -760,6 +775,26 @@ class Agent:
         self._nachfolger_starten(aid)
         if not gesund:
             raise Fehler("Vorige Version eingespielt, cme-web meldet sich aber nicht")
+
+    def traefik_heilen(self):
+        """Beim Start: Fehlt <ziel>/traefik/traefik.yml oder ist dort ein Ordner (legt Docker an, wenn die Datei beim
+        Start des Dienstes fehlt), die Datei aus dem eigenen Image anlegen und traefik neu erzeugen, wenn die
+        Compose-Datei den Dienst hat. Gibt eine kurze Meldung zurück (None = nichts zu tun)."""
+        with self._sperre:
+            p = self.traefik_datei
+            if p.is_file():
+                return None
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p)
+            elif p.is_symlink():
+                p.unlink()
+            p.parent.mkdir(exist_ok=True)
+            _atomar_schreiben(p, TRAEFIK_VORLAGE.read_bytes())
+            text = "traefik/traefik.yml aus dem Image angelegt"
+            if self._hat_dienst("traefik"):
+                rc, out = self.docker(self.compose("up", "-d", "--force-recreate", "--no-deps", "traefik"))
+                text += ", traefik neu erzeugt" if rc == 0 else f", traefik nicht neu erzeugt: {_ende(out, 200)}"
+            return text
 
     # -- Abfragen --------------------------------------------------------------------------------------------
 
@@ -1073,6 +1108,15 @@ def main(argv=None):
         return registry_pruefen(env_lesen(ziel / ".env").get("IMAGE_PREFIX") or STANDARD_PREFIX, name, tag)
 
     agent = Agent(ziel, token, docker_ausfuehren, holen, registry)
+
+    def heilen():
+        try:
+            meldung = agent.traefik_heilen()
+        except Exception as e:  # noqa: BLE001 – der Agent läuft trotzdem
+            meldung = f"traefik/traefik.yml nicht angelegt: {e}"
+        if meldung:
+            print(meldung, file=sys.stderr, flush=True)
+    threading.Thread(target=heilen, name="traefik", daemon=True).start()
     server = make_server("0.0.0.0", PORT, agent.app(), server_class=_Server, handler_class=_Protokoll)
     print(f"Agent hört auf Port {PORT}, Anlage in {ziel}", flush=True)
     server.serve_forever()

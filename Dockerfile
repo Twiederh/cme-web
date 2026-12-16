@@ -38,6 +38,8 @@ RUN docker --version && docker compose version
 COPY *.py ./
 COPY static ./static
 COPY jigasi_g722 ./jigasi_g722
+# Vorlage für den Dienste-Agent: legt traefik/traefik.yml der Installation an, wenn sie fehlt (Update von B1)
+COPY installation/traefik/traefik.yml ./installation/traefik/traefik.yml
 
 USER cme
 EXPOSE 8080 8081

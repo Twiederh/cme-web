@@ -79,7 +79,8 @@ check(r.returncode != 0 and "Zu wenig Platz" in r.stderr, "pruefe_ressourcen: 5 
 
 # --- pruefe_ports --------------------------------------------------------------------------------------------
 # ss -Hlntp / -Hlnup: Zeilen aus SS_TCP / SS_UDP (Dateien); docker ps: Anlage läuft, wenn DOCKER_PS gesetzt
-attrappe("ss", 'case "$1" in *t*) f="$SS_TCP" ;; *) f="$SS_UDP" ;; esac\n[ -n "$f" ] && cat "$f"\nexit 0\n')
+attrappe("ss", 'case "$1" in *t*) f="$SS_TCP" ;; *) f="$SS_UDP" ;; esac\n'
+               '[ -n "$SS_RC" ] && { echo "ss: invalid option -- H"; exit "$SS_RC"; }\n[ -n "$f" ] && cat "$f"\nexit 0\n')
 attrappe("docker", 'echo "$*" >>"${DOCKER_LOG:-/dev/null}"\n'
                    'case "$1" in ps) echo "${DOCKER_PS:-}" ;; esac\nexit 0\n')
 
@@ -103,6 +104,16 @@ r = lauf("pruefe_ports", SS_TCP=tcp_nginx, SS_UDP=udp_rtp)
 check(r.returncode != 0, "pruefe_ports: belegte Ports → Abbruch")
 for t in ("TCP 443 (nginx)", "TCP 8080 (java)", "UDP 40100 (rtpengine)", "Ports belegt"):
     check(t in r.stderr, f"pruefe_ports: Meldung nennt {t}")
+
+udp_5067 = ss("udp-5067", ['UNCONN 0 0 0.0.0.0:5067 0.0.0.0:* users:(("asterisk",pid=600,fd=9))'])
+r = lauf("pruefe_ports", SS_TCP=tcp_frei, SS_UDP=udp_5067)
+check(r.returncode != 0 and "UDP 5067 (asterisk)" in r.stderr, "pruefe_ports: UDP 5067 (SIP von außen) belegt → Abbruch")
+udp_v6 = ss("udp-v6", ['UNCONN 0 0 [::]:5060 [::]:* users:(("baresip",pid=601,fd=9))'])
+r = lauf("pruefe_ports", SS_TCP=tcp_frei, SS_UDP=udp_v6)
+check(r.returncode != 0 and "UDP 5060 (baresip)" in r.stderr, "pruefe_ports: UDP über IPv6 erkannt")
+r = lauf("pruefe_ports", SS_TCP=tcp_frei, SS_UDP=udp_frei, SS_RC=1)
+check(r.returncode != 0 and "Portprüfung (TCP) gescheitert" in r.stderr and "Ports frei" not in r.stderr,
+      "pruefe_ports: ss scheitert → Abbruch statt „Ports frei“")
 
 # Zweiter Lauf: Anlage läuft, ihre Prozesse sitzen auf den Ports
 tcp_80 = ss("tcp-80", ['LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("apache2",pid=800,fd=4))'])
@@ -444,6 +455,32 @@ aus = r.stdout + r.stderr
 check(f"{log_datei}" in aus and "nach dem ersten Anmelden löschen" in aus, "Hauptablauf: Hinweis, das Protokoll zu löschen")
 check(log_datei.read_text().rstrip().endswith(aus.rstrip().splitlines()[-1]),
       "Hauptablauf: Protokoll vollständig, wenn das Skript endet (wartet auf tee)")
+check("UDP 5067" in aus and "TCP 80 und 443" in aus, "Hauptablauf: Abschlussmeldung nennt UDP 5067")
+check("ssh -L" not in aus, "Hauptablauf: private Adresse ohne SSH-Tunnel-Hinweis")
+
+# traefik/traefik.yml ist ein Ordner (Docker legt ihn an, wenn traefik ohne die Datei startete: Update von B1)
+(anlage / "traefik" / "traefik.yml").unlink()
+(anlage / "traefik" / "traefik.yml").mkdir()
+(anlage / "traefik" / "traefik.yml" / "leer").write_text("")
+(TMP / "docker.log").write_text("")
+r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage)
+dlog = (TMP / "docker.log").read_text().splitlines()
+check(r.returncode == 0 and (anlage / "traefik" / "traefik.yml").is_file()
+      and (anlage / "traefik" / "traefik.yml").read_text().startswith("entryPoints:"),
+      f"Hauptablauf: Ordner traefik.yml durch die Datei der Version ersetzt ({(r.stdout + r.stderr)[-300:]})")
+check(f"{compose_kopf} up -d --force-recreate --no-deps traefik" in dlog
+      and dlog.index(f"{compose_kopf} up -d --force-recreate --no-deps traefik") > dlog.index(f"{compose_kopf} up -d --remove-orphans"),
+      "Hauptablauf: danach traefik neu erzeugt (hing den Ordner ein)")
+(TMP / "docker.log").write_text("")
+r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage)
+check(r.returncode == 0 and "--force-recreate" not in (TMP / "docker.log").read_text(),
+      "Hauptablauf: Datei vorhanden → traefik nicht neu erzeugt")
+
+# Öffentliche Adresse (VPS): Hinweis auf den SSH-Tunnel
+r = haupt_lauf(CME_ZIEL=TMP / "anlage-vps", IP_GET="1.1.1.1 via 203.0.113.1 dev eth0 src 203.0.113.7")
+aus = r.stdout + r.stderr
+check(r.returncode == 0 and "ssh -L 8080:203.0.113.7:8080" in aus and "http://localhost:8080" in aus,
+      f"Hauptablauf: öffentliche Adresse → SSH-Tunnel-Hinweis ({aus[-500:]})")
 
 # Zweiter Lauf: zu wenig RAM/Platz nur Warnung; erster Lauf: Abbruch
 r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage, CME_MEMINFO=meminfo(1015000),

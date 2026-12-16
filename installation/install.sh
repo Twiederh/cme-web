@@ -48,7 +48,7 @@ UA=cme-anlage-install
 # Ports der Anlage (Entwurf §4.1 und installation/docker-compose.yml); dazu TCP WEB_PORT (8080)
 PORTS_TCP=(80 443 5060 5061 5062 8092)
 WEB_PORT_PRUEFEN=8080
-PORTS_UDP=(5060 5062 5064 5066 5068 5074 5080)
+PORTS_UDP=(5060 5062 5064 5066 5067 5068 5074 5080)   # 5067: SIP über UDP von außen (Kamailio mit Zertifikat)
 PORTS_UDP_BEREICH=(40000 40399)
 # Prozesse der Anlage, die beim zweiten Lauf schon auf ihren Ports sitzen dürfen
 EIGENE_PROZESSE=(docker-proxy kamailio rtpengine python3 python)
@@ -112,13 +112,15 @@ anlage_laeuft() {
 }
 
 pruefe_ports() {
-    local eigene=0 belegt=() proto zeile port prozess p
+    local eigene=0 belegt=() proto zeile port prozess p liste
     WEB_PORT_PRUEFEN=$(env_wert WEB_PORT)          # .env gilt (zweiter Lauf), sonst Umgebung wie in schreibe_env
     WEB_PORT_PRUEFEN=${WEB_PORT_PRUEFEN:-${WEB_PORT:-8080}}
     [[ $WEB_PORT_PRUEFEN =~ ^[0-9]{1,5}$ ]] || fehler "Ungültiger WEB_PORT: $WEB_PORT_PRUEFEN"
     iproute_noetig ss
     anlage_laeuft && eigene=1
     for proto in tcp udp; do
+        # -l zeigt bei UDP die gebundenen (UNCONN) Sockets. Scheitert ss (zu alt für -H), nicht „Ports frei“ melden.
+        liste=$(ss -Hln"${proto:0:1}"p 2>&1) || fehler "Portprüfung (${proto^^}) gescheitert: ss -Hln${proto:0:1}p meldet: ${liste:0:200}"
         while IFS= read -r zeile; do
             [ -n "$zeile" ] || continue
             port=$(awk '{print $4}' <<<"$zeile")
@@ -132,7 +134,7 @@ pruefe_ports() {
                 done
             fi
             belegt+=("${proto^^} $port (${prozess:-unbekannter Prozess})")
-        done < <(ss -Hln"${proto:0:1}"p 2>/dev/null)
+        done <<<"$liste"
     done
     if [ "${#belegt[@]}" -gt 0 ]; then
         meldung "Diese Ports braucht die Anlage, sie sind belegt:"
@@ -615,6 +617,12 @@ main() {
         meldung "Version: ${tag:0:7}"
     fi
     [ -f "$CME_ZIEL/docker-compose.yml" ] || compose_holen "$tag"
+    if [ -d "$CME_ZIEL/traefik/traefik.yml" ] && [ ! -L "$CME_ZIEL/traefik/traefik.yml" ]; then
+        # Ordner statt Datei: legt Docker an, wenn traefik ohne die Datei gestartet wurde (Update von B1 durch den
+        # Agent von B1); der Container hängt ihn dann ein, deshalb unten up -d mit --force-recreate für traefik
+        rm -rf "$CME_ZIEL/traefik/traefik.yml"
+        TRAEFIK_NEU_ERZEUGEN=1
+    fi
     if [ ! -f "$CME_ZIEL/traefik/traefik.yml" ] && grep -q '^  traefik:' "$CME_ZIEL/docker-compose.yml"; then
         traefik_holen "$tag"      # Stände vor B2 (Compose-Datei ohne Dienst traefik) brauchen sie nicht
     fi
@@ -632,6 +640,9 @@ main() {
     passwort=$(einmal_passwort_ablegen)
     meldung "Starte die Anlage …"
     compose up -d --remove-orphans || fehler "Die Anlage lässt sich nicht starten ('docker compose -p $PROJEKT ps' zeigt den Stand)."
+    if [ "${TRAEFIK_NEU_ERZEUGEN:-0}" = 1 ]; then
+        compose up -d --force-recreate --no-deps traefik || fehler "Traefik lässt sich nicht neu erzeugen ('docker compose -p $PROJEKT logs traefik')."
+    fi
     web_port=$(env_wert WEB_PORT)
     web_port=${web_port:-8080}
     meldung "Warte auf die Verwaltung (höchstens $((GESUND_WARTEN / 60)) min) …"
@@ -643,8 +654,10 @@ main() {
     if ist_privat "$host"; then
         meldung "  Verwaltung:    http://$host:$web_port"
     else
-        meldung "  Verwaltung:    http://$host:$web_port – öffentliche Adresse: Port $web_port in der Firewall des"
-        meldung "                 Anbieters nur für die eigene Adresse öffnen oder per SSH-Tunnel zugreifen."
+        meldung "  Verwaltung:    öffentliche Adresse $host – Zugriff per SSH-Tunnel:"
+        meldung "                   ssh -L 8080:$host:$web_port <benutzer>@$host"
+        meldung "                 dann im Browser http://localhost:8080 (Port $web_port in der Firewall des Anbieters"
+        meldung "                 geschlossen lassen; von außen lehnt die Verwaltung ohne HTTPS ab)."
     fi
     if [ -n "$passwort" ]; then
         meldung "  Benutzer:      admin"
@@ -653,7 +666,8 @@ main() {
         meldung "  Anmeldung mit dem eigenen Passwort (unverändert)."
     fi
     meldung "  Ports für Telefone und Apps (Firewall des Anbieters): TCP/UDP 5062, UDP 5080, UDP 40000-40399;"
-    meldung "  für Zertifikat und Zugang von außen: TCP 80 und 443 (Traefik), 5061 (SIP über TLS, sobald ein Zertifikat da ist)."
+    meldung "  für Zertifikat und Zugang von außen: TCP 80 und 443 (Traefik); sobald ein Zertifikat da ist"
+    meldung "  TCP 5060 und 5061 (SIP über TCP und TLS) und UDP 5067 (SIP über UDP, am Router UDP 5060 → 5067)."
     meldung "  Protokoll dieser Installation: $CME_LOG (enthält das Einmal-Passwort)."
     meldung "  Bitte nach dem ersten Anmelden löschen: rm $CME_LOG"
 }

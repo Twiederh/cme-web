@@ -771,6 +771,9 @@ a = w.warten(r["auftrag"])
 ups = [x for x in w.docker_aufrufe() if x[5:7] == ["up", "-d"]]
 check(a["zustand"] == "fertig" and ups and all("traefik" not in x for x in ups),
       f"Zurück auf Compose-Datei ohne traefik: up ohne traefik ({a['meldung']})")
+check(["rm", "-f", "cme-anlage-traefik"] in w.docker_aufrufe()
+      and w.docker_aufrufe().index(["rm", "-f", "cme-anlage-traefik"]) > w.docker_aufrufe().index(ups[-1]),
+      "Zurück auf Compose-Datei ohne traefik: Container traefik danach entfernt (hielte sonst 80/443)")
 
 # Update ändert traefik.yml: traefik danach neu erzeugt; unverändert: nicht
 w = Welt()
@@ -785,40 +788,6 @@ s, r = w.anfrage("POST", "/update", {"version": NEU})
 a = w.warten(r["auftrag"])
 check(a["zustand"] == "fertig" and not any("--force-recreate" in x for x in w.docker_aufrufe()),
       "Update ohne Änderung an traefik.yml: kein Neuerzeugen")
-
-print("alle Prüfungen bestanden")
-# Fix-Runde: Zurück auf eine Version ohne Dienst traefik (B1): up ohne traefik
-w = Welt()
-alt_b1 = b"services:\n  web: {}\n  asterisk: {}\n"
-(w.ziel / "docker-compose.yml").write_bytes(alt_b1)
-name = "20261216-120000-aaaaaaa.tar.gz"
-with tarfile.open(w.ziel / "sicherungen" / name, "w:gz") as t:
-    for n_, daten in ((".env", ENV.encode()), ("docker-compose.yml", alt_b1)):
-        info = tarfile.TarInfo("./" + n_)
-        info.size = len(daten)
-        t.addfile(info, io.BytesIO(daten))
-(w.ziel / "agent" / "vorige.json").write_text(json.dumps({"tag": ALT, "sicherung": name, "version": NEU, "unterbrochen": False}))
-s, r = w.anfrage("POST", "/zurueck")
-a = w.warten(r["auftrag"])
-ups = [x for x in w.docker_aufrufe() if x[5:7] == ["up", "-d"]]
-check(a["zustand"] == "fertig" and ups and all("traefik" not in x for x in ups),
-      f"Zurück auf Compose-Datei ohne traefik: up ohne traefik ({a['meldung']})")
-
-# Update ändert traefik.yml: traefik danach neu erzeugt; unverändert: nicht
-w = Welt()
-(w.ziel / "docker-compose.yml").write_bytes(b"services:\n  web: {}\n  traefik: {}\n")
-s, r = w.anfrage("POST", "/update", {"version": NEU})
-a = w.warten(r["auftrag"])
-check(a["zustand"] == "fertig" and compose(w, "up", "-d", "--force-recreate", "--no-deps", "traefik") in w.docker_aufrufe(),
-      f"Update mit geänderter traefik.yml: traefik neu erzeugt ({a['meldung']})")
-w = Welt()
-(w.ziel / "traefik" / "traefik.yml").write_bytes(TRAEFIK_NEU)
-s, r = w.anfrage("POST", "/update", {"version": NEU})
-a = w.warten(r["auftrag"])
-check(a["zustand"] == "fertig" and not any("--force-recreate" in x for x in w.docker_aufrufe()),
-      "Update ohne Änderung an traefik.yml: kein Neuerzeugen")
-
-print("alle Prüfungen bestanden")
 
 # --- B2: Traefik-Konfiguration bei Update und Sicherung ---
 # Stand vor B2 (keine traefik.yml): Sicherung ohne Mount, Update legt die Datei an, Zurück lässt sie liegen
@@ -862,3 +831,53 @@ for netze, soll in (("10.0.0.0/8,192.168.1.0/24", 200), ("", 200), ("10.0.0.0/8,
     check(s == soll, f"Umgebung VERWALTUNG_NETZE={netze!r}: {soll}")
 s, r = Welt().anfrage("POST", "/neustart/traefik")
 check(s in (200, 202), f"Neustart traefik erlaubt ({s})")
+
+# Zurück auf eine Version mit traefik: kein Entfernen
+w = Welt()
+s, r = w.anfrage("POST", "/update", {"version": NEU})
+w.warten(r["auftrag"])
+s, r = w.anfrage("POST", "/zurueck")
+a = w.warten(r["auftrag"])
+check(a["zustand"] == "fertig" and not any(x[:1] == ["rm"] for x in w.docker_aufrufe()),
+      "Zurück auf Compose-Datei mit traefik: nichts entfernt")
+
+# Traefik neu erzeugen scheitert: Update bleibt (neue Version gesund), Fehler steht im Auftrag
+w = Welt()
+orig = w.docker
+w.agent.docker = lambda args: (1, "port is already allocated") if "--force-recreate" in args else orig(args)
+s, r = w.anfrage("POST", "/update", {"version": NEU})
+a = w.warten(r["auftrag"])
+check(a["zustand"] == "fertig" and w.env()["IMAGE_TAG"] == NEU
+      and any("Traefik nicht neu erzeugt" in x and "port is already allocated" in x for x in a["schritte"]),
+      f"Traefik neu erzeugen scheitert: Schritt mit Fehler, Version bleibt ({a['schritte'][-3:]})")
+
+# Start des Agents: traefik/traefik.yml fehlt (Update von B1 durch den Agent von B1) oder ist ein Ordner
+check(agent.TRAEFIK_VORLAGE.read_bytes() == Path(ROOT, "installation", "traefik", "traefik.yml").read_bytes(),
+      "Vorlage = installation/traefik/traefik.yml (im Image)")
+w = Welt()
+check(w.agent.traefik_heilen() is None and w.docker_aufrufe() == [], "traefik.yml da: nichts zu tun")
+for wie in ("fehlt", "Ordner", "Ordner fehlt"):
+    w = Welt()
+    (w.ziel / "traefik" / "traefik.yml").unlink()
+    if wie == "Ordner":
+        (w.ziel / "traefik" / "traefik.yml").mkdir()
+        (w.ziel / "traefik" / "traefik.yml" / "x").write_text("")
+    elif wie == "Ordner fehlt":
+        (w.ziel / "traefik").rmdir()
+    m = w.agent.traefik_heilen()
+    check((w.ziel / "traefik" / "traefik.yml").read_bytes() == agent.TRAEFIK_VORLAGE.read_bytes(),
+          f"traefik.yml {wie}: aus dem Image angelegt ({m})")
+    check(w.docker_aufrufe() == [compose(w, "up", "-d", "--force-recreate", "--no-deps", "traefik")],
+          f"traefik.yml {wie}: traefik neu erzeugt")
+w = Welt()
+(w.ziel / "traefik" / "traefik.yml").unlink()
+(w.ziel / "docker-compose.yml").write_bytes(b"services:\n  web: {}\n")
+m = w.agent.traefik_heilen()
+check((w.ziel / "traefik" / "traefik.yml").is_file() and w.docker_aufrufe() == [],
+      f"Compose-Datei ohne traefik: Datei angelegt, nichts gestartet ({m})")
+w = Welt()
+(w.ziel / "traefik" / "traefik.yml").unlink()
+w.agent.docker = lambda args: (1, "kaputt")
+check("nicht neu erzeugt: kaputt" in w.agent.traefik_heilen(), "Neuerzeugen scheitert: in der Meldung")
+
+print("alle Prüfungen bestanden")
