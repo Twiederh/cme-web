@@ -204,7 +204,7 @@ Oben im Tab stehen Hinweise, solange etwas fehlt, zum Beispiel eine Notrufleitun
 
 ## Installation auf einem eigenen Server
 
-Stand B1 (16.12.): Ein Befehl richtet die Anlage ohne CME auf einem leeren Server ein. Die Verwaltung läuft noch über HTTP auf Port 8080 im LAN. Traefik und Zertifikate kommen mit B2, der Assistent mit B3.
+Stand B2 (16.12., Branch `installation-b2`): Ein Befehl richtet die Anlage ohne CME auf einem leeren Server ein, mit Traefik, Zertifikat und zweitem Faktor für die Verwaltung von außen. Der Assistent kommt mit B3.
 
 ```
 curl -fsSL https://raw.githubusercontent.com/Twiederh/cme-web/main/installation/install.sh | sudo bash
@@ -220,7 +220,13 @@ curl -fsSL https://raw.githubusercontent.com/Twiederh/cme-web/main/installation/
 
 **Erste Anmeldung:** Am Ende nennt das Skript die Adresse (`http://<Server-IP>:8080`) und das Einmal-Passwort (12 Zeichen). Benutzer ist `admin`. Nach der Anmeldung verlangt die Seite ein neues Passwort (mindestens 10 Zeichen); danach ist das Einmal-Passwort ungültig und die Datei gelöscht. Bis dahin sind alle Abfragen außer der Anmeldung gesperrt. Das Passwort steht auch im Protokoll `/var/log/cme-anlage-install.log` (Rechte 0600). Nach der ersten Anmeldung löschen: `rm /var/log/cme-anlage-install.log`.
 
-**Die Verwaltung gehört nicht ins offene Internet.** Solange HTTP ohne Zertifikat läuft, Port 8080 in der Firewall des Anbieters gesperrt lassen und per SSH-Tunnel oder VPN arbeiten. Das Skript warnt bei einer öffentlichen Adresse.
+**Web, Zertifikat und Zugriff (B2):** Traefik nimmt TCP 80 und 443 (nur IPv4) an. Bis ein Zertifikat da ist, läuft die Verwaltung über HTTP; `http://<Server-IP>:8080` bleibt als Rückfallweg im LAN.
+- **Zugriffsregeln:** `/client/v1/` (die Apps) ist von überall erreichbar. Die Verwaltung nur aus `VERWALTUNG_NETZE` (Standard: private Netze, `127.0.0.0/8`; leer = Standard, änderbar in `.env`). Der Docker-Host selbst gilt über 80/443 als „außen“, dort `WEB_PORT` benutzen. IPv6 von außen wird noch nicht bedient.
+- **Zertifikat:** Tab Anlage, Karte Zertifikat. Methode „HTTP (Port 80)“ braucht einen A-Eintrag des Namens auf diesen Server und offenen Port 80 aus dem Internet. „DNS-Anbieter“ geht auch ohne offenen Port. Nach der Ausstellung setzt cme-web den Namen als SIP-Gateway: Kamailio und cme-web starten einmal neu, Kamailio hört dann auch auf TCP 5060, TLS 5061 und UDP 5067 (Firewall freigeben). Erneuerung läuft selbst, ohne Neustart. Klappt die Ausstellung nicht, bleiben altes Zertifikat und Einstellungen und die Karte zeigt den Fehler.
+- **Verwaltung von außen:** Karte „Anmeldung und Zugriff“. Aus (Standard) lehnt cme-web Anmeldungen von öffentlichen Adressen ab. Einschalten geht nur mit eingerichtetem zweitem Faktor (Authenticator-App, TOTP, 6 Ziffern) und Passwort. Dann braucht jede Anmeldung von außen Passwort und Code; ein Code gilt nur einmal. Nach 10 falschen Passwörtern oder 5 falschen Codes von außen ist die Anmeldung von außen 15 min gesperrt (für alle, das LAN nie). Sitzungen über OIDC gelten von außen nie.
+- **Ports neu:** TCP 80, 443 (Traefik), TCP 5060, 5061, UDP 5067 (Kamailio, erst nach dem ersten Zertifikat).
+
+**Die Verwaltung gehört nicht ins offene Internet.** Solange kein Zertifikat und kein zweiter Faktor eingerichtet sind, Port 8080 in der Firewall des Anbieters gesperrt lassen und per SSH-Tunnel oder VPN arbeiten. Das Skript warnt bei einer öffentlichen Adresse.
 
 **Zweiter Lauf:** Das Skript lässt sich jederzeit erneut starten. Es repariert und ergänzt, ändert aber weder Geheimnisse in `.env` noch Daten und sucht keine neue Version. Ist das Einmal-Passwort noch nicht ersetzt, nennt es dasselbe erneut. Solange der Dienste-Agent einen Auftrag (Update, Zurück, Sicherung) ausführt, bricht es ab.
 
