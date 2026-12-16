@@ -126,9 +126,9 @@ void Layout()
 	g_areas.clear();
 	int w = CW(), pad = Scale(16);
 	// Reiter
-	g_areas.push_back({ H_TAB_PHONE, { Scale(108), Scale(14), Scale(158), Scale(44) } });
-	g_areas.push_back({ H_TAB_HISTORY, { Scale(160), Scale(14), Scale(230), Scale(44) } });
-	g_areas.push_back({ H_TAB_MEDIA, { Scale(232), Scale(14), w - Scale(4), Scale(44) } });
+	g_areas.push_back({ H_TAB_PHONE, { Scale(58), Scale(14), Scale(122), Scale(44) } });
+	g_areas.push_back({ H_TAB_HISTORY, { Scale(128), Scale(14), Scale(212), Scale(44) } });
+	g_areas.push_back({ H_TAB_MEDIA, { Scale(218), Scale(14), w - Scale(8), Scale(44) } });
 	// Eingabe
 	int ey = Scale(70);
 	SetWindowPos(g_edit, nullptr, pad, ey, w - 2 * pad - Scale(36), Scale(30), SWP_NOZORDER | SWP_NOACTIVATE);
@@ -205,11 +205,10 @@ void Paint(HWND h)
 	SetBkMode(dc, TRANSPARENT);
 	int pad = Scale(16);
 
-	// Kopf: Symbol, „Anrufe“, Reiter
+	// Kopf: Symbol, Reiter
 	RECT ic = { pad, Scale(16), pad + Scale(28), Scale(44) };
 	Fill(dc, ic, kAccent, Scale(8));
 	DrawIconEx(dc, ic.left + Scale(4), ic.top + Scale(4), g_app.iconSmall, Scale(20), Scale(20), 0, nullptr, DI_NORMAL);
-	Text(dc, L"Anrufe", { pad + Scale(36), Scale(14), Scale(110), Scale(46) }, g_fTitle, kText, DT_SINGLELINE | DT_VCENTER);
 	if (const RECT *t = AreaRect(H_TAB_PHONE)) {
 		Text(dc, L"Telefon", *t, g_fTab, kText, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
 		RECT u = { t->left + Scale(4), t->bottom - Scale(3), t->right - Scale(4), t->bottom };
