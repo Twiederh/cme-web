@@ -133,7 +133,10 @@ def lego_args(path: str, email: str, provider: str, domains: list[str], resolver
             a += ["--dns.resolvers", resolver]
         if wait:        # ersetzt legos eigene Prüfung, ob der Eintrag schon da ist
             a += ["--dns.propagation-wait", f"{wait}s"]
-    if staging:
+    server = os.environ.get("CME_ACME_SERVER", "").strip()     # nur Ende-zu-Ende-Test (Pebble), im Betrieb leer
+    if server:
+        a += ["--server", server]
+    elif staging:
         a += ["--server", "https://acme-staging-v02.api.letsencrypt.org/directory"]
     for d in domains:
         a += ["--domains", d]
@@ -278,6 +281,8 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
                                  bool(s.get("staging")), False, s["wait"], methode)
             acme_dir.mkdir(parents=True, exist_ok=True)
             env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "TZ", "SSL_CERT_FILE")}
+            if os.environ.get("LEGO_CA_CERTIFICATES"):       # Test-CA (Pebble) für lego, im Betrieb nicht gesetzt
+                env["LEGO_CA_CERTIFICATES"] = os.environ["LEGO_CA_CERTIFICATES"]
             env.update(s.get("env", {}))
             p = subprocess.run(args, capture_output=True, text=True, env=env,
                                timeout=300 if methode == "http" else 900 + s["wait"] * len(s["domains"]))   # DNS: lego wartet je Name

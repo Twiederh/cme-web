@@ -1,0 +1,101 @@
+"""Prüfer „von außen“ für den Ende-zu-Ende-Test der Installation (tests/installation/los.sh): läuft in einem eigenen
+Container im äußeren Testnetz (nicht im Server), seine Adresse liegt nicht in VERWALTUNG_NETZE und gilt deshalb als
+öffentlich. Nur Standardbibliothek.
+
+  pruefer.py i9     Verwaltung über Traefik gesperrt, /client/v1/ offen, gefälschtes X-Forwarded-For hilft nicht
+  pruefer.py i11    Anmeldung von außen mit zweitem Faktor (ZUSTAND = JSON von ablaeufe.py: passwort, totp, schritt)
+
+Umgebung: SERVER (Adresse des Servers).
+"""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import ssl
+import struct
+import sys
+import time
+import urllib.error
+import urllib.request
+
+SERVER = os.environ.get("SERVER", "")      # ablaeufe.py importiert nur totp()
+KEIN_TLS_CHECK = ssl.create_default_context()
+KEIN_TLS_CHECK.check_hostname = False
+KEIN_TLS_CHECK.verify_mode = ssl.CERT_NONE      # vor I10 Traefiks eigenes Zertifikat, danach eins von Pebble
+
+
+class OhneUmleitung(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def ruf(url, methode="GET", daten=None, kopf=None, oeffner=None):
+    """(Status, JSON oder {}); folgt keinen Umleitungen (302 auf /login zählt als Antwort)."""
+    oeffner = oeffner or urllib.request.build_opener(OhneUmleitung, urllib.request.HTTPSHandler(context=KEIN_TLS_CHECK))
+    r = urllib.request.Request(url, method=methode, data=None if daten is None else json.dumps(daten).encode(),
+                               headers={"Content-Type": "application/json", **(kopf or {})})
+    try:
+        with oeffner.open(r, timeout=20) as a:
+            body = a.read()
+            status = a.status
+    except urllib.error.HTTPError as e:
+        body, status = e.read(), e.code
+    try:
+        return status, json.loads(body or b"{}")
+    except ValueError:
+        return status, {}
+
+
+def totp(geheimnis, schritt):
+    """RFC 6238 (SHA-1, 6 Ziffern), eigene Umsetzung des Tests, unabhängig von totp.py"""
+    k = base64.b32decode(geheimnis + "=" * (-len(geheimnis) % 8))
+    h = hmac.new(k, struct.pack(">Q", schritt), hashlib.sha1).digest()
+    o = h[-1] & 0x0F
+    return str((struct.unpack(">I", h[o:o + 4])[0] & 0x7FFFFFFF) % 1000000).zfill(6)
+
+
+def pruefe(bedingung, text):
+    if not bedingung:
+        print(f"✗ {text}", flush=True)
+        sys.exit(1)
+
+
+def i9():
+    s, _ = ruf(f"https://{SERVER}/")
+    pruefe(s == 403, f"I9: https://{SERVER}/ von außen: {s} statt 403")
+    s, _ = ruf(f"http://{SERVER}/")
+    pruefe(s == 403, f"I9: http://{SERVER}/ von außen: {s} statt 403")
+    s, _ = ruf(f"https://{SERVER}/auth/local", "POST", {"username": "admin", "password": "x"})
+    pruefe(s == 403, f"I9: Anmeldung über Traefik von außen: {s} statt 403")
+    for kopf in ({"X-Forwarded-For": "127.0.0.1"}, {"X-Forwarded-For": "192.168.1.5", "X-Real-Ip": "192.168.1.5"}):
+        s, _ = ruf(f"https://{SERVER}/", kopf=kopf)
+        pruefe(s == 403, f"I9: gefälschtes {kopf}: {s} statt 403")
+    s, _ = ruf(f"https://{SERVER}/client/v1/info?ext=21")
+    pruefe(s in (200, 401), f"I9: /client/v1/info von außen: {s} statt 200/401")
+    print(f"✓ I9 von außen: Verwaltung 403 (HTTPS, HTTP, Anmeldung, gefälschtes X-Forwarded-For), "
+          f"/client/v1/info {s}", flush=True)
+
+
+def i11():
+    z = json.loads(os.environ["ZUSTAND"])
+    # Der Code aus dem Zeitschritt des Einrichtens gilt nicht mehr (totp_letzter): auf den nächsten warten
+    while int(time.time()) // 30 <= z["schritt"]:
+        time.sleep(1)
+    url = f"https://{SERVER}/auth/local"
+    s, d = ruf(url, "POST", {"username": "admin", "password": z["passwort"]})
+    pruefe(s == 401 and d.get("totp") is True, f"I11: ohne Code {s} {d} statt 401 mit totp")
+    code = totp(z["totp"], int(time.time()) // 30)
+    oeffner = urllib.request.build_opener(OhneUmleitung, urllib.request.HTTPSHandler(context=KEIN_TLS_CHECK),
+                                          urllib.request.HTTPCookieProcessor())
+    s, d = ruf(url, "POST", {"username": "admin", "password": z["passwort"], "code": code}, oeffner=oeffner)
+    pruefe(s == 200 and d.get("ok"), f"I11: mit Code {s} {d} statt 200")
+    s, d = ruf(f"https://{SERVER}/api/zugriff", oeffner=oeffner)
+    pruefe(s == 200 and d.get("extern") is True, f"I11: API mit der Sitzung von außen {s} {d}")
+    s, d = ruf(url, "POST", {"username": "admin", "password": z["passwort"], "code": code})
+    pruefe(s == 401 and d.get("totp") is True, f"I11: derselbe Code nochmal {s} {d} statt 401")
+    print("✓ I11 von außen: ohne Code 401 (totp), mit Code 200 und API offen, derselbe Code nochmal 401", flush=True)
+
+
+if __name__ == "__main__":
+    {"i9": i9, "i11": i11}[sys.argv[1]]()

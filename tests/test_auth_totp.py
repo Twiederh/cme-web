@@ -104,6 +104,37 @@ r = client(app, AUSSEN).get("/hooks/ip", headers={"X-Forwarded-For": LAN, "X-For
 check(r.get_json() == {"ip": AUSSEN, "schema": "http"}, "X-Forwarded-* von anderer Adresse ignoriert")
 r = client(app, LAN).get("/hooks/ip", headers={"X-Forwarded-For": "8.8.8.8"})
 check(r.get_json()["ip"] == LAN, "auch aus dem LAN kein XFF ohne Traefik")
+
+# Echter Server (waitress wie in cme_web.main): waitress 3 verwirft X-Forwarded-* von sich aus, ohne die Optionen aus
+# auth.waitress_optionen sah cme-web hinter Traefik nur Traefiks Adresse (alle Anfragen „privat“, Ende-zu-Ende I11).
+import threading, urllib.request, waitress
+os.environ["TRAEFIK_IP"] = "127.0.0.1"          # der Test verbindet sich von 127.0.0.1, wie Traefik von TRAEFIK_IP
+ew = app_mit(cfg)
+os.environ["TRAEFIK_IP"] = TRAEFIK
+
+
+def ueber_waitress(a, optionen, port):
+    threading.Thread(target=lambda: waitress.serve(a, host="127.0.0.1", port=port, threads=2, **optionen),
+                     daemon=True).start()
+    for _ in range(50):
+        try:
+            r = urllib.request.Request(f"http://127.0.0.1:{port}/hooks/ip", headers={"X-Forwarded-For": AUSSEN,
+                                                                                      "X-Forwarded-Proto": "https"})
+            with urllib.request.urlopen(r, timeout=2) as x:
+                import json
+                return json.loads(x.read())
+        except OSError:
+            time.sleep(0.1)
+
+
+check(auth.waitress_optionen({"einmal": True}) == {"clear_untrusted_proxy_headers": False},
+      "Einmal-Modus: waitress reicht X-Forwarded-* durch (_NurVonTraefik entscheidet)")
+check(auth.waitress_optionen({"einmal": False}) == {} and auth.waitress_optionen({}) == {},
+      "CME-Stack: waitress wie bisher")
+check(ueber_waitress(ew, auth.waitress_optionen({"einmal": True}), 18471) == {"ip": AUSSEN, "schema": "https"},
+      "waitress + Einmal-Modus: Adresse und Schema von Traefik kommen an")
+check(ueber_waitress(ew, {}, 18472) == {"ip": "127.0.0.1", "schema": "http"},
+      "ohne die Optionen verwirft waitress X-Forwarded-* (Ursache des Fehlers)")
 os.environ["TRAEFIK_IP"] = ""
 a2 = app_mit(cfg)
 os.environ["TRAEFIK_IP"] = TRAEFIK

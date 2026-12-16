@@ -41,6 +41,9 @@ services:
       SIP_PUBLIC_DOMAIN: ${SIP_PUBLIC_DOMAIN:-}
       TRAEFIK_IP: ${NETZ}.14                # nur von dort gilt X-Forwarded-For (Einmal-/Eigen-Modus)
       VERWALTUNG_NETZE: ${VERWALTUNG_NETZE:-}
+      # Nur für den Ende-zu-Ende-Test (Pebble als CA), im Betrieb leer: ACME-Adresse für lego und CA, der lego traut
+      CME_ACME_SERVER: ${CME_ACME_SERVER:-}
+      LEGO_CA_CERTIFICATES: ${LEGO_CA_CERTIFICATES:-}
       VM_SPOOL_DIR: /data/voicemail
       VM_SMTP_HOST: ${SMTP_HOST:-}         # Mailserver: Sprachnachrichten und QR-Code per E-Mail
       VM_SMTP_PORT: ${SMTP_PORT:-587}

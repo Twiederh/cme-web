@@ -38,6 +38,18 @@ heute = ["/usr/local/bin/lego", "--accept-tos", "--email", "x@example.de", "--pa
          "--domains", "b.example.de", "run"]
 check(A.lego_args("/d", "x@example.de", "allinkl", ["a.example.de", "b.example.de"], "1.1.1.1:53", True, False) == heute,
       "ohne methode identisch zu vorher")
+# CME_ACME_SERVER (Ende-zu-Ende-Test mit Pebble): eigene ACME-Adresse statt Let's Encrypt, nur wenn gesetzt
+os.environ["CME_ACME_SERVER"] = "https://172.28.250.4:14000/dir"
+s = A.lego_args("/d", "x@example.de", "", dom, "", False, False, methode="http")
+check(s[-5:] == ["--server", "https://172.28.250.4:14000/dir", "--domains", "a.example.de", "run"],
+      f"CME_ACME_SERVER: --server vor den Domains {s}")
+s = A.lego_args("/d", "x@example.de", "allinkl", dom, "", True, False)
+check(s.count("--server") == 1 and s[s.index("--server") + 1] == "https://172.28.250.4:14000/dir",
+      "CME_ACME_SERVER gilt auch vor staging (nur ein --server)")
+os.environ["CME_ACME_SERVER"] = "  "
+check(A.lego_args("/d", "x@example.de", "allinkl", ["a.example.de", "b.example.de"], "1.1.1.1:53", True, False) == heute,
+      "CME_ACME_SERVER leer: wie vorher")
+del os.environ["CME_ACME_SERVER"]
 check("ipv64" in A.PROVIDERS and A.PROVIDERS["ipv64"][1] == ["IPV64_API_KEY"], "ipv64 in der Anbieterliste")
 
 # DNS-Prüfung
@@ -73,6 +85,7 @@ lego.write_text(f"""#!/bin/sh
 ALLE="$*"
 while [ $# -gt 0 ]; do [ "$1" = --path ] && P=$2; shift; done
 echo "$ALLE" > {d}/aufruf
+echo "${{LEGO_CA_CERTIFICATES-ungesetzt}}" > {d}/ca
 [ -f {d}/scheitern ] && {{ echo "Port 80 nicht erreichbar"; exit 1; }}
 mkdir -p "$P/certificates" && cp {d}/src.crt "$P/certificates/ok.example.de.crt" && cp {d}/src.key "$P/certificates/ok.example.de.key"
 """)
@@ -119,6 +132,12 @@ st = warten()
 check(st["state"]["ok"] is False and gerufen == [] and not (data / "tls" / "cert.pem").exists(),
       "gescheitert: kein Haken, kein Zertifikat")
 check("--http" in (d / "aufruf").read_text() and "--dns" not in (d / "aufruf").read_text(), "lego mit --http gerufen")
+check((d / "ca").read_text().strip() == "ungesetzt", "ohne LEGO_CA_CERTIFICATES: nicht an lego")
+os.environ["LEGO_CA_CERTIFICATES"] = "/data/asterisk/pebble-ca.pem"
+web.post("/api/acme/issue")
+warten()
+check((d / "ca").read_text().strip() == "/data/asterisk/pebble-ca.pem", "LEGO_CA_CERTIFICATES geht an lego (Test-CA)")
+del os.environ["LEGO_CA_CERTIFICATES"]
 (d / "scheitern").unlink()
 web.post("/api/acme/issue")
 st = warten()

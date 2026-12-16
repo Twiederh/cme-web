@@ -87,7 +87,8 @@ check(dienste == set(agent.DIENSTE), f"Dienstnamen wie agent.DIENSTE ({sorted(di
 ALT = {"web": "anlage-web", "asterisk": "anlage-asterisk", "kamailio": "anlage-kamailio",
        "rtpengine": "anlage-rtpengine", "relay": "anlage-relay", "sprache": "sprache", "recorder": "anlage-recorder"}
 # Abweichungen: nur Anmeldung (Einmal-Passwort statt CME_WEB_PASS) und der Agent
-ERLAUBT_NEU = {"web": {"AGENT_URL", "AGENT_TOKEN", "TRAEFIK_IP", "VERWALTUNG_NETZE", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN"},
+ERLAUBT_NEU = {"web": {"AGENT_URL", "AGENT_TOKEN", "TRAEFIK_IP", "VERWALTUNG_NETZE", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN",
+                       "CME_ACME_SERVER", "LEGO_CA_CERTIFICATES"},     # beide nur im Ende-zu-Ende-Test gesetzt
                "kamailio": {"SIP_GW_NAME", "SIP_PUBLIC_DOMAIN"}}
 ERLAUBT_ALT = {"web": {"CME_WEB_USER", "CME_WEB_PASS"}}
 for d, a in ALT.items():
@@ -100,6 +101,8 @@ for d, a in ALT.items():
             check(neu["services"][d].get(k) == alt["services"][a][k], f"{d}: {k} wie anlage.yml")
 
 check("CME_WEB_PASS" not in neu["services"]["web"]["environment"], "web: kein CME_WEB_PASS")
+for k in ("CME_ACME_SERVER", "LEGO_CA_CERTIFICATES"):
+    check(neu["services"]["web"]["environment"][k] == "${%s:-}" % k, f"web: {k} im Betrieb leer (Testhilfe)")
 check(neu["services"]["web"]["environment"]["AGENT_URL"] == "http://${NETZ}.13:9095", "web: AGENT_URL")
 check(neu["services"]["web"]["environment"]["AGENT_TOKEN"].startswith("${AGENT_TOKEN"), "web: AGENT_TOKEN aus .env")
 

@@ -19,6 +19,7 @@
 #                       Skript immer bei dieser Registry (HEAD auf das Manifest), auch mit CME_QUELLE; ghcr.io anonym
 #                       mit Token, andere ohne Anmeldung. AGENT_REGISTRY_HTTP=1: http statt https (lokale Registry).
 #   CME_PRUEFUNG_ARCH=0 Prüfung auf x86-64 abschalten (Test auf arm64)
+#   TRAEFIK_IMAGE       anderes Traefik-Image (Test: Spiegel in der lokalen Registry); landet in .env
 #   CME_OS_RELEASE      Pfad statt /etc/os-release;  CME_MEMINFO  Pfad statt /proc/meminfo
 #   CME_LOG             Protokoll (/var/log/cme-anlage-install.log)
 #   CME_GESUND_WARTEN   Sekunden bis cme-web /healthz beantworten muss (300)
@@ -451,7 +452,7 @@ schreibe_env() {
     local tag=$1 host=$2 netz=$3 datei="$CME_ZIEL/.env" k neu
     mkdir -p "$CME_ZIEL"
     local schluessel=(IMAGE_PREFIX IMAGE_TAG CME_ZIEL HOST_IP NETZ SIP_DOMAIN WEB_PORT COMPOSE_PROFILES
-                      AMI_SECRET CME_SECRET_KEY AGENT_TOKEN)
+                      AMI_SECRET CME_SECRET_KEY AGENT_TOKEN TRAEFIK_IMAGE)
     declare -A wert=(
         [IMAGE_PREFIX]=${IMAGE_PREFIX:-$STANDARD_PREFIX} [IMAGE_TAG]=$tag [CME_ZIEL]=$CME_ZIEL [HOST_IP]=$host
         [NETZ]=$netz [SIP_DOMAIN]=$host [WEB_PORT]=${WEB_PORT:-8080} [COMPOSE_PROFILES]=""
@@ -467,6 +468,8 @@ schreibe_env() {
         env_hat "$k" && continue
         case "$k" in
             AMI_SECRET | CME_SECRET_KEY | AGENT_TOKEN) env_zeile "$k" "$(geheimnis)" >>"$neu" ;;
+            # Testhilfe (Traefik aus einer lokalen Registry): nur wenn gesetzt, sonst gilt das feste Tag der Compose-Datei
+            TRAEFIK_IMAGE) [ -z "${TRAEFIK_IMAGE:-}" ] || env_zeile "$k" "$TRAEFIK_IMAGE" >>"$neu" ;;
             IMAGE_TAG | HOST_IP | NETZ | SIP_DOMAIN)
                 [ -n "${wert[$k]}" ] || { rm -f "$neu"; fehler "Wert für $k fehlt."; }
                 env_zeile "$k" "${wert[$k]}" >>"$neu" ;;

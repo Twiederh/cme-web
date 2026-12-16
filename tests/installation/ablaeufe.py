@@ -1,9 +1,13 @@
 """Abläufe des Ende-zu-Ende-Tests der Installation, laufen im „Server“ (Container cmeinst-server, siehe los.sh) als
-root, nur Standardbibliothek. Umgebung von los.sh: ALT, NEU, KAPUTT (Versionen = Image-Tags), REGISTRY (<ip>:<port>).
+root, nur Standardbibliothek. Umgebung von los.sh: ALT, NEU, KAPUTT (Versionen = Image-Tags), REGISTRY (<ip>:<port>),
+TRAEFIK_BILD (Traefik in der Registry), PEBBLE (ACME-Adresse der Test-CA), NAME (Name des Servers bei Pebble).
 
 Reihenfolge: I1 Installation, I3 Passwort (vor I2: ohne eigenes Passwort lässt cme-web keine API-Aufrufe zu, der
 Anschluss für I2 braucht sie), I2 zweiter Lauf, I4 Modul, I5 Update, I6 kaputtes Update, I7 Zurück, I8 (Server-Seite;
-die Netz-Seite prüft los.sh von einem anderen Container aus).
+die Netz-Seite prüft los.sh von einem anderen Container aus), I9 vorbereiten (VERWALTUNG_NETZE ohne das äußere Netz).
+Dann prüft los.sh I9 von außen (tests/installation/pruefer.py) und ruft `ablaeufe.py i10` auf: I10 Zertifikat per
+HTTP-01, I11 vorbereiten (zweiter Faktor, Verwaltung von außen an); zuletzt I11 von außen.
+Zwischen den Aufrufen liegt der Stand in ZUSTAND (eigenes Passwort, Geheimnis des zweiten Faktors; nur im Test).
 """
 import http.cookiejar
 import json
@@ -30,7 +34,13 @@ INSTALL_UMGEBUNG = {
     "AGENT_REGISTRY_HTTP": "1",
     "CME_PRUEFUNG_ARCH": "0",
     "AGENT_GESUND_WARTEN": "120",
+    "TRAEFIK_IMAGE": os.environ["TRAEFIK_BILD"],
 }
+# Nur für den Test, landen in I1 in .env: lego fragt Pebble statt Let's Encrypt und traut dessen Test-CA. Die Datei
+# legt I9 ins Volume config (cme-web: /data/asterisk).
+TEST_UMGEBUNG = {"CME_ACME_SERVER": os.environ["PEBBLE"], "LEGO_CA_CERTIFICATES": "/data/asterisk/pebble-ca.pem"}
+NAME = os.environ["NAME"]
+ZUSTAND = Path("/tmp/cmeinst-zustand.json")
 AUFTRAG_FRIST = 900
 
 
@@ -73,6 +83,7 @@ def quelle(*shas):
     for i, sha in enumerate(shas):
         (QUELLE / sha).mkdir(parents=True, exist_ok=True)
         shutil.copy("/installation/docker-compose.yml", QUELLE / sha / "docker-compose.yml")
+        shutil.copy("/installation/traefik/traefik.yml", QUELLE / sha / "traefik.yml")
         liste.append({"sha": sha, "commit": {"message": f"Testversion {i}",
                                              "committer": {"date": f"2026-12-{16 - i:02d}T12:00:00Z"}}})
     QUELLE.mkdir(parents=True, exist_ok=True)
@@ -223,6 +234,10 @@ def i1():
     with open(ZIEL / ".env", "a") as f:
         for k in ("CME_QUELLE", "AGENT_REGISTRY_HTTP", "AGENT_GESUND_WARTEN"):
             f.write(f"{k}={INSTALL_UMGEBUNG[k]}\n")
+        for k, v in TEST_UMGEBUNG.items():
+            f.write(f"{k}={v}\n")
+    pruefe(e.get("TRAEFIK_IMAGE") == INSTALL_UMGEBUNG["TRAEFIK_IMAGE"], "I1", "TRAEFIK_IMAGE nicht in .env")
+    pruefe(inspect("cme-anlage-traefik", "{{.State.Running}}") == "true", "I1", "Traefik läuft nicht")
     schritt("I1", f"Installation Exit 0, /healthz 200, Einmal-Passwort in der Ausgabe, Version alt ({ALT[:7]})")
     return web, m.group(1)
 
@@ -371,9 +386,176 @@ def i8_server():
     schritt("I8", f"Agent auf dem Server unter {host}:9095 und 127.0.0.1:9095 nicht erreichbar")
 
 
+# -- B2: Zugriff, Zertifikat, zweiter Faktor --------------------------------------------------------------------
+
+def in_volume_schreiben(volume, pfad, inhalt):
+    """Datei ins Volume (lesbar für alle, cme-web läuft als uid 10001)"""
+    r = subprocess.run(["docker", "run", "--rm", "-i", "--network", "none", "--user", "0", "-v", f"{volume}:/v",
+                        "--entrypoint", "sh", f"{REGISTRY}/twiederh/cme-web:{ALT}", "-c",
+                        f'cat >"/v/{pfad}" && chmod 0644 "/v/{pfad}"'], input=inhalt, capture_output=True, timeout=120)
+    if r.returncode != 0:
+        raise Gescheitert(f"{pfad} ins Volume {volume}: {r.stderr.decode(errors='replace')}")
+
+
+def traefik_datei():
+    """Dynamische Datei von Traefik (cme.yml, JSON), wie cme-web sie geschrieben hat"""
+    return json.loads(im_volume(volume_von("cme-anlage-traefik", "/data/traefik"), "cat", "/v/dyn/cme.yml"))
+
+
+def env_von(container):
+    return dict(z.split("=", 1) for z in json.loads(inspect(container, "{{json .Config.Env}}") or "[]") if "=" in z)
+
+
+def zert(port, sni=None):
+    """Zertifikat, das unter HOST_IP:port ausgeliefert wird: {serial, issuer, san} oder None"""
+    args = ["openssl", "s_client", "-connect", f"{env()['HOST_IP']}:{port}"] + (["-servername", sni] if sni else [])
+    try:
+        r = subprocess.run(args, input=b"", capture_output=True, timeout=15)
+        x = subprocess.run(["openssl", "x509", "-noout", "-serial", "-issuer", "-ext", "subjectAltName"],
+                           input=r.stdout, capture_output=True, timeout=15)
+    except subprocess.TimeoutExpired:
+        return None
+    if x.returncode != 0:
+        return None
+    text = x.stdout.decode(errors="replace")
+    serial = re.search(r"^serial=(\S+)", text, re.M)
+    issuer = re.search(r"^issuer=(.*)$", text, re.M)
+    return {"serial": serial.group(1) if serial else "", "issuer": issuer.group(1) if issuer else "",
+            "san": re.findall(r"DNS:([^,\s]+)", text)}
+
+
+def von_pebble(z):
+    return bool(z) and "Pebble" in z["issuer"] and z["san"] == [NAME]
+
+
+def i9_vorbereiten(web, eigen):
+    """Nur das innere Netz des Servers, localhost und die eigene Adresse (Anfragen des Servers an HOST_IP:8080
+    kommen mit Absender HOST_IP an) gelten als Verwaltungsnetze: Das äußere Testnetz (Prüfer) ist öffentlich."""
+    e = env()
+    netze = f"{e['NETZ']}.0/24,127.0.0.0/8,{e['HOST_IP']}/32"
+    pruefe(agent_bereit(), "I9", "Agent antwortet nicht")
+    s, d = agent("PUT", "/umgebung", {"VERWALTUNG_NETZE": netze}, frist=600)
+    pruefe(s == 200, "I9", f"VERWALTUNG_NETZE setzen: {s} {d}")
+    pruefe(env_von("cme-anlage-web").get("VERWALTUNG_NETZE") == netze, "I9", "cme-web nicht mit VERWALTUNG_NETZE neu erzeugt")
+    pruefe(warten(web.gesund, 120), "I9", "/healthz nach dem Setzen")
+
+    def liste_neu():
+        lan = traefik_datei()["http"]["middlewares"]["cme-lan"]["ipAllowList"]["sourceRange"]
+        return f"{e['HOST_IP']}/32" in lan and not any(n.startswith("172.16.") for n in lan)
+    pruefe(warten(liste_neu, 60), "I9", "Traefik-Datei ohne die neuen Netze")
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I9", f"Anmeldung aus dem Server (HOST_IP:8080): {s} {d}")
+    with urllib.request.urlopen(web.basis + "/", timeout=20) as a:      # Umleitung auf /login, die Seite selbst
+        pruefe(a.status == 200, "I9", f"http://HOST_IP:8080/ aus dem Server: {a.status}")
+    # Test-CA für lego (Ablauf I10); cme-web liest sie erst beim Ausstellen
+    in_volume_schreiben(volume_von("cme-anlage-web", "/data/asterisk"), "pebble-ca.pem",
+                        Path("/pebble/ca.pem").read_bytes())
+    time.sleep(3)       # Traefik beobachtet die Datei, liest sie aber nicht im selben Augenblick
+    schritt("I9", f"vorbereitet: VERWALTUNG_NETZE={netze}, Traefik-Datei neu, aus dem Server über "
+            f"HOST_IP:8080 erreichbar (200, Anmeldung)")
+
+
+def i10(web, eigen):
+    pruefe({k: env_von("cme-anlage-web").get(k) for k in TEST_UMGEBUNG} == TEST_UMGEBUNG, "I10",
+           f"cme-web ohne die Testumgebung für lego: {env_von('cme-anlage-web')}")
+    traefik_start = inspect("cme-anlage-traefik", "{{.State.StartedAt}}")
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I10", f"Anmeldung: {s} {d}")
+    s, d = web.ruf("POST", "/api/acme", {"methode": "http", "domains": NAME, "email": "x@example.de", "auto": True})
+    pruefe(s == 200 and d.get("ok"), "I10", f"Einstellungen speichern: {s} {d}")
+    s, d = web.ruf("POST", "/api/acme/issue", {})
+    pruefe(s == 200 and d.get("ok"), "I10", f"Ausstellen: {s} {d}")
+    # Nach der Ausstellung setzt cme-web über den Agent SIP_GW_NAME: Kamailio und cme-web werden neu erzeugt
+    if not warten(lambda: env_von("cme-anlage-kamailio").get("SIP_GW_NAME") == NAME
+                  and env_von("cme-anlage-kamailio").get("SIP_PUBLIC_DOMAIN") == NAME
+                  and env_von("cme-anlage-web").get("SIP_GW_NAME") == NAME
+                  and inspect("cme-anlage-kamailio", "{{.State.Running}}") == "true", 400, takt=5):
+        try:
+            stand = web.ruf("GET", "/api/acme")
+        except (OSError, urllib.error.URLError) as x:
+            stand = x
+        raise Gescheitert(f"I10: SIP_GW_NAME nicht gesetzt (Zertifikat: {stand})")
+    pruefe(warten(web.gesund, 180), "I10", "/healthz nach dem Neuerzeugen")
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I10", f"Anmeldung nach dem Neuerzeugen: {s} {d}")
+    s, d = web.ruf("GET", "/api/acme")
+    c = d.get("cert") or {}
+    pruefe(s == 200 and c.get("names") == [NAME] and "Pebble" in c.get("issuer", ""), "I10", f"Zertifikat in cme-web: {d}")
+    z443, z5061 = {}, {}
+    pruefe(warten(lambda: von_pebble(z443.update(zert(443, NAME) or {}) or z443), 60, takt=2), "I10",
+           f"443 liefert nicht das Zertifikat von Pebble: {z443}")
+    pruefe(warten(lambda: von_pebble(z5061.update(zert(5061) or {}) or z5061), 90, takt=3), "I10",
+           f"Kamailio (5061) liefert nicht das Zertifikat von Pebble: {z5061} (Protokoll: docker logs cme-anlage-kamailio)")
+    schritt("I10", f"ausgestellt per HTTP-01: 443 und 5061 mit {z443['issuer']}, Name {NAME}, Seriennummer "
+            f"{z443['serial'][:12]}…; Kamailio mit SIP_GW_NAME neu erzeugt")
+
+    # Zweite Ausstellung: kein Neustart, neue Seriennummer auf 443 binnen 30 s, Kamailio per tls.reload
+    kamailio_start = inspect("cme-anlage-kamailio", "{{.State.StartedAt}}")
+    traefik_start2 = inspect("cme-anlage-traefik", "{{.State.StartedAt}}")
+    s, d = web.ruf("POST", "/api/acme/issue", {})
+    pruefe(s == 200 and d.get("ok"), "I10", f"zweites Ausstellen: {s} {d}")
+    stand = {}
+
+    def fertig():
+        s, d = web.ruf("GET", "/api/acme")
+        stand.update(d.get("state") or {})
+        return s == 200 and not stand.get("running")
+    pruefe(warten(fertig, 300, takt=2) and stand.get("ok") is True, "I10", f"zweites Ausstellen: {stand}")
+    ende = time.monotonic()
+    neu443 = {}
+    pruefe(warten(lambda: von_pebble(neu443.update(zert(443, NAME) or {}) or neu443)
+                  and neu443["serial"] != z443["serial"], 30, takt=1), "I10",
+           f"443: keine neue Seriennummer binnen 30 s ({neu443})")
+    dauer = time.monotonic() - ende
+    neu5061 = {}
+    pruefe(warten(lambda: von_pebble(neu5061.update(zert(5061) or {}) or neu5061)
+                  and neu5061["serial"] == neu443["serial"], 90, takt=3), "I10",
+           f"5061: neues Zertifikat nicht übernommen ({neu5061}, erwartet {neu443['serial']})")
+    pruefe(inspect("cme-anlage-traefik", "{{.State.StartedAt}}") == traefik_start2, "I10", "Traefik neu gestartet")
+    pruefe(inspect("cme-anlage-kamailio", "{{.State.StartedAt}}") == kamailio_start, "I10", "Kamailio neu gestartet")
+    traefik_gleich = inspect("cme-anlage-traefik", "{{.State.StartedAt}}") == traefik_start
+    schritt("I10", f"zweite Ausstellung: neue Seriennummer auf 443 nach {dauer:.0f} s, auf 5061 ebenso, ohne Neustart "
+            f"von Traefik und Kamailio (Traefik seit vor der ersten Ausstellung {'ohne' if traefik_gleich else 'mit'} Neustart)")
+
+
+def i11_vorbereiten(web, eigen):
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I11", f"Anmeldung: {s} {d}")
+    s, d = web.ruf("PUT", "/api/zugriff", {"extern": True, "passwort": eigen})
+    pruefe(s == 400 and "zweiten Faktor" in d.get("error", ""), "I11", f"extern ohne Faktor: {s} {d} statt 400")
+    s, d = web.ruf("POST", "/api/zugriff/totp/start", {})
+    pruefe(s == 200 and d.get("geheimnis") and d.get("otpauth", "").startswith("otpauth://totp/"), "I11",
+           f"Einrichten: {s} {d}")
+    geheim = d["geheimnis"]
+    sys.path.insert(0, "/test")
+    from pruefer import totp
+    schritt_ = int(time.time()) // 30
+    s, d = web.ruf("POST", "/api/zugriff/totp/bestaetigen", {"code": totp(geheim, schritt_)})
+    pruefe(s == 200 and d.get("ok"), "I11", f"Bestätigen: {s} {d}")
+    s, d = web.ruf("PUT", "/api/zugriff", {"extern": True, "passwort": eigen})
+    pruefe(s == 200 and d.get("extern") is True, "I11", f"extern an: {s} {d}")
+
+    def offen():
+        r = traefik_datei()["http"]["routers"]["cme-web-tls"]["middlewares"]
+        return "cme-lan" not in r
+    pruefe(warten(offen, 60), "I11", "Traefik-Datei sperrt die Verwaltung noch")
+    time.sleep(3)
+    ZUSTAND.write_text(json.dumps({"passwort": eigen, "totp": geheim, "schritt": schritt_}))
+    schritt("I11", "vorbereitet: zweiter Faktor eingerichtet (Code im Test berechnet), Verwaltung von außen an, "
+            "Traefik-Datei ohne Sperrliste")
+
+
 def main():
     beginn = time.monotonic()
+    teil = sys.argv[1] if len(sys.argv) > 1 else ""
     try:
+        if teil == "i10":
+            eigen = json.loads(ZUSTAND.read_text())["passwort"]
+            web = Web()
+            i10(web, eigen)
+            i11_vorbereiten(web, eigen)
+            print(f"Abläufe I10 und I11 (Server) grün nach {time.monotonic() - beginn:.0f} s", flush=True)
+            return 0
         web, einmal = i1()
         i1b(einmal)
         eigen = i3(web, einmal)
@@ -383,10 +565,12 @@ def main():
         i6(web, eigen)
         i7(web, eigen)
         i8_server()
+        i9_vorbereiten(web, eigen)
+        ZUSTAND.write_text(json.dumps({"passwort": eigen}))
     except Gescheitert as e:
         print(f"✗ {e}", flush=True)
         return 1
-    print(f"Abläufe I1–I7 und I8 (Server) grün nach {time.monotonic() - beginn:.0f} s", flush=True)
+    print(f"Abläufe I1–I7, I8 (Server) und I9 (vorbereitet) grün nach {time.monotonic() - beginn:.0f} s", flush=True)
     return 0
 
 

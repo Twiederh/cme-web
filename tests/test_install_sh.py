@@ -195,6 +195,7 @@ for k, v in geheim.items():
     check(re.fullmatch(r"[0-9a-f]{64}", v) is not None, f"schreibe_env: {k} 64 Hex-Zeichen")
 check(len(set(geheim.values())) == 3, "schreibe_env: Geheimnisse verschieden")
 check("CME_WEB_PASS" not in werte, "schreibe_env: kein CME_WEB_PASS (Einmal-Passwort-Anmeldung)")
+check("TRAEFIK_IMAGE" not in werte, "schreibe_env: ohne TRAEFIK_IMAGE kein Eintrag (Compose nimmt das feste Tag)")
 # Compose verlangt diese Werte (${…:?}); alle da
 compose = (ROOT / "installation" / "docker-compose.yml").read_text()
 for k in sorted(set(re.findall(r"\$\{([A-Z_]+):\?", compose))):
@@ -221,6 +222,13 @@ r = lauf("env_wert", "SMTP_PASSWORD")
 check(r.stdout == "ge heim$#x", f"env_wert liest Werte des Agent ({r.stdout!r})")
 r = lauf("env_wert", "COMPOSE_PROFILES")
 check(r.stdout == "sprache", "env_wert: COMPOSE_PROFILES")
+r = lauf("schreibe_env", SHA1, "192.168.1.5", "172.30.3", CME_ZIEL=TMP / "traefik-bild",
+         TRAEFIK_IMAGE="172.28.250.2:5000/traefik:v3.3.5")
+check(r.returncode == 0 and agent.env_lesen(TMP / "traefik-bild" / ".env").get("TRAEFIK_IMAGE")
+      == "172.28.250.2:5000/traefik:v3.3.5", "schreibe_env: TRAEFIK_IMAGE (Testhilfe) landet in .env")
+r = lauf("schreibe_env", SHA1, "192.168.1.5", "172.30.3", CME_ZIEL=TMP / "traefik-bild", TRAEFIK_IMAGE="anderes:1")
+check(agent.env_lesen(TMP / "traefik-bild" / ".env").get("TRAEFIK_IMAGE") == "172.28.250.2:5000/traefik:v3.3.5",
+      "schreibe_env: vorhandenes TRAEFIK_IMAGE bleibt")
 r = lauf("schreibe_env", "", "", "", CME_ZIEL=TMP / "leer")
 check(r.returncode != 0 and not (TMP / "leer" / ".env").exists(), "schreibe_env: ohne IMAGE_TAG keine halbe .env")
 

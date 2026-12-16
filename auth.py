@@ -111,6 +111,13 @@ class _NurVonTraefik:
         return self.roh(environ, start_response)
 
 
+def waitress_optionen(auth: dict) -> dict:
+    """Optionen für waitress.serve. waitress (ab 2.0) verwirft X-Forwarded-* von sich aus; im Einmal-/Eigen-Modus
+    (Installation hinter Traefik) muss die Adresse des Aufrufers aber ankommen, über sie entscheidet _NurVonTraefik
+    (nur von TRAEFIK_IP). Mit CME_WEB_PASS oder OIDC bleibt alles wie bisher."""
+    return {"clear_untrusted_proxy_headers": False} if auth.get("einmal") else {}
+
+
 def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "",
                einmal_dir: Path | None = None) -> dict:
     """Richtet die Anmeldung ein. Gibt eine kurze Beschreibung der aktiven Verfahren zurueck.
@@ -424,4 +431,4 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
         base = public_url or "http(s)://<host>"
         print("OIDC Redirect-URIs: " + ", ".join(f"{base}/auth/callback/{p['name']}"
                                                   for p in providers), flush=True)
-    return {"enabled": enabled, "methods": parts, "whoami": whoami}
+    return {"enabled": enabled, "methods": parts, "whoami": whoami, "einmal": einmal}
