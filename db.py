@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 DATEI = "cme-web.db"
-VERSION = 6                 # höchster Stand, den diese Fassung kennt
+VERSION = 7                 # höchster Stand, den diese Fassung kennt
 VERSION_CME = 1             # reicht für den Betrieb mit der CME, siehe Db.anlage
 NAMEN = ("cme-acme", "cme-apps", "cme-conf", "cme-jitsi", "cme-phoneapp", "cme-phoneapp-creds",
          "cme-phoneapp-mobile", "cme-queues", "cme-recording", "cme-sharedline", "cme-sharedline-apps",
@@ -100,6 +100,13 @@ SCHEMA = [
         name   TEXT NOT NULL,
         inhalt TEXT NOT NULL                          -- JSON: pin, mpin, max, music ("default" oder ""), announce
     )"""],
+    # Standort-Proxy (standort_proxy.py): Kamailio am Standort, Tunnel zur Zentrale
+    ["ALTER TABLE standort ADD COLUMN proxy INTEGER NOT NULL DEFAULT 0",
+     "ALTER TABLE standort ADD COLUMN wg_ip TEXT",
+     "ALTER TABLE standort ADD COLUMN wg_pub TEXT",
+     "ALTER TABLE standort ADD COLUMN token_hash TEXT",         # sha256 des Tokens, der Token selbst nirgends
+     "ALTER TABLE standort ADD COLUMN gekoppelt TEXT",
+     "ALTER TABLE standort ADD COLUMN zuletzt TEXT"],
 ]
 
 

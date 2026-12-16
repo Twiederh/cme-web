@@ -205,7 +205,8 @@ class AsteriskAnlage:
             elif lesbar:
                 leitungen.append({**l, "kennwort": pw})
         d = waehlplan.Daten(
-            standorte=alle("SELECT * FROM standort ORDER BY id"),
+            # token_hash bleibt in der Datenbank (standort_proxy.py)
+            standorte=alle("SELECT id, name, vorwahl, notruf_leitung, proxy, wg_ip, wg_pub, gekoppelt, zuletzt FROM standort ORDER BY id"),
             anschluesse=alle("SELECT * FROM anschluss ORDER BY nummer"),
             gruppen=[{**g, "mitglieder": json.loads(g["mitglieder"])} for g in alle("SELECT * FROM gruppe ORDER BY nummer")],
             rufnummern=alle("SELECT * FROM rufnummer ORDER BY e164"),
@@ -760,7 +761,8 @@ class AsteriskAnlage:
             if art == "standort":
                 s = self._vorhanden(d.standorte, "id", self._id(key), "Den Standort")
                 stoert = ([f"Anschluss {a['nummer']}" for a in d.anschluesse if a["standort"] == s["id"]]
-                          + [f"Leitung {l['name']}" for l in d.leitungen if l["standort"] == s["id"]])
+                          + [f"Leitung {l['name']}" for l in d.leitungen if l["standort"] == s["id"]]
+                          + (["Standort-Proxy"] if s["proxy"] else []))
                 if not stoert and len(d.standorte) == 1:
                     raise AnlageError("Der letzte Standort bleibt.")
                 sql, wert = "DELETE FROM standort WHERE id = ?", s["id"]
@@ -916,6 +918,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     import portal
     import postfach
     import sharedline
+    import standort_proxy
 
     an = app.config["ANLAGE"] = anlage.create(app, router, cfgdir, demo)
 
@@ -939,6 +942,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
             threading.Thread(target=an.lampe.angemeldet, args=(geraet,), daemon=True).start()
     mobil["app_registered"] = gemeldet
     sharedline.register(app, router, demo, cfgdir)
+    standort_proxy.register(app, an)
 
     @app.errorhandler(404)
     def nicht_da(_e):
@@ -1015,6 +1019,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
 
     def schreiben() -> None:
         an.schreiben()
+        an.standort_proxy_schreiben()          # Peer-Liste und standorte bleiben mit der Datenbank im Einklang
         if an.lampe:
             an.lampe.alle()
 

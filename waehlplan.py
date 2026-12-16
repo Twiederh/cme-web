@@ -67,6 +67,15 @@ def e164(gewaehlt: str, vorwahl: str) -> str:
     return nr if re.fullmatch(r"\+(?!490)[1-9][0-9]{4,16}", nr) else ""
 
 
+def format_nummer(format: str, nr: str) -> str:
+    """Schreibweise der Leitung für eine Nummer +49…: dasselbe wie der Kontext format im Wählplan (extensions.conf)"""
+    if format == "ohneplus":
+        return nr[1:]
+    if format == "national":
+        return "0" + nr[3:] if nr.startswith("+49") else "00" + nr[1:]
+    return nr
+
+
 def _klingeln(nummern: list[str], sekunden: int) -> str:
     # r: Asterisk meldet dem Anrufer das Klingeln selbst. b: Nummer und Anrufer am Kanal zum Gerät (zum-geraet)
     # WAHLOPTION: setzt der Kontext herein

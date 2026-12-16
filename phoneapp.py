@@ -951,7 +951,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
 
     @app.before_request
     def client_guard():
-        if not request.path.startswith("/client/"):
+        # /client/v1/standort/: eigener Token je Standort-Proxy (standort_proxy.py), kein App-Schlüssel
+        if not request.path.startswith("/client/") or request.path.startswith("/client/v1/standort/"):
             return None
         try:
             client_auth()
