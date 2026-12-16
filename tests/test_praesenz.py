@@ -1,0 +1,187 @@
+"""Besetztanzeige, Kern (praesenz.py): Zustand, Einstellungen, Liste.
+Start: tests/run.sh test_praesenz"""
+import os, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+os.environ["TZ"] = "Europe/Berlin"
+import db as DB
+import geheim
+import praesenz as P
+
+
+def check(cond, msg):
+    print("✓" if cond else "✗", msg)
+    assert cond, msg
+
+
+T0 = 1_800_000_000.0
+
+
+class Uhr:
+    def __init__(self):
+        self.t = T0
+
+    def __call__(self):
+        return self.t
+
+
+def neu(nummern=None, heranholen=False):
+    d = Path(tempfile.mkdtemp())
+    uhr = Uhr()
+    lst = nummern if nummern is not None else [
+        {"number": "21", "name": "Thomas"}, {"number": "22", "name": "Küche"},
+        {"number": "23", "name": "Büro"}]
+    box = {"n": lst}
+    p = P.Praesenz(DB.open_db(d), lambda: box["n"], geheim.Geheim(d / "anlage.key"),
+                   uhr=uhr, heranholen=heranholen)
+    p.quelle_status("ami", True)
+    return p, uhr, box
+
+
+def test_normal():
+    check(P.normal("+49 6187 4191283") == "74191283", "normal lang")
+    check(P.normal("21") == "21", "normal kurz")
+    check(P.normal("4191283") == "4191283", "normal sieben Ziffern")
+
+
+def test_vorrang():
+    p, uhr, _ = neu()
+    p.gespraech("ami", "22", "k1", "spricht")
+    p.gespraech("ami", "22", "k2", "klingelt")
+    check(p.zustand("22") == ("spricht", None), "spricht vor klingelt")
+    p.gespraech("ami", "22", "k1", "gehalten")
+    check(p.zustand("22") == ("gehalten", None), "gehalten vor klingelt")
+    p.gespraech("ami", "22", "k1", None)
+    p.gespraech("ami", "22", "k2", None)
+    p.kalender_intervalle("22", "q1", [(T0 - 60, T0 + 600)])
+    check(p.zustand("22") == ("termin", T0 + 600), "termin mit bis")
+    p.gespraech("ami", "22", "k2", "klingelt")
+    check(p.zustand("22") == ("klingelt", None), "klingelt vor termin")
+
+
+def test_mehrere_kanaele():
+    p, _, _ = neu()
+    p.gespraech("ami", "21", "a", "spricht")
+    p.gespraech("cme", "21", "b", "klingelt")
+    p.gespraech("ami", "21", "b", None)
+    check(p.zustand("21")[0] == "spricht", "ein Kanal spricht")
+    p.gespraech("ami", "21", "a", None)
+    p.gespraech("cme", "21", "b", None)
+    check(p.zustand("21")[0] == "frei", "alle weg = frei")
+
+
+def test_quelle_weg():
+    p, _, _ = neu()
+    p.gespraech("ami", "22", "a", "spricht")
+    p.quelle_status("ami", False)
+    check(p.zustand("22")[0] == "unbekannt", "Quelle weg: unbekannt")
+    p.kalender_intervalle("23", "q", [(T0 - 1, T0 + 100)])
+    check(p.zustand("23")[0] == "termin", "Termin zählt trotzdem")
+    p.quelle_status("ami", True)
+    check(p.zustand("22")[0] == "frei", "Quelle da, Kanal war gelöscht: frei")
+
+
+def test_nie_frei_ohne_quelle():
+    p, _, _ = neu()
+    p.quelle_status("ami", False)
+    check(p.zustand("21")[0] == "unbekannt", "ohne Quelle nie frei")
+    p.quelle_status("cme", True)
+    check(p.zustand("21")[0] == "frei", "cme-Quelle genügt")
+
+
+def test_unsichtbar():
+    p, _, _ = neu()
+    p.setze_unsichtbar("22", True)
+    p.gespraech("ami", "22", "a", "spricht")
+    k = {e["nummer"]: e for e in p.liste("21")["kollegen"]}
+    check("22" in k and k["22"]["zustand"] == "unbekannt" and "bis" not in k["22"],
+          "unsichtbar: unbekannt, Eintrag bleibt")
+    p.kalender_intervalle("22", "q", [(T0 - 1, T0 + 100)])
+    k = {e["nummer"]: e for e in p.liste("21")["kollegen"]}
+    check(k["22"]["zustand"] == "unbekannt" and "bis" not in k["22"], "auch mit Termin")
+    check(p.liste("22")["unsichtbar"] is True, "eigene Liste zeigt unsichtbar")
+
+
+def test_fest_unsichtbar():
+    p, _, _ = neu()
+    p.setze_admin("22", False, True)
+    try:
+        p.setze_unsichtbar("22", False)
+        raise SystemExit("kein Gesperrt")
+    except P.Gesperrt:
+        pass
+    check(p.liste("22")["unsichtbar_fest"] is True, "unsichtbar_fest sichtbar")
+    k = {e["nummer"]: e for e in p.liste("21")["kollegen"]}
+    check(k["22"]["zustand"] == "unbekannt", "fest unsichtbar: unbekannt")
+
+
+def test_verborgen():
+    p, _, _ = neu()
+    p.setze_admin("23", True, False)
+    check([e["nummer"] for e in p.liste("21")["kollegen"]] == ["22"], "23 fehlt")
+    check(any(a["nummer"] == "23" and a["verborgen"] for a in p.admin()), "admin() zeigt es")
+
+
+def test_auswahl():
+    p, _, _ = neu()
+    p.setze_auswahl("21", aus=["22"], reihenfolge=["23", "22"])
+    ks = p.liste("21")["kollegen"]
+    check([e["nummer"] for e in ks] == ["23", "22"], "Reihenfolge")
+    check(ks[1]["ausgeblendet"] is True and ks[0]["ausgeblendet"] is False, "ausgeblendet")
+    check(all(e["nummer"] != "21" for e in ks), "eigene Nummer nie drin")
+    r = p.liste("21")
+    check(r["ok"] is True and r["heranholen"] is False and "stand" in r, "Kopf der Liste")
+    p2, _, _ = neu(heranholen=True)
+    check(p2.liste("21")["heranholen"] is True, "heranholen")
+
+
+def test_nummern_folgen():
+    p, uhr, box = neu()
+    p.setze_auswahl("21", aus=["22"], reihenfolge=["22"])
+    box["n"] = [{"number": "21", "name": "Thomas"}, {"number": "24", "name": "Neu"}]
+    check(len(p.liste("21")["kollegen"]) == 2, "vor 60 s noch alt")
+    uhr.t += 61
+    ks = p.liste("21")["kollegen"]
+    check([e["nummer"] for e in ks] == ["24"], "22/23 weg, 24 neu")
+    box["n"].append({"number": "22", "name": "Küche"})
+    uhr.t += 61
+    check([e["nummer"] for e in p.liste("21")["kollegen"]] == ["22", "24"], "22 zurück, Auswahl gilt")
+
+
+def test_stand_und_beobachter():
+    p, _, _ = neu()
+    n = []
+    p.beobachter.append(lambda: n.append(1))
+    p.beobachter.append(lambda: n.append(2))
+    s0 = p.stand
+    p.gespraech("ami", "22", "a", "klingelt")
+    check(p.stand == s0 + 1 and n == [1, 2], "ein Wechsel: ein Schritt, beide Beobachter")
+    p.gespraech("ami", "22", "a", "klingelt")
+    p.gespraech("ami", "22", "b", "klingelt")
+    check(p.stand == s0 + 1 and n == [1, 2], "gleicher Zustand: keine Änderung")
+    p.gespraech("ami", "22", "a", "spricht")
+    check(p.stand == s0 + 2, "neuer Zustand zählt")
+
+
+def test_termin_ende_und_bis():
+    p, uhr, _ = neu()
+    # 2027-01-15 11:00 UTC = 12:00 Berlin
+    import calendar
+    t = calendar.timegm((2027, 1, 15, 11, 0, 0))
+    uhr.t = t
+    p.kalender_intervalle("22", "q", [(t - 10, t + 1800)])
+    k = {e["nummer"]: e for e in p.liste("21")["kollegen"]}
+    check(k["22"]["zustand"] == "termin" and k["22"]["bis"] == "12:30", "bis als Ortszeit")
+    uhr.t = t + 1801
+    check(p.zustand("22")[0] == "frei", "Termin vorbei")
+    p.kalender_intervalle("22", "q", [(t, t + 7200)])
+    uhr.t = t + 5
+    p.kalender_weg("22", "q")
+    check(p.zustand("22")[0] == "frei", "kalender_weg")
+
+
+if __name__ == "__main__":
+    for n, f in list(globals().items()):
+        if n.startswith("test_"):
+            f()
+    print("alle ok")
