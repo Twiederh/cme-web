@@ -21,7 +21,7 @@ struct Call {
 	time_t established = 0;
 	bool heldLocal = false;    // wir halten
 	bool heldRemote = false;   // Gegenstelle hält
-	bool video = false;        // Gespräch mit Video (cmesip_call_video)
+	bool video = false;        // Video läuft (cmesip_call_video_active)
 	bool videoAfterSetup = false;   // nach dem Aufbau Video nachfordern (Übernehmen einer Adresse)
 	bool recording = false;    // lokale Aufnahme läuft (cmesip_record)
 	std::string recordingPath;

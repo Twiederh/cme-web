@@ -19,7 +19,7 @@ HWND g_win = nullptr;
 enum {
 	ID_URL = 10, ID_TOKEN, ID_EXT, ID_DEVICE, ID_NAME, ID_MIC, ID_SPK, ID_G722, ID_PCMA, ID_PCMU, ID_OPUS, ID_AUTOSTART,
 	ID_STATUS, ID_DEFAULTAPP, ID_VIDEO, ID_CAM, ID_LOCALREC, ID_CONTACTS, ID_CONTACTS_BROWSE, ID_DESKMODE, ID_DESKHOST,
-	ID_DESKEXT,
+	ID_DESKEXT, ID_VIDEOIDLE,
 };
 std::vector<AudioDevice> g_mics, g_spks, g_cams;
 
@@ -122,6 +122,8 @@ void Load()
 	g_cams = ListCameras();
 	FillCombo(ID_CAM, g_cams, s.videoDeviceId, g_cams.empty() ? L"Keine Kamera gefunden" : L"Erste Kamera");
 	EnableWindow(GetDlgItem(g_win, ID_CAM), s.videoEnabled);
+	CheckDlgButton(g_win, ID_VIDEOIDLE, s.videoIdleOffer);
+	EnableWindow(GetDlgItem(g_win, ID_VIDEOIDLE), s.videoEnabled);
 	CheckDlgButton(g_win, ID_LOCALREC, s.localRecording);
 	SetDlgItemTextW(g_win, ID_CONTACTS, W(s.contactsFile).c_str());
 	CheckDlgButton(g_win, ID_DESKMODE, s.deskMode);
@@ -168,6 +170,7 @@ bool SaveAndApply()
 		audioChanged = mic != s.audioInputId || spk != s.audioOutputId;
 		camChanged = cam != s.videoDeviceId;
 		s.videoEnabled = Checked(ID_VIDEO);
+		s.videoIdleOffer = Checked(ID_VIDEOIDLE);
 		s.videoDeviceId = cam;
 		s.cmeWebURL = url;
 		if (token != U(kTokenKept))
@@ -227,6 +230,7 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 			return 0;
 		case ID_VIDEO:
 			EnableWindow(GetDlgItem(h, ID_CAM), Checked(ID_VIDEO));
+			EnableWindow(GetDlgItem(h, ID_VIDEOIDLE), Checked(ID_VIDEO));
 			return 0;
 		case ID_CONTACTS_BROWSE:
 			BrowseContacts();
@@ -286,7 +290,7 @@ void Create()
 	int pad = S(16), lw = S(150), fw = S(300), row = S(34);
 	int cw = pad + lw + fw + pad;
 	int ch = pad + 5 * row + S(10) + 3 * row + S(10) + S(28) + S(28) + S(28) + row + S(10) + S(28) + row + S(10) + S(70) +
-	         S(14) + S(32) + pad;
+	         S(14) + S(32) + pad + S(28);
 	DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 	RECT r = { 0, 0, cw, ch };
 	AdjustWindowRectExForDpi(&r, style, FALSE, WS_EX_CONTROLPARENT, GetDpiForSystem());
@@ -313,7 +317,9 @@ void Create()
 	Check(ID_VIDEO, L"Video", x2, y, S(70));
 	CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, x2 + S(74), y,
 	                fw - S(74), S(300), g_win, (HMENU)ID_CAM, g_app.inst, nullptr);
-	y += row + S(10);
+	y += row;
+	Check(ID_VIDEOIDLE, L"Video im Gespräch zuschaltbar (Anrufe bieten es ruhend an)", x2, y, fw);
+	y += S(28) + S(10);
 
 	Label(L"Codecs", pad, y, lw);
 	Check(ID_G722, L"G.722", x2, y, S(70));

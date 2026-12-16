@@ -125,7 +125,7 @@ void Sip::Changed()
 void Sip::RefreshVideo(const std::string &id)
 {
 	RunInBackground([id] {
-		bool v = cmesip_call_video(id.c_str());
+		bool v = cmesip_call_video_active(id.c_str());   // ruhend angebotenes Video (inactive) zählt nicht
 		RunOnMain([id, v] {
 			if (Call *x = g_sip.find(id)) {
 				if (x->video != v)
@@ -473,7 +473,10 @@ std::string Sip::PlaceCall(const std::string &number, bool video)
 	// (Webex u. a.) bekommen es immer angeboten, sonst lässt es sich dort nicht zuschalten (wie am Mac).
 	bool offerVideo = g_settings.videoEnabled && (video || n.find('@') != std::string::npos);
 	char buf[256] = {};
-	int err = cmesip_dial(target.c_str(), nullptr, nullptr, offerVideo, buf, sizeof(buf));
+	// Ohne Video: auf Wunsch Video ruhend anbieten, damit es sich im Gespräch einschalten lässt (Versuch, 16.12.)
+	bool idleVideo = !offerVideo && g_settings.videoEnabled && g_settings.videoIdleOffer;
+	int err = idleVideo ? cmesip_dial_idle_video(target.c_str(), nullptr, buf, sizeof(buf))
+	                    : cmesip_dial(target.c_str(), nullptr, nullptr, offerVideo, buf, sizeof(buf));
 	if (err) {
 		Log("Anruf fehlgeschlagen: " + U(ErrText(err)));
 		TrayBalloon(L"Anruf fehlgeschlagen", ErrText(err));
@@ -649,6 +652,12 @@ void Sip::SetVideo(const std::string &id, bool on)
 		int err = cmesip_set_video(id.c_str(), on);
 		if (err)
 			Log(std::string("Video ") + (on ? "an" : "aus") + " fehlgeschlagen: " + U(ErrText(err)));
+		if (err == ENOTSUP && on)
+			// baresip legt bei Anrufen ohne Video keinen Video-Kanal an; zuschalten geht nur bei Videoanrufen
+			RunOnMain([] {
+				TrayBalloon(L"Video", L"Dieses Gespräch wurde ohne Video aufgebaut. Video lässt sich nur in "
+				                      L"Videoanrufen einschalten (Kamera-Knopf neben „Anruf“).");
+			});
 		// Die Antwort der Gegenstelle kommt erst mit dem re-INVITE; danach den Stand neu holen
 		Sleep(1500);
 		RunOnMain([id] { g_sip.RefreshVideo(id); });

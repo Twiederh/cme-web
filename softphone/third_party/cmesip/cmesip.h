@@ -66,6 +66,9 @@ int  cmesip_network_changed(void);
  * call_id: Puffer für die Call-ID des neuen Gesprächs. */
 int  cmesip_dial(const char *uri, const char *from_uri, const char *replaces, bool video,
 		 char *call_id, size_t call_id_size);
+/* Wie cmesip_dial, aber Video ruhend anbieten (m=video mit a=inactive): Das Gespräch beginnt ohne Bild, Video
+ * lässt sich später mit cmesip_set_video einschalten (ohne Video-Kanal von Anfang an geht das in baresip nicht). */
+int  cmesip_dial_idle_video(const char *uri, const char *from_uri, char *call_id, size_t call_id_size);
 int  cmesip_answer(const char *call_id);
 /* Annehmen; video=false lehnt ein angebotenes Video ab (m=video 0) */
 int  cmesip_answer_video(const char *call_id, bool video);
@@ -133,6 +136,8 @@ int  cmesip_set_video_device(const char *dev);
 int  cmesip_set_video(const char *call_id, bool on);
 /* Gespräch mit Video? */
 bool cmesip_call_video(const char *call_id);
+/* Video tatsächlich an (Kanal ausgehandelt und nicht inactive)? Für ruhend angebotenes Video. */
+bool cmesip_call_video_active(const char *call_id);
 /* macOS: Auswahl für die Bildschirmfreigabe (SCContentFilter aus SCContentSharingPicker, als
  * Unmanaged-Zeiger; cmesip hält ihn selbst fest). NULL = keine.
  * Windows: Text (const char *) "monitor:<n>" (n-ter Bildschirm, 0 = Hauptbildschirm) oder "window:<hwnd dezimal>". */

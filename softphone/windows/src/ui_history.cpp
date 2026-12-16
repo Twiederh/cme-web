@@ -1,9 +1,11 @@
 // ui_history.cpp – Anrufliste (%APPDATA%\CME Phone\history.json, die letzten 300 Gespräche).
-// Doppelklick bzw. „Anrufen“ wählt die Nummer unverändert zurück.
+// Doppelklick bzw. „Anrufen“ wählt die Nummer unverändert zurück, „Videoanruf“ (auch im Kontextmenü) mit Video.
 #include "app.h"
 #include "json.h"
+#include "settings.h"
 #include "sip.h"
 #include <commctrl.h>
+#include <windowsx.h>
 #include <cstdio>
 #include <deque>
 
@@ -19,7 +21,7 @@ struct Entry {
 std::deque<Entry> g_entries;   // neueste zuerst
 bool g_loaded = false;
 HWND g_win = nullptr, g_list = nullptr;
-enum { ID_LIST = 10, ID_CALL = 11, ID_CLEAR = 12 };
+enum { ID_LIST = 10, ID_CALL = 11, ID_CLEAR = 12, ID_VIDEO = 13 };
 
 std::wstring FilePath() { return g_app.dataDir + L"\\history.json"; }
 
@@ -116,12 +118,27 @@ void Fill()
 	}
 }
 
-void CallSelected()
+void CallSelected(bool video = false)
 {
 	int i = ListView_GetNextItem(g_list, -1, LVNI_SELECTED);
 	if (i < 0 || i >= (int)g_entries.size())
 		return;
-	g_sip.PlaceCall(Number(g_entries[(size_t)i].uri));
+	g_sip.PlaceCall(Number(g_entries[(size_t)i].uri), video);
+}
+
+void ContextMenu(POINT pt)
+{
+	if (ListView_GetNextItem(g_list, -1, LVNI_SELECTED) < 0)
+		return;
+	HMENU m = CreatePopupMenu();
+	AppendMenuW(m, MF_STRING, ID_CALL, L"Anrufen");
+	AppendMenuW(m, MF_STRING | (g_settings.videoEnabled ? 0 : MF_GRAYED), ID_VIDEO,
+	            g_settings.videoEnabled ? L"Videoanruf" : L"Videoanruf (in den Einstellungen aus)");
+	SetMenuDefaultItem(m, ID_CALL, FALSE);
+	UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_win, nullptr);
+	DestroyMenu(m);
+	if (cmd == ID_CALL || cmd == ID_VIDEO)
+		CallSelected(cmd == ID_VIDEO);
 }
 
 int S(int v) { return MulDiv(v, (int)GetDpiForSystem(), 96); }
@@ -133,6 +150,7 @@ void LayoutWin()
 	int pad = S(10), bh = S(30);
 	MoveWindow(g_list, pad, pad, rc.right - 2 * pad, rc.bottom - 3 * pad - bh, TRUE);
 	MoveWindow(GetDlgItem(g_win, ID_CALL), rc.right - pad - S(120), rc.bottom - pad - bh, S(120), bh, TRUE);
+	MoveWindow(GetDlgItem(g_win, ID_VIDEO), rc.right - pad - S(120) - S(6) - S(120), rc.bottom - pad - bh, S(120), bh, TRUE);
 	MoveWindow(GetDlgItem(g_win, ID_CLEAR), pad, rc.bottom - pad - bh, S(120), bh, TRUE);
 }
 
@@ -144,6 +162,7 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		return 0;
 	case WM_COMMAND:
 		if (LOWORD(wp) == ID_CALL || LOWORD(wp) == IDOK) { CallSelected(); return 0; }
+		if (LOWORD(wp) == ID_VIDEO) { CallSelected(true); return 0; }
 		if (LOWORD(wp) == IDCANCEL) { ShowWindow(h, SW_HIDE); return 0; }
 		if (LOWORD(wp) == ID_CLEAR) {
 			if (MessageBoxW(h, L"Anrufliste wirklich leeren?", L"CME Phone", MB_YESNO | MB_ICONQUESTION) == IDYES) {
@@ -162,6 +181,20 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		}
 		break;
 	}
+	case WM_CONTEXTMENU:
+		if ((HWND)wp == g_list) {
+			POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+			if (pt.x == -1 && pt.y == -1) {   // Tastatur (Umschalt+F10)
+				RECT r{};
+				int i = ListView_GetNextItem(g_list, -1, LVNI_SELECTED);
+				ListView_GetItemRect(g_list, i < 0 ? 0 : i, &r, LVIR_LABEL);
+				pt = { r.left, r.bottom };
+				ClientToScreen(g_list, &pt);
+			}
+			ContextMenu(pt);
+			return 0;
+		}
+		break;
 	case WM_CLOSE:
 		ShowWindow(h, SW_HIDE);
 		return 0;
@@ -226,12 +259,16 @@ void ShowHistory()
 		}
 		CreateWindowExW(0, L"BUTTON", L"Anrufen", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 0, 0, 10, 10, g_win,
 		                (HMENU)ID_CALL, g_app.inst, nullptr);
+		HWND vb = CreateWindowExW(0, L"BUTTON", L"Videoanruf", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 10, 10, g_win,
+		                          (HMENU)ID_VIDEO, g_app.inst, nullptr);
+		EnableWindow(vb, g_settings.videoEnabled);
 		CreateWindowExW(0, L"BUTTON", L"Liste leeren", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 10, 10, g_win,
 		                (HMENU)ID_CLEAR, g_app.inst, nullptr);
 		SetDialogFont(g_win);
 		LayoutWin();
 		Fill();
 	}
+	EnableWindow(GetDlgItem(g_win, ID_VIDEO), g_settings.videoEnabled);
 	ShowWindow(g_win, SW_SHOWNORMAL);
 	SetForegroundWindow(g_win);
 	SetFocus(g_list);

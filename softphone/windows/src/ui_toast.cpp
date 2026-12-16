@@ -306,22 +306,29 @@ BOOL CALLBACK AddMonitor(HMONITOR m, HDC, LPRECT, LPARAM p)
 	return TRUE;
 }
 
-void MoreMenu()
+// Menü „Mehr“ (Anruf-Fenster) bzw. nur die Auswahl zum Teilen (Leiste im Videofenster)
+void MenuAt(const std::string &callId, POINT pt, bool shareOnly, UINT align)
 {
-	const Call *c = g_sip.find(g_callId);
+	const Call *c = g_sip.find(callId);
 	if (!c)
 		return;
-	enum { M_KEYS = 1, M_VIDEO, M_STOPSHARE, M_MON = 100, M_WIN = 200 };
+	enum { M_KEYS = 1, M_VIDEO, M_STOPSHARE, M_VIDEO_ON, M_VIDEO_OFF, M_MON = 100, M_WIN = 200 };
 	HMENU m = CreatePopupMenu();
-	AppendMenuW(m, MF_STRING, M_KEYS, L"Wähltastatur");
+	if (!shareOnly) {
+		AppendMenuW(m, MF_STRING, M_KEYS, L"Wähltastatur");
+		if (g_settings.videoEnabled)
+			AppendMenuW(m, MF_STRING, c->video ? M_VIDEO_OFF : M_VIDEO_ON, c->video ? L"Video ausschalten" : L"Video einschalten");
+	}
 	std::vector<RECT> mons;
 	std::vector<ShareWindow> wins;
 	if (c->video) {
-		AppendMenuW(m, MF_STRING, M_VIDEO, L"Videofenster");
-		AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+		if (!shareOnly) {
+			AppendMenuW(m, MF_STRING, M_VIDEO, L"Videofenster");
+			AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+		}
 		EnumDisplayMonitors(nullptr, nullptr, AddMonitor, (LPARAM)&mons);
 		EnumWindows(AddWindow, (LPARAM)&wins);
-		HMENU share = CreatePopupMenu();
+		HMENU share = shareOnly ? m : CreatePopupMenu();
 		for (size_t i = 0; i < mons.size(); i++) {
 			std::wstring t = L"Bildschirm " + std::to_wstring(i + 1) + L" (" + std::to_wstring(mons[i].right - mons[i].left) +
 			                 L"×" + std::to_wstring(mons[i].bottom - mons[i].top) + L")" + (i == 0 ? L" – Hauptbildschirm" : L"");
@@ -335,24 +342,28 @@ void MoreMenu()
 			}
 		}
 		bool sharing = g_sip.screenCall() == c->id;
-		AppendMenuW(m, MF_POPUP, (UINT_PTR)share, sharing ? L"Anderen Bildschirm / anderes Fenster teilen" : L"Bildschirm teilen");
-		if (sharing)
-			AppendMenuW(m, MF_STRING, M_STOPSHARE, L"Teilen beenden (zurück zur Kamera)");
+		if (shareOnly) {
+			if (sharing) {
+				AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+				AppendMenuW(m, MF_STRING, M_STOPSHARE, L"Teilen beenden (zurück zur Kamera)");
+			}
+		} else {
+			AppendMenuW(m, MF_POPUP, (UINT_PTR)share, sharing ? L"Anderen Bildschirm / anderes Fenster teilen" : L"Bildschirm teilen");
+			if (sharing)
+				AppendMenuW(m, MF_STRING, M_STOPSHARE, L"Teilen beenden (zurück zur Kamera)");
+		}
 	} else {
-		AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Bildschirm teilen (nur bei Videoanrufen)");
+		AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Bildschirm teilen (nur mit eingeschaltetem Video)");
 	}
-	const Button *b = nullptr;
-	for (auto &x : g_buttons)
-		if (x.id == B_MORE) b = &x;
-	POINT pt = { b ? b->rc.left : 0, b ? b->rc.top : 0 };
-	ClientToScreen(g_toast, &pt);
 	SetForegroundWindow(g_app.hwnd);
-	UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_LEFTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, g_app.hwnd, nullptr);
+	UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | align | TPM_LEFTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, g_app.hwnd, nullptr);
 	DestroyMenu(m);
 	PostMessageW(g_app.hwnd, WM_NULL, 0, 0);
-	std::string id = g_callId;
+	std::string id = callId;
 	if (cmd == M_KEYS)
 		ShowDialpad();
+	else if (cmd == M_VIDEO_ON || cmd == M_VIDEO_OFF)
+		g_sip.SetVideo(id, cmd == M_VIDEO_ON);
 	else if (cmd == M_VIDEO)
 		ShowVideo();
 	else if (cmd == M_STOPSHARE)
@@ -361,6 +372,16 @@ void MoreMenu()
 		g_sip.SetScreen(id, "monitor:" + std::to_string(cmd - M_MON));
 	else if (cmd >= M_WIN && cmd < M_WIN + wins.size())
 		g_sip.SetScreen(id, "window:" + std::to_string((uintptr_t)wins[cmd - M_WIN].hwnd));
+}
+
+void MoreMenu()
+{
+	const Button *b = nullptr;
+	for (auto &x : g_buttons)
+		if (x.id == B_MORE) b = &x;
+	POINT pt = { b ? b->rc.left : 0, b ? b->rc.top : 0 };
+	ClientToScreen(g_toast, &pt);
+	MenuAt(g_callId, pt, false, TPM_BOTTOMALIGN);
 }
 
 void Click(int id)
@@ -474,6 +495,11 @@ void Create()
 
 } // namespace
 
+void CallShareMenu(const std::string &callId, POINT screenPt)
+{
+	MenuAt(callId, screenPt, true, TPM_TOPALIGN);
+}
+
 void ToastUpdate()
 {
 	if (!g_toast)
@@ -506,6 +532,10 @@ void ToastUpdate()
 	const RecState &rec = RecordingState();
 	bool recAvail = rec.source != RecSource::None;
 	Button recBtn = { B_REC, rec.on ? L"● Aufnahme" : L"Aufnahme", rec.on ? kRed : kGray, {} };
+
+	// Gespräch mit offenem Videofenster: Die Leiste oben im Videofenster übernimmt (wie die Leiste am Mac)
+	if (phase == Phase::Active && c && VideoWindowActive(c->id))
+		phase = Phase::None;
 
 	if (phase == Phase::None) {
 		KillTimer(g_toast, 1);

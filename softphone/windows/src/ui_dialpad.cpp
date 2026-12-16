@@ -1,6 +1,7 @@
 // ui_dialpad.cpp – Hauptfenster „Anrufe“ mit Wähltastatur (Strg+D, Klick aufs Symbol, Taskleiste).
 // Aufbau wie die Anruf-Ansicht gängiger Büro-Telefonie: Reiter oben, Eingabefeld mit Akzentlinie, große Ziffern
-// mit Buchstaben darunter, Knopf „Anruf“ mit Auswahl „Videoanruf“, darunter die eigene Nummer und der Status.
+// mit Buchstaben darunter, Knopf „Anruf“ mit Kamera-Feld rechts für Videoanrufe (wie am Mac), darunter die eigene
+// Nummer und der Status.
 //
 // Das Fenster hat einen festen Knopf in der Taskleiste: Schließen (X, Esc) minimiert nur. Beenden über das
 // Menü des Symbols im Infobereich.
@@ -20,7 +21,7 @@ std::string HistoryLastNumber();   // ui_history.cpp
 namespace {
 
 HWND g_pad = nullptr, g_edit = nullptr;
-enum { ID_EDIT = 10, ID_CALL_AUDIO = 300, ID_CALL_VIDEO, TIMER_LONG = 1 };
+enum { ID_EDIT = 10, TIMER_LONG = 1 };
 const char *kKeys = "123456789*0#";
 const wchar_t *kLetters[12] = { L"", L"ABC", L"DEF", L"GHI", L"JKL", L"MNO", L"PQRS", L"TUV", L"WXYZ", L"", L"+", L"" };
 
@@ -141,10 +142,14 @@ void Layout()
 		int x = pad + (i % 3) * (kw + kgap), y = ky + (i / 3) * (kh + kgap);
 		g_areas.push_back({ H_KEY0 + i, { x, y, x + kw, y + kh } });
 	}
-	// Anruf-Knopf mit Auswahl rechts
+	// Anruf-Knopf, rechts daneben Videoanruf (wie am Mac, nur wenn Video eingeschaltet ist)
 	int cy = ky + 4 * (kh + kgap) + Scale(10), ch = Scale(38);
-	g_areas.push_back({ H_CALL, { pad, cy, w - pad - Scale(40), cy + ch } });
-	g_areas.push_back({ H_MENU, { w - pad - Scale(40), cy, w - pad, cy + ch } });
+	if (g_settings.videoEnabled) {
+		g_areas.push_back({ H_CALL, { pad, cy, w - pad - Scale(48), cy + ch } });
+		g_areas.push_back({ H_MENU, { w - pad - Scale(48), cy, w - pad, cy + ch } });
+	} else {
+		g_areas.push_back({ H_CALL, { pad, cy, w - pad, cy + ch } });
+	}
 	// Voicemail (nur mit Voicemail-Nummer)
 	if (!g_settings.voicemailNumber.empty()) {
 		int vy = cy + ch + Scale(66), vw = Scale(150);
@@ -251,15 +256,16 @@ void Paint(HWND h)
 	// Anruf-Knopf
 	CallBtn st = CallButtonState();
 	const RECT *cr = AreaRect(H_CALL), *mr = AreaRect(H_MENU);
-	if (cr && mr) {
+	if (cr) {
 		bool enabled = st != CallBtn::Disabled;
+		bool videoOk = mr && st == CallBtn::Call;   // Videoanruf nur mit eingegebener Nummer
 		COLORREF bg = !enabled ? kDisabled : st == CallBtn::Hangup ? kRed : kAccent;
 		COLORREF bgHover = st == CallBtn::Hangup ? kRedHover : kAccentHover;
-		RECT all = { cr->left, cr->top, mr->right, mr->bottom };
+		RECT all = { cr->left, cr->top, mr ? mr->right : cr->right, cr->bottom };
 		Fill(dc, all, bg, Scale(8));
 		if (enabled && g_hover == H_CALL)
 			Fill(dc, { cr->left, cr->top, cr->right, cr->bottom }, bgHover, Scale(8));
-		if (enabled && st != CallBtn::Hangup && g_hover == H_MENU)
+		if (videoOk && g_hover == H_MENU)
 			Fill(dc, *mr, bgHover, Scale(8));
 		COLORREF fg = enabled ? RGB(255, 255, 255) : kDisabledText;
 		std::wstring label = st == CallBtn::Hangup ? L"Auflegen" : st == CallBtn::Redial ? L"Wahlwiederholung" : L"Anruf";
@@ -272,15 +278,16 @@ void Paint(HWND h)
 		int x0 = cr->left + (cr->right - cr->left - total) / 2;
 		Text(dc, glyph, { x0, cr->top, x0 + gw, cr->bottom }, g_fIcon, fg, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
 		Text(dc, label, { x0 + gw, cr->top, cr->right, cr->bottom }, g_fButton, fg, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
-		if (st != CallBtn::Hangup) {
+		if (mr && st != CallBtn::Hangup) {
 			RECT sep = { mr->left, mr->top + Scale(8), mr->left + 1, mr->bottom - Scale(8) };
 			Fill(dc, sep, enabled ? kAccentLine : kDisabledText);
-			Text(dc, L"\xE70D", *mr, g_fIcon, fg, DT_SINGLELINE | DT_VCENTER | DT_CENTER);   // ChevronDown
+			Text(dc, L"\xE714", *mr, g_fIcon, videoOk ? RGB(255, 255, 255) : kDisabledText,
+			     DT_SINGLELINE | DT_VCENTER | DT_CENTER);   // Video (Kamera)
 		}
 		// Eigene Nummer und Status
 		std::wstring own = g_settings.extensionNumber.empty() ? L"Keine Nebenstelle eingerichtet"
 		                                                      : L"Eigene Nummer: " + W(g_settings.extensionNumber);
-		RECT o = { pad, mr->bottom + Scale(14), CW() - pad, mr->bottom + Scale(34) };
+		RECT o = { pad, cr->bottom + Scale(14), CW() - pad, cr->bottom + Scale(34) };
 		Text(dc, own, o, g_fSmall, kSub, DT_SINGLELINE | DT_CENTER | DT_END_ELLIPSIS);
 		std::wstring status = InCall() ? L"Im Gespräch – Tasten senden DTMF"
 		                    : DeskInCall() ? L"Tischtelefon im Gespräch – Tasten gehen ans Telefon"
@@ -375,26 +382,6 @@ void CallOrHangup()
 	Dial(false);
 }
 
-void CallMenu()
-{
-	const RECT *mr = AreaRect(H_MENU);
-	if (!mr)
-		return;
-	HMENU m = CreatePopupMenu();
-	AppendMenuW(m, MF_STRING, ID_CALL_AUDIO, L"Anruf");
-	AppendMenuW(m, MF_STRING | (g_settings.videoEnabled ? 0 : MF_GRAYED), ID_CALL_VIDEO,
-	            g_settings.videoEnabled ? L"Videoanruf" : L"Videoanruf (in den Einstellungen aus)");
-	POINT pt = { mr->left, mr->bottom };
-	ClientToScreen(g_pad, &pt);
-	UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTBUTTON | TPM_RIGHTALIGN, pt.x + (mr->right - mr->left), pt.y, 0,
-	                          g_pad, nullptr);
-	DestroyMenu(m);
-	if (cmd == ID_CALL_AUDIO)
-		Dial(false);
-	else if (cmd == ID_CALL_VIDEO)
-		Dial(true);
-}
-
 void Backspace()
 {
 	int len = GetWindowTextLengthW(g_edit);
@@ -411,7 +398,7 @@ void Click(int id)
 	case H_TAB_MEDIA: ShowMedia(); break;
 	case H_BACK: Backspace(); break;
 	case H_CALL: if (CallButtonState() != CallBtn::Disabled) CallOrHangup(); break;
-	case H_MENU: if (CallButtonState() != CallBtn::Hangup) CallMenu(); break;
+	case H_MENU: if (CallButtonState() == CallBtn::Call) Dial(true); break;   // Videoanruf
 	case H_VOICEMAIL:
 		if (!g_settings.voicemailNumber.empty())
 			g_sip.PlaceCall(g_settings.voicemailNumber);

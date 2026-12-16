@@ -54,6 +54,8 @@ void ShowLog();
 void ToastUpdate();            // Anruf-Fenster an den aktuellen Zustand anpassen
 void DialpadOnCallsChanged();
 void ShowVideo();                 // Videofenster des laufenden Gesprächs (ui_video.cpp)
+bool VideoWindowActive(const std::string &callId);   // Videofenster mit Anruf-Leiste offen (ersetzt das Anruf-Fenster)
+void CallShareMenu(const std::string &callId, POINT screenPt);   // Auswahl Bildschirm/Fenster teilen (ui_toast.cpp)
 void VideoOnCallsChanged();
 void VideoOnFrame(bool remote, void *pixelBuffer, void *arg);   // cmesip_video_h, beliebiger Thread
 
