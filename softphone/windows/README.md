@@ -10,13 +10,18 @@ Infobereich und Anruf-Fenster unten rechts.
 | Audio | WASAPI (baresip-Modul `wasapi`), G.722, G.711 A/µ, Opus; SRTP (SDES) zum Gateway |
 | Video | H.264 (Constrained Baseline, packetization-mode=1) über die Codecs von Windows (Media Foundation), Kamera über Media Foundation (`cmevideo_win.cpp`). **Videoanruf** über die Auswahl am Knopf „Anruf“; Adressen (name@domain, z. B. Webex) bekommen Video immer angeboten. Videofenster mit eigenem Bild, Vollbild (Doppelklick/F11), Video an/aus. Einstellungen: Video an/aus, Kamera. Kein H.265 (der HEVC-Dekodierer ist unter Windows eine Store-Erweiterung). |
 | Eingehend | Anruf-Fenster mit **Voicemail** (302 an die Voicemail-Nummer), **Ablehnen** (603), **Annehmen**, Klingelton `Ring01.wav` |
-| Im Gespräch | **Stumm**, **Halten** (re-INVITE mit `Call-Info: <urn:x-cisco-remotecc:hold>`, meldet `/client/v1/held`), **Tasten** (DTMF), **Video** (bei Videogesprächen), **Auflegen** |
+| Im Gespräch | **Stumm**, **Halten** (re-INVITE mit `Call-Info: <urn:x-cisco-remotecc:hold>`, meldet `/client/v1/held`), **Aufnahme**, **Mehr …** (Wähltastatur, Videofenster, Bildschirm teilen), **Auflegen** |
+| Aufnahme | Wie am Mac: Kennt der cme-recorder das Gespräch (`/client/v1/calls`), schaltet der Knopf die Aufnahme dort (`POST /client/v1/calls/<id>`); sonst (interne Gespräche) nimmt die App lokal als WAV auf (`Musik\CME Phone Aufnahmen\<Datum> <Nummer>.wav`, abschaltbar) |
+| Nachrichten | Reiter bzw. Fenster „Nachrichten“: Voicemail (`/client/v1/voicemail`) und Aufnahmen des cme-recorders (`/client/v1/recordings`, mit Abschrift) plus lokale Aufnahmen. Abspielen (MCI, Zwischenspeicher `%TEMP%\cme-media`), Rückruf, gehört/neu, Löschen. Abgespielte Voicemail gilt als gehört. Zahl neuer Nachrichten im Reiter und im Menü des Symbols |
+| Bildschirm teilen | Nur bei Videogesprächen, über **Mehr …** → Bildschirm (jeder Monitor) oder ein Fenster. Quelle `cmescreen` in `cmevideo_win.cpp` (GDI, 10 Bilder/s, höchstens 1920×1080, Fenster per `PrintWindow`), „Teilen beenden“ schaltet zurück auf die Kamera. Weitere Anrufe gehen beim Teilen an die Voicemail. Wird das geteilte Fenster geschlossen, endet das Teilen |
+| Tischtelefon | Einstellung „Anrufe über das Tischtelefon führen“: Wählen schickt `Dial:` per Cisco XML (`POST http://<telefon>/CGI/Execute`, Zugang von cme-web wie am Mac) an das Telefon, Status über `SUBSCRIBE presence` auf dessen Nebenstelle. Anruf-Fenster mit Annehmen/Ablehnen/Halten/Auflegen (Tasten wie am Mac: `Key:Speaker`, `Key:Hold`, `Key:Soft3`), Ziffern im Gespräch als `SendDigits`, Aufnahme über den cme-recorder. Videoanrufe und Adressen wählt weiter die App |
+| Kontakte | Namen zu Nummern aus einer vCard-Datei (`.vcf`, Export aus Outlook, Google oder iCloud; Einstellungen → Kontakte). Nummernvergleich wie am Mac (+49/0049/0, Amtsholung), sonst letzte 8 Ziffern. Anzeige im Anruf-Fenster, in der Mitteilung „Verpasst“ und in den Nachrichten |
 | Übernehmen | Hält ein anderes Gerät derselben Nummer, kommt die Meldung über den Long-Poll `/client/v1/events` (`type: held`), Knopf **Übernehmen** (INVITE mit Replaces) |
 | Wählen | Hauptfenster „Anrufe“ (Strg+D, Klick aufs Symbol oder den Taskleisten-Knopf): Nummer oder Adresse, Tasten mit Buchstaben, langes Drücken von 0 oder * gibt „+“, leer + Anruf = Wahlwiederholung, **Voicemail** (wählt die Voicemail-Nummer); Reiter Anrufliste; `tel:`/`sip:`/`callto:`-Links |
 | Sonstiges | Autostart, Neuanmeldung nach Netzwechsel und Ruhezustand, Protokoll (inkl. SIP) in `%APPDATA%\CME Phone\cmephone.log` |
 
-Noch nicht: Bildschirmfreigabe, Tischtelefon-Steuerung, lokale Aufnahme, Voicemail abhören, Kontakte (Namen zu
-Nummern), Lobby-Mitteilungen von Jitsi.
+Noch nicht: Lobby-Mitteilungen von Jitsi. Windows-Kontakte (Outlook/Personen-App) direkt lesen geht für
+Desktop-Apps nicht ohne Paketidentität, deshalb die vCard-Datei.
 
 ## Taskleiste
 
@@ -91,6 +96,10 @@ src/http.cpp         /client/v1/... über WinHTTP, Ausweichen auf den Gateway-Na
 src/settings.cpp     Registry, DPAPI, Autostart, URL-Handler
 src/ui_dialpad.cpp   Hauptfenster „Anrufe“ (Wähltastatur, Taskleisten-Knopf)
 src/ui_video.cpp     Videofenster (Bild der Gegenstelle, eigenes Bild, Vollbild)
+src/ui_media.cpp     Fenster „Nachrichten“ (Voicemail, Aufnahmen; wie MediaLibrary.swift)
+src/recording.cpp    Aufnahme-Knopf: cme-recorder oder lokal (wie RecordingController.swift)
+src/deskphone.cpp    Tischtelefon: Cisco XML Execute, Status über presence (wie DeskPhoneController.swift)
+src/contacts.cpp     Namen zu Nummern aus einer vCard-Datei (wie ContactLookup.swift)
 src/ui_*.cpp         Anruf-Fenster, Anrufliste, Einstellungen, Protokoll
 ../third_party/cmesip/cmevideo_win.cpp  Video: Kamera, H.264-Kodierer/-Dekodierer (Media Foundation), Anzeige
 ../third_party/cmesip/cmevideo_stub.c   Video-Funktionen ohne Video (CME_VIDEO=OFF)

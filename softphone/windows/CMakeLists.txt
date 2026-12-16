@@ -55,6 +55,10 @@ add_executable(CMEPhone WIN32
   src/ui_log.cpp
   src/audio_devices.cpp
   src/ui_video.cpp
+  src/ui_media.cpp
+  src/recording.cpp
+  src/deskphone.cpp
+  src/contacts.cpp
   res/app.rc
   ${TP}/cmesip/cmesip.c
   ${CME_VIDEO_SRC}
@@ -83,7 +87,7 @@ target_link_libraries(CMEPhone PRIVATE
   ${BARESIP_LIB} ${RE_LIB} ${OPUS_LIB} ${G722_LIB}
   OpenSSL::SSL OpenSSL::Crypto
   qwave iphlpapi wsock32 ws2_32 dbghelp winmm gdi32 crypt32 strmiids ole32 oleaut32
-  winhttp comctl32 shell32 shlwapi uxtheme dwmapi advapi32 user32 rpcrt4 avrt ksuser ${CME_VIDEO_LIBS})
+  winhttp comctl32 comdlg32 shell32 shlwapi uxtheme dwmapi advapi32 user32 rpcrt4 avrt ksuser ${CME_VIDEO_LIBS})
 
 # Wurzelzertifikate für TLS zum SIP-Gateway (dieselbe Liste wie iOS/Mac)
 add_custom_command(TARGET CMEPhone POST_BUILD

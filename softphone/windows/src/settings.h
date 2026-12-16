@@ -20,6 +20,17 @@ struct Settings {
 	bool autostart = true;
 	bool videoEnabled = true;      // Videoanrufe (Kamera, H.264); aus = nur Ton, auch bei Angeboten mit Video
 	std::string videoDeviceId;     // Kamera (symbolischer Link aus cmesip_video_devices), leer = erste
+	bool localRecording = true;    // interne Gespräche in der App aufnehmen (WAV), externe nimmt der cme-recorder auf
+	std::string contactsFile;      // vCard-Datei (.vcf) für Anrufernamen, leer = keine
+
+	// Tischtelefon fernsteuern (Cisco XML Execute, wie die Mac-App im Modus „Tischtelefon“)
+	bool deskMode = false;         // Wählen/Annehmen/Auflegen über das Tischtelefon
+	std::string deskPhoneHost;     // IP oder Name des Telefons (http://<host>/CGI/Execute)
+	std::string deskPhoneExtension;// Nebenstelle des Telefons (Statusabo presence)
+	std::string deskPhoneUser = "cmephone";   // Zugang kommt von cme-web (info.deskphone)
+	std::string deskPhonePassword;
+	int deskPhoneLine = 1;
+	std::string keyAnswer = "Key:Speaker", keyHangup = "Key:Speaker", keyHold = "Key:Hold", keyDecline = "Key:Soft3";
 
 	// von cme-web
 	std::string cmeHost;           // SIP-Domain (Request-URIs)

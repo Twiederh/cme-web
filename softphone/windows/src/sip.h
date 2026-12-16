@@ -23,6 +23,8 @@ struct Call {
 	bool heldRemote = false;   // Gegenstelle hält
 	bool video = false;        // Gespräch mit Video (cmesip_call_video)
 	bool videoAfterSetup = false;   // nach dem Aufbau Video nachfordern (Übernehmen einer Adresse)
+	bool recording = false;    // lokale Aufnahme läuft (cmesip_record)
+	std::string recordingPath;
 	std::string info;          // "codec=G722/16000 menc=srtp ..."
 	bool answered() const { return state == CallState::Established; }
 };
@@ -61,6 +63,12 @@ public:
 	void SetAudioDevices(const std::string &input, const std::string &output);
 	void SetVideo(const std::string &id, bool on);   // Video im Gespräch an/aus (re-INVITE)
 	void SetVideoDevice(const std::string &dev);     // Kamera für neue Gespräche
+	void SetLocalRecording(const std::string &id, bool on);   // WAV im Aufnahme-Ordner
+	// Bildschirm teilen (nur in Gesprächen mit Video): spec "monitor:<n>" oder "window:<hwnd>", leer = beenden
+	bool SetScreen(const std::string &id, const std::string &spec);
+	const std::string &screenCall() const { return screenCall_; }
+	const std::string &screenSpec() const { return screenSpec_; }
+	void CheckScreenTarget();   // geteiltes Fenster geschlossen → zurück zur Kamera
 
 	const std::vector<Call> &calls() const { return calls_; }
 	Call *find(const std::string &id);
@@ -76,8 +84,10 @@ private:
 	void AddAccount();
 	void ReportHeld(const Call &c, bool held);
 	void StartEventPoll();
-	void Changed();
 	void RefreshVideo(const std::string &id);
+public:
+	void Changed();   // Fenster und Infobereich auffrischen (auch für Tischtelefon/Aufnahme)
+private:
 
 	bool started_ = false;
 	bool accountActive_ = false;
@@ -88,6 +98,7 @@ private:
 	std::vector<Call> calls_;
 	std::vector<HeldLineCall> held_;
 	bool provisioning_ = false;
+	std::string screenCall_, screenSpec_;
 };
 
 extern Sip g_sip;

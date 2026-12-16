@@ -8,6 +8,7 @@
 //   * Langes Drücken von 0 oder * gibt „+“ (wie 0 auf iPhone/Mac).
 //   * Im Gespräch schicken die Tasten DTMF, der Knopf legt auf.
 #include "app.h"
+#include "features.h"
 #include "settings.h"
 #include "sip.h"
 #include <windowsx.h>
@@ -31,7 +32,7 @@ const COLORREF kAccent = RGB(40, 132, 220), kAccentHover = RGB(28, 110, 192), kA
                kRed = RGB(196, 49, 75), kRedHover = RGB(170, 38, 62), kLine = RGB(209, 209, 209);
 
 // Bereiche (Client-Koordinaten), bei jeder Größen-/DPI-Änderung neu
-enum Hit { H_NONE = 0, H_TAB_PHONE, H_TAB_HISTORY, H_BACK, H_CALL, H_MENU, H_VOICEMAIL, H_KEY0 = 100 };
+enum Hit { H_NONE = 0, H_TAB_PHONE, H_TAB_HISTORY, H_TAB_MEDIA, H_BACK, H_CALL, H_MENU, H_VOICEMAIL, H_KEY0 = 100 };
 struct Area { int id; RECT rc; };
 std::vector<Area> g_areas;
 RECT g_editLine{};
@@ -88,6 +89,9 @@ bool InCall()
 	return false;
 }
 
+// Tischtelefon telefoniert: Tasten gehen als „SendDigits“ ans Telefon
+bool DeskInCall() { return DeskActive() && DeskGetStatus().state == DeskState::Busy; }
+
 std::string EditText()
 {
 	int n = GetWindowTextLengthW(g_edit);
@@ -103,7 +107,7 @@ std::string RedialNumber() { return g_sip.lastDialed.empty() ? HistoryLastNumber
 enum class CallBtn { Call, Redial, Disabled, Hangup };
 CallBtn CallButtonState()
 {
-	if (InCall())
+	if (InCall() || DeskInCall())
 		return CallBtn::Hangup;
 	if (!NormalizeNumber(EditText()).empty())
 		return CallBtn::Call;
@@ -122,8 +126,9 @@ void Layout()
 	g_areas.clear();
 	int w = CW(), pad = Scale(16);
 	// Reiter
-	g_areas.push_back({ H_TAB_PHONE, { Scale(112), Scale(14), Scale(170), Scale(44) } });
-	g_areas.push_back({ H_TAB_HISTORY, { Scale(178), Scale(14), Scale(262), Scale(44) } });
+	g_areas.push_back({ H_TAB_PHONE, { Scale(108), Scale(14), Scale(158), Scale(44) } });
+	g_areas.push_back({ H_TAB_HISTORY, { Scale(160), Scale(14), Scale(230), Scale(44) } });
+	g_areas.push_back({ H_TAB_MEDIA, { Scale(232), Scale(14), w - Scale(4), Scale(44) } });
 	// Eingabe
 	int ey = Scale(70);
 	SetWindowPos(g_edit, nullptr, pad, ey, w - 2 * pad - Scale(36), Scale(30), SWP_NOZORDER | SWP_NOACTIVATE);
@@ -213,6 +218,11 @@ void Paint(HWND h)
 	if (const RECT *t = AreaRect(H_TAB_HISTORY)) {
 		Text(dc, L"Anrufliste", *t, g_fTab, g_hover == H_TAB_HISTORY ? kText : kSub, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
 	}
+	if (const RECT *t = AreaRect(H_TAB_MEDIA)) {
+		int n = MediaNewVoicemails();
+		std::wstring label = n ? L"Nachrichten (" + std::to_wstring(n) + L")" : L"Nachrichten";
+		Text(dc, label, *t, g_fTab, n ? kAccent : g_hover == H_TAB_MEDIA ? kText : kSub, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+	}
 
 	// Eingabe: Akzentlinie, Löschen-Taste
 	Fill(dc, g_editLine, GetFocus() == g_edit ? kAccent : kLine);
@@ -273,7 +283,10 @@ void Paint(HWND h)
 		                                                      : L"Eigene Nummer: " + W(g_settings.extensionNumber);
 		RECT o = { pad, mr->bottom + Scale(14), CW() - pad, mr->bottom + Scale(34) };
 		Text(dc, own, o, g_fSmall, kSub, DT_SINGLELINE | DT_CENTER | DT_END_ELLIPSIS);
-		std::wstring status = InCall() ? L"Im Gespräch – Tasten senden DTMF" : W(g_sip.StatusText());
+		std::wstring status = InCall() ? L"Im Gespräch – Tasten senden DTMF"
+		                    : DeskInCall() ? L"Tischtelefon im Gespräch – Tasten gehen ans Telefon"
+		                    : g_settings.deskMode && DeskActive() ? L"Wählt über das Tischtelefon · " + W(g_sip.StatusText())
+		                                                          : W(g_sip.StatusText());
 		RegState reg = g_sip.reg();
 		COLORREF dot = reg == RegState::Ok ? RGB(19, 161, 14) : reg == RegState::Failed ? kRed : RGB(234, 163, 0);
 		RECT s = { pad + Scale(14), o.bottom, CW() - pad, o.bottom + Scale(20) };
@@ -328,6 +341,8 @@ void Key(char k)
 	Insert(buf);
 	if (InCall())
 		g_sip.SendDtmf(k);
+	else if (DeskInCall())
+		DeskDigits(std::string(1, k));
 }
 
 void Dial(bool video)
@@ -346,6 +361,10 @@ void Dial(bool video)
 
 void CallOrHangup()
 {
+	if (!InCall() && DeskInCall()) {
+		DeskHangup();
+		return;
+	}
 	if (InCall()) {
 		for (auto &c : g_sip.calls())
 			if (c.answered() && !c.heldLocal) {
@@ -390,6 +409,7 @@ void Click(int id)
 {
 	switch (id) {
 	case H_TAB_HISTORY: ShowHistory(); break;
+	case H_TAB_MEDIA: ShowMedia(); break;
 	case H_BACK: Backspace(); break;
 	case H_CALL: if (CallButtonState() != CallBtn::Disabled) CallOrHangup(); break;
 	case H_MENU: if (CallButtonState() != CallBtn::Hangup) CallMenu(); break;
@@ -401,7 +421,7 @@ void Click(int id)
 		if (id >= H_KEY0 && id < H_KEY0 + 12)
 			Key(kKeys[id - H_KEY0]);
 	}
-	if (id != H_TAB_HISTORY)
+	if (id != H_TAB_HISTORY && id != H_TAB_MEDIA)
 		SetFocus(g_edit);
 	Refresh();
 }
@@ -410,8 +430,12 @@ void Click(int id)
 WNDPROC g_editProc = nullptr;
 LRESULT CALLBACK EditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-	if (msg == WM_CHAR && InCall() && wp < 128 && strchr(kKeys, (char)wp))
-		g_sip.SendDtmf((char)wp);
+	if (msg == WM_CHAR && wp < 128 && wp && strchr(kKeys, (char)wp)) {
+		if (InCall())
+			g_sip.SendDtmf((char)wp);
+		else if (DeskInCall())
+			DeskDigits(std::string(1, (char)wp));
+	}
 	if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS)
 		InvalidateRect(g_pad, &g_editLine, FALSE);
 	return CallWindowProcW(g_editProc, h, msg, wp, lp);
@@ -419,7 +443,7 @@ LRESULT CALLBACK EditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
 bool LongPressKey(int id)
 {
-	return !InCall() && (id == H_KEY0 + 9 /* * */ || id == H_KEY0 + 10 /* 0 */);
+	return !InCall() && !DeskInCall() &&(id == H_KEY0 + 9 /* * */ || id == H_KEY0 + 10 /* 0 */);
 }
 
 LRESULT CALLBACK PadProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -515,6 +539,7 @@ LRESULT CALLBACK PadProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		return 0;
 	case WM_ACTIVATE:
 		if (LOWORD(wp) != WA_INACTIVE) {
+			MediaRefresh(false);   // Zahl neuer Nachrichten im Reiter
 			Refresh();
 			SetFocus(g_edit);
 			return 0;

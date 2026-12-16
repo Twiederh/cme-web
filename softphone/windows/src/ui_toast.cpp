@@ -1,9 +1,11 @@
 // ui_toast.cpp – Anruf-Fenster unten rechts (wie CallToast.swift auf dem Mac)
 //   eingehend:     Voicemail · Ablehnen · Annehmen
 //   ausgehend:     Auflegen
-//   im Gespräch:   Stumm · Halten · Tasten · (Video) · Auflegen
+//   im Gespräch:   Stumm · Halten · (Aufnahme) · Mehr (Tasten, Video, Bildschirm teilen) · Auflegen
 //   gehalten auf einem anderen Gerät derselben Nummer: Schließen · Übernehmen
+//   Tischtelefon (Modus in den Einstellungen): klingelt → Ablehnen · Annehmen, Gespräch → (Aufnahme) · Halten · Auflegen
 #include "app.h"
+#include "features.h"
 #include "settings.h"
 #include "sip.h"
 #include <dwmapi.h>
@@ -13,7 +15,7 @@
 
 namespace {
 
-enum class Phase { None, Incoming, Outgoing, Active, Held };
+enum class Phase { None, Incoming, Outgoing, Active, Held, Desk };
 
 struct Button {
 	int id;
@@ -22,7 +24,8 @@ struct Button {
 	RECT rc;
 };
 
-enum { B_VOICEMAIL = 1, B_DECLINE, B_ACCEPT, B_HANGUP, B_MUTE, B_HOLD, B_KEYS, B_CLOSE, B_TAKEOVER, B_VIDEO };
+enum { B_VOICEMAIL = 1, B_DECLINE, B_ACCEPT, B_HANGUP, B_MUTE, B_HOLD, B_KEYS, B_CLOSE, B_TAKEOVER, B_VIDEO, B_REC, B_MORE,
+       B_DESK_ANSWER, B_DESK_DECLINE, B_DESK_HOLD, B_DESK_HANGUP };
 
 HWND g_toast = nullptr;
 Phase g_phase = Phase::None;
@@ -126,9 +129,31 @@ void Layout()
 	}
 }
 
+bool DeskShown()
+{
+	if (!DeskActive())
+		return false;
+	DeskState s = DeskGetStatus().state;
+	return s == DeskState::Ringing || s == DeskState::Dialing || s == DeskState::Busy || !DeskPendingDial().empty();
+}
+
+// Name zur Nummer aus den Kontakten, wenn die Gegenstelle keinen schickt
+std::string NameFor(const std::string &name, const std::string &num, std::string *label)
+{
+	if (!name.empty() && name != num)
+		return name;
+	ContactMatch m;
+	if (ContactLookup(num, m)) {
+		if (label) *label = m.label;
+		return m.name;
+	}
+	return name;
+}
+
 void Place()
 {
-	int w = Scale(380), h = Scale(150);
+	int n = (int)g_buttons.size();
+	int w = std::max(Scale(380), Scale(28) + n * Scale(84) + (n - 1) * Scale(8)), h = Scale(150);
 	RECT wa;
 	SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
 	int m = Scale(16);
@@ -157,9 +182,10 @@ void Paint(HWND h)
 	std::wstring title, sub, extra;
 	const Call *c = g_phase == Phase::Held ? nullptr : g_sip.find(g_callId);
 	if (c) {
-		std::string num = DisplayNumber(c->remoteURI);
-		title = W(c->name.empty() ? num : c->name);
-		std::wstring n2 = c->name.empty() ? L"" : W(num) + L" · ";
+		std::string num = DisplayNumber(c->remoteURI), label;
+		std::string name = NameFor(c->name, num, &label);
+		title = W(name.empty() ? num : name);
+		std::wstring n2 = name.empty() ? L"" : W(num) + (label.empty() ? L"" : L" (" + W(label) + L")") + L" · ";
 		switch (g_phase) {
 		case Phase::Incoming: sub = n2 + L"Eingehender Anruf"; break;
 		case Phase::Outgoing:
@@ -173,6 +199,8 @@ void Paint(HWND h)
 			if (c->heldLocal) sub += L" · Gehalten";
 			else if (c->heldRemote) sub += L" · Gegenstelle hält";
 			if (g_sip.muted()) sub += L" · Stumm";
+			if (RecordingState().on) sub += L" · Aufnahme";
+			if (g_sip.screenCall() == c->id) sub += L" · Bildschirm geteilt";
 		}
 		}
 		size_t others = g_sip.calls().size() - 1;
@@ -185,6 +213,16 @@ void Paint(HWND h)
 				title = W(hc.remoteName.empty() ? num : hc.remoteName);
 				sub = (hc.remoteName.empty() ? L"" : W(num) + L" · ") + L"Gehalten auf " + W(hc.holder.empty() ? "anderem Gerät" : hc.holder);
 			}
+	} else if (g_phase == Phase::Desk) {
+		const DeskStatus &ds = DeskGetStatus();
+		std::string num = !ds.remoteNumber.empty() ? ds.remoteNumber : DeskPendingDial(), label;
+		std::string name = num.empty() ? ds.remoteName : NameFor(ds.remoteName, num, &label);
+		title = W(!name.empty() ? name : !num.empty() ? num : "Tischtelefon " + g_settings.deskPhoneExtension);
+		std::wstring state = ds.state == DeskState::Unknown || ds.state == DeskState::Idle ? L"Wählt …" : DeskStateLabel(ds.state);
+		sub = (!name.empty() && !num.empty() ? W(num) + L" · " : L"") + state + L" · Tischtelefon";
+		if (RecordingState().on) sub += L" · Aufnahme";
+		if (!DeskLastResult().empty() && DeskLastResult().find(": OK") == std::string::npos)
+			extra = W(DeskLastResult());
 	}
 
 	int pad = Scale(14);
@@ -229,10 +267,112 @@ void Paint(HWND h)
 	EndPaint(h, &ps);
 }
 
+// --- Menü „Mehr“: Wähltastatur, Videofenster, Bildschirm teilen ---
+
+struct ShareWindow {
+	HWND hwnd;
+	std::wstring title;
+};
+
+BOOL CALLBACK AddWindow(HWND w, LPARAM p)
+{
+	auto *list = (std::vector<ShareWindow> *)p;
+	if (list->size() >= 25 || !IsWindowVisible(w) || GetWindow(w, GW_OWNER) ||
+	    (GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TOOLWINDOW))
+		return TRUE;
+	DWORD cloaked = 0;
+	DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+	DWORD pid = 0;
+	GetWindowThreadProcessId(w, &pid);
+	if (cloaked || pid == GetCurrentProcessId())
+		return TRUE;
+	wchar_t t[256];
+	if (GetWindowTextW(w, t, 256) <= 0)
+		return TRUE;
+	list->push_back({ w, t });
+	return TRUE;
+}
+
+BOOL CALLBACK AddMonitor(HMONITOR m, HDC, LPRECT, LPARAM p)
+{
+	MONITORINFO mi = { sizeof(mi) };
+	if (GetMonitorInfoW(m, &mi)) {
+		auto *l = (std::vector<RECT> *)p;
+		if (mi.dwFlags & MONITORINFOF_PRIMARY)
+			l->insert(l->begin(), mi.rcMonitor);   // Reihenfolge wie cmevideo_win.cpp: Hauptbildschirm zuerst
+		else
+			l->push_back(mi.rcMonitor);
+	}
+	return TRUE;
+}
+
+void MoreMenu()
+{
+	const Call *c = g_sip.find(g_callId);
+	if (!c)
+		return;
+	enum { M_KEYS = 1, M_VIDEO, M_STOPSHARE, M_MON = 100, M_WIN = 200 };
+	HMENU m = CreatePopupMenu();
+	AppendMenuW(m, MF_STRING, M_KEYS, L"Wähltastatur");
+	std::vector<RECT> mons;
+	std::vector<ShareWindow> wins;
+	if (c->video) {
+		AppendMenuW(m, MF_STRING, M_VIDEO, L"Videofenster");
+		AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+		EnumDisplayMonitors(nullptr, nullptr, AddMonitor, (LPARAM)&mons);
+		EnumWindows(AddWindow, (LPARAM)&wins);
+		HMENU share = CreatePopupMenu();
+		for (size_t i = 0; i < mons.size(); i++) {
+			std::wstring t = L"Bildschirm " + std::to_wstring(i + 1) + L" (" + std::to_wstring(mons[i].right - mons[i].left) +
+			                 L"×" + std::to_wstring(mons[i].bottom - mons[i].top) + L")" + (i == 0 ? L" – Hauptbildschirm" : L"");
+			AppendMenuW(share, MF_STRING, M_MON + (UINT)i, t.c_str());
+		}
+		if (!wins.empty()) {
+			AppendMenuW(share, MF_SEPARATOR, 0, nullptr);
+			for (size_t i = 0; i < wins.size(); i++) {
+				std::wstring t = wins[i].title.size() > 60 ? wins[i].title.substr(0, 60) + L"…" : wins[i].title;
+				AppendMenuW(share, MF_STRING, M_WIN + (UINT)i, t.c_str());
+			}
+		}
+		bool sharing = g_sip.screenCall() == c->id;
+		AppendMenuW(m, MF_POPUP, (UINT_PTR)share, sharing ? L"Anderen Bildschirm / anderes Fenster teilen" : L"Bildschirm teilen");
+		if (sharing)
+			AppendMenuW(m, MF_STRING, M_STOPSHARE, L"Teilen beenden (zurück zur Kamera)");
+	} else {
+		AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Bildschirm teilen (nur bei Videoanrufen)");
+	}
+	const Button *b = nullptr;
+	for (auto &x : g_buttons)
+		if (x.id == B_MORE) b = &x;
+	POINT pt = { b ? b->rc.left : 0, b ? b->rc.top : 0 };
+	ClientToScreen(g_toast, &pt);
+	SetForegroundWindow(g_app.hwnd);
+	UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_LEFTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, g_app.hwnd, nullptr);
+	DestroyMenu(m);
+	PostMessageW(g_app.hwnd, WM_NULL, 0, 0);
+	std::string id = g_callId;
+	if (cmd == M_KEYS)
+		ShowDialpad();
+	else if (cmd == M_VIDEO)
+		ShowVideo();
+	else if (cmd == M_STOPSHARE)
+		g_sip.SetScreen(id, "");
+	else if (cmd >= M_MON && cmd < M_MON + mons.size())
+		g_sip.SetScreen(id, "monitor:" + std::to_string(cmd - M_MON));
+	else if (cmd >= M_WIN && cmd < M_WIN + wins.size())
+		g_sip.SetScreen(id, "window:" + std::to_string((uintptr_t)wins[cmd - M_WIN].hwnd));
+}
+
 void Click(int id)
 {
 	std::string cid = g_callId;
 	switch (id) {
+	case B_REC: RecordingToggle(); break;
+	case B_MORE: MoreMenu(); break;
+	case B_DESK_ANSWER: DeskAnswer(); break;
+	case B_DESK_DECLINE: DeskDecline(); break;
+	case B_DESK_HOLD: DeskHold(); break;
+	case B_DESK_HANGUP: DeskHangup(); break;
 	case B_ACCEPT: g_sip.Accept(cid); break;
 	case B_DECLINE: g_sip.Decline(cid, false); break;
 	case B_VOICEMAIL: g_sip.Decline(cid, true); break;
@@ -294,6 +434,14 @@ LRESULT CALLBACK ToastProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 	case WM_MOUSEACTIVATE:
 		return MA_NOACTIVATE;
 	case WM_TIMER:
+		// Aufnahme-Stand beim cme-recorder nachfragen (höchstens alle 2 s), geteiltes Fenster noch da?
+		if (g_phase == Phase::Active) {
+			if (const Call *c = g_sip.find(g_callId))
+				RecordingTrack(g_settings.extensionNumber, c->id);
+			g_sip.CheckScreenTarget();
+		} else if (g_phase == Phase::Desk && DeskGetStatus().state == DeskState::Busy) {
+			RecordingTrack(g_settings.deskPhoneExtension, "");
+		}
 		InvalidateRect(h, nullptr, FALSE);
 		return 0;
 	case WM_DPICHANGED:
@@ -338,12 +486,26 @@ void ToastUpdate()
 		if (c->incoming && !c->answered()) phase = Phase::Incoming;
 		else if (!c->answered()) phase = Phase::Outgoing;
 		else phase = Phase::Active;
+	} else if (DeskShown()) {
+		phase = Phase::Desk;
+		id = "desk";
 	} else if (!g_sip.heldOnLine().empty()) {
 		phase = Phase::Held;
 		id = g_sip.heldOnLine().back().callId;
 	}
 
 	Ring(phase == Phase::Incoming);
+
+	// Aufnahme: nur im Gespräch (Softphone) bzw. wenn das Tischtelefon telefoniert
+	if (phase == Phase::Active && c)
+		RecordingTrack(g_settings.extensionNumber, c->id);
+	else if (phase == Phase::Desk && DeskGetStatus().state == DeskState::Busy)
+		RecordingTrack(g_settings.deskPhoneExtension, "");
+	else
+		RecordingStop();
+	const RecState &rec = RecordingState();
+	bool recAvail = rec.source != RecSource::None;
+	Button recBtn = { B_REC, rec.on ? L"● Aufnahme" : L"Aufnahme", rec.on ? kRed : kGray, {} };
 
 	if (phase == Phase::None) {
 		KillTimer(g_toast, 1);
@@ -353,6 +515,7 @@ void ToastUpdate()
 		return;
 	}
 	bool changed = phase != g_phase || id != g_callId;
+	size_t oldButtons = g_buttons.size();
 	g_phase = phase;
 	g_callId = id;
 	g_buttons.clear();
@@ -369,11 +532,25 @@ void ToastUpdate()
 	case Phase::Active:
 		g_buttons.push_back({ B_MUTE, g_sip.muted() ? L"Ton an" : L"Stumm", g_sip.muted() ? kOrange : kGray, {} });
 		g_buttons.push_back({ B_HOLD, c && c->heldLocal ? L"Fortsetzen" : L"Halten", c && c->heldLocal ? kOrange : kGray, {} });
-		g_buttons.push_back({ B_KEYS, L"Tasten", kGray, {} });
-		if (c && c->video)
-			g_buttons.push_back({ B_VIDEO, L"Video", kGray, {} });
+		if (recAvail)
+			g_buttons.push_back(recBtn);
+		g_buttons.push_back({ B_MORE, L"Mehr …", kGray, {} });
 		g_buttons.push_back({ B_HANGUP, L"Auflegen", kRed, {} });
 		break;
+	case Phase::Desk: {
+		DeskState ds = DeskGetStatus().state;
+		if (ds == DeskState::Ringing) {
+			g_buttons.push_back({ B_DESK_DECLINE, L"Ablehnen", kRed, {} });
+			g_buttons.push_back({ B_DESK_ANSWER, L"Annehmen", kGreen, {} });
+		} else {
+			if (recAvail && ds == DeskState::Busy)
+				g_buttons.push_back(recBtn);
+			g_buttons.push_back({ B_DESK_HOLD, L"Halten", kGray, {} });
+			g_buttons.push_back({ B_KEYS, L"Tasten", kGray, {} });
+			g_buttons.push_back({ B_DESK_HANGUP, L"Auflegen", kRed, {} });
+		}
+		break;
+	}
 	case Phase::Held:
 		g_buttons.push_back({ B_CLOSE, L"Schließen", kGray, {} });
 		g_buttons.push_back({ B_TAKEOVER, L"Übernehmen", kGreen, {} });
@@ -381,6 +558,8 @@ void ToastUpdate()
 	default:
 		break;
 	}
+	if (!changed && IsWindowVisible(g_toast) && oldButtons != g_buttons.size())
+		Place();   // Breite folgt der Zahl der Knöpfe
 	if (changed || !IsWindowVisible(g_toast)) {
 		Place();
 		ShowWindow(g_toast, SW_SHOWNOACTIVATE);

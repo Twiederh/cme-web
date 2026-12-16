@@ -3,6 +3,8 @@
  *
  *   vidsrc  "cmecam"   Kamera über Media Foundation (IMFSourceReader, NV12); Gerät = symbolischer Link aus
  *                      cmesip_video_devices (leer = erste Kamera), "test" = Testbild ohne Kamera
+ *   vidsrc  "cmescreen" Bildschirm oder Fenster (GDI), Auswahl über cmesip_screen_filter ("monitor:<n>",
+ *                      "window:<hwnd>"); cmesip_set_screen schaltet zwischen cmecam und cmescreen um
  *   vidisp  "cmedisp"  Bilder der Gegenstelle -> cmesip_video_h(remote=true, struct cmesip_frame *)
  *   vidcodec H264 (packetization-mode=1, Constrained Baseline 42e01f) über die H.264-MFTs von Windows
  *
@@ -25,6 +27,8 @@
 #include <mftransform.h>
 #include <codecapi.h>
 #include <wmcodecdsp.h>
+#include <dwmapi.h>
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -404,6 +408,204 @@ int cam_alloc(struct vidsrc_st **stp, const struct vidsrc *vs, struct vidsrc_prm
 		std::shared_ptr<CamShared> sh = st->sh;
 		bool test = dev && 0 == str_casecmp(dev, "test");
 		std::thread([sh, test] { if (test) test_loop(sh); else cam_loop(sh); }).detach();
+	}
+	catch (...) {
+		mem_deref(st);
+		return ENOMEM;
+	}
+	*stp = st;
+	return 0;
+}
+
+
+/* ---------------------------------------------------------------- Bildschirm */
+
+/* vidsrc "cmescreen": Bildschirm oder Fenster über GDI (BitBlt bzw. PrintWindow), 10 Bilder/s, verkleinert auf
+ * höchstens 1920x1080 und nach NV12 gewandelt. Auswahl (cmesip_screen_filter/_update) als Text:
+ *   "monitor:<n>"   n-ter Bildschirm (EnumDisplayMonitors), leer = Hauptbildschirm
+ *   "window:<hwnd>" Fenster (Handle dezimal); minimiert bleibt das letzte Bild stehen */
+std::mutex g_screen_mx;
+std::string g_screen_spec;
+std::atomic<int> g_screen_running{ 0 };
+
+struct MonitorList {
+	std::vector<RECT> rects;
+	static BOOL CALLBACK add(HMONITOR m, HDC, LPRECT, LPARAM p)
+	{
+		MONITORINFO mi = { sizeof(mi) };
+		if (GetMonitorInfoW(m, &mi)) {
+			auto *l = (MonitorList *)p;
+			if (mi.dwFlags & MONITORINFOF_PRIMARY)
+				l->rects.insert(l->rects.begin(), mi.rcMonitor);
+			else
+				l->rects.push_back(mi.rcMonitor);
+		}
+		return TRUE;
+	}
+};
+
+/* Zielgröße: Seitenverhältnis behalten, höchstens 1920x1080, gerade Kantenlängen */
+void fit_size(int sw, int sh, unsigned *w, unsigned *h)
+{
+	double f = 1.0;
+	if (sw > 1920) f = std::min(f, 1920.0 / sw);
+	if (sh > 1080) f = std::min(f, 1080.0 / sh);
+	*w = std::max(16u, (unsigned)(sw * f) & ~1u);
+	*h = std::max(16u, (unsigned)(sh * f) & ~1u);
+}
+
+/* BGRA (oben nach unten) -> NV12, BT.601 begrenzter Bereich */
+void bgra_to_nv12(const uint8_t *src, unsigned w, unsigned h, uint8_t *y, uint8_t *uv)
+{
+	for (unsigned r = 0; r < h; r++) {
+		const uint8_t *s = src + (size_t)r * w * 4;
+		uint8_t *d = y + (size_t)r * w;
+		for (unsigned c = 0; c < w; c++, s += 4)
+			d[c] = (uint8_t)(((66 * s[2] + 129 * s[1] + 25 * s[0] + 128) >> 8) + 16);
+	}
+	for (unsigned r = 0; r < h / 2; r++) {
+		const uint8_t *s0 = src + (size_t)(2 * r) * w * 4, *s1 = s0 + (size_t)w * 4;
+		uint8_t *d = uv + (size_t)r * w;
+		for (unsigned c = 0; c < w / 2; c++) {
+			int b = s0[8 * c] + s0[8 * c + 4] + s1[8 * c] + s1[8 * c + 4];
+			int g = s0[8 * c + 1] + s0[8 * c + 5] + s1[8 * c + 1] + s1[8 * c + 5];
+			int rr = s0[8 * c + 2] + s0[8 * c + 6] + s1[8 * c + 2] + s1[8 * c + 6];
+			b >>= 2; g >>= 2; rr >>= 2;
+			d[2 * c] = (uint8_t)(((-38 * rr - 74 * g + 112 * b + 128) >> 8) + 128);
+			d[2 * c + 1] = (uint8_t)(((112 * rr - 94 * g - 18 * b + 128) >> 8) + 128);
+		}
+	}
+}
+
+void screen_loop(std::shared_ptr<CamShared> sh)
+{
+	g_screen_running++;
+	HDC screen = GetDC(nullptr);
+	HDC mem = CreateCompatibleDC(screen), src = CreateCompatibleDC(screen);
+	HBITMAP dib = nullptr, srcbmp = nullptr;
+	uint8_t *bits = nullptr;
+	unsigned w = 0, h = 0;
+	int srcw = 0, srch = 0;
+	std::vector<uint8_t> nv12;
+	std::string spec;
+	uint64_t t0 = GetTickCount64();
+	SetStretchBltMode(mem, HALFTONE);
+	SetBrushOrgEx(mem, 0, 0, nullptr);
+	info("cmevideo: Bildschirm teilen gestartet\n");
+
+	while (!sh->stop) {
+		ULONGLONG tick = GetTickCount64();
+		{
+			std::lock_guard<std::mutex> l(g_screen_mx);
+			spec = g_screen_spec;
+		}
+		/* Quelle bestimmen */
+		HWND wnd = nullptr;
+		RECT area = { 0, 0, 0, 0 };
+		if (spec.rfind("window:", 0) == 0) {
+			wnd = (HWND)(uintptr_t)_strtoui64(spec.c_str() + 7, nullptr, 10);
+			if (!IsWindow(wnd) || IsIconic(wnd)) {
+				Sleep(100);
+				continue;   /* minimiert/geschlossen: letztes Bild bleibt beim Empfänger stehen */
+			}
+			if (FAILED(DwmGetWindowAttribute(wnd, DWMWA_EXTENDED_FRAME_BOUNDS, &area, sizeof(area))))
+				GetWindowRect(wnd, &area);
+		} else {
+			MonitorList ml;
+			EnumDisplayMonitors(nullptr, nullptr, MonitorList::add, (LPARAM)&ml);
+			size_t n = spec.rfind("monitor:", 0) == 0 ? (size_t)atoi(spec.c_str() + 8) : 0;
+			if (!ml.rects.empty())
+				area = ml.rects[n < ml.rects.size() ? n : 0];
+		}
+		int aw = area.right - area.left, ah = area.bottom - area.top;
+		if (aw < 16 || ah < 16) {
+			Sleep(100);
+			continue;
+		}
+		unsigned nw, nh;
+		fit_size(aw, ah, &nw, &nh);
+		if (nw != w || nh != h || !dib) {
+			if (dib) DeleteObject(dib);
+			BITMAPINFO bi = {};
+			bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+			bi.bmiHeader.biWidth = (LONG)nw;
+			bi.bmiHeader.biHeight = -(LONG)nh;   /* oben nach unten */
+			bi.bmiHeader.biPlanes = 1;
+			bi.bmiHeader.biBitCount = 32;
+			bi.bmiHeader.biCompression = BI_RGB;
+			dib = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, (void **)&bits, nullptr, 0);
+			if (!dib)
+				break;
+			SelectObject(mem, dib);
+			w = nw;
+			h = nh;
+			nv12.resize((size_t)w * h * 3 / 2);
+		}
+		if (wnd) {
+			/* Fenster auch verdeckt: PrintWindow mit PW_RENDERFULLCONTENT (DirectX-Inhalte) */
+			RECT wr;
+			GetWindowRect(wnd, &wr);
+			int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+			if (!srcbmp || ww != srcw || wh != srch) {
+				if (srcbmp) DeleteObject(srcbmp);
+				srcbmp = CreateCompatibleBitmap(screen, ww, wh);
+				SelectObject(src, srcbmp);
+				srcw = ww;
+				srch = wh;
+			}
+			PrintWindow(wnd, src, 2 /* PW_RENDERFULLCONTENT */);
+			/* sichtbarer Rahmen (ohne Schatten) innerhalb des Fensterrechtecks */
+			StretchBlt(mem, 0, 0, (int)w, (int)h, src, area.left - wr.left, area.top - wr.top, aw, ah, SRCCOPY);
+		} else {
+			StretchBlt(mem, 0, 0, (int)w, (int)h, screen, area.left, area.top, aw, ah, SRCCOPY | CAPTUREBLT);
+			/* Mauszeiger einzeichnen */
+			CURSORINFO ci = { sizeof(ci) };
+			if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && PtInRect(&area, ci.ptScreenPos)) {
+				ICONINFO ii;
+				if (GetIconInfo(ci.hCursor, &ii)) {
+					int cx = (int)((ci.ptScreenPos.x - area.left - (int)ii.xHotspot) * (double)w / aw);
+					int cy = (int)((ci.ptScreenPos.y - area.top - (int)ii.yHotspot) * (double)h / ah);
+					DrawIconEx(mem, cx, cy, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
+					if (ii.hbmMask) DeleteObject(ii.hbmMask);
+					if (ii.hbmColor) DeleteObject(ii.hbmColor);
+				}
+			}
+		}
+		GdiFlush();
+		bgra_to_nv12(bits, w, h, nv12.data(), nv12.data() + (size_t)w * h);
+		deliver(*sh, w, h, nv12.data(), w, nv12.data() + (size_t)w * h, w,
+			(GetTickCount64() - t0) * (VIDEO_TIMEBASE / 1000));
+		ULONGLONG spent = GetTickCount64() - tick;
+		if (spent < 100)
+			Sleep((DWORD)(100 - spent));
+	}
+
+	if (dib) DeleteObject(dib);
+	if (srcbmp) DeleteObject(srcbmp);
+	DeleteDC(mem);
+	DeleteDC(src);
+	ReleaseDC(nullptr, screen);
+	info("cmevideo: Bildschirm teilen beendet\n");
+	g_screen_running--;
+}
+
+int screen_alloc(struct vidsrc_st **stp, const struct vidsrc *vs, struct vidsrc_prm *prm, const struct vidsz *size,
+		 const char *fmt, const char *dev, vidsrc_frame_h *frameh, vidsrc_packet_h *packeth,
+		 vidsrc_error_h *errorh, void *arg)
+{
+	(void)vs; (void)prm; (void)size; (void)fmt; (void)dev; (void)packeth; (void)errorh;
+	if (!stp || !frameh)
+		return EINVAL;
+	void *mem = mem_zalloc(sizeof(struct vidsrc_st), cam_destructor);
+	if (!mem)
+		return ENOMEM;
+	struct vidsrc_st *st = new (mem) vidsrc_st();
+	st->sh = std::make_shared<CamShared>();
+	st->sh->frameh = frameh;
+	st->sh->arg = arg;
+	try {
+		std::shared_ptr<CamShared> sh = st->sh;
+		std::thread([sh] { screen_loop(sh); }).detach();
 	}
 	catch (...) {
 		mem_deref(st);
@@ -1143,6 +1345,7 @@ bool h264_fmtp_cmp(const char *lfmtp, const char *rfmtp, void *arg)
 
 struct vidcodec vc_h264;
 struct vidsrc *camsrc;
+struct vidsrc *screensrc;
 struct vidisp *disp;
 bool mf_started;
 
@@ -1173,9 +1376,18 @@ int cmesip_video_devices(char *buf, size_t size)
 	return 0;
 }
 
-/* Bildschirmfreigabe gibt es unter Windows (noch) nicht */
-void cmesip_screen_filter(void *filter) { (void)filter; }
-int cmesip_screen_update(void *filter) { (void)filter; return ENOTSUP; }
+/* Windows: filter ist ein Text ("monitor:<n>" bzw. "window:<hwnd>", siehe screen_loop) */
+void cmesip_screen_filter(void *filter)
+{
+	std::lock_guard<std::mutex> l(g_screen_mx);
+	g_screen_spec = filter ? (const char *)filter : "";
+}
+
+int cmesip_screen_update(void *filter)
+{
+	cmesip_screen_filter(filter);
+	return g_screen_running > 0 ? 0 : ENOENT;
+}
 
 int cmevideo_init(void)
 {
@@ -1197,6 +1409,7 @@ int cmevideo_init(void)
 	vc_h264.fmtp_cmph = h264_fmtp_cmp;
 	vidcodec_register(baresip_vidcodecl(), &vc_h264);
 	err = vidsrc_register(&camsrc, baresip_vidsrcl(), "cmecam", cam_alloc, nullptr);
+	err |= vidsrc_register(&screensrc, baresip_vidsrcl(), "cmescreen", screen_alloc, nullptr);
 	err |= vidisp_register(&disp, baresip_vidispl(), "cmedisp", disp_alloc, nullptr, disp_disp, nullptr);
 	return err;
 }
@@ -1204,6 +1417,7 @@ int cmevideo_init(void)
 void cmevideo_close(void)
 {
 	camsrc = (struct vidsrc *)mem_deref(camsrc);
+	screensrc = (struct vidsrc *)mem_deref(screensrc);
 	disp = (struct vidisp *)mem_deref(disp);
 	if (vc_h264.name)
 		vidcodec_unregister(&vc_h264);

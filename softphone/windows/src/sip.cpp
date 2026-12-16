@@ -5,6 +5,7 @@
 #include "json.h"
 #include "settings.h"
 #include "cmesip.h"
+#include "features.h"
 #include <mmsystem.h>
 #include <algorithm>
 #include <atomic>
@@ -327,6 +328,7 @@ void Sip::OnEvent(const SipEvent &e)
 		reg_ = RegState::Ok;
 		regText_ = e.text;
 		Log("Angemeldet: " + e.text);
+		DeskStartMonitoring();   // Statusabo des Tischtelefons läuft über dieses Konto
 		break;
 	case CMESIP_REGISTER_FAIL:
 		reg_ = RegState::Failed;
@@ -349,6 +351,11 @@ void Sip::OnEvent(const SipEvent &e)
 			calls_.push_back(n);
 		}
 		Log("Eingehender Anruf von " + e.peer + (e.text.empty() ? "" : " (" + e.text + ")"));
+		// Beim Bildschirm teilen weitere Anrufe ohne Anzeige an die Voicemail (wie am Mac)
+		if (!screenCall_.empty() && screenCall_ != e.callId) {
+			Log("Bildschirm wird geteilt – Anruf geht an die Voicemail");
+			Decline(e.callId, true);
+		}
 		break;
 	}
 	case CMESIP_CALL_OUTGOING:
@@ -404,9 +411,21 @@ void Sip::OnEvent(const SipEvent &e)
 			Log("Gespräch beendet: " + c->remoteURI + (e.text.empty() ? "" : " (" + e.text + ")"));
 			if (c->heldLocal)
 				ReportHeld(*c, false);
+			if (c->recording)
+				Log("Lokale Aufnahme gespeichert: " + c->recordingPath);
+			if (c->id == screenCall_) {
+				screenCall_.clear();
+				screenSpec_.clear();
+			}
 			HistoryAdd(*c, c->incoming && !c->answered());
-			if (c->incoming && !c->answered())
-				TrayBalloon(L"Verpasster Anruf", W(c->name.empty() ? UserPart(c->remoteURI) : c->name + " (" + UserPart(c->remoteURI) + ")"));
+			bool skipped = !screenCall_.empty();   // beim Teilen an die Voicemail gegeben
+			if (c->incoming && !c->answered() && !skipped) {
+				std::string num = UserPart(c->remoteURI), name = c->name;
+				ContactMatch m;
+				if ((name.empty() || name == num) && ContactLookup(num, m))
+					name = m.name;
+				TrayBalloon(L"Verpasster Anruf", W(name.empty() || name == num ? num : name + " (" + num + ")"));
+			}
 			std::string id = c->id;
 			calls_.erase(std::remove_if(calls_.begin(), calls_.end(), [&](const Call &x) { return x.id == id; }), calls_.end());
 		}
@@ -420,6 +439,12 @@ void Sip::OnEvent(const SipEvent &e)
 	case CMESIP_CALL_MENC:
 		Log("Verschlüsselung: " + e.text);
 		break;
+	case CMESIP_NOTIFY:
+		DeskOnNotify(atoi(e.callId.c_str()), e.text);
+		break;
+	case CMESIP_SUB_CLOSED:
+		DeskOnSubClosed(atoi(e.callId.c_str()), e.text);
+		break;
 	default:
 		break;
 	}
@@ -431,6 +456,12 @@ std::string Sip::PlaceCall(const std::string &number, bool video)
 	std::string n = NormalizeNumber(number);
 	if (n.empty())
 		return "";
+	// Modus Tischtelefon: das Telefon wählt (Cisco XML „Dial:“), Videoanrufe bleiben am PC
+	if (g_settings.deskMode && DeskActive() && !video && n.find('@') == std::string::npos) {
+		lastDialed = n;
+		DeskDial(n);
+		return "desk:" + n;
+	}
 	if (!started_ || !accountActive_) {
 		TrayBalloon(L"CME Phone", L"Nicht angemeldet – Anruf nicht möglich");
 		return "";
@@ -629,6 +660,75 @@ void Sip::SetVideoDevice(const std::string &dev)
 	if (!started_)
 		return;
 	RunInBackground([dev] { cmesip_set_video_device(dev.c_str()); });
+}
+
+// Lokale Aufnahme (interne Gespräche): "<yyyy-MM-dd HH.mm.ss> <Nummer>.wav" im Aufnahme-Ordner wie am Mac
+void Sip::SetLocalRecording(const std::string &id, bool on)
+{
+	Call *c = find(id);
+	if (!c || !started_)
+		return;
+	std::string path;
+	if (on) {
+		SYSTEMTIME t;
+		GetLocalTime(&t);
+		char stamp[32];
+		snprintf(stamp, sizeof(stamp), "%04d-%02d-%02d %02d.%02d.%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
+		         t.wSecond);
+		std::string num = UserPart(c->remoteURI);
+		for (char &ch : num)
+			if (strchr("\\/:*?\"<>|", ch))
+				ch = '_';
+		path = U(RecordingsFolder()) + "\\" + stamp + " " + (num.empty() ? "Anruf" : num) + ".wav";
+	}
+	int err = cmesip_record(id.c_str(), on ? path.c_str() : nullptr);
+	if (err) {
+		Log("Lokale Aufnahme: " + U(ErrText(err)));
+		return;
+	}
+	if (on)
+		c->recordingPath = path;
+	else if (c->recording)
+		Log("Lokale Aufnahme gespeichert: " + c->recordingPath);
+	c->recording = on;
+	Log(on ? "Lokale Aufnahme: " + path : "Lokale Aufnahme beendet");
+	Changed();
+}
+
+bool Sip::SetScreen(const std::string &id, const std::string &spec)
+{
+	if (!started_ || !find(id))
+		return false;
+	bool on = !spec.empty();
+	if (on)
+		cmesip_screen_filter((void *)spec.c_str());   // kopiert den Text
+	int err = 0;
+	if (on && screenCall_ == id)
+		err = cmesip_screen_update((void *)spec.c_str());   // nur die Auswahl wechseln
+	else
+		err = cmesip_set_screen(id.c_str(), on);
+	if (err) {
+		Log(std::string("Bildschirm teilen ") + (on ? "an" : "aus") + ": " + U(ErrText(err)));
+		if (on)
+			TrayBalloon(L"Bildschirm teilen", L"Geht nur in Gesprächen mit Video");
+		return false;
+	}
+	screenCall_ = on ? id : "";
+	screenSpec_ = spec;
+	Log(on ? "Bildschirm teilen: " + spec : "Bildschirm teilen beendet – zurück zur Kamera");
+	Changed();
+	return true;
+}
+
+void Sip::CheckScreenTarget()
+{
+	if (screenSpec_.rfind("window:", 0) != 0)
+		return;
+	HWND w = (HWND)(uintptr_t)_strtoui64(screenSpec_.c_str() + 7, nullptr, 10);
+	if (!IsWindow(w)) {
+		Log("Geteiltes Fenster geschlossen");
+		SetScreen(screenCall_, "");
+	}
 }
 
 void Sip::SetAudioDevices(const std::string &input, const std::string &output)

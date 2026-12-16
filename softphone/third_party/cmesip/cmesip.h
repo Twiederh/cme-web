@@ -134,7 +134,8 @@ int  cmesip_set_video(const char *call_id, bool on);
 /* Gespräch mit Video? */
 bool cmesip_call_video(const char *call_id);
 /* macOS: Auswahl für die Bildschirmfreigabe (SCContentFilter aus SCContentSharingPicker, als
- * Unmanaged-Zeiger; cmesip hält ihn selbst fest). NULL = keine. */
+ * Unmanaged-Zeiger; cmesip hält ihn selbst fest). NULL = keine.
+ * Windows: Text (const char *) "monitor:<n>" (n-ter Bildschirm, 0 = Hauptbildschirm) oder "window:<hwnd dezimal>". */
 void cmesip_screen_filter(void *filter);
 /* Neue Auswahl während des Teilens: laufende Aufnahme umstellen (0) bzw. ENOENT, wenn keine läuft */
 int  cmesip_screen_update(void *filter);

@@ -114,7 +114,7 @@ HINTERNET Session()
 
 // Eine Anfrage; bei Verbindungsfehlern *winErr != 0
 HttpResult Send(const Settings &st, const std::string &url, const wchar_t *method, const std::string &body,
-                int timeoutMs, DWORD *winErr)
+                int timeoutMs, DWORD *winErr, size_t maxBody)
 {
 	HttpResult r;
 	*winErr = 0;
@@ -158,12 +158,13 @@ HttpResult Send(const Settings &st, const std::string &url, const wchar_t *metho
 		if (!WinHttpReadData(req, chunk.data(), avail, &got) || !got)
 			break;
 		r.body.append(chunk.data(), got);
-		if (r.body.size() > 4 * 1024 * 1024)
+		if (r.body.size() > maxBody)
 			break;
 	}
 	WinHttpCloseHandle(req);
 	WinHttpCloseHandle(con);
-	Json::parse(r.body, r.json);
+	if (maxBody <= 4 * 1024 * 1024 || r.status != 200)   // Audiodateien nicht als JSON lesen
+		Json::parse(r.body, r.json);
 	if (r.status == 401)
 		r.error = "App-Schlüssel falsch (cme-web → Softphone)";
 	else if (r.status != 200) {
@@ -185,7 +186,8 @@ std::string GatewayURL(const Settings &st, const std::string &url)
 	return "https://" + gw + U(u.path);
 }
 
-HttpResult Request(const std::string &pathAndQuery, const wchar_t *method, const std::string &body, int timeoutMs)
+HttpResult Request(const std::string &pathAndQuery, const wchar_t *method, const std::string &body, int timeoutMs,
+                   size_t maxBody = 4 * 1024 * 1024)
 {
 	HttpResult r;
 	Settings st = SettingsCopy();
@@ -199,10 +201,10 @@ HttpResult Request(const std::string &pathAndQuery, const wchar_t *method, const
 	if (!alt.empty() && g_viaGateway)
 		std::swap(first, second);
 	DWORD e = 0;
-	r = Send(st, first, method, body, timeoutMs, &e);
+	r = Send(st, first, method, body, timeoutMs, &e, maxBody);
 	if (e && !second.empty() && IsFallbackError(e)) {
 		DWORD e2 = 0;
-		HttpResult r2 = Send(st, second, method, body, timeoutMs, &e2);
+		HttpResult r2 = Send(st, second, method, body, timeoutMs, &e2, maxBody);
 		if (!e2) {
 			g_viaGateway = (second == alt);
 			return r2;
@@ -226,6 +228,69 @@ HttpResult Get(const std::string &path, const std::vector<std::pair<std::string,
 HttpResult Post(const std::string &path, const std::string &jsonBody, int timeoutMs)
 {
 	return Request(path, L"POST", jsonBody, timeoutMs);
+}
+
+static std::string Query(const std::vector<std::pair<std::string, std::string>> &query)
+{
+	std::string q;
+	for (auto &kv : query)
+		q += (q.empty() ? "?" : "&") + UrlEncode(kv.first) + "=" + UrlEncode(kv.second);
+	return q;
+}
+
+HttpResult Delete(const std::string &path, const std::vector<std::pair<std::string, std::string>> &query)
+{
+	return Request(path + Query(query), L"DELETE", "", 6000);
+}
+
+HttpResult Download(const std::string &path, const std::vector<std::pair<std::string, std::string>> &query)
+{
+	return Request(path + Query(query), L"GET", "", 60000, 64 * 1024 * 1024);
+}
+
+// --- Aufnahmen und Voicemail (phoneapp.py) ---
+
+static std::string Ext() { return SettingsCopy().extensionNumber; }
+
+HttpResult Calls(const std::string &ext) { return Get("/client/v1/calls", { { "ext", ext } }); }
+
+HttpResult SetRecording(const std::string &id, const std::string &ext, bool on)
+{
+	return Post("/client/v1/calls/" + UrlEncode(id), JsonObject({ { "ext", ext } }, { { "on", on } }));
+}
+
+HttpResult Voicemail() { return Get("/client/v1/voicemail", { { "ext", Ext() } }); }
+
+static std::string VmPath(const std::string &box, const std::string &folder, const std::string &file)
+{
+	return "/client/v1/voicemail/" + UrlEncode(box) + "/" + UrlEncode(folder) + "/" + UrlEncode(file);
+}
+
+HttpResult VoicemailAudio(const std::string &box, const std::string &folder, const std::string &file)
+{
+	return Download(VmPath(box, folder, file) + "/audio", { { "ext", Ext() } });
+}
+
+HttpResult SetVoicemailHeard(const std::string &box, const std::string &folder, const std::string &file, bool heard)
+{
+	return Post(VmPath(box, folder, file), JsonObject({ { "ext", Ext() } }, { { "heard", heard } }));
+}
+
+HttpResult DeleteVoicemail(const std::string &box, const std::string &folder, const std::string &file)
+{
+	return Delete(VmPath(box, folder, file), { { "ext", Ext() } });
+}
+
+HttpResult Recordings() { return Get("/client/v1/recordings", { { "ext", Ext() } }); }
+
+HttpResult RecordingAudio(const std::string &id)
+{
+	return Download("/client/v1/recordings/" + UrlEncode(id) + "/audio", { { "ext", Ext() } });
+}
+
+HttpResult DeleteRecording(const std::string &id)
+{
+	return Delete("/client/v1/recordings/" + UrlEncode(id), { { "ext", Ext() } });
 }
 
 HttpResult Info()
