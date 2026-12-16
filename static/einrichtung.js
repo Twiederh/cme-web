@@ -112,10 +112,12 @@ async function api(path, opts = {}) {
   }
 
   const aktuell = (g) => g === gen;
+  let standTimer = null;            // höchstens ein Neuversuch gleichzeitig
   async function stand() {          // nach einer Änderung: Haken und Weiter neu; scheitert das Laden, nach 3 s noch einmal
     const g = gen;
+    clearTimeout(standTimer); standTimer = null;
     if (await neuLaden()) { kopf(); fuss(); return; }
-    setTimeout(() => { if (aktuell(g)) stand(); }, 3000);
+    standTimer = setTimeout(() => { standTimer = null; if (aktuell(g)) stand(); }, 3000);
   }
 
   // ---------- 1. Name und Zertifikat ----------
@@ -163,6 +165,8 @@ async function api(path, opts = {}) {
     f.addEventListener("submit", async (e) => {
       e.preventDefault();
       if (verfolgtGen === g) return;            // es wird schon ausgestellt
+      const knopf = $("#ausstellen", el);
+      if (knopf) knopf.disabled = true;
       const art = f.elements.art.value, name = f.elements.name.value.trim(), m = $("#name-msg", el);
       let methode = "dns", provider = "", env = "";
       if (art === "duckdns") { provider = "duckdns"; env = "DUCKDNS_TOKEN=" + f.elements.duckdns.value.trim(); }
@@ -172,9 +176,9 @@ async function api(path, opts = {}) {
       meldung(m, true, "Wird gespeichert …");
       const s = await senden("/api/acme", "POST", { domains: name, methode, provider, env, email: f.elements.email.value.trim(),
         resolver: st.resolver || "", wait: st.wait, staging: false, auto: true });
-      if (!s.ok) { meldung(m, false, s.error || "Fehler"); return; }
+      if (!s.ok) { meldung(m, false, s.error || "Fehler"); if (knopf) knopf.disabled = false; return; }
       const i = await senden("/api/acme/issue", "POST");
-      if (!i.ok) { meldung(m, false, i.error || "Fehler"); return; }
+      if (!i.ok) { meldung(m, false, i.error || "Fehler"); if (knopf) knopf.disabled = false; return; }
       m.className = "msg"; m.textContent = "";
       await verfolgen(el, g);
     });
@@ -454,6 +458,7 @@ async function api(path, opts = {}) {
     if (!r.ok) { box.innerHTML = `<div class="msg bad"></div>`; $(".msg", box).textContent = r.error || "Fehler"; return; }
     const z = [["Server", r.server], ["Port", r.port], ["Domain", r.domain], ["Benutzer", r.username], ["Kennwort", r.password]];
     box.innerHTML = `<div class="hint">Diese Zugangsdaten tragen Sie am Telefon ein. Das Kennwort wird nur dieses eine Mal angezeigt.</div>
+      <div class="hint">Ein neu angelegtes Gerät kann sich erst nach bis zu 20 Sekunden anmelden.</div>
       <table><tbody>${z.map(([k]) => `<tr><td>${esc(k)}</td><td class="mono"></td></tr>`).join("")}</tbody></table>`;
     box.querySelectorAll("td.mono").forEach((td, i) => { td.textContent = z[i][1] ?? ""; });
   }
