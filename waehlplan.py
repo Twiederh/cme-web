@@ -33,6 +33,7 @@ class Daten:
     konferenzen: list | tuple = ()  # Konferenzräume im Format der CME (konferenz.py): id, name, number, pin, mpin, max, music, announce,
                                     # dazu ohne CME aufzeichnen (bool)
     aufnahme: dict = field(default_factory=dict)    # Aufzeichnung: enabled, mode, notice, leitungen (IDs), ansage (WAV vorhanden)
+    voicemail: bool = True          # Modul Voicemail (modul.py); aus: keine Abfrage *98
 
 
 def namen(d: Daten) -> dict[str, str]:
@@ -157,8 +158,7 @@ def extensions(d: Daten) -> str:
            "; Übernehmen (INVITE mit Replaces) braucht ein vorhandenes Ziel, der Wählplan läuft dabei nicht",
            "exten => uebernehmen,1,Hangup(21)",
            "exten => *8,1,Goto(holen,s,1)",
-           "exten => *98,1,Goto(abfragen,s,1)",
-           "exten => _*98X!,1,Goto(abfragen,${EXTEN:3},1)",
+           *(["exten => *98,1,Goto(abfragen,s,1)", "exten => _*98X!,1,Goto(abfragen,${EXTEN:3},1)"] if d.voicemail else []),
            f"exten => {ECHOTEST},1,Goto(echotest,s,1)",
            "exten => 110,1,Goto(notruf,110,1)",
            "exten => 112,1,Goto(notruf,112,1)"]

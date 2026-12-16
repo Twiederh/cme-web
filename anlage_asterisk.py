@@ -23,6 +23,7 @@ from flask import abort, jsonify, request, send_file
 import db
 import konferenz
 import menue
+import modul
 import traefik_dyn
 import waehlplan
 from db import open_db
@@ -346,11 +347,13 @@ class AsteriskAnlage:
         """Dateien für Asterisk schreiben. Es lädt nur neu, was sich geändert hat oder das letzte Mal scheiterte."""
         with self.lock:
             try:
+                # ausgeschaltete Module: ihre Daten bleiben, gehen aber nicht in den Wählplan (Leitungen betrifft das nicht)
+                d = modul.fuer_waehlplan(self.daten(), modul.aus(self.db))
                 for name, text, rechte in (
                         ("pjsip_anlage.conf", waehlplan.pjsip(self.daten(klartext=True), self.host_ip), 0o640),
-                        ("mailboxes.conf", waehlplan.mailboxes(self.daten()), 0o640),
-                        ("confbridge_anlage.conf", waehlplan.confbridge(self.daten()), 0o644),
-                        ("extensions_anlage.conf", waehlplan.extensions(self.daten()), 0o644)):
+                        ("mailboxes.conf", waehlplan.mailboxes(d), 0o640),
+                        ("confbridge_anlage.conf", waehlplan.confbridge(d), 0o644),
+                        ("extensions_anlage.conf", waehlplan.extensions(d), 0o644)):
                     datei = self.dir / name
                     if datei.exists() and datei.read_text(encoding="utf-8") == text:
                         continue
@@ -676,6 +679,7 @@ class AsteriskAnlage:
     def speichern(self, art: str, key: str, b: dict) -> dict:
         with self.lock:
             d, c, neu = self.daten(), self.db.anlage(), b.get("neu") is True
+            modul.pruefen(modul.aus(self.db), art, b, d)
             if art == "leitung":
                 return self._leitung(c, d, key, b)
             if art == "menue":
@@ -918,6 +922,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
 
     @app.errorhandler(AnlageError)
     @app.errorhandler(menue.MenueFehler)
+    @app.errorhandler(modul.ModulFehler)
     def on_err(e):
         return jsonify(ok=False, error=str(e)), 400
 
@@ -927,6 +932,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
 
     import dienste
     dienste.aus_umgebung(app)           # Karte „Dienste und Updates“ nur mit AGENT_URL (installation/)
+    agent_url = os.environ.get("AGENT_URL", "").strip()
+    modul.register(app, an, dienste.Client(agent_url, os.environ.get("AGENT_TOKEN", "")) if agent_url else None)
 
     @app.get("/static/dienste.js")
     def anlage_dienste_js():            # ohne AGENT_URL gibt es die API nicht, die Datei meldet das und bleibt still
@@ -950,7 +957,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
 
     @app.get("/api/anlage")
     def anlage_get():
-        d = an.daten()
+        d, weg = an.daten(), modul.aus(an.db)
         zustand, verbraucht = an.zustand(d.leitungen), an.verbraucht() if d.leitungen else {}
         mit_sprache = any(m.get("sprache") for m in d.menues)      # sonst den Dienst gar nicht fragen
         erkennung = menue.erkennung() if mit_sprache else None
@@ -959,7 +966,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                        leitungen=[{**l, "zustand": zustand.get(l["id"], ""),
                                    "verbraucht": verbraucht.get(l["id"], 0)} for l in d.leitungen],
                        hinweise=hinweise(d, zustand, verbraucht), vorgaben=LEITUNG_ARTEN,
-                       einstellungen=an.einstellungen(), aufzeichnung={"immer": waehlplan.aufnahme_modus(d) == "always"}, meldung=" ".join([an.meldung, *db.problems()]).strip(),
+                       einstellungen=an.einstellungen(), module={k: k not in weg for k in modul.MODULE}, aufzeichnung={"immer": waehlplan.aufnahme_modus(d) == "always"}, meldung=" ".join([an.meldung, *db.problems()]).strip(),
                        postfaecher=an.postfaecher(d), konferenzen=an.konferenzen_aussen(d), menues=[menue_aussen(m, unbekannt.get(m["id"], [])) for m in d.menues],
                        sprache={**an.sprache.info(), "erkennung": erkennung}, mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),
                        anschluesse=[{**a, "geraete": an.geraete(a["nummer"])} for a in d.anschluesse])

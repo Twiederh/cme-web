@@ -1,0 +1,259 @@
+"""Module ein/aus (modul.py): ohne Container im DB-Dokument module, mit Container über den Dienste-Agenten (Attrappe).
+Start: tests/run.sh test_module"""
+import json, os, sqlite3, sys, tempfile, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+d = tempfile.mkdtemp()
+os.environ.update(ANLAGE="asterisk", CME_ANMELDUNG="offen", CME_DEMO="", VM_CONFIG_DIR=d + "/cfg", PHONEAPP_DATA_DIR=d + "/push",
+                  VM_SPOOL_DIR=d + "/spool", VM_HOST_IP="192.168.1.110", SIP_DOMAIN="anlage.test", VM_AMI_SECRET="probe", SIP_GW_NAME="")
+os.environ.pop("CME_HOST", None)
+os.environ["MENUE_SPRACHE_ERSATZ"] = "1"           # Sprachausgabe: 1 s Stille statt Piper
+os.environ.update(SPRACHE_HOST="127.0.0.1", SPRACHE_PORT="9")   # Spracherkennung: niemand hört dort
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, ROOT)
+import anlage_asterisk
+import cme_web
+import modul
+import waehlplan
+from flask import Flask
+
+
+def check(cond, msg):
+    print("✓" if cond else "✗", msg)
+    assert cond, msg
+
+
+TOKEN = "t0ken-fuer-den-test"
+gesehen = []                                      # (Methode, Pfad, Körper)
+agent = {"module": ["aufzeichnung"], "put": 200}  # Stand der Attrappe
+
+
+class Attrappe(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def antwort(self, status, obj):
+        roh = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(roh)))
+        self.end_headers()
+        self.wfile.write(roh)
+
+    def behandeln(self, methode):
+        laenge = int(self.headers.get("Content-Length") or 0)
+        koerper = json.loads(self.rfile.read(laenge) or b"{}") if laenge else {}
+        gesehen.append((methode, self.path, koerper))
+        if self.headers.get("Authorization") != f"Bearer {TOKEN}":
+            return self.antwort(401, {"fehler": "Nicht angemeldet"})
+        if self.path == "/status":
+            return self.antwort(200, {"version": "a" * 40, "module": agent["module"], "frei": 7 * 1048576, "dienste": []})
+        if self.path == "/module" and methode == "PUT":
+            if agent["put"] == 409:
+                return self.antwort(409, {"fehler": "Ein Auftrag läuft gerade, bitte später noch einmal."})
+            if agent["put"] == 503:
+                return self.antwort(503, {"fehler": "Docker antwortet nicht"})
+            agent["module"] = koerper["an"]
+            return self.antwort(200, {"module": koerper["an"]})
+        self.antwort(404, {"fehler": "Unbekannter Aufruf"})
+
+    def do_GET(self):
+        self.behandeln("GET")
+
+    def do_PUT(self):
+        self.behandeln("PUT")
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Attrappe)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+os.environ.update(AGENT_URL=f"http://127.0.0.1:{server.server_address[1]}", AGENT_TOKEN=TOKEN)
+
+
+class Ami:
+    def __init__(self):
+        self.befehle = []
+
+    def command(self, cmd):
+        if " show " not in cmd and cmd != "confbridge list":
+            self.befehle.append(cmd)
+        return ""
+
+
+ami = Ami()
+anlage_asterisk.ami_verbindung = lambda: ami
+anlage_asterisk.Halten.start = lambda self: None
+app = cme_web.create_app(anlage_asterisk.KeineCme())
+c = app.test_client()
+an = app.config["ANLAGE"]
+cfg = Path(d + "/cfg")
+ext, mb = cfg / "extensions_anlage.conf", cfg / "mailboxes.conf"
+
+
+def put(art, key, /, **w):
+    r = c.put(f"/api/anlage/{art}/{key}", json=w)
+    return r.status_code, r.get_json()
+
+
+def ok(art, key, /, **w):
+    s, j = put(art, key, **w)
+    check(s == 200 and j["ok"], f"{art} {key} gespeichert {j.get('error', '')}")
+    return j
+
+
+def schalten(mid, wert, client=None):
+    r = (client or c).put(f"/api/module/{mid}", json={"an": wert})
+    return r.status_code, r.get_json()
+
+
+def dokument():
+    return an.db.get("module", None)
+
+
+def liste(client=None):
+    return {m["id"]: m for m in (client or c).get("/api/module").get_json()["module"]}
+
+
+# --- Modulliste ---
+check(set(modul.MODULE) == {"voicemail", "ansagemenue", "konferenzen", "telefonbuch", "sprache", "aufzeichnung", "abschrift"},
+      "feste Kennungen")
+check({k for k, m in modul.MODULE.items() if m["container"]} == {"sprache", "aufzeichnung", "abschrift"}, "Container-Module")
+check(modul.MODULE["abschrift"]["bedarf"] == {"speicher_mb": 1500, "platz_mb": 3000, "ports": [], "hinweis": "2 Prozessorkerne"},
+      "Bedarf der Abschrift")
+check(all(m["bedarf"]["ports"] == [] for m in modul.MODULE.values()), "keine Ports von außen")
+check(modul.aus(an.db) == set(), "Standard: alles an (ohne container_an)")
+
+# --- Grunddaten ---
+ok("anschluss", "21", neu=True, name="Thomas", standort=1)
+ok("anschluss", "22", neu=True, name="Küche", standort=1)
+ok("postfach", "21", eingeschaltet=True, pin="0471")
+ok("leitung", "neu", name="Amt", art="trunk", standort=1, host="10.0.0.5")
+TTS = {"text": "Willkommen.", "voice": "de_DE-thorsten-medium", "speed": 1.0}
+
+# --- Voicemail aus und wieder an ---
+vorher_ext, vorher_mb = ext.read_bytes(), mb.read_bytes()
+check(b"exten => *98,1" in vorher_ext and b"21 => 0471" in vorher_mb and b"*43" in vorher_ext, "vorher: *98, *43 und Postfach")
+j = c.get("/api/module").get_json()
+an_ = {m["id"]: m["an"] for m in j["module"]}
+check(j["agent"] is True and an_ == {**{k: True for k in modul.MODULE}, "sprache": False, "abschrift": False},
+      f"GET: interne an, Container-Module wie der Agent meldet {an_}")
+check(isinstance(j["frei"], int) and j["frei"] == 7, f"frei in MB aus dem Agenten {j['frei']}")
+check(j["speicher_frei"] is None or isinstance(j["speicher_frei"], int), "speicher_frei: Zahl oder None")
+check(dokument()["container_an"] == ["aufzeichnung"], "GET merkt sich die Container-Module aus /status")
+check(modul.aus(an.db) == {"sprache", "abschrift"}, "aus: Container-Module laut Zwischenspeicher")
+agent["module"] = ["sprache", "aufzeichnung", "abschrift"]
+c.get("/api/module")
+check(modul.aus(an.db) == set(), "alle Container-Module wieder an")
+
+s, j = schalten("voicemail", False)
+check(s == 200 and j["ok"], f"Voicemail aus {j}")
+check(b"*98" not in ext.read_bytes() and b"exten => *43,1" in ext.read_bytes(), "ohne *98, *43 bleibt")
+check(b"aufsprechen" not in ext.read_bytes() and b"21 =>" not in mb.read_bytes(), "kein Postfach im Wählplan und in mailboxes.conf")
+zeile = sqlite3.connect(d + "/cfg/cme-web.db").execute("SELECT nummer, eingeschaltet, pin FROM postfach").fetchall()
+check(zeile == [("21", 1, "0471")], f"Tabelle postfach unverändert {zeile}")
+check(dokument()["aus"] == ["voicemail"] and liste()["voicemail"]["an"] is False, "Dokument und Liste: voicemail aus")
+check(c.get("/api/anlage").get_json()["module"]["voicemail"] is False, "/api/anlage: module")
+r = c.put("/api/anlage/postfach/21", json={"eingeschaltet": True, "pin": "0471"})
+check(r.status_code == 400 and r.get_json()["error"] == "Das Modul Voicemail ist ausgeschaltet.", f"Postfach bei Voicemail aus {r.get_json()}")
+s, j = schalten("voicemail", True)
+check(s == 200 and ext.read_bytes() == vorher_ext and mb.read_bytes() == vorher_mb, "wieder an: beide Dateien byteweise wie vorher")
+check(dokument()["aus"] == [], "Dokument: nichts aus")
+
+# --- Ansagemenü: benutzt von einer Rufnummer ---
+j = ok("menue", "neu", name="Hauptmenü", number="200", tts=TTS,
+       keys={"1": {"action": "dial", "target": "22"}, "2": {"action": "voicemail", "target": "21"}})
+mid = j["id"]
+ok("rufnummer", "+4961874444", neu=True, leitung=1, ziel="200")
+doc = dokument()
+s, j = schalten("ansagemenue", False)
+check(s == 400 and j["error"] == "Wird noch benutzt: Rufnummer +4961874444.", f"Ansagemenü benutzt {j}")
+check(dokument() == doc and b"[ivr-" in ext.read_bytes(), "Dokument und Wählplan unverändert")
+check(liste()["ansagemenue"]["nutzer"] == ["Rufnummer +4961874444"], "Nutzer in der Liste")
+s, j = schalten("voicemail", False)
+check(s == 400 and j["error"] == "Wird noch benutzt: Menü Hauptmenü.", f"Voicemail benutzt vom Menü {j}")
+ok("rufnummer", "+4961874444", leitung=1, ziel="21")
+vorher_ext = ext.read_bytes()
+s, j = schalten("ansagemenue", False)
+check(s == 200 and b"[ivr-" not in ext.read_bytes() and b"Goto(ivr-" not in ext.read_bytes(), "Ansagemenü aus: keine Menüs im Wählplan")
+check(sqlite3.connect(d + "/cfg/cme-web.db").execute("SELECT count(*) FROM menue").fetchone()[0] == 1, "Menü bleibt in der Tabelle")
+n = sqlite3.connect(d + "/cfg/cme-web.db").execute("SELECT count(*) FROM menue").fetchone()[0]
+s, j = put("menue", "neu", name="Zweites", number="201", tts=TTS, keys={})
+check(s == 400 and j["error"] == "Das Modul Ansagemenü ist ausgeschaltet." and n == 1, f"neues Menü abgelehnt {j}")
+s, j = put("rufnummer", "+4961874444", leitung=1, ziel="200")
+check(s == 400 and "Ansagemenü ist ausgeschaltet" in j["error"], f"Rufnummer auf Menü abgelehnt {j}")
+s, j = schalten("ansagemenue", True)
+check(s == 200 and ext.read_bytes() == vorher_ext, "Ansagemenü wieder an: Wählplan byteweise wie vorher")
+check(schalten("ansagemenue", False)[0] == 200, "Ansagemenü wieder aus")
+check(c.delete(f"/api/anlage/menue/{mid}").status_code == 200, "Löschen bleibt erlaubt, auch wenn das Modul aus ist")
+check(schalten("ansagemenue", True)[0] == 200, "Ansagemenü an")
+mid = ok("menue", "neu", name="Hauptmenü", number="200", tts=TTS, keys={"1": {"action": "dial", "target": "22"}})["id"]
+
+# --- Konferenzen: Menü-Taste zeigt auf einen Raum ---
+rid = ok("konferenz", "neu", name="Besprechung", number="300", pin="1234")["id"]
+ok("menue", str(mid), name="Hauptmenü", number="200", tts=TTS,
+   keys={"1": {"action": "dial", "target": "22"}, "3": {"action": "conf", "target": str(rid)}})
+s, j = schalten("konferenzen", False)
+check(s == 400 and j["error"] == "Wird noch benutzt: Menü Hauptmenü.", f"Konferenzräume benutzt {j}")
+ok("menue", str(mid), name="Hauptmenü", number="200", tts=TTS, keys={"1": {"action": "dial", "target": "22"}})
+s, j = schalten("konferenzen", False)
+check(s == 200 and b"[conf-" not in ext.read_bytes() and b"exten => 300," not in ext.read_bytes(), "Konferenzräume aus")
+s, j = put("konferenz", str(rid), name="Besprechung", number="300", pin="1234")
+check(s == 400 and j["error"] == "Das Modul Konferenzräume ist ausgeschaltet.", f"Raum ändern abgelehnt {j}")
+s, j = put("menue", str(mid), name="Hauptmenü", number="200", tts=TTS, keys={"3": {"action": "conf", "target": str(rid)}})
+check(s == 400 and j["error"] == "Das Modul Konferenzräume ist ausgeschaltet.", f"Menü-Taste auf Raum abgelehnt {j}")
+s, j = put("rufnummer", "+4961874444", leitung=1, ziel="300")
+check(s == 400 and j["error"] == "Das Modul Konferenzräume ist ausgeschaltet.", f"Rufnummer auf Raum abgelehnt {j}")
+check(schalten("konferenzen", True)[0] == 200, "Konferenzräume wieder an")
+
+# --- Telefonbuch: kein Einfluss auf den Wählplan ---
+vorher_ext = ext.read_bytes()
+check(schalten("telefonbuch", False)[0] == 200 and ext.read_bytes() == vorher_ext, "Telefonbuch aus: Wählplan gleich")
+check(schalten("telefonbuch", True)[0] == 200, "Telefonbuch wieder an")
+
+# --- Spracherkennung (Container) ---
+ok("menue", str(mid), name="Hauptmenü", number="200", tts=TTS, sprache=True, namen=True,
+   keys={"1": {"action": "dial", "target": "22", "stichworte": ["küche"]}})
+check(b"SpeechCreate" in ext.read_bytes(), "Menü mit Spracherkennung: SpeechCreate")
+gesehen.clear()
+s, j = schalten("sprache", False)
+check(s == 200 and j["ok"], f"Spracherkennung aus {j}")
+check([g[:2] for g in gesehen] == [("GET", "/status"), ("PUT", "/module")]
+      and gesehen[-1][2] == {"an": ["aufzeichnung", "abschrift"]}, f"Agent bekam die Liste ohne sprache {gesehen}")
+check(b"SpeechCreate" not in ext.read_bytes() and dokument()["container_an"] == ["aufzeichnung", "abschrift"],
+      "Wählplan ohne SpeechCreate, container_an gespeichert")
+d_ = modul.fuer_waehlplan(an.daten(), {"sprache"})
+check(all(m["sprache"] is False and m["namen"] is False for m in d_.menues), "fuer_waehlplan: Menüs ohne Sprache und Namen")
+
+for status in (409, 503):
+    agent["put"] = status
+    doc, vorher_ext = dokument(), ext.read_bytes()
+    s, j = schalten("sprache", True)
+    check(s == status and not j["ok"] and j["error"], f"Agent {status}: durchgereicht {j}")
+    check(dokument() == doc and ext.read_bytes() == vorher_ext, f"Agent {status}: container_an und Wählplan unverändert")
+agent["put"] = 200
+gesehen.clear()
+s, j = schalten("sprache", True)
+check(s == 200 and gesehen[-1][2] == {"an": ["aufzeichnung", "abschrift", "sprache"]}, f"Erfolg: alte Liste plus Modul {gesehen}")
+check(b"SpeechCreate" in ext.read_bytes() and dokument()["container_an"] == ["aufzeichnung", "abschrift", "sprache"],
+      "Spracherkennung wieder an")
+
+# ohne Dienste-Agent (Testanlage)
+leer = Flask("ohne")
+modul.register(leer, an, None)
+oa = leer.test_client()
+s, j = schalten("sprache", False, oa)
+check(s == 400 and j["error"] == "Nur in der Installation mit Dienste-Agent.", f"ohne Agent: Container-Modul nicht schaltbar {j}")
+j = oa.get("/api/module").get_json()
+check(j["agent"] is False and isinstance(j["frei"], int), f"ohne Agent: agent false, frei von der Platte {j}")
+check(schalten("voicemail", False, oa)[0] == 200 and schalten("voicemail", True, oa)[0] == 200, "ohne Agent: internes Modul schaltbar")
+
+# --- Eingaben ---
+check(schalten("gibtsnicht", False)[0] == 404, "unbekanntes Modul: 404")
+check(schalten("voicemail", "nein")[0] == 400, "an muss wahr oder falsch sein")
+check(c.put("/api/module/voicemail", data="x").status_code == 400, "kein JSON: 400")
+
+# --- fuer_waehlplan ohne Ausschalten: unverändert ---
+dd = an.daten()
+check(modul.fuer_waehlplan(dd, set()) == dd, "nichts aus: Daten unverändert")
+check(waehlplan.extensions(modul.fuer_waehlplan(dd, {"aufzeichnung"})) == waehlplan.extensions(
+    __import__("dataclasses").replace(dd, aufnahme={})), "aufzeichnung aus: aufnahme leer")
+print("alles grün")
