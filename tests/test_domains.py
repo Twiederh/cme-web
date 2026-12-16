@@ -21,6 +21,15 @@ def test_normalisieren():
         except ValueError as e:
             assert "Keine gültige Domain" in str(e), str(e)
     check(True, "ungültige Einträge abgelehnt")
+    # wie Kamailio (re.subst /\.$//): genau ein Punkt am Ende fällt weg, zwei sind ungültig
+    check(D.normalisieren("x.test.") == "x.test", "ein Punkt am Ende")
+    for schlecht in ("x.test..", "*.x.test..", "x.test..."):
+        try:
+            D.normalisieren(schlecht)
+            raise SystemExit(f"angenommen: {schlecht}")
+        except ValueError:
+            pass
+    check(True, "zwei Punkte am Ende ungültig")
 
 
 def test_regel():
@@ -31,6 +40,7 @@ def test_regel():
     check(D.erlaubt(r, "example.com", eig)[0] is True, "*.x trifft x nicht")
     check(D.erlaubt(r, "badexample.com", eig)[0] is True, "*.x trifft fooexample nicht")
     check(D.erlaubt(r, "SPAM.test.", eig)[0] is False, "Schreibweise egal")
+    check(D.erlaubt(r, "spam.test..", eig)[0] is True, "zwei Punkte: nicht spam.test (wie Kamailio)")
     nur = D.pruefen_regel({"modus": "nur", "liste": []})
     check(D.erlaubt(nur, "fremd.test", eig) == (False, "nicht in der Liste"), "nur mit leerer Liste sperrt alles")
     check(D.erlaubt(D.pruefen_regel({"modus": "ausser", "liste": ["anlage.test"]}), "anlage.test", eig)

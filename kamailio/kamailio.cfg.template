@@ -343,8 +343,11 @@ route[WITHINDLG] {
 		if ($si != "${CME_IP}") {
 #!ifdef WITH_EXT
 			# Anrufer draußen über eine Adresse (FROM_EXT) darf nicht verbinden: Asterisk verbände sonst das Gerät
-			# mit einem Ziel seiner Wahl, im Kontext der Geräte (auch nach draußen)
-			if (is_method("REFER") && $var(extsock) && $sht(ext=>$ci) != $null && $sht(ext=>$ci) != 3) {
+			# mit einem Ziel seiner Wahl, im Kontext der Geräte (auch nach draußen). Ebenso die Gegenstelle eines
+			# Anrufs nach draußen (ext 3, Absender nicht die App in xo): ein Tischtelefon, das Blind Transfer
+			# befolgt, wählte sonst mit eigenen Rechten (Leitungen, 110).
+			if (is_method("REFER") && $var(extsock) && $sht(ext=>$ci) != $null
+			    && ($sht(ext=>$ci) != 3 || $si != $sht(xo=>$ci))) {
 				xlog("L_WARN", "Verbinden von draußen abgelehnt ($si)\n");
 				sl_send_reply("403", "Verbinden nicht erlaubt");
 				exit;
@@ -1047,6 +1050,16 @@ route[TO_EXT_OUT] {
 	remove_hf("X-CME-Ziel");
 	remove_hf("X-CME-Adresse");
 	remove_hf("Diversion");
+	# Eigene Domain mit Punkt am Ende (anna@anlage.test.): FROM_APP vergleicht ohne Punkt-Normalisierung, der
+	# Anruf ginge sonst an die eigene Domain hinaus
+	$var(od) = $(rd{s.tolower}{re.subst,/\.$//});
+	$var(dk) = "@d=" + $var(od);
+	if ($var(od) == "${SIP_DOMAIN}" || $var(od) == "${PUBLIC_DOMAIN}" || $var(od) == "${EXT_NAME}"
+	    || $sht(alias=>$var(dk)) != $null) {
+		xlog("L_INFO", "Wahl nach draußen an die eigene Domain ($var(od)) abgelehnt\n");
+		sl_send_reply("404", "Nicht gefunden");
+		exit;
+	}
 #!endif
 	$var(rk) = "r=" + $fU;
 	if ($sht(alias=>$var(rk)) == $null) {
@@ -1374,6 +1387,8 @@ route[FROM_EXT] {
 	$ru = "sip:adresse@${CME_IP}:${CME_PORT}";
 	append_hf("X-CME-Ziel: $var(num)\r\n");
 	append_hf("X-CME-Adresse: $var(xa)\r\n");
+	# Klingeldauer bestimmt Asterisk (wie FROM_APP), sonst endete der Anruf nach 30 s (fr_inv_timer) mit 408
+	t_set_fr(125000, 5000);
 #!else
 	# Die CME kann keine URIs (sie ersetzt die Domain des Anrufers durch ihre IP und kürzt den Benutzerteil auf
 	# 32 Zeichen). Deshalb bekommt sie als Absender ein Kürzel *9 + 8 Ziffern (immer dasselbe je Adresse). Für die

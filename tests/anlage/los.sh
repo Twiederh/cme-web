@@ -6,7 +6,10 @@
 #   OHNE_EXT=1 tests/anlage/los.sh S1 A1   Kamailio ohne Zugang von außen (kein WITH_EXT, wie eine Installation
 #                                  ohne Zertifikat), Abläufe D fallen weg. Ein voller Lauf fährt danach von selbst
 #                                  S1 S4 S12 A1 E1 in diesem Modus (OHNE_KURZ).
+SKRIPT=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")   # absolut: der volle Lauf ruft sich nach dem cd selbst auf
 cd "$(dirname "$0")/../.." || exit 1
+# Protokolle je Modus: der angehängte Lauf ohne Zugang von außen überschreibt die des vollen Laufs nicht
+LOGS=/tmp/anlagetest${OHNE_EXT:+-ohne-ext}
 export NETZ=172.30.78 HOST_IP=172.30.78.20 SIP_DOMAIN=anlage.test
 export CME_WEB_USER=- CME_WEB_PASS=-      # verlangt die Compose-Datei, im Test ohne Anmeldung
 AMI_SECRET=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); export AMI_SECRET
@@ -41,7 +44,7 @@ if [ "${1:-}" = --weg ]; then weg; exit 0; fi
 weg
 [ "${BLEIBT:-}" ] || trap weg EXIT
 trap 'exit 130' INT TERM
-dc up -d --build --quiet-pull >/tmp/anlagetest-start.log 2>&1 || { tail -30 /tmp/anlagetest-start.log; exit 1; }
+dc up -d --build --quiet-pull >"$LOGS-start.log" 2>&1 || { tail -30 "$LOGS-start.log"; exit 1; }
 kamailio_pruefen || exit 1
 rcdatei=$(mktemp)
 { dc run --rm -T ${OHNE_EXT:+-e OHNE_EXT=1} test python -u szenarien.py "$@"; echo $? >"$rcdatei"; } | while IFS= read -r zeile; do
@@ -71,14 +74,14 @@ if [ "${OHNE_EXT:-}" ] && dc logs --no-color --no-log-prefix anlage-kamailio 2>&
   echo "OHNE_EXT: Kamailio läuft trotzdem mit Zugang von außen"; rc=1
 fi
 if [ "$rc" -ne 0 ]; then
-  dc logs --no-color --timestamps > /tmp/anlagetest.log 2>&1
-  echo "Protokoll der Dienste: /tmp/anlagetest.log"
+  dc logs --no-color --timestamps > "$LOGS.log" 2>&1
+  echo "Protokoll der Dienste: $LOGS.log"
 fi
 # Voller Lauf: danach eine Auswahl ohne Zugang von außen (Standard einer Installation ohne Zertifikat)
 if [ $# -eq 0 ] && [ -z "${OHNE_EXT:-}" ]; then
   echo "--- ohne Zugang von außen (OHNE_EXT=1): $OHNE_KURZ"
   weg
   # shellcheck disable=SC2086
-  OHNE_EXT=1 sh "$0" $OHNE_KURZ || rc=1
+  OHNE_EXT=1 sh "$SKRIPT" $OHNE_KURZ || rc=1
 fi
 exit "$rc"

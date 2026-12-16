@@ -123,6 +123,19 @@ for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}):
         assert out.index("route(DOMAIN_PRUEFEN);") < out.index("route(EXT_OUT_ID);") < out.index("route(RELAY);")
         # Anrufer draußen (Adresse) darf nicht verbinden (REFER): Asterisk wählte sonst für das Gerät neu
         assert any("is_method(\"REFER\") && $var(extsock)" in z for z in dlg)
+        # … auch nicht die Gegenstelle eines Anrufs NACH draußen (ext 3, Absender nicht die App in xo): sonst wählte
+        # ein Tischtelefon, das Blind Transfer befolgt, mit eigenen Rechten (Leitungen, 110). Vor REFER_PRUEFEN.
+        sperre = [z + " " + dlg[i + 1] for i, z in enumerate(dlg) if z.startswith('if (is_method("REFER") && $var(extsock)')]
+        assert len(sperre) == 1, sperre
+        assert "$sht(ext=>$ci) != 3)" not in sperre[0], sperre[0]
+        assert "$si != $sht(xo=>$ci)" in sperre[0], sperre[0]
+        assert min(i for i, z in enumerate(dlg) if z.startswith('if (is_method("REFER") && $var(extsock)')) < dlg.index(
+            "route(REFER_PRUEFEN);")
+        # Adressanruf von draußen klingelt so lange wie intern (Asterisk bestimmt die Klingeldauer), nicht 30 s
+        assert "t_set_fr(125000, 5000);" in ext and ext.index("t_set_fr(125000, 5000);") < ext.index("route(RELAY);")
+        # eigene Domain mit Punkt am Ende (anna@anlage.test.) geht nicht hinaus: 404 vor der Domain-Regel
+        assert 'sl_send_reply("404", "Nicht gefunden");' in out
+        assert out.index('sl_send_reply("404", "Nicht gefunden");') < out.index("route(DOMAIN_PRUEFEN);")
 
 # --- Domain-Regeln (alle Betriebsarten mit Zugang von außen) ---
 for gesetzt in ({"WITH_EXT"}, {"WITH_ASTERISK", "WITH_EXT"}, set(), {"WITH_ASTERISK"}):
@@ -164,4 +177,9 @@ for gesetzt in ({"WITH_EXT"}, {"WITH_ASTERISK", "WITH_EXT"}, set(), {"WITH_ASTER
 # entrypoint.sh schaltet um
 sh = (ROOT / "kamailio/entrypoint.sh").read_text()
 assert "#!define WITH_ASTERISK" in sh
+# Domains als Makros klein (M3), SIP_DOMAIN (Realm) wie gesetzt; Kleinbuchstaben ergeben dieselbe Datei wie vorher
+assert '${PUBLIC_DOMAIN_K:-invalid}' in sh and '${EXT_NAME_K:-invalid}' in sh and '"s|\\${SIP_DOMAIN}|${SIP_DOMAIN}|g"' in sh
+import subprocess
+klein = subprocess.run(["sh", "-c", 'printf %s "$1" | tr "A-Z" "a-z"', "-", "Sip-GW.Example.DE"], capture_output=True, text=True)
+assert klein.stdout == "sip-gw.example.de", klein.stdout
 print("ok")

@@ -2694,11 +2694,13 @@ def gegen_auflegen() -> None:
     warten(lambda: gegen_gespraeche() == 0, "Gegenstelle hängt noch", 5)
 
 
-def gegen_ruft(name: str, von: str = "anlage", ziel: str = "", adresse: str = "") -> None:
+def gegen_ruft(name: str, von: str = "anlage", ziel: str = "", adresse: str = "", dauer: int = 30) -> None:
     """Gegenstelle ruft <name>@anlage.test als bob@fremd.test (von="gesperrt": bob@a.gesperrt.test) und spielt nach
-    dem Annehmen Echo; ziel/adresse: gefälschte X-CME-Ziel/X-CME-Adresse"""
-    variablen = [f"VON={von}"] + [f"__ZIELKOPF={ziel}"] * bool(ziel) + [f"__ADRKOPF={adresse}"] * bool(adresse)
-    gegen(f"Action: Originate\r\nChannel: Local/ruf-{name}@raus\r\nApplication: Echo\r\nAsync: true\r\nTimeout: 40000\r\n"
+    dem Annehmen Echo; ziel/adresse: gefälschte X-CME-Ziel/X-CME-Adresse; dauer: Klingeldauer in s"""
+    variablen = ([f"VON={von}", f"DAUER={dauer}"] + [f"__ZIELKOPF={ziel}"] * bool(ziel)
+                 + [f"__ADRKOPF={adresse}"] * bool(adresse))
+    gegen(f"Action: Originate\r\nChannel: Local/ruf-{name}@raus\r\nApplication: Echo\r\nAsync: true\r\n"
+          f"Timeout: {(dauer + 10) * 1000}\r\n"
           "CallerID: <bob>" + "".join(f"\r\nVariable: {v}" for v in variablen))
 
 
@@ -2777,8 +2779,11 @@ def nicht_erlaubt(p: Phone, adresse: str) -> None:
 
 def hinaus(p: Phone, adresse: str, domain: str = "fremd.test") -> None:
     """Wahl von adresse kommt bei der Gegenstelle an (Echo), dann auflegen"""
+    vorher = len(gegen_gesehen())
     d = waehlen(p, adresse)
-    g = gegen_gesehen()[-1]
+    gesehen_jetzt = gegen_gesehen()
+    check(len(gesehen_jetzt) == vorher + 1, f"{adresse}: die Gegenstelle sah {len(gesehen_jetzt) - vorher} Anrufe statt 1")
+    g = gesehen_jetzt[-1]
     check(f"@{domain}" in g[1].lower(), f"{adresse}: die Gegenstelle sieht To {g[1]}")
     echo(d, f"{adresse}: ")
     d.hangup()
@@ -2838,6 +2843,15 @@ def d3_ausser_unterdomains(lab):
         check(r["erlaubt"] is erlaubt, f"Prüfen {adresse}: {r}")
     regel("nur", [])
     nicht_erlaubt(a, "bob@fremd.test")
+    regel()
+    b = lab.phone("LABb")
+    for adresse in ("anna@anlage.test.", "Anna@Anlage.TEST.", "anna@sip.anlage.test."):   # eigene Domain mit Punkt
+        vorher = len(gegen_gesehen())
+        d = a.call(adresse)
+        check(d.wait_state("ended", 8), f"{adresse} nicht abgelehnt ({d.state})")
+        check(d.status == 404 and "Nicht gefunden" in d.antwort, f"{adresse}: {d.antwort or d.status}")
+        check(len(gegen_gesehen()) == vorher, f"{adresse} kam bei der Gegenstelle an")
+        niemand_klingelt(b, sekunden=0.5)
 
 
 @adresslauf()
@@ -2864,6 +2878,7 @@ def d4_von_draussen(lab):
     verlauf = [gegen_befehl(f"pjsip show history entry {n}") for n in
                re.findall(r"^\s*(\d+)\s", gegen_befehl("pjsip show history"), re.M)]
     check(verlauf, "kein SIP-Verlauf bei der Gegenstelle")
+    check(any("SIP/2.0 200" in v for v in verlauf), "im SIP-Verlauf der Gegenstelle fehlt die 200-Antwort")
     for text in (gegen_wert("pai"), gegen_wert("rpid"), verbunden, *verlauf):
         for intern in ("Thomas", "sip:21@", "sip:22@", "X-CME", "<sip:21>"):
             check(intern not in text, f"nach draußen: {intern!r} in {text[:600]!r}")
@@ -2923,6 +2938,49 @@ def d7_alias_auf_notruf(lab):
     niemand_klingelt(a, c, sekunden=2)
     check(gesehen() == [] and amt_gespraeche() == 0, f"beim Amt angekommen: {gesehen()}")
     return f"ok, Gegenstelle: {gegen_wert('ende')}"
+
+
+@adresslauf(mit_amt=True)
+def d8_verbinden_nach_draussen(lab):
+    """App 21 wählt refer@fremd.test, die Gegenstelle verbindet im Gespräch weiter (REFER, Refer-To 110 der
+    Anlage): Kamailio lehnt mit 403 ab, das Gerät bekommt kein REFER, nichts beim Amt, das Gespräch läuft weiter"""
+    a = lab.phone("LABa")
+    gegen_befehl("pjsip set history clear")
+    gegen_befehl("pjsip set history on")
+    d = waehlen(a, "refer@fremd.test")
+    warten(lambda: gegen_wert("refer") or "REFER" in d.anfragen,
+           "die Gegenstelle bekommt keine Antwort auf ihr REFER", 10)
+    check("REFER" not in d.anfragen, f"das Gerät bekam das REFER ({d.anfragen})")
+    gegen_befehl("pjsip set history off")
+    verlauf = "\n".join(gegen_befehl(f"pjsip show history entry {n}") for n in
+                         re.findall(r"^\s*(\d+)\s", gegen_befehl("pjsip show history"), re.M))
+    check("REFER sip:" in verlauf, "die Gegenstelle hat kein REFER geschickt")
+    check("SIP/2.0 403 Verbinden nicht erlaubt" in verlauf, f"REFER nicht mit 403 abgelehnt: {gegen_wert('refer')!r}")
+    check(gegen_wert("refer").startswith("FAILURE"), f"Gegenstelle: {gegen_wert('refer')!r}")
+    echo(d, "nach dem REFER: ")
+    d.hangup()
+    warten(lambda: gegen_gespraeche() == 0, "Gespräch bei der Gegenstelle bleibt", 5)
+    time.sleep(1)
+    check(gesehen() == [] and amt_gespraeche() == 0, f"beim Amt angekommen: {gesehen()}")
+    return f"ok, Gegenstelle: {gegen_wert('refer')}"
+
+
+@adresslauf()
+def d9_klingelt_laenger(lab):
+    """Gegenstelle ruft anna@anlage.test und lässt 50 s klingeln: nach 36 s klingeln beide Apps noch (Kamailio
+    bricht nicht nach 30 s mit 408 ab), Annehmen geht"""
+    a, b = lab.phone("LABa"), lab.phone("LABb")
+    start = time.time()
+    ra, rb = eingehend(lab, a, b, dauer=50)
+    time.sleep(max(0.0, start + 36 - time.time()))
+    check(ra.state == "ringing" and rb.state == "ringing", f"nach 36 s: LABa {ra.state}, LABb {rb.state}")
+    check(gegen_wert("ende") == "", f"Gegenstelle nach 36 s: {gegen_wert('ende')!r}")
+    ra.answer()
+    check(rb.wait_state("ended"), "LABb klingelt weiter")
+    echo(ra)
+    ra.hangup()
+    warten(lambda: gegen_wert("ende").startswith("ANSWER"), f"Gegenstelle: {gegen_wert('ende')}", 5)
+    return f"ok, angenommen nach {time.time() - start:.0f} s"
 
 
 def anrufen(number: str, dauer: float = 600) -> None:

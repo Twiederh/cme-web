@@ -24,10 +24,15 @@ def _labels(text: str) -> list[str]:
     return out
 
 
+def _ohne_punkt(text: str) -> str:
+    """Genau einen Punkt am Ende entfernen, wie Kamailio (re.subst /\\.$//); "x.de.." bleibt ungültig."""
+    return text[:-1] if text.endswith(".") else text
+
+
 def normalisieren(eintrag: str) -> str:
     roh = (eintrag or "").strip()
     try:
-        text = roh.lower().rstrip(".")
+        text = _ohne_punkt(roh.lower())
         stern = text.startswith("*.")
         if stern:
             text = text[2:]
@@ -77,8 +82,8 @@ def _treffer(liste: list[str], domain: str) -> str:
 
 
 def erlaubt(regel: dict, domain: str, eigene: list[str]) -> tuple[bool, str]:
-    d = (domain or "").strip().lower().rstrip(".")
-    if d in {(e or "").strip().lower().rstrip(".") for e in eigene}:
+    d = _ohne_punkt((domain or "").strip().lower())
+    if d in {_ohne_punkt((e or "").strip().lower()) for e in eigene}:
         return True, "eigene Domain"
     modus = (regel or {}).get("modus", "alle")
     if modus == "alle":
@@ -108,8 +113,9 @@ def register(app, db) -> None:
             return {"modus": "alle", "liste": []}
 
     def eigene() -> list[str]:
-        roh = list(app.config["SIP_DOMAINS"]()) + [os.environ.get("SIP_GW_NAME", "")]
-        return list(dict.fromkeys(d.strip().lower().rstrip(".") for d in roh if d and d.strip()))
+        # wie Kamailio (DOMAIN_PRUEFEN): auch der Realm SIP_DOMAIN gilt als eigene Domain
+        roh = list(app.config["SIP_DOMAINS"]()) + [os.environ.get("SIP_GW_NAME", ""), os.environ.get("SIP_DOMAIN", "")]
+        return list(dict.fromkeys(_ohne_punkt(d.strip().lower()) for d in roh if d and d.strip()))
 
     def antwort():
         r = gespeichert()

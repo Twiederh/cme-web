@@ -5,7 +5,7 @@
 # /etc/hosts nicht).
 set -e
 cp /opt/cme-anlage/modules.conf /etc/asterisk/modules.conf
-printf 'load => app_echo.so\nload => func_hangupcause.so\nload => res_pjsip_history.so\n' >> /etc/asterisk/modules.conf
+printf 'load => app_echo.so\nload => func_hangupcause.so\nload => res_pjsip_history.so\nload => app_transfer.so\n' >> /etc/asterisk/modules.conf
 # Set(DB(…)) in Kanälen aus AMI-Originate ("Dangerous function"), nur hier
 sed -i 's/^\[options\]$/[options]\nlive_dangerously = yes/' /etc/asterisk/asterisk.conf
 mkdir -p /tmp/tls

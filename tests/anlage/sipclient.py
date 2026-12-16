@@ -113,6 +113,7 @@ class Dialog:
         self.antwort = ""                          # Statuszeile der endgültigen Antwort auf den eigenen Anruf
         self.grund = ""                            # Reason im CANCEL
         self.refer_status = 0                      # Ausgang des Weiterverbindens (NOTIFY)
+        self.anfragen: list[str] = []              # Anfragen der Gegenseite im Gespräch (Methoden, außer ACK/BYE/INVITE)
         self.provisional: list[int] = []           # vorläufige Antworten auf den eigenen Anruf
         self.cseq = 1
         self.target, self.routes = "", []
@@ -523,6 +524,8 @@ class Phone:
             if d:
                 d._set("ended")
         else:
+            if d:
+                d.anfragen.append(m.method)
             if m.method == "MESSAGE":
                 self.texte.append(m.body)
             if m.method == "NOTIFY" and m.header("event").startswith("message-summary"):
