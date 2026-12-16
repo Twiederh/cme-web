@@ -33,7 +33,9 @@
     const certTxt = c
       ? `${badge(c.days > 30 ? "ok" : c.days > 7 ? "warn" : "bad", `gültig bis ${day(c.until)} (${c.days} Tage)`)}
          <span class="mono">${esc(c.names.join(", "))}</span> <span class="muted">${esc(c.issuer)}</span>`
-      : badge("neutral", "noch keins von cme-web – Kamailio nutzt das Zertifikat von Traefik");
+      : badge("neutral", A.http_moeglich ? "noch keins" : "noch keins von cme-web – Kamailio nutzt das Zertifikat von Traefik");
+    // HTTP-Prüfung nur in der Installation (eigener Traefik auf Port 80, TRAEFIK_IP gesetzt)
+    const http = A.http_moeglich && s.methode === "http";
     const haken = st.haken ? `<div class="msg bad" style="display:block">Warnung: Das Zertifikat ist da, aber die Nachbearbeitung
       (Traefik, SIP-Gateway) meldete: ${esc(st.haken)}. Sie wird beim nächsten Start von cme-web und alle 6 Stunden wiederholt.</div>` : "";
     const run = st.running ? badge("warn", `${esc(st.action)} läuft …`)
@@ -41,18 +43,18 @@
     b.innerHTML = `
       <div>Zertifikat: ${certTxt}</div>
       ${haken}
-      <div class="hint">Kamailio nimmt es für TLS (Port 5061) unter dem Gateway-Namen und den SIP-Domains. Ausgestellt wird per DNS-Challenge:
-        cme-web legt beim DNS-Anbieter kurz einen TXT-Eintrag <span class="mono">_acme-challenge</span> an – dafür sind keine Ports nötig.
-        Alle Namen müssen beim selben Anbieter liegen. Kamailio übernimmt ein neues Zertifikat binnen 20 s, verlängert wird
+      <div class="hint">Kamailio nimmt es für TLS (Port 5061) unter dem Gateway-Namen und den SIP-Domains${A.http_moeglich ? ", Traefik für die Verwaltung über HTTPS (Port 443)" : ""}.
+        <span id="ac-weg"></span> Kamailio übernimmt ein neues Zertifikat binnen 20 s, verlängert wird
         automatisch 30 Tage vor Ablauf.</div>
       <form id="f-ac">
         <div><label>Namen im Zertifikat (kommagetrennt, Platzhalter wie *.example.de erlaubt). Der erste Name wird der Name des SIP-Gateways.</label>
           <input name="domains" class="mono" value="${esc(s.domains.join(", "))}" placeholder="${esc(A.suggest.join(", "))}"></div>
-        <div><label>Prüfung</label><select name="methode">
-          <option value="http" ${s.methode === "http" ? "selected" : ""}>HTTP (Port 80)</option>
-          <option value="dns" ${s.methode === "http" ? "" : "selected"}>DNS-Anbieter</option></select>
+        ${A.http_moeglich ? `<div><label>Prüfung</label><select name="methode">
+          <option value="http" ${http ? "selected" : ""}>HTTP (Port 80)</option>
+          <option value="dns" ${http ? "" : "selected"}>DNS-Anbieter</option></select>
           <div class="hint">HTTP: Let's Encrypt ruft die Anlage über Port 80 ab; der Name muss auf diese Anlage zeigen und Port 80
-            muss von außen ankommen. Keine Platzhalter-Namen, keine Zugangsdaten. DNS-Anbieter: kein offener Port nötig.</div></div>
+            muss von außen ankommen. Keine Platzhalter-Namen, keine Zugangsdaten. DNS-Anbieter: kein offener Port nötig.</div></div>`
+          : `<input type="hidden" name="methode" value="dns">`}
         <div id="ac-dns">
         <div class="row">
           <div><label>DNS-Anbieter</label><select name="provider">
@@ -89,7 +91,13 @@
       $("#ac-other").style.display = f.provider.value ? "none" : "";
       if (f.provider.value && !/=\S/.test(f.env.value)) f.env.value = template(f.provider.value);
     };
-    const dnsFelder = () => { $("#ac-dns").style.display = f.methode.value === "http" ? "none" : ""; };
+    const dnsFelder = () => {
+      const h = f.methode.value === "http";
+      $("#ac-dns").style.display = h ? "none" : "";
+      $("#ac-weg").textContent = h
+        ? "Ausgestellt wird per HTTP-Challenge: Let's Encrypt ruft über Port 80 eine Datei unter /.well-known/acme-challenge/ ab, Traefik reicht sie an cme-web weiter. Jeder Name muss auf diese Anlage zeigen."
+        : "Ausgestellt wird per DNS-Challenge: cme-web legt beim DNS-Anbieter kurz einen TXT-Eintrag _acme-challenge an – dafür sind keine Ports nötig. Alle Namen müssen beim selben Anbieter liegen.";
+    };
     f.methode.onchange = dnsFelder;
     dnsFelder();
     const body = () => ({ methode: f.methode.value, domains: f.domains.value, provider: f.provider.value || f.other.value.trim().toLowerCase(),

@@ -56,6 +56,12 @@ PROVIDERS = {
 METHODEN = ("dns", "http")
 HTTP_PORT = ":8089"       # Traefik leitet /.well-known/acme-challenge/ (Port 80) an diesen Port von cme-web
 
+
+def http_moeglich() -> bool:
+    """HTTP-01 braucht den eigenen Traefik der Installation (leitet Port 80 an HTTP_PORT); im CME-Stack nur DNS."""
+    return bool(os.environ.get("TRAEFIK_IP", "").strip())
+
+
 # Haken nach erfolgreicher Ausstellung oder Verlängerung, je mit der Liste der Domains. Registriert anlage_asterisk
 # (Installation); ein Fehler in einem Haken wird protokolliert und stört weder die Ausstellung noch die anderen.
 nach_ausstellung: list[Callable[[list[str]], None]] = []
@@ -329,7 +335,7 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
                                  "env": "\n".join(f"{k}={MASK if v else ''}" for k, v in s.get("env", {}).items())},
                        suggest=sorted({*default_domains(), os.environ.get("SIP_PUBLIC_DOMAIN", "").strip().lower()} - {""}),
                        cert=current(), state=state, lego=bool(shutil.which(LEGO) or Path(LEGO).exists()),
-                       kamailio_dir=str(tls_dir))
+                       kamailio_dir=str(tls_dir), http_moeglich=http_moeglich())
 
     @app.post("/api/acme")
     def acme_save():
@@ -337,6 +343,8 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
         methode = str(d.get("methode", "dns")).strip().lower()
         if methode not in METHODEN:
             raise AcmeError("Prüfung: HTTP (Port 80) oder DNS-Anbieter.")
+        if methode == "http" and not http_moeglich():
+            raise AcmeError("Prüfung über HTTP geht nur in der Installation mit eigenem Traefik (Port 80).")
         provider = str(d.get("provider", "")).strip().lower()
         if methode == "dns" and not RE_PROVIDER.match(provider):
             raise AcmeError("DNS-Anbieter: Name wie in der lego-Doku (z. B. allinkl, cloudflare).")

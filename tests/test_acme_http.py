@@ -99,6 +99,13 @@ A.register(app, True, cfg, data)
 web = app.test_client()
 os.environ["HOST_IP"] = "192.168.1.5"
 body = {"methode": "http", "domains": "ok.example.de", "email": "x@example.de"}
+# HTTP-Prüfung nur mit eigenem Traefik (Installation, TRAEFIK_IP); im CME-Stack weder Auswahl noch Speichern
+os.environ.pop("TRAEFIK_IP", None)
+check(web.get("/api/acme").get_json()["http_moeglich"] is False, "ohne TRAEFIK_IP: http_moeglich false")
+r = web.post("/api/acme", json=body)
+check(r.status_code == 400 and "Traefik" in r.get_json()["error"], "ohne TRAEFIK_IP: HTTP abgelehnt")
+os.environ["TRAEFIK_IP"] = "172.30.3.14"
+check(web.get("/api/acme").get_json()["http_moeglich"] is True, "mit TRAEFIK_IP: http_moeglich true")
 A.aufloesen = lambda d, zeitlimit=4.0: TAB.get(d, ([], [])) if d != "falsch.example.de" else (["192.168.7.7"], [])
 r = web.post("/api/acme", json=body).get_json()
 check(r["ok"] and "warnung" not in r, "HTTP speichern ohne Anbieter, A-Eintrag passt")
