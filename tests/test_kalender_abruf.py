@@ -200,7 +200,7 @@ def test_gesamtfrist_und_groesse():
         K._uhr = time.monotonic
 
 
-def _server(verhalten):
+def _server(verhalten, tls=False):
     """Lokaler Socket-Server auf 127.0.0.1; verhalten(conn) läuft je Verbindung. Gibt (port, stop) zurück."""
     import socket
     srv = socket.socket()
@@ -208,6 +208,12 @@ def _server(verhalten):
     srv.bind(("127.0.0.1", 0))
     srv.listen(5)
     ende = threading.Event()
+    ctx = None
+    if tls:
+        import ssl
+        d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "daten", "kalender")
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(os.path.join(d, "test-tls.pem"), os.path.join(d, "test-tls.key"))
 
     def lauf():
         srv.settimeout(0.2)
@@ -219,6 +225,10 @@ def _server(verhalten):
 
             def bedienen(c=c):
                 try:
+                    if ctx:
+                        c.settimeout(5)
+                        c = ctx.wrap_socket(c, server_side=True)
+                        c.settimeout(None)
                     c.recv(65536)
                     verhalten(c, ende)
                 except OSError:
@@ -250,12 +260,14 @@ def test_echter_server_gesamtfrist():
     K.ABRUF_ZEITLIMIT = 1
     base = threading.active_count()
     try:
-        for name, v in (("Body", tropf_body), ("Header", tropf_header)):
-            port, stop = _server(v)
+        for name, v, tls in (("Body", tropf_body, False), ("Header", tropf_header, False),
+                             ("HTTPS-Body", tropf_body, True), ("HTTPS-Header", tropf_header, True)):
+            port, stop = _server(v, tls)
             try:
                 t = time.time()
                 try:
-                    K.holen({"art": "ics"}, "http://127.0.0.1:%d/x.ics" % port, "", 0, 1)
+                    K.holen({"art": "ics"}, "%s://127.0.0.1:%d/x.ics" % ("https" if tls else "http", port),
+                            "", 0, 1, verify=False)
                     check(False, "Fehler erwartet")
                 except K.KalenderFehler as e:
                     dauer = time.time() - t

@@ -233,7 +233,7 @@ class _Waechter:
                 pass
 
 
-def _sitzung(waechter):
+def _sitzung(waechter, verify=True):
     """Eigene requests-Sitzung, deren Verbindungen der Wächter kennt."""
     import requests
     from requests.adapters import HTTPAdapter
@@ -243,11 +243,19 @@ def _sitzung(waechter):
     def merke(basis):
         class C(basis):
             def _new_conn(self):
-                sock = super()._new_conn()
+                sock = super()._new_conn()  # roher Socket: deckt den Handshake ab
                 waechter.socks.append(sock)
                 if waechter.abgelaufen.is_set():
                     waechter._abbruch()
                 return sock
+
+            def connect(self):
+                super().connect()
+                # TLS-Socket: der rohe Socket ist danach abgelöst (fileno -1)
+                if self.sock is not None:
+                    waechter.socks.append(self.sock)
+                    if waechter.abgelaufen.is_set():
+                        waechter._abbruch()
         return C
 
     class PH(HTTPConnectionPool):
@@ -256,28 +264,36 @@ def _sitzung(waechter):
     class PS(HTTPSConnectionPool):
         ConnectionCls = merke(HTTPSConnection)
 
+    klassen = {"http": PH, "https": PS}
+
     class Adapter(HTTPAdapter):
         def init_poolmanager(self, *a, **kw):
             super().init_poolmanager(*a, **kw)
-            self.poolmanager.pool_classes_by_scheme = {"http": PH, "https": PS}
+            self.poolmanager.pool_classes_by_scheme = dict(klassen)
+
+        def proxy_manager_for(self, proxy, **kw):
+            m = super().proxy_manager_for(proxy, **kw)
+            m.pool_classes_by_scheme = dict(klassen)
+            return m
 
     sess = requests.Session()
+    sess.verify = verify
     sess.mount("http://", Adapter())
     sess.mount("https://", Adapter())
     return sess
 
 
-def holen(quelle, klartext_url, kennwort, von, bis, http=None):
+def holen(quelle, klartext_url, kennwort, von, bis, http=None, verify=True):
     """Ruft den Kalender ab und gibt ICS-Bytes zurück. Fehler: KalenderFehler mit kurzem Text
     (ohne URL, Benutzer oder Kennwort). Ohne `http` gilt die Gesamtfrist ABRUF_ZEITLIMIT ab
-    dem Verbindungsaufbau, auch bei tröpfelnden Headern oder Daten (Wächter schließt die Sockets)."""
+    dem Verbindungsaufbau (`verify` nur für Tests abschaltbar), auch bei tröpfelnden Headern oder Daten (Wächter schließt die Sockets)."""
     import requests
     frist = ABRUF_ZEITLIMIT
     ende = _uhr() + frist
     wd = sess = None
     if http is None:
         wd = _Waechter(frist)
-        sess = http = _sitzung(wd)
+        sess = http = _sitzung(wd, verify)
         wd.start()
     auth = (quelle.get("benutzer") or "", kennwort or "") if quelle.get("benutzer") else None
 
