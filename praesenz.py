@@ -94,6 +94,11 @@ class Praesenz:
                 log.warning("Anschlussliste nicht lesbar (%s), alter Stand bleibt", type(e).__name__)
         return self._nr_cache
 
+    def anschluss_nummern(self) -> set[str]:
+        """Normalisierte Nummern aller Anschlüsse (für die Quellen)"""
+        with self._lock:
+            return {normal(e.get("number")) for e in self._nummern()}
+
     # ---- Dokument ----------------------------------------------------
     def _doc(self) -> dict:
         d = self.db.get("praesenz", {})

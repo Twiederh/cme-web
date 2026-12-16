@@ -14,8 +14,8 @@ class FakePraesenz:
         self.kanaele, self.status, self.verlauf = {}, None, []
         self.liste = [{"number": "21"}, {"number": "22"}]
 
-    def _nummern(self):
-        return self.liste
+    def anschluss_nummern(self):
+        return {e['number'] for e in self.liste}
 
     def gespraech(self, quelle, nummer, kennung, zustand):
         assert quelle == "ami"
@@ -101,6 +101,25 @@ a.vars = {("PJSIP/21-1", "ANLAGE_NR"): "21"}
 m.alle(); m.handle(ev("CoreShowChannel", "b1", Channel="PJSIP/21-1", ChannelState="6"))
 m.handle(ev("Hangup", "b1")); m.handle({"Event": "CoreShowChannelsComplete"}); m.warten()
 check(p.status is True and p.kanaele == {}, "inzwischen aufgelegt: kein Gespräch")
+
+# Auflegen NACH Complete, VOR dem Ende des Übernahme-Fadens: kein Geist
+import threading
+class Langsam(Ami):
+    def __init__(self):
+        super().__init__(); self.da, self.los = threading.Event(), threading.Event()
+    def getvar(self, kanal, name):
+        self.da.set(); self.los.wait(5)
+        return super().getvar(kanal, name)
+p = FakePraesenz(); a = Langsam(); m = PraesenzAmi(p, a)
+a.vars = {("PJSIP/21-1", "ANLAGE_NR"): "21"}
+m.alle(); m.handle(ev("CoreShowChannel", "b1", Channel="PJSIP/21-1", ChannelState="6"))
+m.handle({"Event": "CoreShowChannelsComplete"})
+a.da.wait(5); m.handle(ev("Hangup", "b1")); a.los.set(); m.warten()
+check(p.status is True and p.kanaele == {}, "Hangup während der Übernahme: kein Geister-Gespräch")
+check(not m.weg and not m.uebernahme, "Merkliste nach dem Faden leer")
+
+# Hangup eines unbekannten Kanals geht nicht weiter
+p, a, m = neu(); m.handle(ev("Hangup", "zz")); check(p.verlauf == [], "unbekannter Hangup ignoriert")
 
 # Bestand scheitert: Quelle bleibt aus
 class Tot(Ami):

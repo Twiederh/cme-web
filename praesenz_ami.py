@@ -25,7 +25,8 @@ class PraesenzAmi:
         self.nummer: dict[str, str] = {}        # Uniqueid -> Anschluss
         self.zustand: dict[str, str] = {}       # Uniqueid -> klingelt | spricht | gehalten
         self.bestand: list[dict] | None = None  # CoreShowChannel-Ereignisse seit alle(), None = kein Abruf offen
-        self.weg: set[str] = set()              # seit alle() aufgelegt
+        self.weg: set[str] = set()              # seit alle() aufgelegt, bis der Übernahme-Faden fertig ist
+        self.uebernahme = False                 # Übernahme-Faden läuft: Aufgelegtes weiter merken
         self.gen = 0
         self._faden: threading.Thread | None = None
 
@@ -33,7 +34,7 @@ class PraesenzAmi:
 
     def _anschluss(self, nr: str) -> bool:
         try:
-            return normal(nr) in {normal(e.get("number")) for e in self.praesenz._nummern()}
+            return normal(nr) in self.praesenz.anschluss_nummern()
         except Exception:  # noqa: BLE001   ohne Liste lieber nichts zuordnen
             return False
 
@@ -75,11 +76,13 @@ class PraesenzAmi:
             self._setzen(uid, "spricht", event.get("CallerIDNum", ""))
         elif art == "Hangup" and uid:
             with self.lock:
+                bekannt = uid in self.nummer or uid in self.zustand
                 self.nummer.pop(uid, None)
                 self.zustand.pop(uid, None)
-                if self.bestand is not None:
+                if self.bestand is not None or self.uebernahme:
                     self.weg.add(uid)
-            self.praesenz.gespraech(QUELLE, "", uid, None)
+                if bekannt:     # unter dem Lock: der Übernahme-Faden meldet nie hinter dem Auflegen
+                    self.praesenz.gespraech(QUELLE, "", uid, None)
         elif art == "CoreShowChannel":
             with self.lock:
                 if self.bestand is not None:
@@ -87,6 +90,7 @@ class PraesenzAmi:
         elif art == "CoreShowChannelsComplete":
             with self.lock:
                 liste, gen, self.bestand = self.bestand, self.gen, None
+                self.uebernahme = liste is not None
             if liste is not None:
                 # getvar blockiert; der Ereignis-Thread darf dafür nicht warten
                 self._faden = threading.Thread(target=self._bestand_uebernehmen, args=(liste, gen), daemon=True,
@@ -97,6 +101,7 @@ class PraesenzAmi:
         with self.lock:
             self.gen += 1
             self.bestand = None
+            self.uebernahme = False
             self.nummer.clear()
             self.zustand.clear()
         self.praesenz.quelle_status(QUELLE, False)
@@ -107,7 +112,7 @@ class PraesenzAmi:
         """Nach jeder Verbindung zu Asterisk: erst vergessen, dann den Bestand holen. Die Quelle gilt erst danach."""
         with self.lock:
             self.gen += 1
-            self.bestand, self.weg = [], set()
+            self.bestand, self.weg, self.uebernahme = [], set(), False
             self.nummer.clear()
             self.zustand.clear()
         self.praesenz.quelle_status(QUELLE, False)
@@ -119,9 +124,19 @@ class PraesenzAmi:
         if r.get("Response") != "Success":
             with self.lock:
                 self.bestand = None             # keine Auskunft: Quelle bleibt aus, bis die nächste Verbindung kommt
-            print("Besetztanzeige: Bestand der Gespräche nicht abrufbar, Anschlüsse bleiben unbekannt", flush=True)
+            print("Besetztanzeige: CoreShowChannels ohne Antwort (Zeitlimit 3 s oder keine Verbindung), "
+                  "Anschlüsse bleiben unbekannt", flush=True)
 
     def _bestand_uebernehmen(self, liste: list[dict], gen: int) -> None:
+        try:
+            self._bestand_schleife(liste, gen)
+        finally:
+            with self.lock:
+                if gen == self.gen:
+                    self.uebernahme = False
+                    self.weg.clear()
+
+    def _bestand_schleife(self, liste: list[dict], gen: int) -> None:
         try:
             for e in liste:
                 uid, kanal = e.get("Uniqueid", ""), e.get("Channel", "")
@@ -151,7 +166,7 @@ class PraesenzAmi:
         with self.lock:
             if gen != self.gen:
                 return
-        self.praesenz.quelle_status(QUELLE, True)
+            self.praesenz.quelle_status(QUELLE, True)
 
     def warten(self, sek: float = 5.0) -> None:
         """Für Tests: auf die Übernahme des Bestands warten"""
