@@ -185,7 +185,7 @@ def register(app, an, cfgdir: Path, installation: bool) -> Einrichtung:
     def einrichtung_get():
         s = e.stand()
         erf = erfuellt(s)
-        return jsonify(ok=True, stand=s, installation=installation,
+        return jsonify(ok=True, stand=s, installation=installation, host_ip=an.host_ip,
                        schritte=[{"id": k, "titel": t, "zustand": s["schritte"][k], "erfuellt": erf[k]} for k, t in SCHRITTE])
 
     @app.put("/api/einrichtung/schritt/<schritt>")

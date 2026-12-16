@@ -44,7 +44,9 @@ async function api(path, opts = {}) {
 
   async function neuLaden() {
     const r = await api("/api/einrichtung");
-    if (!r.ok) { $("#kopf-card").innerHTML = `<div class="body"><div class="msg bad">${esc(r.error || "Fehler beim Laden")}</div></div>`; return false; }
+    const fehler = $("#errors");
+    if (!r.ok) { if (fehler) { fehler.className = "msg bad"; fehler.textContent = (r.error || "Fehler beim Laden") + " Nächster Versuch folgt."; } return false; }
+    if (fehler) { fehler.className = "errors"; fehler.textContent = ""; }
     S = r;
     return true;
   }
@@ -56,7 +58,7 @@ async function api(path, opts = {}) {
       ${abg ? `<div class="msg ok">Der Assistent ist abgeschlossen. <a href="/">Zur Anlage</a>
         <button type="button" class="small" id="nochmal">Noch einmal durchlaufen</button></div>` : ""}
       ${S.installation && !abg ? `<div class="hint">Bis zum Zertifikat warnt der Browser vor der Adresse. Im Heimnetz geht die Anlage weiterhin
-        über http://IP-Adresse-der-Anlage:8080.</div>` : ""}
+        über http://${esc(S.host_ip || "IP-Adresse-der-Anlage")}:8080.</div>` : ""}
       <div class="actions" style="flex-wrap:wrap">${S.schritte.map((s, i) => `<button type="button" class="small ${s.id === cur ? "primary" : ""}"
         data-schritt="${esc(s.id)}">${i + 1}. ${esc(s.titel)} ${s.zustand === "erledigt" ? "✓" : s.zustand === "uebersprungen" ? "–" : ""}</button>`).join("")}</div></div>`;
     $("#kopf-card").querySelectorAll("button[data-schritt]").forEach(b => b.addEventListener("click", () => gehe(b.dataset.schritt)));
@@ -96,19 +98,21 @@ async function api(path, opts = {}) {
 
   async function gehe(id) {
     gen++;
+    const g = gen;
     cur = id;
-    await neuLaden();
+    if (!await neuLaden()) { await warte(3000); if (g === gen) gehe(id); return; }
+    if (g !== gen) return;
     kopf();
     const s = schritt();
     $("#schritt-card").innerHTML = `<h2>${idx() + 1}. ${esc(s.titel)} ${badge(s.zustand === "erledigt" ? "ok" : s.zustand === "uebersprungen" ? "neutral" : "warn",
       s.zustand === "erledigt" ? "erledigt" : s.zustand === "uebersprungen" ? "übersprungen" : "offen")}</h2>
       <div class="body" id="inhalt"><div class="empty">Lädt …</div></div><div class="body" id="fuss"></div>`;
     fuss();
-    await SCHRITTE[id]($("#inhalt"), gen);
+    await SCHRITTE[id]($("#inhalt"), g);
   }
 
   const aktuell = (g) => g === gen;
-  async function stand() { await neuLaden(); kopf(); fuss(); }      // nach einer Änderung: Haken und Weiter neu
+  async function stand() { if (await neuLaden()) { kopf(); fuss(); } }      // nach einer Änderung: Haken und Weiter neu
 
   // ---------- 1. Name und Zertifikat ----------
   async function schrittName(el, g) {
@@ -175,18 +179,31 @@ async function api(path, opts = {}) {
     if (A.state && A.state.running) verfolgen(el, g);
   }
 
-  async function verfolgen(el, g) {          // alle 3 s fragen, bis lego fertig ist
+  let verfolgtGen = -1;
+  async function verfolgen(el, g) {          // alle 3 s fragen, bis lego fertig ist; cme-web startet danach kurz neu
+    if (verfolgtGen === g) return;
+    verfolgtGen = g;
     const out = $("#acme-out", el);
+    const t0 = Date.now();
     for (;;) {
       const A = await api("/api/acme");
       if (!aktuell(g)) return;
       const s = A.state || {};
+      if (!A.ok) {
+        out.innerHTML = `<div class="msg ok" id="acme-msg"></div>`;
+        $("#acme-msg", out).textContent = Date.now() - t0 > 180000 ? "cme-web antwortet nicht. Bitte die Seite neu laden."
+          : "cme-web startet neu …";
+        if (Date.now() - t0 > 180000) { verfolgtGen = -1; return; }
+        await warte(3000);
+        if (!aktuell(g)) return;
+        continue;
+      }
       out.innerHTML = `<div class="msg ${s.running ? "ok" : s.ok === false ? "bad" : "ok"}" id="acme-msg"></div><pre class="mono" id="acme-log" hidden
         style="white-space:pre-wrap;font-size:11.5px;max-height:260px;overflow:auto"></pre>`;
       $("#acme-msg", out).textContent = s.running ? "Das Zertifikat wird ausgestellt, das dauert bis zu einigen Minuten …"
         : s.ok === false ? "Das Ausstellen ist fehlgeschlagen. Protokoll siehe unten." : A.cert ? "Das Zertifikat ist da." : "";
       if (s.log && s.ok === false) { const l = $("#acme-log", out); l.hidden = false; l.textContent = s.log; }
-      if (!s.running) { await stand(); return; }
+      if (!s.running) { verfolgtGen = -1; await stand(); return; }
       await warte(3000);
       if (!aktuell(g)) return;
     }
@@ -334,8 +351,14 @@ async function api(path, opts = {}) {
       { neu: true, leitung: f.elements.leitung.value, ziel: f.elements.ziel.value }));
     absenden("#f-notruf", f => senden(`/api/anlage/standort/${encodeURIComponent(ort.id)}`, "PUT",
       { name: ort.name, vorwahl: ort.vorwahl || "", notruf_leitung: f.elements.notruf.value || null }));
-    absenden("#f-benutzer", f => senden(`/api/users/${encodeURIComponent(f.elements.email.value.trim().toLowerCase())}`, "PUT",
-      { numbers: [f.elements.nummer.value] }));
+    absenden("#f-benutzer", async f => {
+      const key = f.elements.email.value.trim().toLowerCase();
+      const U = await api("/api/users");              // vorhandene Nummern und SIP-Domain des Benutzers behalten
+      if (!U.ok) return U;
+      const alt = (U.users || []).find(u => u.key === key) || {};
+      const nummern = [...new Set([...(alt.numbers || []), f.elements.nummer.value])];
+      return senden(`/api/users/${encodeURIComponent(key)}`, "PUT", { numbers: nummern, sip_domain: alt.sip_domain || "" });
+    });
   }
 
   // ---------- 4. Module ----------
@@ -381,19 +404,24 @@ async function api(path, opts = {}) {
     f.addEventListener("submit", async (e) => {
       e.preventDefault();
       const m = $("#test-msg", el), bestehend = f.elements.vorhanden ? f.elements.vorhanden.value : "";
-      let name = bestehend, art = "app";
+      let name = bestehend, art = "app", neuesGeraet = false;
       if (bestehend) art = (M.devices.find(d => d.name === bestehend) || {}).art || "app";
       else {
         name = f.elements.name.value.trim(); art = f.elements.art.value;
         const r = await senden("/api/phoneapp/mobiles", "POST", { name, dn: f.elements.dn.value, art });
         if (!r.ok) { meldung(m, false, r.error || "Fehler"); return; }
+        neuesGeraet = true;
       }
       m.className = "msg"; m.textContent = "";
       const out = $("#test-out", el);
+      const t = await senden("/api/einrichtung/testanruf", "POST", { geraet: name });
+      if (!t.ok) {
+        meldung(m, false, t.error || "Fehler");
+        if (neuesGeraet) schrittTest(el, g);        // Gerät ist angelegt: Liste neu laden, es lässt sich nun wählen
+        return;
+      }
       out.innerHTML = `<div id="zugang-box"></div>`;
       await zugangZeigen($("#zugang-box", out), name, art);
-      const t = await senden("/api/einrichtung/testanruf", "POST", { geraet: name });
-      if (!t.ok) { meldung(m, false, t.error || "Fehler"); return; }
       out.insertAdjacentHTML("beforeend", `<div id="warten"></div>`);
       f.querySelectorAll("button,input,select").forEach(x => { x.disabled = true; });
       await auf_echo($("#warten", out), name, g);
@@ -455,6 +483,7 @@ async function api(path, opts = {}) {
     $("#ende").addEventListener("click", async () => {
       if (confirm("Den Assistenten beenden? Offene Schritte gelten als übersprungen und stehen später in den Tabs der Anlage.")) await beenden();
     });
+    api("/api/me").then(me => { if (me.user) { $("#user-name").textContent = me.user.name + (me.user.provider ? ` (${me.user.provider})` : ""); $("#user").hidden = false; } });
     if (!await neuLaden()) return;
     const offen = S.schritte.find(s => s.zustand === "offen");
     await gehe(offen ? offen.id : S.schritte[0].id);
