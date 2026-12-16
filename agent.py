@@ -132,6 +132,11 @@ def env_lesen(p):
         text = Path(p).read_text()
     except FileNotFoundError:
         return {}
+    return env_text(text)
+
+
+def env_text(text):
+    """Schlüssel und Werte aus dem Text einer .env-Datei."""
     werte = {}
     for z in text.splitlines():
         if z.lstrip().startswith("#"):
@@ -528,13 +533,19 @@ class Agent:
         if set(dateien) != {".env", "docker-compose.yml"}:
             raise Fehler(f"Sicherung {name} enthält .env oder docker-compose.yml nicht")
         env = env_lesen(self.env_datei)
+        # Einspielen mit dem cme-web-Image der Version aus der Sicherung (wohin es zurückgeht, schon geladen), nicht
+        # mit dem laufenden: Nach einem gescheiterten Update wäre das das kaputte Image.
+        try:
+            bild = self._bild(env_text(dateien[".env"].decode()))
+        except (UnicodeDecodeError, Fehler):
+            raise Fehler(f"Sicherung {name}: IMAGE_TAG fehlt in .env")
         self._schritt(aid, "Dienste anhalten")
         self._muss(self.compose("stop", *self._dienste_ohne_agent(env)), "Anhalten der Dienste")
         self._schritt(aid, f"Sicherung {name} einspielen")
         args = ["run", "--rm", "--user", "0"]
         for v in VOLUMES:
             args += ["-v", f"{PROJEKT}_{v}:/q/{v}"]
-        args += ["-v", f"{self.sicherungen}:/z:ro", self._bild(env), "sh", "-c", EINSPIELEN_SH, "sh", name]
+        args += ["-v", f"{self.sicherungen}:/z:ro", bild, "sh", "-c", EINSPIELEN_SH, "sh", name]
         self._muss(args, "Einspielen der Sicherung")
         _atomar_schreiben(self.compose_datei, dateien["docker-compose.yml"])
         _atomar_schreiben(self.env_datei, dateien[".env"], 0o600)

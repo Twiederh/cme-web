@@ -2,7 +2,7 @@
 # dockerd ohne systemd (privilegiert, Docker-in-Docker). Docker liegt schon da, damit install.sh im Test nichts aus
 # dem Internet installiert; es findet Docker mit Compose und überspringt die Installation. Sonst nur, was install.sh
 # sonst selbst nachinstallieren würde (iproute2, curl, python3) und was dockerd braucht (iptables).
-FROM docker:27-dind AS dind
+FROM docker:27.5.1-dind AS dind
 
 FROM debian:12
 RUN apt-get update -q \

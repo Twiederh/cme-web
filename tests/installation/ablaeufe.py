@@ -183,6 +183,23 @@ def agent_auf(sha):
                   and agent("GET", "/status")[0] == 200, 180)
 
 
+def volume_von(container, ziel):
+    """Name des Volumes, das im Container unter ziel hängt (nicht raten: ein falscher Name legte ein leeres an)."""
+    for m in json.loads(inspect(container, "{{json .Mounts}}") or "[]"):
+        if m.get("Destination") == ziel and m.get("Type") == "volume":
+            return m["Name"]
+    raise Gescheitert(f"{container}: kein Volume unter {ziel}")
+
+
+def im_volume(volume, *befehl_):
+    """Befehl in einem kurzlebigen Container mit dem Volume unter /v (Image der Version alt, nur lesend)."""
+    rc, out = befehl(["docker", "run", "--rm", "--network", "none", "-v", f"{volume}:/v:ro", "--entrypoint",
+                      befehl_[0], f"{REGISTRY}/twiederh/cme-web:{ALT}", *befehl_[1:]])
+    if rc != 0:
+        raise Gescheitert(f"{befehl_} im Volume {volume}: {out}")
+    return out
+
+
 def web_version_label():
     return inspect("cme-anlage-web", '{{index .Config.Labels "cmeinst.version"}}')
 
@@ -210,6 +227,20 @@ def i1():
     return web, m.group(1)
 
 
+def i1b(einmal):
+    """Zweiter Lauf, bevor jemand sich anmeldet: dasselbe Einmal-Passwort, Datei unverändert."""
+    config = volume_von("cme-anlage-web", "/data/asterisk")
+    vorher = im_volume(config, "cat", "/v/einmal-passwort")
+    pruefe(vorher.strip() == einmal, "I1b", "Datei einmal-passwort passt nicht zur Ausgabe")
+    rc, out = installieren()
+    Path("/tmp/install-1b.log").write_text(out)
+    pruefe(rc == 0, "I1b", f"zweiter Lauf Exit {rc}:\n{out[-3000:]}")
+    m = re.search(r"Einmal-Passwort: (\S{12}) ", out)
+    pruefe(m is not None and m.group(1) == einmal, "I1b", "Ausgabe nennt nicht dasselbe Einmal-Passwort")
+    pruefe(im_volume(config, "cat", "/v/einmal-passwort") == vorher, "I1b", "Datei einmal-passwort verändert")
+    schritt("I1b", "zweiter Lauf vor der Anmeldung: dasselbe Einmal-Passwort, Datei unverändert")
+
+
 def i3(web, einmal):
     s, d = web.anmelden(einmal)
     pruefe(s == 200 and d.get("passwort_setzen") is True, "I3", f"Anmeldung mit Einmal-Passwort: {s} {d}")
@@ -222,9 +253,9 @@ def i3(web, einmal):
     pruefe(s == 401, "I3", f"Einmal-Passwort nach dem eigenen: {s} statt 401")
     s, d = web.anmelden(eigen)
     pruefe(s == 200 and d.get("passwort_setzen") is False, "I3", f"Anmeldung mit eigenem Passwort: {s} {d}")
-    rc, out = befehl(["docker", "run", "--rm", "--network", "none", "-v", "cme_config:/c:ro", "--entrypoint", "ls",
-                      f"{REGISTRY}/twiederh/cme-web:{ALT}", "/c"])
-    pruefe(rc == 0 and "einmal-passwort" not in out.split(), "I3", f"Datei einmal-passwort noch da: {out}")
+    dateien = im_volume(volume_von("cme-anlage-web", "/data/asterisk"), "ls", "/v").split()
+    pruefe("cme-web.db" in dateien and "einmal-passwort" not in dateien, "I3",
+           f"im Volume config: {dateien} (verlangt: cme-web.db da, einmal-passwort weg)")
     schritt("I3", "Anmeldung mit Einmal-Passwort, eigenes gesetzt, Einmal-Passwort danach abgelehnt (401)")
     return eigen
 
@@ -283,6 +314,10 @@ def i5(web, eigen):
 
 
 def i6(web, eigen):
+    config = volume_von("cme-anlage-web", "/data/asterisk")
+    aufnahmen = volume_von("cme-anlage-web", "/data/aufnahme")
+    pruefe({"21", "22"} <= web.anschluesse(), "I6", "vorher: Anschlüsse 21/22 fehlen")
+    pruefe("kaputt-war-hier" not in im_volume(config, "ls", "/v").split(), "I6", "Markierung schon vorher da")
     quelle(KAPUTT, NEU, ALT)
     s, d = agent("POST", "/update", {"version": KAPUTT}, frist=120)
     pruefe(s == 202, "I6", f"Update auf kaputt: {s} {d}")
@@ -297,8 +332,15 @@ def i6(web, eigen):
     pruefe(warten(web.gesund, 120), "I6", "/healthz nach dem Zurück")
     s, d = web.anmelden(eigen)
     pruefe(s == 200, "I6", f"Anmeldung nach dem Zurück: {s} {d}")
-    pruefe({"21", "22"} <= web.anschluesse(), "I6", "Anschlüsse 21/22 nach dem Zurück weg")
-    schritt("I6", "Update auf kaputt → automatisch zurück auf neu, gesund, Anschlüsse 21 und 22 da")
+    # Die kaputte Version lief wirklich und hat Anschluss 22 gelöscht (Spur im Volume aufnahmen, nicht gesichert) …
+    spur = im_volume(aufnahmen, "cat", "/v/kaputt-lief")
+    pruefe("geloescht=1" in spur, "I6", f"kaputte Version hat die Daten nicht geändert: {spur!r}")
+    # … und das Zurück hat den Stand der Sicherung wiederhergestellt. Das kaputte Image hat kein tar: Ein Einspielen
+    # damit wäre gescheitert, gelungen ist es also mit dem Image der Version neu.
+    pruefe({"21", "22"} <= web.anschluesse(), "I6", "Anschlüsse 21/22 nach dem Zurück nicht wieder da")
+    pruefe("kaputt-war-hier" not in im_volume(config, "ls", "/v").split(), "I6", "Markierung der kaputten Version noch da")
+    schritt("I6", "Update auf kaputt (löschte Anschluss 22) → automatisch zurück auf neu, gesund, 22 wieder da, "
+            "Markierung weg, Einspielen ohne das kaputte Image")
 
 
 def i7(web, eigen):
@@ -333,6 +375,7 @@ def main():
     beginn = time.monotonic()
     try:
         web, einmal = i1()
+        i1b(einmal)
         eigen = i3(web, einmal)
         i2(web)
         i4()

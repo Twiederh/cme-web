@@ -5,8 +5,11 @@
 #   tests/installation/los.sh            alles, danach wegräumen
 #   BLEIBT=1 tests/installation/los.sh   danach stehen lassen (wegräumen: tests/installation/los.sh --weg)
 # Alles heißt cmeinst-*: Container cmeinst-registry, cmeinst-server, Netz cmeinst-netz, Volumes cmeinst-*.
-# Versionen: „alt“, „neu“ (cme-web mit Label cmeinst.version=neu) und „kaputt“ (cme-web beendet sich sofort), als
+# Versionen: „alt“, „neu“ (cme-web mit Label cmeinst.version=neu) und „kaputt“ (cme-web ändert Daten, endet mit
+# Exit 1 und hat kein tar, tests/installation/kaputt/), als
 # Image-Tags je ein fester 40-stelliger SHA. Protokolle: $LOGS (Standard /tmp/cmeinst).
+# Festes Netz 172.28.250.0/24 (Registry .2, Server .3): Gibt es auf dem Rechner schon ein Docker-Netz oder eine Route
+# in diesem Bereich, scheitert `docker network create` – dann NETZ unten ändern.
 cd "$(dirname "$0")/../.." || exit 1
 LOGS=${LOGS:-/tmp/cmeinst}
 NETZ=172.28.250
@@ -17,6 +20,7 @@ ALT=$(sha alt); NEU=$(sha neu); KAPUTT=$(sha kaputt)
 # Bild im Repo : Name in der Registry
 BILDER="web:cme-web voicemail:cme-voicemail kamailio:cme-kamailio rtpengine:cme-rtpengine relay:cme-push-relay recorder:cme-recorder"
 
+# Standard-Aufräumen behält die gebauten cmeinst-*-Images als Cache für den nächsten Lauf, --weg entfernt auch sie.
 weg() {
     docker rm -f cmeinst-server cmeinst-registry cmeinst-pruefer >/dev/null 2>&1
     docker network rm cmeinst-netz >/dev/null 2>&1
@@ -24,7 +28,12 @@ weg() {
     docker rmi cmeinst-neu:web cmeinst-kaputt:web >/dev/null 2>&1
     return 0
 }
-if [ "${1:-}" = --weg ]; then weg; exit 0; fi
+if [ "${1:-}" = --weg ]; then
+    weg
+    docker rmi cmeinst-web cmeinst-voicemail cmeinst-kamailio cmeinst-rtpengine cmeinst-relay cmeinst-recorder \
+        cmeinst-server >/dev/null 2>&1
+    exit 0
+fi
 weg
 [ "${BLEIBT:-}" ] || trap weg EXIT
 trap 'exit 130' INT TERM
@@ -38,13 +47,12 @@ bauen() {   # bauen <name> <ordner>
 bauen web . ; bauen voicemail ./asterisk ; bauen kamailio ./kamailio ; bauen rtpengine ./rtpengine
 bauen relay ./push-relay ; bauen recorder ./recorder ; bauen server tests/installation
 printf 'FROM cmeinst-web\nLABEL cmeinst.version=neu\n' | docker build -q -t cmeinst-neu:web - >/dev/null || exit 1
-printf 'FROM cmeinst-web\nCMD ["python", "-c", "raise SystemExit(\\"kaputt\\")"]\n' \
-    | docker build -q -t cmeinst-kaputt:web - >/dev/null || exit 1
+docker build -q -t cmeinst-kaputt:web tests/installation/kaputt >/dev/null || exit 1
 
 echo "Registry und Server …"
 docker network create --subnet "$NETZ.0/24" cmeinst-netz >/dev/null || exit 1
 docker run -d --name cmeinst-registry --network cmeinst-netz --ip "$NETZ.2" \
-    -v cmeinst-registry-daten:/var/lib/registry registry:2 >/dev/null || exit 1
+    -v cmeinst-registry-daten:/var/lib/registry registry:2.8.3 >/dev/null || exit 1
 docker run -d --privileged --init --name cmeinst-server --hostname cmeinst-server --network cmeinst-netz --ip "$SERVER" \
     -e DOCKER_REGISTRY="$REGISTRY" -v cmeinst-server-docker:/var/lib/docker \
     -v "$PWD/installation:/installation:ro" -v "$PWD/tests/installation:/test:ro" cmeinst-server >/dev/null || exit 1

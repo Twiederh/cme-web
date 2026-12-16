@@ -338,6 +338,8 @@ neu_aufrufe = w.docker_aufrufe()[n:]
 check(neu_aufrufe[0] == compose(w, "stop", "web", "asterisk", "kamailio", "rtpengine", "relay"), "Zurück: erst anhalten")
 check(neu_aufrufe[1][:2] == ["run", "--rm"] and neu_aufrufe[1][-5:-1] == ["sh", "-c", agent.EINSPIELEN_SH, "sh"]
       and "cme_config:/q/config" in neu_aufrufe[1], "Zurück: Sicherung eingespielt")
+check(f"ghcr.io/twiederh/cme-web:{ALT}" in neu_aufrufe[1] and not any(NEU in x for x in neu_aufrufe[1]),
+      "Zurück: Einspielen mit dem Image der Version aus der Sicherung (alt), nicht dem laufenden (neu)")
 check((w.ziel / "docker-compose.yml").read_bytes() == COMPOSE_ALT and w.env()["IMAGE_TAG"] == ALT
       and oct((w.ziel / ".env").stat().st_mode & 0o777) == "0o600", "Zurück: alte Compose-Datei und alter Tag")
 check(neu_aufrufe[2] == compose(w, "up", "-d", "web", "asterisk", "kamailio", "rtpengine", "relay")
@@ -354,6 +356,9 @@ check(a["zustand"] == "fehler" and "zurück auf aaaaaaa" in a["meldung"].lower()
 check((w.ziel / "docker-compose.yml").read_bytes() == COMPOSE_ALT and w.env()["IMAGE_TAG"] == ALT,
       "nach Fehlschlag: alte Compose-Datei, alter Tag")
 check(any(x[:2] == ["run", "--rm"] and agent.EINSPIELEN_SH in x for x in w.docker_aufrufe()), "Sicherung eingespielt")
+einsp = [x for x in w.docker_aufrufe() if x[:2] == ["run", "--rm"] and agent.EINSPIELEN_SH in x][0]
+check(f"ghcr.io/twiederh/cme-web:{ALT}" in einsp and not any(NEU in x for x in einsp),
+      "automatisch zurück: Einspielen mit dem Image der alten Version, nicht dem der gescheiterten")
 check(len([e for e in w.log if e[0] == "gesund"]) == 2 * agent.GESUND_WARTEN // agent.GESUND_TAKT,
       "Healthcheck bis 300 s, nach dem Zurück erneut")
 check(not any(x[:2] == ["run", "-d"] for x in w.docker_aufrufe()), "kein Nachfolger nach Fehlschlag")
