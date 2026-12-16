@@ -57,6 +57,16 @@
       </form>
     </details>
   </div>
+
+  <div id="neu-wrap" hidden>
+    <p class="sub">Bitte ein eigenes Passwort setzen (mindestens 10 Zeichen).</p>
+    <form id="neu">
+      <div id="n0-wrap" hidden><label for="n0">Einmal-Passwort</label><input id="n0" type="password" autocomplete="off"></div>
+      <label for="n1">Neues Passwort</label><input id="n1" type="password" autocomplete="new-password" minlength="10" required>
+      <label for="n2">Neues Passwort wiederholen</label><input id="n2" type="password" autocomplete="new-password" minlength="10" required>
+      <button class="primary" type="submit">Passwort speichern</button>
+    </form>
+  </div>
 </main>
 
 <script>
@@ -65,8 +75,18 @@ const next = params.get("next") || "/";
 const showErr = (t) => { const e = document.getElementById("err"); e.textContent = t; e.hidden = !t; };
 if (params.get("error")) showErr(params.get("error"));
 
+let altesPasswort = "";
+function zeigeNeu() {
+  ["providers", "local-wrap"].forEach((id) => { document.getElementById(id).hidden = true; });
+  document.querySelector("p.sub").hidden = true;
+  document.getElementById("neu-wrap").hidden = false;
+  document.getElementById("n0-wrap").hidden = !!altesPasswort;
+  document.getElementById("n1").focus();
+}
+
 (async () => {
   const info = await (await fetch("/api/auth/info")).json();
+  if (info.passwort_setzen) { zeigeNeu(); return; }
   if (!info.enabled || info.user) { location.replace(next); return; }
   const box = document.getElementById("providers");
   info.providers.forEach((p, i) => {
@@ -93,8 +113,22 @@ document.getElementById("local").addEventListener("submit", async (e) => {
     body: JSON.stringify({ username: f.username.value, password: f.password.value, next }),
   });
   const j = await r.json().catch(() => ({}));
-  if (j.ok) location.replace(j.next || "/");
+  if (j.ok && j.passwort_setzen) { altesPasswort = f.password.value; showErr(""); zeigeNeu(); }
+  else if (j.ok) location.replace(j.next || "/");
   else { showErr(j.error || "Anmeldung fehlgeschlagen"); f.password.value = ""; f.password.focus(); }
+});
+
+document.getElementById("neu").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const n1 = document.getElementById("n1").value, n2 = document.getElementById("n2").value;
+  if (n1 !== n2) { showErr("Die beiden Passwörter sind nicht gleich."); return; }
+  const r = await fetch("/api/auth/passwort", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ alt: altesPasswort || document.getElementById("n0").value, neu: n1 }),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (j.ok) location.replace(next);
+  else showErr(j.error || "Passwort konnte nicht gespeichert werden");
 });
 </script>
 </body>
