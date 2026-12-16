@@ -32,8 +32,8 @@ zipfile.ZipFile(io.BytesIO(d)).extractall('/opt/vosk')" "$VOSK_MODELL" "$VOSK_SH
 
 COPY --from=lego /lego-bin /usr/local/bin/lego
 # Docker-CLI mit Compose-Plugin für den Dienste-Agent (agent.py, nur im Dienst agent der Installation benutzt)
-COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
-COPY --from=docker:27-cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
+COPY --from=docker:27.5.1-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker:27.5.1-cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
 RUN docker --version && docker compose version
 COPY *.py ./
 COPY static ./static

@@ -75,8 +75,8 @@ DB_PFAD = "/data/asterisk/cme-web.db"
 SICHERUNG_DB = "/data/asterisk/sicherung.db"
 VACUUM_CODE = ("import os, sqlite3, sys\n"
                f"q, z = {DB_PFAD!r}, {SICHERUNG_DB!r}\n"
-               "if not os.path.exists(q): sys.exit(3)\n"
                "if os.path.exists(z): os.remove(z)\n"
+               "if not os.path.exists(q): sys.exit(3)\n"
                "c = sqlite3.connect(q)\n"
                "c.execute('VACUUM INTO ?', (z,))\n"
                "c.close()\n")
@@ -222,9 +222,28 @@ def holen(adresse):
     return Path(adresse).read_bytes()
 
 
+_REGISTRY_TOKEN = {}          # Repo → (Token, Zeit); ghcr-Tokens gelten einige Minuten
+_REGISTRY_FEHLER = {}         # Host → (Zeit, Ausnahme); Netzfehler nicht bei jedem Image neu abwarten
+TOKEN_GILT = 240
+FEHLER_GILT = 60
+
+
 def registry_pruefen(prefix, name, tag):
     """Gibt es <prefix>/<name>:<tag>? ghcr.io anonym mit Token, andere Registries (Tests) ohne Anmeldung."""
     host, _, pfad = prefix.partition("/")
+    fehler = _REGISTRY_FEHLER.get(host)
+    if fehler and time.monotonic() - fehler[0] < FEHLER_GILT:
+        raise fehler[1]
+    try:
+        return _registry_abfragen(host, pfad, name, tag)
+    except urllib.error.HTTPError:
+        raise
+    except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+        _REGISTRY_FEHLER[host] = (time.monotonic(), e)
+        raise
+
+
+def _registry_abfragen(host, pfad, name, tag):
     repo = f"{pfad}/{name}" if pfad else name
     schema = "http" if os.environ.get("AGENT_REGISTRY_HTTP") == "1" else "https"
     kopf = {"User-Agent": UA,
@@ -234,16 +253,21 @@ def registry_pruefen(prefix, name, tag):
                                  "application/vnd.oci.image.manifest.v1+json"))}
     try:
         if host == "ghcr.io":
-            req = urllib.request.Request(f"https://ghcr.io/token?scope=repository:{repo}:pull",
-                                         headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=20) as r:
-                kopf["Authorization"] = "Bearer " + json.loads(r.read())["token"]
+            token, zeit = _REGISTRY_TOKEN.get(repo, ("", 0.0))
+            if not token or time.monotonic() - zeit > TOKEN_GILT:
+                req = urllib.request.Request(f"https://ghcr.io/token?scope=repository:{repo}:pull",
+                                             headers={"User-Agent": UA})
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    token = json.loads(r.read())["token"]
+                _REGISTRY_TOKEN[repo] = (token, time.monotonic())
+            kopf["Authorization"] = "Bearer " + token
         req = urllib.request.Request(f"{schema}://{host}/v2/{repo}/manifests/{tag}", headers=kopf, method="HEAD")
         with urllib.request.urlopen(req, timeout=20):
             return True
     except urllib.error.HTTPError as e:
         if 400 <= e.code < 500:
             return False
+        _REGISTRY_FEHLER[host] = (time.monotonic(), e)
         raise
 
 
@@ -331,22 +355,45 @@ class Agent:
     # -- Aufträge --------------------------------------------------------------------------------------------
 
     def _auftraege_laden(self):
+        """Stand nach einem Neustart: Laufende Aufträge sind abgebrochen. Wurde ein Update oder Zurück nach der
+        Sicherung unterbrochen (vorige.json mit "unterbrochen"), spielt ein neuer Auftrag die Sicherung ein, noch
+        vor den wartenden Aufträgen."""
         try:
             liste = json.loads(self.auftraege_datei.read_text())
         except (FileNotFoundError, ValueError):
-            return []
+            liste = []
+        vorige = self._vorige() or {}
+        unterbrochen = bool(vorige.get("unterbrochen"))
+        wartend = []
         for a in liste:
             if a.get("zustand") == "läuft":
                 a["zustand"] = "fehler"
-                a["meldung"] = "Der Agent wurde während des Auftrags neu gestartet."
+                if unterbrochen and a.get("art") in ("update", "zurueck"):
+                    was = "Update" if a["art"] == "update" else "Zurück"
+                    a["meldung"] = f"{was} unterbrochen, spiele Sicherung {vorige.get('sicherung')} ein"
+                else:
+                    a["meldung"] = "Der Agent wurde während des Auftrags neu gestartet."
             elif a.get("zustand") == "wartet":
-                self._schlange.put(a["id"])
+                wartend.append(a["id"])
         self._auftraege = liste
+        if unterbrochen:
+            self.auftrag_anlegen("zurueck", automatisch=True)
+        for aid in wartend:
+            self._schlange.put(aid)
         self._speichern()
-        return liste
+        return self._auftraege
+
+    def _kuerzen(self):
+        """Höchstens AUFTRAEGE_BEHALTEN Aufträge; entfernt werden nur abgeschlossene, die ältesten zuerst."""
+        while len(self._auftraege) > AUFTRAEGE_BEHALTEN:
+            alt = next((a for a in self._auftraege if a.get("zustand") in ("fertig", "fehler")), None)
+            if alt is None:
+                break
+            self._auftraege.remove(alt)
 
     def _speichern(self):
-        daten = json.dumps(self._auftraege[-AUFTRAEGE_BEHALTEN:], ensure_ascii=False, indent=1).encode()
+        self._kuerzen()
+        daten = json.dumps(self._auftraege, ensure_ascii=False, indent=1).encode()
         _atomar_schreiben(self.auftraege_datei, daten, 0o600)
 
     def _auftrag(self, aid):
@@ -421,6 +468,12 @@ class Agent:
         except (FileNotFoundError, ValueError):
             return None
 
+    def _vorige_schreiben(self, daten):
+        if daten is None:
+            self.vorige_datei.unlink(missing_ok=True)
+        else:
+            _atomar_schreiben(self.vorige_datei, json.dumps(daten).encode(), 0o600)
+
     def _aufraeumen(self):
         namen = self.sicherungen_liste()
         geschuetzt = (self._vorige() or {}).get("sicherung")
@@ -431,9 +484,10 @@ class Agent:
     def _sicherung_anlegen(self, aid):
         env = env_lesen(self.env_datei)
         bild = self._bild(env)
+        kurz = re.sub(r"[^0-9a-f]", "", env["IMAGE_TAG"][:7].lower()) or "unbekannt"
         t = datetime.now()
         while True:
-            name = f"{t:%Y%m%d-%H%M%S}-{env['IMAGE_TAG'][:7].lower()}.tar.gz"
+            name = f"{t:%Y%m%d-%H%M%S}-{kurz}.tar.gz"
             if not (self.sicherungen / name).exists():
                 break
             t += timedelta(seconds=1)
@@ -519,6 +573,16 @@ class Agent:
         if fehlt:
             raise Fehler("Für diese Version fehlen Images: " + ", ".join(fehlt))
         name = self._sicherung_anlegen(aid)
+        vorher = self._vorige()
+        # Zwischenstand vor dem ersten Eingriff: Stirbt der Agent ab hier, spielt er beim Start die Sicherung ein.
+        self._vorige_schreiben({"tag": alt_tag, "sicherung": name, "version": sha, "unterbrochen": True})
+        try:
+            self._update_ausfuehren(aid, sha, alt_tag, name)
+        except Fehler:
+            self._vorige_schreiben(vorher)
+            raise
+
+    def _update_ausfuehren(self, aid, sha, alt_tag, name):
         self._schritt(aid, "Compose-Datei laden")
         try:
             inhalt = self.github(compose_adresse(sha))
@@ -542,8 +606,7 @@ class Agent:
         elif not self._gesund_warten(aid):
             grund = f"cme-web meldete sich nach dem Update nicht binnen {GESUND_WARTEN} s"
         else:
-            _atomar_schreiben(self.vorige_datei,
-                              json.dumps({"tag": alt_tag, "sicherung": name, "version": sha}).encode(), 0o600)
+            self._vorige_schreiben({"tag": alt_tag, "sicherung": name, "version": sha, "unterbrochen": False})
             self._version_merken(sha)
             self._schritt(aid, "Agent erneuern")
             self._nachfolger_starten()
@@ -562,7 +625,12 @@ class Agent:
         vorige = self._vorige()
         if not vorige:
             raise Fehler("Keine vorige Version bekannt")
-        self._einspielen(aid, vorige["sicherung"])
+        self._vorige_schreiben(dict(vorige, unterbrochen=True))
+        try:
+            self._einspielen(aid, vorige["sicherung"])
+        except Fehler:
+            self._vorige_schreiben(dict(vorige, unterbrochen=False))   # kein Wiederholen in Schleife beim Start
+            raise
         self.vorige_datei.unlink(missing_ok=True)
         self._version_merken(vorige.get("tag", ""))
         gesund = self._gesund_warten(aid)
@@ -725,6 +793,14 @@ class Agent:
                 sha = self._koerper(environ).get("version")
                 if not isinstance(sha, str) or not SHA.fullmatch(sha):
                     return 400, {"fehler": "Version muss ein vollständiger Commit-SHA sein"}
+                if sha == env_lesen(self.env_datei).get("IMAGE_TAG"):
+                    return 400, {"fehler": "Diese Version läuft bereits."}
+                try:
+                    bekannt = {v["sha"] for v in self.versionen_holen(frisch=True)}
+                except Exception as e:  # noqa: BLE001
+                    return 502, {"fehler": f"Versionen nicht abrufbar: {e}"}
+                if sha not in bekannt:
+                    return 400, {"fehler": "Unbekannte Version"}
                 return 202, {"auftrag": self.auftrag_anlegen("update", version=sha)["id"]}
             if pfad == "/zurueck":
                 nur("POST")
@@ -781,7 +857,8 @@ class Agent:
         def arbeit():
             vorher = self._module(env_lesen(self.env_datei))
             env_setzen(self.env_datei, {"COMPOSE_PROFILES": ",".join(an)})
-            status = self._ausfuehren(self.compose("up", "-d", "--remove-orphans"), "Start")
+            dienste = self._dienste_ohne_agent(env_lesen(self.env_datei))
+            status = self._ausfuehren(self.compose("up", "-d", "--remove-orphans", "--no-deps", *dienste), "Start")
             # Dienste ausgeschalteter Module: --remove-orphans entfernt sie je nach Compose-Version nicht.
             aus = [MODULE[m] for m in vorher if m not in an]
             if aus and status[0] == 200:
@@ -806,7 +883,8 @@ class Agent:
 
         def arbeit():
             env_setzen(self.env_datei, werte)
-            return self._ausfuehren(self.compose("up", "-d"), "Start")
+            dienste = self._dienste_ohne_agent(env_lesen(self.env_datei))
+            return self._ausfuehren(self.compose("up", "-d", *dienste), "Start")
         return self._exklusiv(arbeit)
 
 

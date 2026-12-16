@@ -44,6 +44,8 @@ class Welt:
         self.fehlende = set()          # (bild, sha), die es nicht gibt
         self.tag_beim_pull = None
         self.tag_bei_sicherung = []
+        self.vorige_beim_pull = None
+        self.commits = [{"sha": NEU, "commit": {"message": "Neu", "committer": {"date": "2026-12-16T12:00:00Z"}}}]
         self.agent = agent.Agent(self.ziel, TOKEN, self.docker, self.github, self.registry,
                                  gesund=self.gesund, schlafen=lambda s: None)
 
@@ -66,6 +68,8 @@ class Welt:
             return 0, ""
         if "pull" in args:
             self.tag_beim_pull = self.env()["IMAGE_TAG"]
+            v = self.ziel / "agent" / "vorige.json"
+            self.vorige_beim_pull = json.loads(v.read_text()) if v.exists() else None
             return self.pull_rc, "pull kaputt" if self.pull_rc else ""
         if "ps" in args:
             return 0, ('{"ID":"0123456789ab","Service":"web","State":"running","Status":"Up 2 hours",'
@@ -83,8 +87,6 @@ class Welt:
         if adresse.endswith("/installation/docker-compose.yml"):
             return COMPOSE_NEU
         return json.dumps(self.commits).encode()
-
-    commits = []
 
     def registry(self, bild, sha):
         return (bild, sha) not in self.fehlende
@@ -198,10 +200,12 @@ check(s == 200 and r["module"] == ["sprache", "abschrift"], "Module gesetzt")
 check(w.env()["COMPOSE_PROFILES"] == "sprache,abschrift", ".env: COMPOSE_PROFILES=sprache,abschrift")
 check((w.ziel / ".env").read_text() == env_vorher.replace("COMPOSE_PROFILES=\n", "COMPOSE_PROFILES=sprache,abschrift\n"),
       ".env: übrige Zeilen unverändert")
-check(w.docker_aufrufe()[-1] == compose(w, "up", "-d", "--remove-orphans"), "Module: up -d --remove-orphans")
+KERN_OHNE_AGENT = ["web", "asterisk", "kamailio", "rtpengine", "relay"]
+check(w.docker_aufrufe()[-1] == compose(w, "up", "-d", "--remove-orphans", "--no-deps", *KERN_OHNE_AGENT, "sprache",
+                                        "whisper"), "Module: up -d --remove-orphans --no-deps mit Dienstliste")
 s, _ = w.anfrage("PUT", "/module", {"an": ["sprache"]})
-check(w.docker_aufrufe()[-2:] == [compose(w, "up", "-d", "--remove-orphans"), compose(w, "rm", "-f", "-s", "whisper")],
-      "Modul aus: Dienst wird entfernt")
+check(w.docker_aufrufe()[-2:] == [compose(w, "up", "-d", "--remove-orphans", "--no-deps", *KERN_OHNE_AGENT, "sprache"),
+                                  compose(w, "rm", "-f", "-s", "whisper")], "Modul aus: Dienst wird entfernt")
 
 # --- Umgebung ---
 env_vorher = (w.ziel / ".env").read_text()
@@ -215,7 +219,7 @@ s, _ = w.anfrage("PUT", "/umgebung", {"SMTP_HOST": "smtp.beispiel.test", "SMTP_P
 check(s == 200, "Umgebung gültig: 200")
 check((w.ziel / ".env").read_text() == env_vorher.replace("SIP_DOMAIN=192.168.1.50", "SIP_DOMAIN=anlage.test")
       + "SMTP_HOST=smtp.beispiel.test\nSMTP_PORT=587\n", "Umgebung: Werte in .env, andere Zeilen unverändert")
-check(w.docker_aufrufe()[-1] == compose(w, "up", "-d"), "Umgebung: up -d")
+check(w.docker_aufrufe()[-1] == compose(w, "up", "-d", *KERN_OHNE_AGENT, "sprache"), "Umgebung: up -d mit Dienstliste")
 
 # --- 409, solange ein Auftrag läuft ---
 w.agent._sperre.acquire()
@@ -264,6 +268,16 @@ w = Welt()
 for body in ({"version": "abc"}, {"version": NEU.upper()}, {}):
     s, _ = w.anfrage("POST", "/update", body)
     check(s == 400, f"Update {body}: 400")
+s, r = w.anfrage("POST", "/update", {"version": ALT})
+check(s == 400 and r["fehler"] == "Diese Version läuft bereits.", "Update auf laufende Version: 400")
+s, r = w.anfrage("POST", "/update", {"version": "f" * 40})
+check(s == 400 and r["fehler"] == "Unbekannte Version", "Update auf Commit außerhalb von main: 400")
+w.fehlende = {("cme-kamailio", NEU)}
+s, r = w.anfrage("POST", "/update", {"version": NEU})
+check(s == 400 and r["fehler"] == "Unbekannte Version", "Update auf Commit mit fehlendem Image: 400")
+w.fehlende = set()
+check(w.docker_aufrufe() == [] and json.loads((w.ziel / "agent" / "auftraege.json").read_text()) == [],
+      "abgelehnte Updates: kein Auftrag, kein docker-Aufruf")
 s, r = w.anfrage("POST", "/update", {"version": NEU})
 check(s == 202, "Update angenommen: 202")
 a = w.warten(r["auftrag"])
@@ -274,7 +288,7 @@ for art, x, _ in w.log:
         reihe.append("vacuum")
     elif art == "docker" and x[:1] == ["run"] and "-czf" in x:
         reihe.append("sicherung")
-    elif art == "github":
+    elif art == "github" and x.endswith("/docker-compose.yml"):
         reihe.append("compose-datei")
     elif art == "docker" and "pull" in x:
         reihe.append("pull")
@@ -286,10 +300,13 @@ for art, x, _ in w.log:
         reihe.append("nachfolger")
 check(reihe == ["vacuum", "sicherung", "compose-datei", "pull", "up", "gesund", "nachfolger"], f"Update-Reihenfolge {reihe}")
 check(w.tag_bei_sicherung == [ALT] and w.tag_beim_pull == NEU, "Sicherung mit altem Tag, pull mit neuem IMAGE_TAG")
+check(w.vorige_beim_pull and w.vorige_beim_pull["unterbrochen"] is True and w.vorige_beim_pull["tag"] == ALT
+      and w.vorige_beim_pull["sicherung"].endswith("-aaaaaaa.tar.gz"), "Zwischenstand vor dem ersten Eingriff gemerkt")
+check(not any("agent" in x for x in w.docker_aufrufe() if "up" in x), "agent steht in keiner up-Liste")
 up = [x for x in w.docker_aufrufe() if x[5:7] == ["up", "-d"]][0]
 check(up == compose(w, "up", "-d", "web", "asterisk", "kamailio", "rtpengine", "relay"), "up -d ohne agent")
 check([e[1] for e in w.log if e[0] == "gesund"] == ["http://172.30.5.11:8080/healthz"], "Healthcheck an .11:8080")
-check([e[1] for e in w.log if e[0] == "github"]
+check([e[1] for e in w.log if e[0] == "github" and e[1].endswith(".yml")]
       == [f"https://raw.githubusercontent.com/Twiederh/cme-web/{NEU}/installation/docker-compose.yml"],
       "Compose-Datei des SHA geladen")
 check((w.ziel / "docker-compose.yml").read_bytes() == COMPOSE_NEU and w.env()["IMAGE_TAG"] == NEU,
@@ -306,7 +323,7 @@ check(vac[:9] == compose(w, "exec", "-T", "web", "python") and "VACUUM INTO" in 
 check(compose(w, "exec", "-T", "web", "rm", "-f", "/data/asterisk/sicherung.db") in w.docker_aufrufe(),
       "Kopie der Datenbank danach gelöscht")
 vorige = json.loads((w.ziel / "agent" / "vorige.json").read_text())
-check(vorige["tag"] == ALT and vorige["sicherung"] == a["schritte"][2].removeprefix("Sicherung "),
+check(vorige["tag"] == ALT and vorige["unterbrochen"] is False and vorige["sicherung"] == a["schritte"][2].removeprefix("Sicherung "),
       "vorige Version gemerkt")
 check(json.loads((w.ziel / "agent" / "auftraege.json").read_text())[-1]["zustand"] == "fertig", "auftraege.json")
 s, r = w.anfrage("GET", "/status")
@@ -341,6 +358,7 @@ check(len([e for e in w.log if e[0] == "gesund"]) == 2 * agent.GESUND_WARTEN // 
       "Healthcheck bis 300 s, nach dem Zurück erneut")
 check(not any(x[:2] == ["run", "-d"] for x in w.docker_aufrufe()), "kein Nachfolger nach Fehlschlag")
 check(not (w.ziel / "agent" / "vorige.json").exists(), "keine vorige Version nach Fehlschlag")
+check(not any("agent" in x for x in w.docker_aufrufe() if "up" in x), "agent auch beim Zurück in keiner up-Liste")
 
 # --- pull scheitert → nichts eingespielt, alte Dateien ---
 w = Welt(pull_rc=1)
@@ -349,14 +367,7 @@ a = w.warten(r["auftrag"])
 check(a["zustand"] == "fehler" and "pull kaputt" in a["meldung"], "pull-Fehler gemeldet")
 check((w.ziel / "docker-compose.yml").read_bytes() == COMPOSE_ALT and w.env()["IMAGE_TAG"] == ALT
       and not any(x[5:7] == ["up", "-d"] for x in w.docker_aufrufe()), "pull-Fehler: alte Dateien, kein Start")
-
-# --- Image fehlt → nichts geändert ---
-w = Welt()
-w.fehlende = {("cme-kamailio", NEU)}
-s, r = w.anfrage("POST", "/update", {"version": NEU})
-a = w.warten(r["auftrag"])
-check(a["zustand"] == "fehler" and "cme-kamailio" in a["meldung"] and w.docker_aufrufe() == [],
-      "fehlendes Image: Fehler ohne docker-Aufruf")
+check(not (w.ziel / "agent" / "vorige.json").exists(), "pull-Fehler: Zwischenstand wieder entfernt")
 
 # --- Update und Sicherung gleichzeitig: nacheinander ---
 w = Welt()
@@ -390,6 +401,15 @@ check([n_ for n_ in namen if n_.endswith(".tar.gz")] == alt[2:] + [a["sicherung"
       "älteste Sicherungen gelöscht, 5 bleiben")
 check(a["sicherung"].endswith(f"-{ALT[:7]}.tar.gz"), "Name <Zeit>-<sha7>.tar.gz")
 
+w = Welt()
+agent.env_setzen(w.ziel / ".env", {"IMAGE_TAG": "zz!"})
+s, r = w.anfrage("POST", "/sicherung")
+a = w.warten(r["auftrag"])
+check(a["zustand"] == "fertig" and a["sicherung"].endswith("-unbekannt.tar.gz")
+      and agent.SICHERUNG_NAME.fullmatch(a["sicherung"]), f"Sicherungsname ohne Hex-Tag: {a.get('sicherung')}")
+check(agent.VACUUM_CODE.index("os.remove(z)") < agent.VACUUM_CODE.index("sys.exit(3)"),
+      "alte sicherung.db wird vor der Prüfung gelöscht")
+
 # --- Auftrag-Abfrage ---
 s, _ = w.anfrage("GET", "/auftrag/000000000000")
 s2, _ = w.anfrage("GET", "/auftrag/..%2F..%2Fetc")
@@ -408,5 +428,89 @@ a1 = w2.warten("111111111111")
 a2 = w2.warten("222222222222")
 check(a1["zustand"] == "fehler" and "neu gestartet" in a1["meldung"], "laufender Auftrag nach Neustart: fehler")
 check(a2["zustand"] == "fertig", "wartender Auftrag nach Neustart: ausgeführt")
+
+# --- Agent-Neustart mitten im Update: automatisch zurück ---
+w = Welt()
+s, r = w.anfrage("POST", "/sicherung")
+name = w.warten(r["auftrag"])["sicherung"]
+(w.ziel / "docker-compose.yml").write_bytes(COMPOSE_NEU)           # Stand mitten im Update
+agent.env_setzen(w.ziel / ".env", {"IMAGE_TAG": NEU})
+(w.ziel / "agent" / "vorige.json").write_text(json.dumps({"tag": ALT, "sicherung": name, "version": NEU,
+                                                          "unterbrochen": True}))
+(w.ziel / "agent" / "auftraege.json").write_text(json.dumps([
+    {"id": "333333333333", "art": "update", "zustand": "läuft", "schritte": [], "meldung": "", "version": NEU},
+    {"id": "444444444444", "art": "sicherung", "zustand": "wartet", "schritte": [], "meldung": ""}]))
+w3 = Welt.__new__(Welt)
+w3.__dict__.update(w.__dict__)
+w3.log = []
+w3.agent = agent.Agent(w.ziel, TOKEN, w3.docker, w3.github, w3.registry, gesund=w3.gesund, schlafen=lambda s: None)
+a3 = w3.warten("333333333333")
+check(a3["zustand"] == "fehler" and a3["meldung"] == f"Update unterbrochen, spiele Sicherung {name} ein",
+      f"unterbrochenes Update gemeldet: {a3['meldung']}")
+auto = [x for x in w3.agent._auftraege if x["art"] == "zurueck"]
+check(len(auto) == 1 and auto[0].get("automatisch") is True, "Zurück-Auftrag automatisch angelegt")
+check(w3.warten(auto[0]["id"])["zustand"] == "fertig", "automatisches Zurück fertig")
+check(w3.warten("444444444444")["zustand"] == "fertig", "wartende Sicherung danach ausgeführt")
+reihen = [e[2] for e in w3.log if e[0] == "docker"]
+check(reihen and reihen[0] == auto[0]["id"], "Zurück läuft vor den wartenden Aufträgen")
+check((w.ziel / "docker-compose.yml").read_bytes() == COMPOSE_ALT and w3.env()["IMAGE_TAG"] == ALT
+      and not (w.ziel / "agent" / "vorige.json").exists(), "nach dem Zurück: alte Version, kein Zwischenstand")
+
+# --- Registry: Token wiederverwenden, Fehler kurz merken ---
+import urllib.error, urllib.request
+
+
+class Antwort:
+    def __init__(self, daten=b""):
+        self.daten = daten
+
+    def read(self):
+        return self.daten
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+abrufe = []
+modus = {"fehler": False}
+
+
+def urlopen(req, timeout=None):
+    abrufe.append(req.full_url)
+    if modus["fehler"]:
+        raise urllib.error.URLError("Netz weg")
+    if "/token?" in req.full_url:
+        return Antwort(b'{"token": "t"}')
+    if req.full_url.endswith("/fehlt"):
+        raise urllib.error.HTTPError(req.full_url, 404, "nicht da", {}, None)
+    return Antwort()
+
+
+echt = urllib.request.urlopen
+urllib.request.urlopen = urlopen
+try:
+    check(agent.registry_pruefen("ghcr.io/twiederh", "cme-web", "x1") is True, "Registry: vorhanden")
+    check(agent.registry_pruefen("ghcr.io/twiederh", "cme-web", "fehlt") is False, "Registry: 404 → fehlt")
+    check(sum("/token?" in u for u in abrufe) == 1, "Registry: Token je Repo wiederverwendet")
+    modus["fehler"] = True
+    for _ in range(2):
+        try:
+            agent.registry_pruefen("registry.test:5000/cme", "cme-web", "x2")
+            check(False, "Registry-Fehler")
+        except urllib.error.URLError:
+            pass
+    check(sum("registry.test" in u for u in abrufe) == 1, "Registry: Fehler 60 s gemerkt, kein zweiter Abruf")
+finally:
+    urllib.request.urlopen = echt
+
+# --- Auftragsliste im Speicher begrenzt ---
+w = Welt()
+for _ in range(agent.AUFTRAEGE_BEHALTEN + 5):
+    s, r = w.anfrage("POST", "/sicherung")
+w.warten(r["auftrag"], frist=30)
+check(len(w.agent._auftraege) <= agent.AUFTRAEGE_BEHALTEN, "höchstens 50 Aufträge im Speicher")
 
 print("alle Prüfungen bestanden")
