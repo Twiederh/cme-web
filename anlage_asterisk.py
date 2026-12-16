@@ -926,6 +926,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     portal.register(app, router, demo, cfgdir)
     phoneapp.register(app, router, demo, cfgdir)
     acme.register(app, demo, cfgdir, Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push")))
+    import push_zentrale                 # B4: Schlüssel des zentralen Push-Dienstes, Überwachung, Ports von außen
+    push_zentrale.register(app, cfgdir, Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push"))).starten()
     traefik_dyn.aktualisieren(cfgdir)    # Installation: Router und Zertifikat für Traefik (sonst nichts)
     acme_haken_setzen(cfgdir)
     mobil, postfaecher = app.config["PHONEAPP_MOBILE"], app.config["VOICEMAIL"]
