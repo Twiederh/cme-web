@@ -933,6 +933,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     import dienste
     agent_url = os.environ.get("AGENT_URL", "").strip()
     abgleichen = modul.register(app, an, dienste.Client(agent_url, os.environ.get("AGENT_TOKEN", "")) if agent_url else None)
+    import setupstatus
+    setupstatus.register_anlage(app, an, cfgdir)    # Tab „Einrichtung“
     dienste.aus_umgebung(app, abgleichen)   # Karte „Dienste und Updates“ nur mit AGENT_URL (installation/)
 
     @app.get("/static/dienste.js")

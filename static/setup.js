@@ -11,7 +11,9 @@
   }
   const STATE = { ok: ["ok", "ok"], info: ["neutral", "Hinweis"], off: ["neutral", "aus"], manual: ["warn", "von Hand"],
                   warn: ["warn", "prüfen"], bad: ["bad", "fehlt"] };
-  const TABS = { voicemail: "Voicemail", recording: "Aufzeichnung", jitsi: "Jitsi", softphone: "Softphone" };
+  const TABS = { voicemail: "Voicemail", recording: "Aufzeichnung", jitsi: "Jitsi", softphone: "Softphone", anlage: "Anlage",
+                 module: "Module" };
+  const ohneCme = typeof META !== "undefined" && META.anlage === "asterisk";
   let rows = [], preview = null, loading = false, ts = 0;   // preview: {id, config}
 
   function counts() {
@@ -30,14 +32,15 @@
         <span class="right"><span class="muted" style="font-weight:400;font-size:12px">${ts ? "Stand " + new Date(ts * 1000).toLocaleTimeString("de-DE") : ""}</span>
           <button class="small" data-act="reload" ${loading ? "disabled" : ""}>Neu prüfen</button>
           <button class="small" data-act="dns" ${loading ? "disabled" : ""}>Mit DNS prüfen</button></span></h2>
-      <div class="body hint" style="padding-top:0">Prüft die Schritte für eine neue Umgebung. „Einrichten“ zeigt zuerst die Befehle für die CME;
-        übernommen wird erst auf Knopfdruck, gespeichert wie sonst über „Konfiguration speichern“.</div>
+      <div class="body hint" style="padding-top:0">${ohneCme
+        ? "Zeigt, ob die Anlage vollständig eingerichtet ist: Zertifikat, Leitungen, Notruf, Push und Server. „Öffnen“ führt zum Schritt, der noch fehlt."
+        : "Prüft die Schritte für eine neue Umgebung. „Einrichten“ zeigt zuerst die Befehle für die CME; übernommen wird erst auf Knopfdruck, gespeichert wie sonst über „Konfiguration speichern“."}</div>
       <table><thead><tr><th>Bereich</th><th>Schritt</th><th>Zustand</th><th>Details</th><th></th></tr></thead><tbody>
         ${rows.map(r => {
           const [cls, txt] = STATE[r.state] || ["neutral", r.state];
           const head = r.area !== area ? esc(r.area) : "";
           area = r.area;
-          const act = r.fix ? `<button class="small primary" data-fix="${esc(r.id)}">Einrichten</button>`
+          const act = r.link ? `<button class="small primary" data-link="${esc(r.link)}">Öffnen</button>` : r.fix ? `<button class="small primary" data-fix="${esc(r.id)}">Einrichten</button>`
                     : r.tab ? `<button class="small" data-tab-go="${esc(r.tab)}">Tab ${esc(TABS[r.tab] || r.tab)}</button>` : "";
           const pv = preview?.id === r.id ? `<tr><td></td><td colspan="4">
               <div class="muted" style="margin:4px 0">${esc(preview.target || "Befehle für die CME")}:</div>
@@ -68,6 +71,7 @@
     if (b.dataset.act === "reload") return load(false);
     if (b.dataset.act === "dns") return load(true);
     if (b.dataset.act === "close") { preview = null; return render(); }
+    if (b.dataset.link) { location.href = b.dataset.link; return; }
     if (b.dataset.tabGo) { location.hash = b.dataset.tabGo; return; }
     if (b.dataset.fix) {
       const j = await api(`/api/setup/fix/${encodeURIComponent(b.dataset.fix)}`, { method: "POST", body: "{}" });
