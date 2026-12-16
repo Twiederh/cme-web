@@ -55,6 +55,8 @@ Oberfläche und denselben Dateien.
 3. **Stereo mit MixMonitor-Option `D`** (zwei Kanäle verschachtelt, zeitgleich), Format `sln16`.
    - Geht `D` in Asterisk 20 nicht, werden es zwei Dateien mit `r()` und `t()`, und der Recorder gleicht die Längen an.
    - Das entscheidet die Umsetzung auf der Testanlage und schreibt es in den Bericht.
+   - Umsetzung abweichend: `D` gibt es in Asterisk 20.6 nicht (MixMonitor übergeht die Option still und schreibt mono).
+     Umgesetzt ist der Ausweichweg `r()`/`t()`; wo oben `bD` steht, gilt `b` mit `r()` und `t()`. Siehe Bericht.
 4. **Dateien liegen im Volume `aufnahmen`.**
    - Asterisk schreibt nach `/var/spool/asterisk/aufnahme`, der Recorder liest es als `/eingang`.
    - Die ID hat dasselbe Format wie mit CME (`JJJJMMTT-HHMMSS-xxxxxx`, `RE_ID`). So bleiben Tab, Apps und
