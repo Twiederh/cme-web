@@ -448,10 +448,11 @@ def von_pebble(z):
 
 
 def i9_vorbereiten(web, eigen):
-    """Nur das innere Netz des Servers, localhost und die eigene Adresse (Anfragen des Servers an HOST_IP:8080
-    kommen mit Absender HOST_IP an) gelten als Verwaltungsnetze: Das äußere Testnetz (Prüfer) ist öffentlich."""
+    """Nur das innere Netz des Servers und localhost gelten als Verwaltungsnetze: Das äußere Testnetz (Prüfer) ist
+    öffentlich. Die eigene Adresse (Anfragen des Servers an HOST_IP:8080 kommen mit Absender HOST_IP an, wie über
+    einen SSH-Tunnel) steht nicht in der Liste: cme-web nimmt sie immer dazu (VPS, Finding 1 der Fix-Welle)."""
     e = env()
-    netze = f"{e['NETZ']}.0/24,127.0.0.0/8,{e['HOST_IP']}/32"
+    netze = f"{e['NETZ']}.0/24,127.0.0.0/8"
     pruefe(agent_bereit(), "I9", "Agent antwortet nicht")
     s, d = agent("PUT", "/umgebung", {"VERWALTUNG_NETZE": netze}, frist=600)
     pruefe(s == 200, "I9", f"VERWALTUNG_NETZE setzen: {s} {d}")
@@ -470,8 +471,8 @@ def i9_vorbereiten(web, eigen):
     in_volume_schreiben(volume_von("cme-anlage-web", "/data/asterisk"), "pebble-ca.pem",
                         Path("/pebble/ca.pem").read_bytes())
     time.sleep(3)       # Traefik beobachtet die Datei, liest sie aber nicht im selben Augenblick
-    schritt("I9", f"vorbereitet: VERWALTUNG_NETZE={netze}, Traefik-Datei neu, aus dem Server über "
-            f"HOST_IP:8080 erreichbar (200, Anmeldung)")
+    schritt("I9", f"vorbereitet: VERWALTUNG_NETZE={netze} (ohne HOST_IP), Traefik-Datei mit HOST_IP/32, aus dem "
+            f"Server über HOST_IP:8080 erreichbar (200, Anmeldung)")
 
 
 def i10(web, eigen):
@@ -548,6 +549,8 @@ def i10(web, eigen):
 def i11_vorbereiten(web, eigen):
     s, d = web.anmelden(eigen)
     pruefe(s == 200, "I11", f"Anmeldung: {s} {d}")
+    s, d = web.ruf("GET", "/api/zugriff")
+    pruefe(s == 200 and d.get("zertifikat") is True, "I11", f"Zertifikat aus I10 nicht erkannt: {s} {d}")
     s, d = web.ruf("PUT", "/api/zugriff", {"extern": True, "passwort": eigen})
     pruefe(s == 400 and "zweiten Faktor" in d.get("error", ""), "I11", f"extern ohne Faktor: {s} {d} statt 400")
     s, d = web.ruf("POST", "/api/zugriff/totp/start", {})

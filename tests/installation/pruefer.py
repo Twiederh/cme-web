@@ -10,6 +10,7 @@ Umgebung: SERVER (Adresse des Servers).
 import base64
 import hashlib
 import hmac
+import http.cookiejar
 import json
 import os
 import ssl
@@ -89,21 +90,27 @@ def i11():
     url = f"https://{SERVER}/auth/local"
     s, d = ruf(url, "POST", {"username": "admin", "password": z["passwort"]})
     pruefe(s == 401 and d.get("totp") is True, f"I11: ohne Code {s} {d} statt 401 mit totp")
-    # direkt an :8080 mit gefälschtem X-Forwarded-For 127.0.0.1: trotzdem von außen, also Code nötig (richtiges
-    # Passwort ohne Code zählt nicht als Fehlversuch)
+    # direkt an :8080 (an Traefik vorbei, ohne TLS), auch mit gefälschtem X-Forwarded-For/-Proto: von außen nur HTTPS
     s, d = ruf(f"http://{SERVER}:8080/auth/local", "POST", {"username": "admin", "password": z["passwort"]},
                kopf={"X-Forwarded-For": "127.0.0.1", "X-Forwarded-Proto": "https"})
-    pruefe(s == 401 and d.get("totp") is True, f"I11: direkt :8080 mit X-Forwarded-For 127.0.0.1 {s} {d} statt 401 mit totp")
+    pruefe(s == 403 and "HTTPS" in d.get("error", ""), f"I11: direkt :8080 mit X-Forwarded-For 127.0.0.1 {s} {d} statt 403 nur HTTPS")
     code = totp(z["totp"], int(time.time()) // 30)
+    dose = http.cookiejar.CookieJar()
     oeffner = urllib.request.build_opener(OhneUmleitung, urllib.request.HTTPSHandler(context=KEIN_TLS_CHECK),
-                                          urllib.request.HTTPCookieProcessor())
+                                          urllib.request.HTTPCookieProcessor(dose))
     s, d = ruf(url, "POST", {"username": "admin", "password": z["passwort"], "code": code}, oeffner=oeffner)
     pruefe(s == 200 and d.get("ok"), f"I11: mit Code {s} {d} statt 200")
+    keks = [c for c in dose if c.name == "cme_session"]
+    pruefe(keks and keks[0].secure, f"I11: Sitzungs-Cookie über HTTPS ohne Secure ({keks})")
     s, d = ruf(f"https://{SERVER}/api/zugriff", oeffner=oeffner)
     pruefe(s == 200 and d.get("extern") is True, f"I11: API mit der Sitzung von außen {s} {d}")
+    # dieselbe Sitzung direkt an :8080 (HTTP): abgelehnt
+    s, d = ruf(f"http://{SERVER}:8080/api/zugriff", kopf={"Cookie": f"cme_session={keks[0].value}"})
+    pruefe(s == 403 and "HTTPS" in d.get("error", ""), f"I11: Sitzung von außen direkt an :8080 {s} {d} statt 403")
     s, d = ruf(url, "POST", {"username": "admin", "password": z["passwort"], "code": code})
     pruefe(s == 401 and d.get("totp") is True, f"I11: derselbe Code nochmal {s} {d} statt 401")
-    print("✓ I11 von außen: ohne Code 401 (totp, auch direkt :8080 mit X-Forwarded-For 127.0.0.1), mit Code 200 und API offen, derselbe Code nochmal 401", flush=True)
+    print("✓ I11 von außen: ohne Code 401 (totp), direkt :8080 403 (auch mit X-Forwarded-For 127.0.0.1 und mit Sitzung), "
+          "mit Code 200, Cookie Secure, API offen, derselbe Code nochmal 401", flush=True)
 
 
 if __name__ == "__main__":

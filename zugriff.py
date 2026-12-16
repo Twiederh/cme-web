@@ -1,7 +1,7 @@
 """Anmeldung und Zugriff in der Installation (nur Einmal-/Eigen-Modus von auth.py): zweiter Faktor (TOTP) und
 „Verwaltung von außen“. Daten im DB-Dokument `anmeldung` (`totp`, `totp_letzter`, `totp_gen`, `totp_neu`, Fehlversuche, `sperre_bis`) und
-`zugriff` (`extern`). Öffentliche Adresse = nicht in VERWALTUNG_NETZE (dieselbe Liste wie Traefik,
-traefik_dyn.netze_aus_env) oder die Gateway-Adresse des Docker-Netzes (docker-proxy)."""
+`zugriff` (`extern`). Öffentliche Adresse = nicht in VERWALTUNG_NETZE und nicht HOST_IP (dieselbe Liste wie Traefik,
+traefik_dyn.verwaltung_netze) oder die Gateway-Adresse des Docker-Netzes (docker-proxy)."""
 import ipaddress
 import os
 import threading
@@ -22,6 +22,21 @@ GRENZE = {"passwort": 10, "code": 5}     # Fehlversuche von außen bis zur Sperr
 SPERRZEIT = 900
 ZU_VIELE = "Zu viele Fehlversuche, bitte in 15 Minuten erneut versuchen."
 EXTERN_AUS = "Anmeldung von außen ist ausgeschaltet."
+NUR_HTTPS = "Von außen nur über HTTPS (Port 443)."
+OHNE_ZERTIFIKAT = "Erst ein Zertifikat ausstellen."
+# Pausen nach Fehlversuchen belegen je einen Thread von waitress: höchstens so viele schlafen gleichzeitig, weitere
+# Antworten kommen sofort (sonst ließen sich mit vielen falschen Anmeldungen alle Threads blockieren).
+PAUSEN = threading.BoundedSemaphore(4)
+
+
+def pause(sekunden=1.0) -> None:
+    """Pause nach einem Fehlversuch, nur wenn noch ein Platz in PAUSEN frei ist (nicht blockierend)."""
+    if not PAUSEN.acquire(blocking=False):
+        return
+    try:
+        time.sleep(sekunden)
+    finally:
+        PAUSEN.release()
 CODE_FRAGE = "Bitte den Code aus der Authenticator-App eingeben."
 
 
@@ -35,16 +50,21 @@ def _gateway() -> str | None:
 
 
 def oeffentlich(ip: str) -> bool:
-    """True, wenn die Adresse nicht in VERWALTUNG_NETZE liegt. Unlesbare Adresse oder ungültige Netzliste:
-    öffentlich (lieber gesperrt als offen)."""
+    """True, wenn die Adresse weder in VERWALTUNG_NETZE liegt noch HOST_IP ist. Unlesbare Adresse oder ungültige
+    Netzliste: öffentlich (lieber gesperrt als offen), außer HOST_IP."""
     try:
         a = ipaddress.ip_address(str(ip or "").split("%")[0])
         if getattr(a, "ipv4_mapped", None):
             a = a.ipv4_mapped
-        netze = [ipaddress.ip_network(n, strict=False) for n in traefik_dyn.netze_aus_env()]
     except ValueError:
         return True
     if str(a) == _gateway():
+        return True
+    if traefik_dyn.host_netz() == f"{a}/{a.max_prefixlen}":
+        return False
+    try:
+        netze = [ipaddress.ip_network(n, strict=False) for n in traefik_dyn.netze_aus_env()]
+    except ValueError:
         return True
     return not any(a.version == n.version and a in n for n in netze)
 
@@ -144,13 +164,13 @@ def register(app, cfgdir, whoami, passwort_ok) -> None:
     try:
         traefik_dyn.netze_aus_env()
     except ValueError as e:
-        print(f"FEHLER: VERWALTUNG_NETZE ungültig ({e}) – cme-web behandelt jetzt ALLE Adressen als öffentlich "
+        print(f"FEHLER: VERWALTUNG_NETZE ungültig ({e}) – cme-web behandelt jetzt ALLE Adressen außer HOST_IP als öffentlich "
               "(Verwaltung nur noch von außen mit zweitem Faktor, sonst gesperrt). Wert in .env korrigieren.", flush=True)
 
     def passwort_verlangen():
         pw = str((request.get_json(silent=True) or {}).get("passwort", ""))
         if passwort_ok(pw) is not True:
-            time.sleep(1.0)
+            pause()
             return jsonify(ok=False, error="Das Passwort stimmt nicht."), 403
         return None
 
@@ -167,11 +187,12 @@ def register(app, cfgdir, whoami, passwort_ok) -> None:
         if (f := nur_admin()):
             return f
         try:
-            netze, fehler = traefik_dyn.netze_aus_env(), ""
+            netze, fehler = traefik_dyn.verwaltung_netze(), ""
         except ValueError as e:
-            netze, fehler = [], f"VERWALTUNG_NETZE ungültig ({e}) – alle Adressen gelten als öffentlich."
+            netze = [traefik_dyn.host_netz()] if traefik_dyn.host_netz() else []
+            fehler = f"VERWALTUNG_NETZE ungültig ({e}) – alle Adressen außer HOST_IP gelten als öffentlich."
         return jsonify(ok=True, extern=extern_an(cfgdir), totp=bool(geheimnis(cfgdir)),
-                       verwaltung_netze=netze, netze_fehler=fehler)
+                       zertifikat=traefik_dyn.zertifikat_da(), verwaltung_netze=netze, netze_fehler=fehler)
 
     @app.put("/api/zugriff")
     def zugriff_put():
@@ -182,6 +203,8 @@ def register(app, cfgdir, whoami, passwort_ok) -> None:
             return jsonify(ok=False, error="extern muss true oder false sein."), 400
         if data["extern"] and not geheimnis(cfgdir):
             return jsonify(ok=False, error="Erst den zweiten Faktor einrichten."), 400
+        if data["extern"] and not traefik_dyn.zertifikat_da():       # sonst nur Traefiks eigenes Zertifikat
+            return jsonify(ok=False, error=OHNE_ZERTIFIKAT), 400
         if data["extern"] and (f := passwort_verlangen()):
             return f
         db = _db(cfgdir)

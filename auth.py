@@ -96,8 +96,23 @@ def client_ip(req) -> str:
     return str(req.remote_addr or "")
 
 
+UEBER_TRAEFIK = "cme.ueber_traefik"
+
+
+def _sitzung_https():
+    """Sitzungs-Cookie mit Secure, wenn die Anfrage über HTTPS kam (Traefik, X-Forwarded-Proto); im LAN über
+    WEB_PORT (HTTP) ohne. Flask setzt das Cookie erst nach den after_request-Funktionen, deshalb hier."""
+    from flask.sessions import SecureCookieSessionInterface
+
+    class Sitzung(SecureCookieSessionInterface):
+        def get_cookie_secure(self, app):
+            return bool(app.config["SESSION_COOKIE_SECURE"]) or request.is_secure
+    return Sitzung()
+
+
 class _NurVonTraefik:
-    """ProxyFix nur für Anfragen von TRAEFIK_IP; alle anderen behalten REMOTE_ADDR, X-Forwarded-* wirkt dann nicht."""
+    """ProxyFix nur für Anfragen von TRAEFIK_IP; alle anderen behalten REMOTE_ADDR, X-Forwarded-* wirkt dann nicht.
+    Anfragen von Traefik tragen im environ UEBER_TRAEFIK = True."""
 
     def __init__(self, wsgi_app, traefik_ip: str):
         from werkzeug.middleware.proxy_fix import ProxyFix
@@ -106,7 +121,9 @@ class _NurVonTraefik:
         self.ip = traefik_ip
 
     def __call__(self, environ, start_response):
+        environ.pop(UEBER_TRAEFIK, None)
         if self.ip and environ.get("REMOTE_ADDR") == self.ip:
+            environ[UEBER_TRAEFIK] = True
             return self.fix(environ, start_response)
         return self.roh(environ, start_response)
 
@@ -156,6 +173,7 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
     if einmal:
         # Installation: X-Forwarded-* nur von Traefik (TRAEFIK_IP), sonst gilt REMOTE_ADDR
         app.wsgi_app = _NurVonTraefik(app.wsgi_app, os.environ.get("TRAEFIK_IP", "").strip())
+        app.session_interface = _sitzung_https()
     else:
         # Hinter Traefik: Schema und Host aus X-Forwarded-* uebernehmen
         app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1)
@@ -179,6 +197,17 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
     def von_aussen() -> bool:
         import zugriff
         return einmal and zugriff.oeffentlich(client_ip(request))
+
+    def ueber_https() -> bool:
+        """Kam die Anfrage über Traefik mit HTTPS? Von außen gilt nur das (nie direkt an WEB_PORT, nie HTTP)."""
+        return bool(request.environ.get(UEBER_TRAEFIK)) and request.scheme == "https"
+
+    def pause() -> None:
+        if einmal:
+            import zugriff
+            zugriff.pause()
+        else:
+            time.sleep(1.0)
 
     def current_user() -> dict | None:
         u = session.get("user")
@@ -262,6 +291,8 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
             return None
         if von_aussen():
             import zugriff
+            if not ueber_https():
+                return jsonify(ok=False, error=zugriff.NUR_HTTPS), 403
             if not zugriff.extern_an(einmal_dir):     # zweite Sperre hinter Traefik
                 return jsonify(ok=False, error="Verwaltung von außen ist ausgeschaltet."), 403
         if current_user() or basic_ok():
@@ -305,8 +336,12 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
         if einmal:
             import zugriff
             aussen = von_aussen()
+            if aussen and not ueber_https():
+                # Passwort nie unverschlüsselt oder an Traefik vorbei aus dem Internet; vor der Prüfung ablehnen
+                pause()
+                return jsonify(ok=False, error=zugriff.NUR_HTTPS), 403
             if aussen and not zugriff.extern_an(einmal_dir):
-                time.sleep(1.0)    # vor der Passwortprüfung ablehnen: kein Orakel für das Passwort
+                pause()    # vor der Passwortprüfung ablehnen: kein Orakel für das Passwort
                 return jsonify(ok=False, error=zugriff.EXTERN_AUS), 403
             ok = secrets.compare_digest(str(data.get("username", "")), web_user) \
                 and einmal_pruefen(str(data.get("password", ""))) is True
@@ -314,8 +349,9 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
             if aussen:
                 status, gen = zugriff.aussen_pruefen(einmal_dir, ok, str(data.get("code", "") or "").strip())
                 if status is not None:
-                    if gen.get("error") != zugriff.CODE_FRAGE:
-                        time.sleep(1.0)    # Raten erschweren (nicht bei der bloßen Frage nach dem Code)
+                    # Raten erschweren; nicht bei der bloßen Frage nach dem Code und nicht bei aktiver Sperre (429)
+                    if status != 429 and gen.get("error") != zugriff.CODE_FRAGE:
+                        pause()
                     return jsonify(gen), status
             if ok:
                 session.clear()
@@ -331,7 +367,7 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
             session.permanent = True
             session["user"] = {"name": web_user, "email": "", "provider": "lokal", "ts": int(time.time()), "admin": True}
             return jsonify(ok=True, next=safe_next(data.get("next")))
-        time.sleep(1.0)   # Raten erschweren
+        pause()   # Raten erschweren
         return jsonify(ok=False, error="Benutzername oder Passwort falsch"), 401
 
     if einmal:
@@ -344,7 +380,7 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
                 return jsonify(ok=False, error="Nicht angemeldet", login="/login"), 401
             alt, neu = str(data.get("alt", "")), str(data.get("neu", ""))
             if einmal_pruefen(alt) is not True:
-                time.sleep(1.0)
+                pause()
                 return jsonify(ok=False, error="Das bisherige Passwort stimmt nicht."), 403
             if len(neu) < PASSWORT_MIN:
                 return jsonify(ok=False, error=f"Das neue Passwort braucht mindestens {PASSWORT_MIN} Zeichen."), 400
@@ -357,6 +393,7 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
                 db = open_db(einmal_dir)
                 doc = db.get("anmeldung", {})
                 doc["hash"] = neuer_hash
+                doc["totp_gen"] = gen = int(doc.get("totp_gen", 0) or 0) + 1     # Sitzungen von außen enden
                 db.put("anmeldung", doc)
             try:
                 einmal_pfad().unlink()
@@ -364,6 +401,8 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
                 pass
             u = dict(u)
             u["einmal"] = False
+            if u.get("zwei"):
+                u["totp_gen"] = gen     # die eigene Sitzung bleibt gültig
             session["user"] = u
             return jsonify(ok=True)
 

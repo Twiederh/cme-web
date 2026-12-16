@@ -30,6 +30,33 @@ def netze_aus_env():
     return _pruefen(wert.split(","))
 
 
+def host_netz():
+    """HOST_IP als einzelnes Netz (HOST_IP/32), oder None, wenn nicht gesetzt oder keine Adresse. Absender HOST_IP
+    kann nur vom Server selbst kommen (Linux verwirft Pakete mit lokaler Quelladresse von außen), z. B. über einen
+    SSH-Tunnel `ssh -L 8080:<HOST_IP>:8080 server`; sie zählt deshalb immer als Verwaltungsnetz (VPS mit öffentlicher
+    HOST_IP)."""
+    try:
+        a = ipaddress.ip_address(os.environ.get("HOST_IP", "").strip())
+    except ValueError:
+        return None
+    return f"{a}/{a.max_prefixlen}"
+
+
+def verwaltung_netze():
+    """netze_aus_env() plus host_netz(); ungültige Einträge in VERWALTUNG_NETZE: ValueError."""
+    netze = netze_aus_env()
+    h = host_netz()
+    if h and h not in netze:
+        netze.append(h)
+    return netze
+
+
+def zertifikat_da(datadir=None):
+    """Liegt ein Zertifikat (cert.pem und key.pem) in <datadir>/tls (PHONEAPP_DATA_DIR)?"""
+    tls = Path(datadir or os.environ.get("PHONEAPP_DATA_DIR", "/data/push")) / "tls"
+    return (tls / "cert.pem").is_file() and (tls / "key.pem").is_file()
+
+
 def gateway(netz):
     """Adresse des Docker-Gateways (<netz>.1). Über sie kommen Verbindungen des docker-proxy an (z. B. IPv6-Clients
     auf veröffentlichten Ports); sie gilt nie als Verwaltungsnetz."""
@@ -64,25 +91,30 @@ def erzeugen(netz, verwaltung_netze, extern, zertifikat):
     mw = {
         "cme-kopf": {"headers": kopf},
         "cme-rate": {"rateLimit": {"average": 10, "burst": 40}},
-        # Verwaltung lädt beim Seitenaufbau Dutzende Skripte und Abfragen: großzügiger; Anmeldeversuche von außen
-        # bremst cme-web selbst (Fehlversuchssperre).
+        # Verwaltung lädt beim Seitenaufbau Dutzende Skripte und Abfragen: großzügiger. Anmeldungen (/auth/) haben
+        # die strenge Begrenzung, dazu bremst cme-web Fehlversuche von außen selbst (Fehlversuchssperre).
         "cme-rate-web": {"rateLimit": {"average": 50, "burst": 200}},
         "cme-lan": {"ipAllowList": {"sourceRange": liste}},
     }
-    web_mw = ["cme-rate-web", "cme-kopf"] if extern else ["cme-lan", "cme-rate-web", "cme-kopf"]
+
+    def kette(rate, offen):
+        return ([] if offen else ["cme-lan"]) + [rate, "cme-kopf"]
+    # (Regel, Priorität, Middlewares HTTPS, Middlewares HTTP). Über HTTP (Port 80) gilt die Liste der Netze immer, auch
+    # mit „Verwaltung von außen“: Passwörter nie unverschlüsselt aus dem Internet (mit Zertifikat bedient Port 80 ohnehin
+    # nur ACME und die Umleitung). /auth/ (Anmeldung) mit der strengen Ratenbegrenzung.
     basis = {
-        "cme-app": {"rule": "PathPrefix(`/client/v1/`)", "priority": 100,
-                    "middlewares": ["cme-rate", "cme-kopf"], "service": "cme-web"},
-        "cme-web": {"rule": "PathPrefix(`/`)", "priority": 1,
-                    "middlewares": web_mw, "service": "cme-web"},
+        "cme-app": ("PathPrefix(`/client/v1/`)", 100, ["cme-rate", "cme-kopf"], ["cme-rate", "cme-kopf"]),
+        "cme-anmeldung": ("PathPrefix(`/auth/`)", 50, kette("cme-rate", extern), kette("cme-rate", False)),
+        "cme-web": ("PathPrefix(`/`)", 1, kette("cme-rate-web", extern), kette("cme-rate-web", False)),
     }
     routers = {"cme-acme": {"rule": "PathPrefix(`/.well-known/acme-challenge/`)", "priority": 200,
                             "entryPoints": ["web"], "service": "cme-acme"}}
-    for name, r in basis.items():
+    for name, (regel, prio, mw_tls, mw_web) in basis.items():
+        r = {"rule": regel, "priority": prio, "service": "cme-web"}
         # HTTPS immer (Traefiks eigenes Zertifikat, solange keins da ist)
-        routers[name + "-tls"] = dict(r, entryPoints=["websecure"], tls={})
+        routers[name + "-tls"] = dict(r, middlewares=mw_tls, entryPoints=["websecure"], tls={})
         if not zertifikat:
-            routers[name] = dict(r, entryPoints=["web"])   # HTTP normal bedienen (LAN)
+            routers[name] = dict(r, middlewares=mw_web, entryPoints=["web"])   # HTTP normal bedienen (LAN)
     if zertifikat:
         routers["cme-umleitung"] = {"rule": "PathPrefix(`/`)", "priority": 1, "entryPoints": ["web"],
                                     "middlewares": ["cme-https"], "service": "noop@internal"}
@@ -139,13 +171,13 @@ def aktualisieren(cfgdir, wurzel=None, datadir=None):
     from db import open_db
     extern = bool(open_db(cfgdir).get("zugriff", {}).get("extern", False))
     zertifikat = False
-    if (datadir / "tls" / "cert.pem").is_file() and (datadir / "tls" / "key.pem").is_file():
+    if zertifikat_da(datadir):
         try:
             zertifikat = ((datadir / "tls" / "cert.pem").read_text(), (datadir / "tls" / "key.pem").read_text())
         except (OSError, ValueError) as e:
             print(f"Traefik: Zertifikat nicht lesbar ({e}), es gilt Traefiks eigenes", flush=True)
     try:
-        return schreiben(wurzel / "dyn" / DATEI, netz=netz, verwaltung_netze=netze_aus_env(), extern=extern,
+        return schreiben(wurzel / "dyn" / DATEI, netz=netz, verwaltung_netze=verwaltung_netze(), extern=extern,
                          zertifikat=zertifikat)
     except (ValueError, OSError) as e:      # cme-web darf beim Start nie daran scheitern
         print(f"Traefik: dynamische Datei nicht geschrieben ({e})", flush=True)

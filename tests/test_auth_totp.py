@@ -7,6 +7,9 @@ sys.path.insert(0, ROOT)
 os.environ.setdefault("CME_SESSION_HOURS", "1")
 os.environ.setdefault("CME_SECRET_KEY", "test")
 os.environ.pop("VERWALTUNG_NETZE", None)
+os.environ.pop("HOST_IP", None)
+ZERT = tempfile.mkdtemp()                  # PHONEAPP_DATA_DIR: Zertifikat in tls/ erst ab „extern einschalten“
+os.environ["PHONEAPP_DATA_DIR"] = ZERT
 TRAEFIK = "172.31.0.14"
 os.environ["TRAEFIK_IP"] = TRAEFIK
 from flask import Flask, request
@@ -58,6 +61,28 @@ for leer in ("", "  "):
 os.environ.pop("VERWALTUNG_NETZE")
 check(zugriff.oeffentlich("172.31.0.1"), "Gateway des Docker-Netzes (aus TRAEFIK_IP) gilt als öffentlich")
 check(not zugriff.oeffentlich("172.31.0.11") and not zugriff.oeffentlich("172.30.0.1"), "übrige Adressen im Docker-Netz privat")
+os.environ["HOST_IP"] = "198.51.100.7"     # VPS: öffentliche Adresse des Servers (SSH-Tunnel kommt von ihr)
+check(not zugriff.oeffentlich("198.51.100.7") and zugriff.oeffentlich("198.51.100.8"), "HOST_IP zählt als Verwaltungsnetz")
+os.environ["VERWALTUNG_NETZE"] = "192.168.7.0/24"
+check(not zugriff.oeffentlich("198.51.100.7"), "HOST_IP auch mit eigener VERWALTUNG_NETZE")
+os.environ["VERWALTUNG_NETZE"] = "unsinn"
+check(not zugriff.oeffentlich("198.51.100.7") and zugriff.oeffentlich("192.168.1.5"),
+      "ungültige Netzliste: alles öffentlich außer HOST_IP")
+os.environ.pop("VERWALTUNG_NETZE")
+os.environ["HOST_IP"] = "172.31.0.1"
+check(zugriff.oeffentlich("172.31.0.1"), "Gateway bleibt öffentlich")
+os.environ.pop("HOST_IP")
+
+# ---------- Pause nach Fehlversuchen ----------
+t0 = time.time(); zugriff.pause(0.3)
+check(time.time() - t0 >= 0.29, "pause: schläft")
+for _ in range(4):
+    check(zugriff.PAUSEN.acquire(blocking=False), "Platz in PAUSEN")
+check(not zugriff.PAUSEN.acquire(blocking=False), "höchstens 4 Pausen gleichzeitig")
+t0 = time.time(); zugriff.pause(5)
+check(time.time() - t0 < 0.5, "pause: alle Plätze belegt → sofort zurück")
+for _ in range(4):
+    zugriff.PAUSEN.release()
 
 # ---------- Anwendung ----------
 LAN, AUSSEN = "192.168.1.5", "203.0.113.5"
@@ -82,6 +107,13 @@ def app_mit(cfg, web_pass="", einmal=True):
 def client(app, ip):
     c = app.test_client()
     c.environ_base["REMOTE_ADDR"] = ip
+    return c
+
+
+def aussen(app, proto="https"):
+    """Client von außen, wie Traefik ihn weiterreicht (Absender TRAEFIK_IP, X-Forwarded-For/-Proto)"""
+    c = client(app, TRAEFIK)
+    c.environ_base.update(HTTP_X_FORWARDED_FOR=AUSSEN, HTTP_X_FORWARDED_PROTO=proto)
     return c
 
 
@@ -171,7 +203,7 @@ os.environ["VERWALTUNG_NETZE"] = "192.168.0.0/16"
 s, d = anfrage(18473, kopf={"X-Forwarded-For": LAN})
 check(d.get("ip") == "127.0.0.1", f"gefälschte LAN-Adresse: cme-web sieht die echte ({d})")
 s, d = anfrage(18473, "/auth/local", kopf={"X-Forwarded-For": LAN}, daten={"username": "admin", "password": PW})
-check(s == 403 and d.get("error") == zugriff.EXTERN_AUS, f"Anmeldung mit gefälschter LAN-Adresse: 403 ({s} {d})")
+check(s == 403 and d.get("error") == zugriff.NUR_HTTPS, f"Anmeldung mit gefälschter LAN-Adresse: 403 ({s} {d})")
 s, d = anfrage(18473, "/api/daten", kopf={"X-Forwarded-For": LAN})
 check(s == 403, f"Verwaltung mit gefälschter LAN-Adresse: 403 ({s})")
 os.environ.pop("VERWALTUNG_NETZE")
@@ -188,12 +220,16 @@ r = client(app, "172.31.0.1").post("/auth/local", json={"username": "admin", "pa
 check(r.status_code == 403, "über das Docker-Gateway (docker-proxy): öffentlich, 403")
 
 # extern aus (Standard)
-c = client(app, AUSSEN)
+c = aussen(app)
 t0 = time.time()
 r = login(c)
 check(r.status_code == 403 and r.get_json()["error"] == "Anmeldung von außen ist ausgeschaltet."
       and "totp" not in r.get_json() and time.time() - t0 >= 0.9, "außen bei extern aus: 403 (auch mit richtigem Passwort)")
 check(login(c, "falsch").status_code == 403, "außen bei extern aus, falsches Passwort: ebenfalls 403")
+for d_, text in ((client(app, AUSSEN), "direkt an WEB_PORT"), (aussen(app, "http"), "über Traefik mit HTTP")):
+    r = login(d_)
+    check(r.status_code == 403 and r.get_json()["error"] == zugriff.NUR_HTTPS, f"außen {text}: Anmeldung 403 nur HTTPS")
+    check(d_.get("/api/daten").get_json()["error"] == zugriff.NUR_HTTPS, f"außen {text}: API 403 nur HTTPS")
 check(c.get("/api/daten").status_code == 403, "außen bei extern aus: API 403")
 check(c.get("/").status_code == 403, "außen bei extern aus: Seiten 403")
 check(c.get("/hooks/ip").status_code == 200 and c.get("/client/v1/x").status_code == 404, "offene Pfade unberührt")
@@ -243,15 +279,28 @@ check(doc.get("totp") == geheim and isinstance(doc.get("totp_letzter"), int) and
 check(lan.get("/api/zugriff").get_json()["totp"] is True, "totp: true")
 check(lan.post("/api/zugriff/totp/bestaetigen", json={"code": totp.code(geheim, time.time() + 30)}).status_code == 400,
       "nach dem Bestätigen kein zweites Mal")
+r = lan.put("/api/zugriff", json={"extern": True, "passwort": PW})
+check(r.status_code == 400 and r.get_json()["error"] == "Erst ein Zertifikat ausstellen."
+      and db.get("zugriff", {}).get("extern") is not True, "extern ohne Zertifikat: 400")
+check(lan.get("/api/zugriff").get_json()["zertifikat"] is False, "GET /api/zugriff: zertifikat false")
+os.makedirs(os.path.join(ZERT, "tls"))
+for n in ("cert.pem", "key.pem"):
+    Path(ZERT, "tls", n).write_text("x")
+check(lan.get("/api/zugriff").get_json()["zertifikat"] is True, "GET /api/zugriff: zertifikat true")
 r = lan.put("/api/zugriff", json={"extern": True})
 check(r.status_code == 403 and db.get("zugriff", {}).get("extern") is not True, "extern einschalten ohne Passwort: 403")
 r = lan.put("/api/zugriff", json={"extern": True, "passwort": "falsch"})
 check(r.status_code == 403, "extern einschalten mit falschem Passwort: 403")
 r = lan.put("/api/zugriff", json={"extern": True, "passwort": PW})
 check(r.status_code == 200 and db.get("zugriff", {}) == {"extern": True}, "extern einschalten mit Passwort")
+check(lan.put("/api/zugriff", json={"extern": False}).status_code == 200, "ausschalten geht immer")
+os.remove(os.path.join(ZERT, "tls", "key.pem"))
+check(lan.put("/api/zugriff", json={"extern": True, "passwort": PW}).status_code == 400, "ohne key.pem: kein Zertifikat")
+Path(ZERT, "tls", "key.pem").write_text("x")
+check(lan.put("/api/zugriff", json={"extern": True, "passwort": PW}).status_code == 200, "extern wieder an")
 
 # extern an: außen mit Code
-c = client(app, AUSSEN)
+c = aussen(app)
 r = login(c, "falsch")
 check(r.status_code == 401 and "totp" not in r.get_json(), "außen, falsches Passwort: 401 ohne totp")
 r = login(c)
@@ -266,12 +315,27 @@ code = totp.code(geheim, time.time() + 30)          # nächster Zeitschritt; der
 r = login(c, code=code)
 check(r.status_code == 200 and r.get_json()["ok"], "außen mit Code: 200")
 check(c.get("/api/daten").status_code == 200, "außen mit Code: Sitzung frei")
-check(login(client(app, AUSSEN), code=code).status_code == 401, "derselbe Code zweimal: 401")
-check(login(client(app, AUSSEN), code=totp.code(geheim, time.time() + 60)).status_code == 401, "Code +2 Schritte: 401")
+check(login(aussen(app), code=code).status_code == 401, "derselbe Code zweimal: 401")
+check(login(aussen(app), code=totp.code(geheim, time.time() + 60)).status_code == 401, "Code +2 Schritte: 401")
+# Sitzungs-Cookie: Secure über HTTPS (Traefik), ohne im LAN über HTTP
+r = login(client(app, LAN))
+check(r.status_code == 200 and "cme_session=" in r.headers["Set-Cookie"] and "Secure" not in r.headers["Set-Cookie"],
+      "LAN über HTTP: Cookie ohne Secure")
+r = client(app, TRAEFIK).post("/auth/local", json={"username": "admin", "password": PW},
+                              headers={"X-Forwarded-For": LAN, "X-Forwarded-Proto": "https"})
+check(r.status_code == 200 and "; Secure" in r.headers["Set-Cookie"], "über Traefik mit HTTPS: Cookie mit Secure")
+r = client(app, TRAEFIK).post("/auth/local", json={"username": "admin", "password": PW},
+                              headers={"X-Forwarded-For": LAN, "X-Forwarded-Proto": "http"})
+check(r.status_code == 200 and "Secure" not in r.headers["Set-Cookie"], "über Traefik mit HTTP (LAN): ohne Secure")
+# Sitzung von außen nur über Traefik mit HTTPS, auch mit gültigem Cookie
+for d_, text in ((client(app, AUSSEN), "direkt an WEB_PORT"), (aussen(app, "http"), "über Traefik mit HTTP")):
+    d_.set_cookie("cme_session", c.get_cookie("cme_session").value)
+    r = d_.get("/api/daten")
+    check(r.status_code == 403 and r.get_json()["error"] == zugriff.NUR_HTTPS, f"Sitzung von außen {text}: 403")
 
 # LAN-Sitzung darf nicht von außen benutzt werden
 cookie = lan.get_cookie("cme_session")
-dieb = client(app, AUSSEN)
+dieb = aussen(app)
 dieb.set_cookie("cme_session", cookie.value)
 check(dieb.get("/api/daten").status_code == 401, "LAN-Sitzung von außen: 401")
 check(dieb.get("/api/auth/info").get_json()["user"] is None, "LAN-Sitzung von außen: info ohne Benutzer")
@@ -282,7 +346,8 @@ check(lan.put("/api/zugriff", json={"extern": False}).status_code == 200, "exter
 check(c.get("/api/daten").status_code == 403, "Sitzung von außen bei extern aus: 403")
 check(lan.put("/api/zugriff", json={"extern": True, "passwort": PW}).status_code == 200, "extern wieder an")
 
-time.sleep = lambda s: None      # ab hier ohne die Pausen nach Fehlversuchen
+pausen = []
+time.sleep = pausen.append      # ab hier ohne die Pausen nach Fehlversuchen, aber gezählt
 
 # Neu einrichten: nur mit Passwort; die Sitzung von außen gilt danach nicht mehr
 check(lan.post("/api/zugriff/totp/start", json={}).status_code == 403, "Neu einrichten ohne Passwort: 403")
@@ -303,7 +368,7 @@ geheim = geheim2
 
 # Bremse gegen Durchprobieren (nur von außen)
 def frisch():
-    return client(app, AUSSEN)
+    return aussen(app)
 check(db.get("anmeldung", {}).get("fehl_code") == 2, "Fehlversuche von oben gezählt (Code doppelt, +2 Schritte)")
 a = db.get("anmeldung", {}); a["fehl_code"] = a["fehl_passwort"] = 0; db.put("anmeldung", a)
 falsch_code = lambda: "000000" if totp.code(geheim, time.time()) != "000000" else "111111"
@@ -317,13 +382,17 @@ for _ in range(4):
 check(db.get("anmeldung", {}).get("sperre_bis", 0) < time.time(), "4 falsche Codes nach Erfolg: noch keine Sperre")
 r = login(frisch(), code=falsch_code())
 check(r.status_code == 401, "5. falscher Code: 401")
+del pausen[:]
 r = login(frisch(), code=totp.code(geheim, time.time()))
+check(pausen == [], "429 bei aktiver Sperre: sofort, ohne Pause")
+check(login(frisch(), "falsch").status_code == 429 and pausen == [], "429 auch mit falschem Passwort ohne Pause")
 check(r.status_code == 429 and r.get_json() == {"ok": False, "error": "Zu viele Fehlversuche, bitte in 15 Minuten erneut versuchen."},
       "danach gesperrt: 429 auch mit richtigen Daten")
 check(login(client(app, LAN)).status_code == 200, "LAN nie gesperrt")
 a = db.get("anmeldung", {}); a["sperre_bis"] = time.time() - 1; db.put("anmeldung", a)
 for i in range(9):
     login(frisch(), "falsch-" + str(i))
+check(pausen == [1.0] * 9, "falsches Passwort von außen: je eine Pause")
 check(db.get("anmeldung", {}).get("sperre_bis", 0) < time.time(), "9 falsche Passwörter: noch keine Sperre")
 check(login(frisch(), "falsch-x").status_code == 401, "10. falsches Passwort: 401")
 check(login(frisch(), code=totp.code(geheim, time.time() + 30)).status_code == 429, "10 falsche Passwörter: 429")
@@ -336,6 +405,22 @@ check(r.status_code == 200, "nach Ablauf der Sperre: 200")
 a = db.get("anmeldung", {}); a["totp_letzter"] = "kaputt"; db.put("anmeldung", a)
 check(login(frisch(), code=totp.code(geheim, time.time())).status_code == 401, "kaputter totp_letzter in der DB: 401, kein 500")
 
+# Passwort ändern beendet Sitzungen von außen (totp_gen), die eigene bleibt
+a = db.get("anmeldung", {}); a["totp_letzter"] = 0; a["sperre_bis"] = 0; a["fehl_code"] = a["fehl_passwort"] = 0
+db.put("anmeldung", a)
+s1, s2 = aussen(app), aussen(app)
+check(login(s1, code=totp.code(geheim, time.time())).status_code == 200
+      and login(s2, code=totp.code(geheim, time.time() + 30)).status_code == 200, "zwei Sitzungen von außen")
+gen = db.get("anmeldung", {}).get("totp_gen")
+PW2 = "anderes-passwort"
+r = s1.post("/api/auth/passwort", json={"alt": PW, "neu": PW2})
+check(r.status_code == 200 and db.get("anmeldung", {}).get("totp_gen") == gen + 1, "Passwort geändert: totp_gen + 1")
+check(s1.get("/api/daten").status_code == 200, "eigene Sitzung von außen bleibt gültig")
+check(s2.get("/api/daten").status_code == 401, "andere Sitzung von außen endet")
+check(lan.post("/api/auth/passwort", json={"alt": PW2, "neu": PW}).status_code == 200, "im LAN zurückgeändert")
+check(s1.get("/api/daten").status_code == 401 and lan.get("/api/daten").status_code == 200,
+      "danach auch die erste Sitzung von außen beendet, LAN-Sitzung bleibt")
+
 # TOTP entfernen: nur mit Passwort, schaltet extern aus
 r = lan.delete("/api/zugriff/totp", json={"passwort": "falsch"})
 check(r.status_code == 403 and db.get("anmeldung", {}).get("totp") == geheim, "Entfernen mit falschem Passwort: 403")
@@ -343,7 +428,7 @@ r = lan.delete("/api/zugriff/totp", json={"passwort": PW})
 check(r.status_code == 200, "Entfernen mit Passwort: 200")
 check("totp" not in db.get("anmeldung", {}) and db.get("anmeldung", {}).get("hash")
       and db.get("zugriff", {}).get("extern") is False, "TOTP weg, extern aus, Passwort bleibt")
-check(login(client(app, AUSSEN)).status_code == 403, "danach außen wieder 403")
+check(login(aussen(app)).status_code == 403, "danach außen wieder 403")
 
 # Nur Administratoren
 nicht = client(app, LAN)

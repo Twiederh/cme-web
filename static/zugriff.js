@@ -30,9 +30,10 @@
         <div class="hint">${esc(FRAGEN[frage].hinweis)}</div>` : ""}
       </div>${einrichten}
       <div class="body">
-      <label class="check"><input type="checkbox" id="zugriff-extern" ${Z.extern ? "checked" : ""} ${Z.totp || Z.extern ? "" : "disabled"}>
-        Verwaltung von außen (Anmeldung aus dem Internet mit Passwort und Code)</label>
+      <label class="check"><input type="checkbox" id="zugriff-extern" ${Z.extern ? "checked" : ""} ${(Z.totp && Z.zertifikat) || Z.extern ? "" : "disabled"}>
+        Verwaltung von außen (Anmeldung aus dem Internet mit Passwort und Code, nur über HTTPS)</label>
       ${Z.totp ? "" : `<div class="hint">Erst den zweiten Faktor einrichten.</div>`}
+      ${Z.zertifikat ? "" : `<div class="hint">Erst ein Zertifikat ausstellen (Karte Zertifikat).</div>`}
       <p>Verwaltungsnetze (ohne Code, auch wenn „von außen“ aus ist): <span class="mono">${esc((Z.verwaltung_netze || []).join(", "))}</span></p>
       ${Z.netze_fehler ? `<div class="msg bad">${esc(Z.netze_fehler)}</div>` : ""}
       <div class="hint">Die App-Schnittstelle (/client/v1/) ist immer von überall erreichbar.</div>
