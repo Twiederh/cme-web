@@ -63,7 +63,8 @@ def p8() -> bytes:
 class Umgebung:
     """Zentrale in-process: eigener Datenordner, gestellte Uhr, APNs-Attrappe."""
 
-    def __init__(self, apns_schluessel=True, ports=zentrale.ERREICHBAR_PORTS, proxy_netze=None):
+    def __init__(self, apns_schluessel=True, ports=zentrale.ERREICHBAR_PORTS, proxy_netze=None, limit_minute=None):
+        self.limit_minute = limit_minute
         self.ports = ports
         self.proxy_netze = proxy_netze
         self.daten = Path(tempfile.mkdtemp())
@@ -74,6 +75,8 @@ class Umgebung:
         self.attrappe = Attrappe()
         await self.attrappe.start()
         self.cfg = relay.Config(data_dir=str(self.daten), rolle="zentral", apns_url=self.attrappe.url)
+        if self.limit_minute is not None:
+            self.cfg.limit_minute = self.limit_minute
         if self.proxy_netze is not None:
             self.cfg.proxy_netze = self.proxy_netze
         self.apns = relay.APNs(self.cfg)
@@ -423,24 +426,36 @@ async def test_erreichbar():
             assert r.json() == {"ip": "127.0.0.1", "ports": {str(p_offen): True, str(p_zu): False}}, r.text
             r = await u.c.post("/v1/erreichbar", headers=kopf(s))
             assert r.status_code == 429 and int(r.headers["Retry-After"]) >= 1, r.text
-            # zählt nicht zum Push-Limit
-            assert (await u.push(s)).status_code == 200
-            u.jetzt[0] += 61
-            r = await u.c.post("/v1/erreichbar", headers=kopf(s, **{"X-Forwarded-For": "198.51.100.1, 127.0.0.1"}))
-            assert r.status_code == 200 and r.json()["ip"] == "127.0.0.1", r.text
-            u.jetzt[0] += 61
-            # fremder Proxy-Eintrag vorn wird ignoriert, nur der letzte (vom eigenen Proxy) zählt
-            r = await u.c.post("/v1/erreichbar", headers=kopf(s, **{"X-Forwarded-For": "127.0.0.1, 203.0.113.5"}))
-            assert r.json()["ip"] == "203.0.113.5", r.text
-            u.jetzt[0] += 61
-            r = await u.c.post("/v1/erreichbar", headers=kopf(s, **{"X-Forwarded-For": "kein-ip"}))
-            assert r.json()["ip"] == "127.0.0.1", r.text
         async with Umgebung(ports=(p_offen,), proxy_netze=[]) as u:
             _, s = u.neu()
             r = await u.c.post("/v1/erreichbar", headers=kopf(s, **{"X-Forwarded-For": "203.0.113.5"}))
             assert r.json() == {"ip": "127.0.0.1", "ports": {str(p_offen): True}}, r.text
+        # Proxy-Eintrag ohne echte Verbindung (ports=())
+        async with Umgebung(ports=()) as u:
+            _, s = u.neu()
+            for xff, soll in (("127.0.0.1", "127.0.0.1"), ("::ffff:127.0.0.1", "127.0.0.1"), ("169.254.1.1", "127.0.0.1"),
+                              ("224.0.0.1", "127.0.0.1"), ("0.0.0.0", "127.0.0.1"), ("::1", "127.0.0.1"),
+                              ("kein-ip", "127.0.0.1"), ("127.0.0.1, 203.0.113.5", "203.0.113.5"),
+                              ("::ffff:203.0.113.6", "203.0.113.6")):
+                u.jetzt[0] += 61
+                r = await u.c.post("/v1/erreichbar", headers=kopf(s, **{"X-Forwarded-For": xff}))
+                assert r.status_code == 200 and r.json() == {"ip": soll, "ports": {}}, (xff, r.text)
+        # zählt nicht zum Push-Limit
+        async with Umgebung(ports=(), limit_minute=1) as u:
+            _, s = u.neu()
+            assert (await u.c.post("/v1/erreichbar", headers=kopf(s))).status_code == 200
+            codes = sorted([(await u.push(s)).status_code, (await u.push(s)).status_code])
+            assert codes == [200, 429], codes
     finally:
         offen.close()
+    # aufrufer_ip unmittelbar: ::ffff:-Verbindung zählt als IPv4 (Proxy-Netz), unvertrauter Absender
+    class Anfrage:
+        def __init__(self, remote, xff):
+            self.remote, self.headers = remote, {"X-Forwarded-For": xff}
+    netze = ["10.0.0.0/8"]
+    assert zentrale.aufrufer_ip(Anfrage("::ffff:10.1.2.3", "203.0.113.5"), netze) == "203.0.113.5"
+    assert zentrale.aufrufer_ip(Anfrage("10.1.2.3", "::ffff:127.0.0.1"), netze) == "10.1.2.3"
+    assert zentrale.aufrufer_ip(Anfrage("198.51.100.7", "203.0.113.5"), netze) == "198.51.100.7"
 
 
 async def alle():

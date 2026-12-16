@@ -340,23 +340,34 @@ def pruefe_push(body) -> dict:
     return ergebnis
 
 
+def _ip(text: str):
+    """IPv4/IPv6-Adresse, ::ffff:a.b.c.d als IPv4; sonst None."""
+    try:
+        adresse = ipaddress.ip_address((text or "").strip())
+    except ValueError:
+        return None
+    return adresse.ipv4_mapped or adresse if adresse.version == 6 else adresse
+
+
 def aufrufer_ip(request: web.Request, proxy_netze: list) -> str:
     """Adresse des Aufrufers. `X-Forwarded-For` (letzter Eintrag, den der eigene Proxy angehängt hat) gilt nur,
-    wenn die Verbindung aus `proxy_netze` kommt; sonst und bei ungültigem Wert die Adresse der Verbindung."""
+    wenn die Verbindung aus `proxy_netze` kommt und die Adresse nicht loopback, link-local, multicast,
+    unspecified oder reserviert ist; sonst und bei ungültigem Wert die Adresse der Verbindung."""
     remote = request.remote or ""
+    adresse = _ip(remote)
+    if adresse is None:
+        return remote
     try:
-        adresse = ipaddress.ip_address(remote)
         vertraut = any(adresse in ipaddress.ip_network(n, strict=False) for n in proxy_netze)
     except ValueError:
-        return remote
+        vertraut = False
     if vertraut:
         eintraege = [e.strip() for e in request.headers.get("X-Forwarded-For", "").split(",") if e.strip()]
-        if eintraege:
-            try:
-                return str(ipaddress.ip_address(eintraege[-1]))
-            except ValueError:
-                pass
-    return remote
+        xff = _ip(eintraege[-1]) if eintraege else None
+        if xff is not None and not (xff.is_loopback or xff.is_link_local or xff.is_multicast
+                                    or xff.is_unspecified or xff.is_reserved):
+            return str(xff)
+    return str(adresse)
 
 
 async def pruefe_ports(ip: str, ports: tuple, zeitlimit: float = 3.0) -> dict:
@@ -367,6 +378,10 @@ async def pruefe_ports(ip: str, ports: tuple, zeitlimit: float = 3.0) -> dict:
         except (OSError, asyncio.TimeoutError):
             return False
         schreiber.close()
+        try:
+            await schreiber.wait_closed()
+        except OSError:
+            pass
         return True
     ergebnis = await asyncio.gather(*(eins(p) for p in ports))
     return dict(zip(ports, ergebnis))
@@ -479,8 +494,10 @@ def build_zentrale_app(cfg, apns, inst: Installationen, limit: Mengenlimit, besi
         warte = ERREICHBAR_PAUSE - (jetzt - letzte_pruefung.get(id_, -math.inf))
         if warte > 0:
             return web.json_response({"error": "limit"}, status=429, headers={"Retry-After": str(math.ceil(warte))})
-        letzte_pruefung[id_] = jetzt
         ip = aufrufer_ip(request, cfg.proxy_netze)
+        if _ip(ip) is None:     # nie einen Nicht-IP-String an open_connection geben
+            return fehler(400, error="adresse")
+        letzte_pruefung[id_] = jetzt
         offen = await pruefe_ports(ip, ports)
         log.info("%s: Ports geprüft: %s", id_, ",".join(str(p) for p, o in offen.items() if o) or "keiner offen")
         return web.json_response({"ip": ip, "ports": {str(p): o for p, o in offen.items()}})
