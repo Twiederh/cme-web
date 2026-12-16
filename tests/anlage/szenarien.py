@@ -1868,11 +1868,12 @@ def kanal_var(name: str) -> str:
 
 
 def ungueltig_gehoert(sekunden: float) -> float:
-    """Wartet, bis die Anlage „ungültig“ spielt (IVR_TRY 1 mit Playback invalid); Ergebnis: s bis dahin"""
+    """Wartet, bis die Anlage „ungültig“ spielt (Playback des Satzes menue-<id>-u, ohne ihn die Asterisk-Ansage invalid);
+    Ergebnis: s bis dahin"""
     start = time.time()
     while time.time() < start + sekunden:
         k = menue_kanal()
-        if k and k[5] == "Playback" and "invalid" in k[6]:
+        if k and k[5] == "Playback" and ("invalid" in k[6] or re.search(r"/menue-\d+-u$", k[6])):
             return time.time() - start
         time.sleep(0.1)
     raise Fehler(f"kein „ungültig“ binnen {sekunden:.0f} s (Kanal {menue_kanal()})")

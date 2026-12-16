@@ -192,12 +192,18 @@ def akt(a):
 
 
 def satz(m, art, ext):
-    return None if ext == "2" else f"/s/menue-{m['id']}-{art}-{ext}"
+    return None if ext == "2" or art == "u" else f"/s/menue-{m['id']}-{art}-{ext}"
 
 
 ohne = {**BSP, "sprache": False}
 check(kontexte([ohne], ["21"], akt, lambda m: "beep", namen=NB, satz=satz) == kontexte([ohne], ["21"], akt, lambda m: "beep"),
       "Menü ohne sprache: Ausgabe wie bisher")
+# Satz „ungültig“: ersetzt die Asterisk-Ansage invalid nur, wenn er da ist
+mit_u = "\n".join(kontexte([ohne], ["21"], akt, lambda m: "beep", satz=lambda m, art, ext: "/s/menue-7-u" if art == "u" else None))
+check("exten => i,1,Set(IVR_TRY=$[${IVR_TRY} + 1])\n same => n,Playback(/s/menue-7-u)" in mit_u and "invalid" not in mit_u,
+      "Satz ungültig da: Playback des Satzes")
+check("Playback(invalid)" in "\n".join(kontexte([ohne], ["21"], akt, lambda m: "beep")), "ohne Satz: Asterisk-Ansage invalid")
+check(menue.satz_datei("ivr", 3, "u", "") == "ivr-3-u", "satz_datei: ungültig je Menü")
 z = kontexte([BSP], ["21", "22"], akt, lambda m: "/s/menue-7", vorspann=["Set(X=1)"], namen=NB, satz=satz)
 txt = "\n".join(z)
 print(txt)
@@ -246,20 +252,25 @@ st = menue.satz_texte("menue", BSP, NB)
 check(st == {"menue-7-v-1": "Ich verbinde mit Thomas.", "menue-7-f-1": F, "menue-7-f-2": "Verkauf, richtig? Sagen Sie Ja oder drücken Sie die 1.",
              "menue-7-v-n21": "Ich verbinde mit Thomas.", "menue-7-f-n21": F}, f"satz_texte: Datei -> Text {st}")
 check(menue.satz_texte("ivr", {**BSP, "sprache": False}, NB) == {}, "satz_texte: ohne Spracherkennung keine Sätze")
+check(menue.satz_texte("ivr", {**BSP, "sprache": False, "tts": {"text": "Hallo"}}, NB) == {"ivr-7-u": menue.UNGUELTIG},
+      "satz_texte: mit Ansagetext der Satz ungültig")
+check(menue.satz_texte("ivr", {**BSP, "sprache": False, "tts": {"text": " "}}, NB) == {}, "satz_texte: leerer Ansagetext ohne Satz")
 check(menue.satz_texte("ivr", {**BSP, "namen": False, "keys": {"1": {"action": "hangup"}}}, NB) == {},
       "satz_texte: Erkennung ohne Wörter keine Sätze")
 check(set(menue.satz_texte("ivr", BSP, NB)) == {s.replace("menue-", "ivr-") for s in st}, "satz_texte: Präfix ivr mit CME")
 TT = {"text": "x", "voice": "de_DE-kerstin-low", "speed": 1.1}
 check(menue.satz_stempel("A", TT) == {"text": "A", "voice": "de_DE-kerstin-low", "speed": 1.1}, "Stempel: Text, Stimme, Tempo")
 check(menue.satz_stempel("A", None) == {"text": "A", "voice": "de_DE-thorsten-medium", "speed": 1.0}, "Stempel ohne tts: Vorgabe")
-alle = set(st)
-erz = {d: menue.satz_stempel(t, TT) for d, t in st.items()}
+st_tt = menue.satz_texte("menue", {**BSP, "tts": TT}, NB)      # mit Ansagetext: dazu der Satz ungültig
+check(st_tt == {**st, "menue-7-u": menue.UNGUELTIG}, "satz_texte mit Ansagetext")
+alle = set(st_tt)
+erz = {d: menue.satz_stempel(t, TT) for d, t in st_tt.items()}
 check(menue.saetze_offen("menue", {**BSP, "tts": TT, "erzeugt_saetze": erz}, NB, alle.__contains__) == {}, "alle Sätze aktuell")
 check(menue.saetze_offen("menue", {**BSP, "tts": TT, "erzeugt_saetze": erz}, NB, (alle - {"menue-7-f-2"}).__contains__)
       == {"menue-7-f-2": st["menue-7-f-2"]}, "fehlende Datei: offen")
 check(set(menue.saetze_offen("menue", {**BSP, "tts": TT, "erzeugt_saetze": erz}, {"21": "Anna"}, alle.__contains__))
       == {"menue-7-v-1", "menue-7-f-1", "menue-7-v-n21", "menue-7-f-n21"}, "umbenannt: Sätze mit dem Namen offen")
-check(len(menue.saetze_offen("menue", {**BSP, "tts": {**TT, "speed": 1.0}, "erzeugt_saetze": erz}, NB, alle.__contains__)) == 5,
+check(len(menue.saetze_offen("menue", {**BSP, "tts": {**TT, "speed": 1.0}, "erzeugt_saetze": erz}, NB, alle.__contains__)) == 6,
       "andere Stimme oder Tempo: alle offen")
 check(menue.saetze_offen("menue", {**BSP, "sprache": False}, NB, lambda d: False) == {}, "ohne Erkennung nichts offen")
 s = Sprache(Path(tempfile.mkdtemp()))

@@ -27,6 +27,8 @@ RE_STICHWORT = re.compile(r"^[A-Za-zÄÖÜäöüß \-]{2,30}$")
 STICHWORTE_HOECHSTENS = 5
 VERBINDEN = "Ich verbinde mit {}."
 FRAGE = "{}, richtig? Sagen Sie Ja oder drücken Sie die 1."
+# Bei falscher Eingabe statt der Asterisk-Ansage „invalid“ (deutscher Satz: „Dies ist nicht eine …“)
+UNGUELTIG = "Diese Eingabe ist ungültig."
 # Stimmen fuer die Sprachausgabe (Piper, laeuft lokal; Modelle werden beim ersten Gebrauch geladen)
 STIMMEN = {
     "de_DE-thorsten-medium": "Thorsten (männlich)",
@@ -183,18 +185,24 @@ def saetze(m: dict, namen: dict[str, str]) -> dict[str, dict]:
 
 
 def satz_datei(prefix: str, mid: int, art: str, ext: str) -> str:
-    """Dateiname (ohne Endung) eines Satzes: art "v" = Ich verbinde mit …, "f" = Nachfrage."""
+    """Dateiname (ohne Endung) eines Satzes: art "v" = Ich verbinde mit …, "f" = Nachfrage, "u" = ungültige Eingabe
+    (je Menü einer, ext leer)."""
+    if art == "u":
+        return f"{prefix}-{mid}-u"
     if art not in ("v", "f"):
         raise ValueError(f"art {art!r}")
     return f"{prefix}-{mid}-{art}-{ext.replace('*', 'stern').replace('#', 'raute')}"
 
 
 def satz_texte(prefix: str, m: dict, namen: dict[str, str]) -> dict[str, str]:
-    """Alle Sätze eines Menüs mit Spracherkennung: Dateiname (ohne Endung) -> Text. Ohne Erkennung oder ohne Wörter
-    leer. `namen` wie für kontexte() (nur Nummern mit Durchwahl-Zeile)."""
-    if not m.get("sprache"):
-        return {}
+    """Alle Sätze eines Menüs: Dateiname (ohne Endung) -> Text. Mit Ansagetext (vorgelesen) der Satz „ungültig“, mit
+    Spracherkennung dazu je Wort „Ich verbinde mit …“ und die Nachfrage. Hochgeladene Ansage ohne Erkennung: leer.
+    `namen` wie für kontexte() (nur Nummern mit Durchwahl-Zeile)."""
     out: dict[str, str] = {}
+    if ((m.get("tts") or {}).get("text") or "").strip():
+        out[satz_datei(prefix, m["id"], "u", "")] = UNGUELTIG
+    if not m.get("sprache"):
+        return out
     for ext, s in saetze(m, namen).items():
         if s["verbinden"]:
             out[satz_datei(prefix, m["id"], "v", ext)] = s["verbinden"]
@@ -319,8 +327,10 @@ def kontexte(menues: list[dict], durchwahl: list[str], aktion: Callable[[dict], 
                 out.append(f"exten => {ext},1,{lines[0]}")
                 out += [f" same => n,{l}" for l in lines[1:]]
         repeats = int(ivr.get("repeats", 2))
+        # „ungültig“ in der Stimme des Menüs, wenn der Satz da ist (sonst wie bisher die Asterisk-Ansage)
+        unguelt = satz(ivr, "u", "") if satz else None
         for ex, act, pre in (("t", ivr.get("on_timeout") or {}, None),
-                             ("i", ivr.get("on_invalid") or {}, "Playback(invalid)")):
+                             ("i", ivr.get("on_invalid") or {}, f"Playback({unguelt or 'invalid'})")):
             out.append(f"exten => {ex},1,Set(IVR_TRY=$[${{IVR_TRY}} + 1])")
             if ziele:
                 # Sitzung vor jeder Wiederholung und vor dem Ende abbauen: War der Dienst inzwischen weg, versucht

@@ -89,8 +89,12 @@ r = c.put(f"/api/vmapps/ivr/{mid}", json=SP)
 check(r.status_code == 200 and len(gelesen) == n and not r.get_json()["ansage_veraltet"], "unverändert: nichts vorgelesen")
 r = c.post(f"/api/vmapps/ivr/{mid}/greeting/tts", json={**TTS, "voice": "de_DE-kerstin-low"})
 j = r.get_json()
-check(r.status_code == 200 and j["ok"] and j["ansage_fehler"] == "" and len(gelesen) == n + 1 + len(soll),
+# + 1: mit Ansagetext kommt der Satz „ungültig“ dazu
+check(r.status_code == 200 and j["ok"] and j["ansage_fehler"] == "" and len(gelesen) == n + 1 + len(soll) + 1,
       f"Ansage vorlesen: Ansage und Sätze mit der neuen Stimme {len(gelesen) - n}")
+check(f"ivr-{mid}-u.wav" in saetze_da(mid) and menue.UNGUELTIG in gelesen
+      and f"Playback(/etc/asterisk/cme/sounds/ivr-{mid}-u)" in kontext(mid) and "Playback(invalid)" not in kontext(mid),
+      "mit Ansagetext: eigener Satz „ungültig“ statt der Asterisk-Ansage")
 check(f"SpeechBackground(/etc/asterisk/cme/sounds/ivr-{mid},5)" in kontext(mid), "Wählplan nennt jetzt die Ansage")
 # Sprachausgabe scheitert: gespeichert, Fehler, veraltet
 def kaputt(self, *a):

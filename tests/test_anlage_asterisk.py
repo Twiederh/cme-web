@@ -332,12 +332,15 @@ check({k: m1[k] for k in ("name", "number", "timeout", "repeats", "direct", "ans
 sp = c.get("/api/anlage").get_json()["sprache"]
 check(sp["available"] and any(v["id"] == "de_DE-thorsten-medium" for v in sp["voices"]), "Sprachausgabe in /api/anlage")
 inhalt = json.loads(sqlite3.connect(d + "/cfg/cme-web.db").execute("SELECT inhalt FROM menue").fetchone()[0])
-check(set(inhalt) == {"timeout", "repeats", "direct", "sprache", "namen", "keys", "on_timeout", "on_invalid", "tts", "erzeugt"}
+check(set(inhalt) == {"timeout", "repeats", "direct", "sprache", "namen", "keys", "on_timeout", "on_invalid", "tts", "erzeugt",
+                     "erzeugt_saetze"}
       and inhalt["erzeugt"] == TTS and inhalt["sprache"] is False and inhalt["namen"] is False,
       f"Inhalt als JSON {set(inhalt)}")
 check(not m1["ansage_veraltet"] and "erzeugt" not in m1, "Ansage aktuell, erzeugt nur intern")
 check(not list(wav.glob("ivr-*")), "Datei heißt menue-<id>.wav, nicht wie mit CME")
-check(sorted(p.name for p in wav.iterdir()) == ["menue-1.wav"], "ohne Spracherkennung keine Sätze")
+check(sorted(p.name for p in wav.iterdir()) == ["menue-1-u.wav", "menue-1.wav"], "ohne Spracherkennung nur der Satz ungültig")
+check("Playback(/etc/asterisk/cme/sounds/menue-1-u)" in ext.read_text() and "Playback(invalid)" not in ext.read_text(),
+      "falsche Eingabe: eigener Satz statt Asterisk-Ansage invalid")
 check("Speech" not in ext.read_text() and m1["sprache"] is False and m1["unbekannt"] == [], "ohne Spracherkennung Wählplan wie bisher")
 
 # Nummer: Pflicht, Regeln wie für Anschlüsse, frei unter Anschlüssen, Gruppen, Menüs
@@ -418,7 +421,7 @@ check(gelesen == [], "gleicher Text: nicht noch einmal vorgelesen")
 ok("menue", "2", name="Service", number="201", tts=TTS, keys={"1": {"action": "ivr", "target": "1"}}, timeout=7)
 check(len(gelesen) == 1 and (wav / "menue-2.wav").exists(), "fehlende Ansage neu vorgelesen")
 ok("menue", "2", name="Service", number="201", tts={**TTS, "speed": 1.2}, keys={"1": {"action": "ivr", "target": "1"}})
-check(len(gelesen) == 2 and gelesen[-1][2] == 1.2, "anderes Tempo: neu vorgelesen")
+check(len(gelesen) == 3 and gelesen[-2][2] == gelesen[-1][2] == 1.2, "anderes Tempo: Ansage und Satz ungültig neu vorgelesen")
 
 # Sprachausgabe scheitert: Menü bleibt gespeichert, alte Ansage oder Piepton
 def kaputt(*a):
@@ -500,10 +503,11 @@ s, j = mput("neu", **SP)
 mid = j["id"]
 def saetze_da():
     return sorted(p.name for p in wav.glob(f"menue-{mid}-*.wav"))
-SOLL = sorted(f"menue-{mid}-{a}-{e}.wav" for a, e in [("v", "1"), ("f", "1"), ("f", "2"), *[(a, e) for e in ("n21", "n22", "n24", "n30") for a in "vf"]])
+SOLL = sorted([*(f"menue-{mid}-{a}-{e}.wav" for a, e in [("v", "1"), ("f", "1"), ("f", "2"), *[(a, e) for e in ("n21", "n22", "n24", "n30") for a in "vf"]]),
+               f"menue-{mid}-u.wav"])     # u: Satz „ungültig“ (Menü mit Ansagetext)
 check(s == 200 and j["ansage_fehler"] == "" and not j["ansage_veraltet"] and j["unbekannt"] == [], f"Menü mit Spracherkennung gespeichert {j}")
 check((wav / f"menue-{mid}.wav").exists() and saetze_da() == SOLL, f"Ansage und Sätze erzeugt {saetze_da()}")
-check(sorted(g[0] for g in gelesen) == sorted([TTS["text"], "Ich verbinde mit Keller.", "Keller, richtig? Sagen Sie Ja oder drücken Sie die 1.",
+check(sorted(g[0] for g in gelesen) == sorted([TTS["text"], menue.UNGUELTIG, "Ich verbinde mit Keller.", "Keller, richtig? Sagen Sie Ja oder drücken Sie die 1.",
       "Tschüss, richtig? Sagen Sie Ja oder drücken Sie die 1."] + [t.format(n) for n in ("Thomas", "Keller", "Anna", "Alle")
       for t in ("Ich verbinde mit {}.", "{}, richtig? Sagen Sie Ja oder drücken Sie die 1.")]), "Texte der Sätze")
 inhalt = json.loads(sqlite3.connect(d + "/cfg/cme-web.db").execute("SELECT inhalt FROM menue WHERE id = ?", (mid,)).fetchone()[0])
@@ -563,12 +567,12 @@ check(s == 200 and j["ansage_fehler"].startswith("Die Sätze ließen sich nicht 
       and menues()[mid]["keys"]["2"]["stichworte"] == ["Ende"]
       and "ende:2" in ext.read_text(), f"Satz nicht erzeugt: gespeichert, Fehler, veraltet {j}")
 an.sprache.vorlesen = echt
-# Spracherkennung aus: Sätze gehen, Stichworte bleiben
+# Spracherkennung aus: Sätze gehen (bis auf „ungültig“), Stichworte bleiben
 s, j = mput(str(mid), **{**SP, "sprache": False})
-check(s == 200 and saetze_da() == [] and menues()[mid]["keys"]["1"]["stichworte"] == ["Küche", "Kochen"]
+check(s == 200 and saetze_da() == [f"menue-{mid}-u.wav"] and menues()[mid]["keys"]["1"]["stichworte"] == ["Küche", "Kochen"]
       and "Speech" not in ext.read_text(), "aus: keine Sätze, Stichworte bleiben")
 mput(str(mid), **SP)
-check(len(saetze_da()) == 9, "wieder an: Sätze da")
+check(len(saetze_da()) == 10, "wieder an: Sätze da (9 und ungültig)")
 # Dienst erreichbar: erkennung und unbekannte Wörter
 import http.server, sprache_dienst
 sprache_dienst.kennt = lambda w: w != "kochen"
