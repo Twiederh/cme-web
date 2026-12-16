@@ -204,7 +204,7 @@ Oben im Tab stehen Hinweise, solange etwas fehlt, zum Beispiel eine Notrufleitun
 
 ## Installation auf einem eigenen Server
 
-Stand B3 (16.12.): Ein Befehl richtet die Anlage ohne CME auf einem leeren Server ein, mit Traefik, Zertifikat, zweitem Faktor für die Verwaltung von außen und einem Assistenten bis zum ersten Anruf.
+Stand B4 (16.12.): Ein Befehl richtet die Anlage ohne CME auf einem leeren Server ein, mit Traefik, Zertifikat, zweitem Faktor für die Verwaltung von außen, einem Assistenten bis zum ersten Anruf und Push für iPhones über einen zentralen Dienst.
 
 ```
 curl -fsSL https://raw.githubusercontent.com/Twiederh/cme-web/main/installation/install.sh | sudo bash
@@ -231,10 +231,12 @@ curl -fsSL https://raw.githubusercontent.com/Twiederh/cme-web/main/installation/
 2. **Anbindung:** Leitung zu einem Anbieter oder nur intern.
 3. **Nummern und Benutzer:** Anschlüsse, Rufnummern, Benutzer.
 4. **Module:** ein oder aus, siehe unten.
-5. **Push:** noch ohne Funktion (kommt mit B4).
+5. **Push:** eigener APNs-Schlüssel (Tab Softphone) oder Schlüssel für den zentralen Push-Dienst, siehe unten.
 6. **Testanruf:** Der Assistent legt ein Gerät samt Zugang an (bei einer App als QR-Code). Ist das Telefon schon eingerichtet, genügt `*43`; „Neues Kennwort erzeugen“ macht einen neuen Zugang. Nach der Anmeldung (bis zu 20 Sekunden) `*43` wählen: Man hört sich selbst, der Assistent erkennt den Anruf und schließt ab. `*43` gibt es auch später als Echotest an jedem Gerät mit Anschluss.
 
-Der Tab **Module** schaltet Voicemail, Ansagemenü, Konferenzen und Telefonbuch (Daten bleiben beim Ausschalten, Karten verschwinden; was noch benutzt wird, lässt sich nicht ausschalten) sowie Spracherkennung, Aufzeichnung und Abschrift (eigene Container, über den Agent, mit Angabe von RAM und Platz). Der Tab **Einrichtung** zeigt den Stand aller Schritte (Zertifikat, DNS, Ports, Leitung, Notruf, Push, Mail, Agent, Platz). Die Zeile Ports ist bis B4 nur ein Platzhalter.
+Der Tab **Module** schaltet Voicemail, Ansagemenü, Konferenzen und Telefonbuch (Daten bleiben beim Ausschalten, Karten verschwinden; was noch benutzt wird, lässt sich nicht ausschalten) sowie Spracherkennung, Aufzeichnung und Abschrift (eigene Container, über den Agent, mit Angabe von RAM und Platz). Der Tab **Einrichtung** zeigt den Stand aller Schritte (Zertifikat, DNS, Ports, Leitung, Notruf, Push, Mail, Agent, Platz; mit Schlüssel für den zentralen Push-Dienst zusätzlich dessen Zustand). Die Ports von außen (TCP 80, 443, 5060, 5061) prüft der zentrale Push-Dienst; ohne Schlüssel bleibt die Zeile aus.
+
+**Push über den zentralen Dienst (B4):** iPhones klingeln nur über Apples Push (APNs). Wer keinen eigenen APNs-Schlüssel hat, trägt im Assistenten oder im Tab Softphone (Karte „Zentraler Push-Dienst“) einen Schlüssel für den zentralen Push-Dienst ein (`cpz1.…`, vergibt der Betreiber des Dienstes). Der örtliche Relay reicht die Pushes dann dorthin weiter. Der Dienst sieht nur Geräte-Token, Anrufkennung und verschlüsselte Daten: Name und Nummer des Anrufers verschlüsselt die Anlage je Gerät (AES-256-GCM), den Schlüssel bekommt die App nur über HTTPS bei der Einrichtung. Ältere Apps und App-Einrichtungen über HTTP bekommen sie weiter im Klartext, ebenso Mitteilungen wie „Gehalten“. Die Anlage prüft den Dienst alle 5 Minuten, zeigt Ausfälle auf der Statusseite und schickt nach 10 Minuten Ausfall eine Mail (an „Meldung an“, sonst an die Adresse aus der Zertifikatskarte; nur mit eingerichtetem Mailversand). Adresse des Dienstes: `PUSH_ZENTRALE_URL` in `.env` (Standard `https://push.wiederhol.de`), danach `docker compose -p cme up -d relay web`. Zieht ein iPhone zu einer neu installierten Anlage um, nimmt der Dienst sein Token erst an, wenn die alte Anlage das Gerät gelöscht hat oder ihr Schlüssel gesperrt ist. Der zentrale Dienst selbst (`push-zentrale/docker-compose.yml`) ist noch nicht in Betrieb.
 
 **Die Verwaltung gehört nicht ins offene Internet.** Port 8080 in der Firewall des Anbieters gesperrt lassen. Auf einem Server mit öffentlicher Adresse (VPS) per SSH-Tunnel arbeiten: `ssh -L 8080:<HOST_IP>:8080 <benutzer>@<server>`, dann im Browser `http://localhost:8080`. Die Anfragen kommen dann von `HOST_IP` und zählen als Verwaltungsnetz. Das Skript nennt den Befehl bei einer öffentlichen Adresse.
 
