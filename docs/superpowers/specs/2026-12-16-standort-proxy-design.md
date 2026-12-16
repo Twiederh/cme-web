@@ -78,7 +78,7 @@ Lesen des Codes ersetzt durch A, weil der Proxy damit keine Kennwörter braucht 
 - **Tunnelnetz** `WG_NETZ` (Standard `10.99.0`, /24): Zentrale `.1`, Standorte ab `.2`. Je Standort ein Peer,
   `AllowedIPs` nur die Tunneladresse des Gegenübers (`/32`), keine Netze dahinter.
 - **Dienst `wg`** in beiden Stacks: läuft aus dem Kamailio-Image (`wireguard-tools` und `iproute2` kommen dazu, kein
-  neues Image, keine Workflow-Änderung), `network_mode: host`, `cap_add: NET_ADMIN`. Legt `cme-wg` an (nicht `cme-wg`: im Host-Netz kann ein eigenes VPN des Betreibers so heißen; ein fremdes `cme-wg` fasst der Dienst nicht an), liest seine
+  neues Image, keine Workflow-Änderung), `network_mode: host`, `cap_add: NET_ADMIN`. Legt `cme-wg` an (nicht `wg0`: im Host-Netz kann ein eigenes VPN des Betreibers so heißen; ein fremdes `cme-wg` fasst der Dienst nicht an), liest seine
   Konfiguration aus einem Volume und übernimmt Änderungen alle 10 s per `wg syncconf` (wie Kamailio seine Tabellen).
 - **Zentrale ohne Standorte** startet `wg` nicht und ändert an Kamailio und rtpengine nichts. Der erste Standort
   schaltet über den Agent `STANDORTE=1` ein (wie `SIP_GW_NAME` nach dem Zertifikat): `wg` startet, Kamailio und
