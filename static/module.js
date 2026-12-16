@@ -34,12 +34,14 @@
           const lauf = arbeitet === m.id;
           return `<tr><td><b>${esc(m.name)}</b> ${badge(m.an ? "ok" : "neutral", m.an ? "an" : "aus")}
               ${m.bedarf.hinweis ? `<div class="hint">${esc(m.bedarf.hinweis)}</div>` : ""}
-              ${m.an && (m.nutzer || []).length ? `<div class="hint">Wird benutzt: ${m.nutzer.map(esc).join(", ")}</div>` : ""}</td>
+              ${m.an && (m.nutzer || []).length ? `<div class="hint">Wird benutzt: ${m.nutzer.map(esc).join(", ")}</div>` : ""}
+              ${m.id === "abschrift" && D.agent && window.UMGEBUNG ? '<div data-umgebung="VM_WHISPER_MODEL"></div>' : ""}</td>
             <td>${esc(bedarf(m))}${w.map(t => `<div class="msg bad">${esc(t)}</div>`).join("")}</td>
             <td>${nurInst ? '<span class="muted">nur in der Installation</span>'
               : lauf ? `<span class="muted">${m.an ? "Wird ausgeschaltet …" : "Wird eingeschaltet …"}</span>`
               : `<button type="button" class="small ${m.an ? "" : "primary"}" data-modul-id="${esc(m.id)}" data-an="${m.an ? "0" : "1"}" ${arbeitet ? "disabled" : ""}>${m.an ? "Ausschalten" : "Einschalten"}</button>`}</td></tr>`;
         }).join("")}</tbody></table>`;
+      if (window.UMGEBUNG) window.UMGEBUNG.einbauen(el);
       el.querySelectorAll("button[data-modul-id]").forEach(b => b.addEventListener("click", async () => {
         const m = D.module.find(x => x.id === b.dataset.modulId), ein = b.dataset.an === "1";
         const frage = ein ? `${m.name} einschalten?${m.container ? " Der Dienst wird dazu gestartet." : ""}`

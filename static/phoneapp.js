@@ -356,7 +356,7 @@ telephony-service
       <h2>Zentraler Push-Dienst</h2><div class="body">
       <div class="hint">Ohne eigenen APNs-Schlüssel weckt der zentrale Push-Dienst die iPhones für Anrufe.
         Name und Nummer des Anrufers gehen dabei für neue Apps nur verschlüsselt hinaus. Ein eigener APNs-Schlüssel (oben) geht vor.</div>
-      <div class="kv"><span class="muted">Adresse</span><span class="mono">${z.url ? esc(z.url) : '<span class="muted">keine (PUSH_ZENTRALE_URL fehlt)</span>'}</span></div>
+      <div class="kv"><span class="muted">Adresse</span><span class="mono">${z.url ? esc(z.url) : '<span class="muted">keine eingetragen</span>'}</span></div>
       <div class="kv"><span class="muted">Name der Anlage</span><span>${z.gesetzt && z.name ? esc(z.name) : '<span class="muted">–</span>'}</span></div>
       <div class="kv"><span class="muted">Zustand</span><span>${zustand}</span></div>
       <div class="kv"><span class="muted">Ports von außen</span><span>${ports}</span></div>
@@ -371,9 +371,12 @@ telephony-service
         <div class="actions"><button class="primary" type="submit">Speichern</button>
           ${z.gesetzt ? '<button type="button" class="danger" data-act="pz-del">Entfernen</button>' : ""}</div>
         <div class="msg"></div>
-      </form></div>`;
+      </form>
+      ${window.UMGEBUNG ? '<div data-umgebung="PUSH_ZENTRALE_URL"></div>' : ""}</div>`;
+    if (window.UMGEBUNG) window.UMGEBUNG.einbauen(zKarte);
   }
   async function zentraleSpeichern(e) {
+    if (e.target.id !== "f-pz") return;       // Feld der Adresse: umgebung.js
     e.preventDefault();
     const f = e.target, btn = f.querySelector("button[type=submit]"), m = f.querySelector(".msg");
     const body = { meldung_an: f.meldung_an.value.trim() };
