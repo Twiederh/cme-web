@@ -25,13 +25,37 @@ def _pruefen(netze):
 
 
 def netze_aus_env():
-    """VERWALTUNG_NETZE (Kommas); ungültige Einträge: ValueError."""
-    return _pruefen(os.environ.get("VERWALTUNG_NETZE", STANDARD_NETZE).split(","))
+    """VERWALTUNG_NETZE (Kommas); leer oder nicht gesetzt = Standardnetze; ungültige Einträge: ValueError."""
+    wert = os.environ.get("VERWALTUNG_NETZE", "")
+    if not wert.replace(",", "").strip():
+        wert = STANDARD_NETZE
+    return _pruefen(wert.split(","))
+
+
+def gateway(netz):
+    """Adresse des Docker-Gateways (<netz>.1). Über sie kommen Verbindungen des docker-proxy an (z. B. IPv6-Clients
+    auf veröffentlichten Ports); sie gilt nie als Verwaltungsnetz."""
+    return f"{netz}.1"
+
+
+def _ohne(liste, ip):
+    """Netze ohne die einzelne Adresse ip (address_exclude zerlegt das betroffene Netz)."""
+    a = ipaddress.ip_address(ip)
+    out = []
+    for n in liste:
+        net = ipaddress.ip_network(n, strict=False)
+        if a.version == net.version and a in net:
+            out += [str(x) for x in sorted(net.address_exclude(ipaddress.ip_network(f"{a}/{a.max_prefixlen}")))]
+        else:
+            out.append(n)
+    if not out:                 # leere sourceRange darf nie entstehen
+        raise ValueError("nach Ausschluss des Gateways keine Netze")
+    return out
 
 
 def erzeugen(netz, verwaltung_netze, extern, zertifikat):
     """netz = erste drei Oktette (z. B. 172.31.0). Gibt den JSON-Text zurück."""
-    liste = _pruefen(verwaltung_netze)
+    liste = _ohne(_pruefen(verwaltung_netze), gateway(netz))
     web = f"http://{netz}.11:8080"
     acme = f"http://{netz}.11:8089"
     kopf = {"contentTypeNosniff": True, "frameDeny": True, "referrerPolicy": "same-origin"}
@@ -42,7 +66,7 @@ def erzeugen(netz, verwaltung_netze, extern, zertifikat):
         "cme-rate": {"rateLimit": {"average": 10, "burst": 40}},
         "cme-lan": {"ipAllowList": {"sourceRange": liste}},
     }
-    web_mw = ["cme-kopf"] if extern else ["cme-lan", "cme-kopf"]
+    web_mw = ["cme-rate", "cme-kopf"] if extern else ["cme-lan", "cme-rate", "cme-kopf"]
     basis = {
         "cme-app": {"rule": "PathPrefix(`/client/v1/`)", "priority": 100,
                     "middlewares": ["cme-rate", "cme-kopf"], "service": "cme-web"},

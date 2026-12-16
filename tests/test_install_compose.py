@@ -131,7 +131,7 @@ t = neu["services"]["traefik"]
 check(t["image"] == "${TRAEFIK_IMAGE:-traefik:v3.3.5}", "traefik: Image fest, für den Test überschreibbar")
 check(t["container_name"] == "cme-anlage-traefik", "traefik: Container")
 check(t["networks"]["anlage"]["ipv4_address"] == "${NETZ}.14", "traefik: feste IP .14")
-check(t["ports"] == ["80:80", "443:443"], "traefik: Ports 80 und 443 auf allen Adressen")
+check(t["ports"] == ["0.0.0.0:80:80", "0.0.0.0:443:443"], "traefik: Ports 80 und 443 nur IPv4 (kein docker-proxy für IPv6)")
 check(set(t["volumes"]) == {"./traefik/traefik.yml:/etc/traefik/traefik.yml:ro", "traefik:/data/traefik:ro",
                             "softphone:/data/push:ro"}, "traefik: Konfiguration, dynamische Datei und Zertifikat nur lesend")
 check("ping" in " ".join(t["healthcheck"]["test"]), "traefik: Healthcheck über ping")

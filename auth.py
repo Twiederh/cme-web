@@ -111,9 +111,6 @@ class _NurVonTraefik:
         return self.roh(environ, start_response)
 
 
-EXTERN_AUS = "Anmeldung von außen ist ausgeschaltet."
-
-
 def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "",
                einmal_dir: Path | None = None) -> dict:
     """Richtet die Anmeldung ein. Gibt eine kurze Beschreibung der aktiven Verfahren zurueck.
@@ -181,7 +178,8 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
         if u and von_aussen():
             # von einer öffentlichen Adresse gilt nur eine Sitzung, die dort mit zweitem Faktor entstand
             import zugriff
-            if not zugriff.extern_an(einmal_dir) or not u.get("zwei"):
+            if not zugriff.extern_an(einmal_dir) or not u.get("zwei") \
+                    or u.get("totp_gen") != zugriff.totp_gen(einmal_dir):
                 return None
         return u
 
@@ -302,24 +300,23 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
             aussen = von_aussen()
             if aussen and not zugriff.extern_an(einmal_dir):
                 time.sleep(1.0)    # vor der Passwortprüfung ablehnen: kein Orakel für das Passwort
-                return jsonify(ok=False, error=EXTERN_AUS), 403
+                return jsonify(ok=False, error=zugriff.EXTERN_AUS), 403
             ok = secrets.compare_digest(str(data.get("username", "")), web_user) \
                 and einmal_pruefen(str(data.get("password", ""))) is True
-            if ok and aussen:
-                if not zugriff.geheimnis(einmal_dir):     # extern an ohne TOTP gibt es nicht; sicherheitshalber
-                    time.sleep(1.0)
-                    return jsonify(ok=False, error=EXTERN_AUS), 403
-                code = str(data.get("code", "") or "").strip()
-                if not code:
-                    return jsonify(ok=False, totp=True, error="Bitte den Code aus der Authenticator-App eingeben."), 401
-                if not zugriff.code_pruefen(einmal_dir, code):
-                    time.sleep(1.0)
-                    return jsonify(ok=False, totp=True, error="Der Code stimmt nicht."), 401
+            gen = None
+            if aussen:
+                status, gen = zugriff.aussen_pruefen(einmal_dir, ok, str(data.get("code", "") or "").strip())
+                if status is not None:
+                    if gen.get("error") != zugriff.CODE_FRAGE:
+                        time.sleep(1.0)    # Raten erschweren (nicht bei der bloßen Frage nach dem Code)
+                    return jsonify(gen), status
             if ok:
                 session.clear()
                 session.permanent = True
                 session["user"] = {"name": web_user, "email": "", "provider": "lokal", "ts": int(time.time()),
                                    "admin": True, "einmal": not eigener_hash(), "zwei": aussen}
+                if aussen:
+                    session["user"]["totp_gen"] = gen
                 return jsonify(ok=True, next=safe_next(data.get("next")), passwort_setzen=not eigener_hash())
         elif web_user and secrets.compare_digest(str(data.get("username", "")), web_user) \
                 and secrets.compare_digest(str(data.get("password", "")), web_pass):
@@ -347,10 +344,13 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
             if secrets.compare_digest(neu.encode("utf-8"), alt.encode("utf-8")):
                 return jsonify(ok=False, error="Das neue Passwort muss sich vom bisherigen unterscheiden."), 400
             from db import open_db
-            db = open_db(einmal_dir)
-            doc = db.get("anmeldung", {})
-            doc["hash"] = passwort_hash(neu)
-            db.put("anmeldung", doc)
+            import zugriff
+            neuer_hash = passwort_hash(neu)
+            with zugriff.SPERRE:
+                db = open_db(einmal_dir)
+                doc = db.get("anmeldung", {})
+                doc["hash"] = neuer_hash
+                db.put("anmeldung", doc)
             try:
                 einmal_pfad().unlink()
             except FileNotFoundError:

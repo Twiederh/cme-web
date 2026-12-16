@@ -2,7 +2,12 @@
 // sonst gibt es die API nicht und die Karte bleibt weg): zweiter Faktor (TOTP) und „Verwaltung von außen“.
 (() => {
   const karte = $("#zugriff-card");
-  let Z = null, neu = null, meldung = null, entfernen = false;
+  let Z = null, neu = null, meldung = null, frage = null;   // frage: Aktion, die erst nach dem Passwort läuft
+  const FRAGEN = {
+    entfernen: { knopf: "Entfernen", hinweis: "Die Verwaltung von außen wird dabei ausgeschaltet." },
+    neu: { knopf: "Neu einrichten", hinweis: "Der bisherige Faktor gilt bis zum Bestätigen des neuen; Anmeldungen von außen enden dann." },
+    extern: { knopf: "Einschalten", hinweis: "Danach kann man sich aus dem Internet mit Passwort und Code anmelden." },
+  };
 
   function render() {
     if (!Z) return;
@@ -19,10 +24,10 @@
       <div class="geraet">
         ${Z.totp ? `<button type="button" data-z="entfernen">Zweiten Faktor entfernen</button>` : ""}
         <button type="button" data-z="start">${Z.totp ? "Neu einrichten" : "Einrichten"}</button></div>
-      ${entfernen ? `<div class="geraet"><input id="zugriff-pw" type="password" autocomplete="current-password" placeholder="Passwort">
-        <button type="button" class="primary" data-z="entfernen-ok">Entfernen</button>
+      ${frage ? `<div class="geraet"><input id="zugriff-pw" type="password" autocomplete="current-password" placeholder="Passwort">
+        <button type="button" class="primary" data-z="frage-ok">${esc(FRAGEN[frage].knopf)}</button>
         <button type="button" data-z="abbrechen">Abbrechen</button></div>
-        <div class="hint">Die Verwaltung von außen wird dabei ausgeschaltet.</div>` : ""}
+        <div class="hint">${esc(FRAGEN[frage].hinweis)}</div>` : ""}
       </div>${einrichten}
       <div class="body">
       <label class="check"><input type="checkbox" id="zugriff-extern" ${Z.extern ? "checked" : ""} ${Z.totp || Z.extern ? "" : "disabled"}>
@@ -45,38 +50,48 @@
     if (!b) return;
     const was = b.dataset.z;
     meldung = null;
-    if (was === "start") {
-      const j = await api("/api/zugriff/totp/start", { method: "POST", body: "{}" });
-      if (j.ok) neu = j; else meldung = { ok: false, text: j.error || "Fehler" };
-      render();
-      if (neu) $("#zugriff-code").focus();
+    if (was === "start" && Z.totp) {
+      frage = "neu"; neu = null; render(); $("#zugriff-pw").focus();
+    } else if (was === "start") {
+      await starten({});
     } else if (was === "abbrechen") {
-      neu = null; entfernen = false; render();
+      neu = null; frage = null; render();
     } else if (was === "bestaetigen") {
       const code = $("#zugriff-code").value.trim();
       const j = await api("/api/zugriff/totp/bestaetigen", { method: "POST", body: JSON.stringify({ code }) });
       if (j.ok) { neu = null; meldung = { ok: true, text: "Zweiter Faktor eingerichtet." }; await laden(); }
       else { meldung = { ok: false, text: j.error || "Fehler" }; render(); }
     } else if (was === "entfernen") {
-      entfernen = true; neu = null; render(); $("#zugriff-pw").focus();
-    } else if (was === "entfernen-ok") {
+      frage = "entfernen"; neu = null; render(); $("#zugriff-pw").focus();
+    } else if (was === "frage-ok") {
       const passwort = $("#zugriff-pw").value;
-      const j = await api("/api/zugriff/totp", { method: "DELETE", body: JSON.stringify({ passwort }) });
-      if (j.ok) entfernen = false;
-      meldung = j.ok ? { ok: true, text: "Zweiter Faktor entfernt, Verwaltung von außen aus." } : { ok: false, text: j.error || "Fehler" };
+      if (frage === "neu") { if (await starten({ passwort })) frage = null; render(); return; }
+      const j = frage === "entfernen"
+        ? await api("/api/zugriff/totp", { method: "DELETE", body: JSON.stringify({ passwort }) })
+        : await api("/api/zugriff", { method: "PUT", body: JSON.stringify({ extern: true, passwort }) });
+      const text = frage === "entfernen" ? "Zweiter Faktor entfernt, Verwaltung von außen aus." : "Verwaltung von außen ist an.";
+      if (j.ok) frage = null;
+      meldung = j.ok ? { ok: true, text } : { ok: false, text: j.error || "Fehler" };
       await laden(); render();
     }
   });
 
+  async function starten(body) {
+    const j = await api("/api/zugriff/totp/start", { method: "POST", body: JSON.stringify(body) });
+    if (j.ok) neu = j; else meldung = { ok: false, text: j.error || "Fehler" };
+    render();
+    if (neu) $("#zugriff-code").focus();
+    return j.ok;
+  }
+
   karte.addEventListener("change", async (e) => {
     if (e.target.id !== "zugriff-extern") return;
-    const extern = e.target.checked;
-    if (extern && !confirm("Verwaltung von außen einschalten?\n\nDann kann man sich aus dem Internet mit Passwort und Code anmelden.")) {
-      e.target.checked = false; return;
+    meldung = null;
+    if (e.target.checked) {          // Einschalten erst nach dem Passwort (Knopf in der Frage)
+      frage = "extern"; neu = null; render(); $("#zugriff-pw").focus(); return;
     }
-    const j = await api("/api/zugriff", { method: "PUT", body: JSON.stringify({ extern }) });
-    meldung = j.ok ? { ok: true, text: extern ? "Verwaltung von außen ist an." : "Verwaltung von außen ist aus." }
-                   : { ok: false, text: j.error || "Fehler" };
+    const j = await api("/api/zugriff", { method: "PUT", body: JSON.stringify({ extern: false }) });
+    meldung = j.ok ? { ok: true, text: "Verwaltung von außen ist aus." } : { ok: false, text: j.error || "Fehler" };
     await laden(); render();
   });
 

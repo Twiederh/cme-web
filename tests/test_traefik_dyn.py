@@ -35,7 +35,8 @@ check(not any("redirectScheme" in m for m in h["middlewares"].values()), "keine 
 check("stsSeconds" not in h["middlewares"]["cme-kopf"]["headers"], "kein stsSeconds")
 check(h["middlewares"]["cme-rate"]["rateLimit"] == {"average": 10, "burst": 40}, "Ratenbegrenzung")
 check(h["middlewares"]["cme-lan"]["ipAllowList"]["sourceRange"] == NETZE, "erlaubte Netze")
-check(h["routers"]["cme-web"]["middlewares"] == ["cme-lan", "cme-kopf"], "Verwaltung nur aus LAN")
+check(h["routers"]["cme-web"]["middlewares"] == ["cme-lan", "cme-rate", "cme-kopf"], "Verwaltung nur aus LAN, mit Ratenbegrenzung")
+check(h["routers"]["cme-web-tls"]["middlewares"] == ["cme-lan", "cme-rate", "cme-kopf"], "HTTPS ebenso")
 check("cme-lan" not in h["routers"]["cme-app"]["middlewares"], "cme-app von überall")
 
 # mit Zertifikat
@@ -52,8 +53,22 @@ check(h["middlewares"]["cme-kopf"]["headers"]["frameDeny"] is True, "Kopfzeilen"
 # Verwaltung von außen
 d = doc(extern=True)
 h = d["http"]
-check("cme-lan" not in h["routers"]["cme-web"]["middlewares"], "extern: cme-web ohne Liste")
+check(h["routers"]["cme-web"]["middlewares"] == ["cme-rate", "cme-kopf"], "extern: cme-web ohne Liste, mit Ratenbegrenzung")
 check(h["routers"]["cme-app"] == doc()["http"]["routers"]["cme-app"], "extern: cme-app unverändert")
+
+# Gateway-Adresse des Docker-Netzes (docker-proxy, z. B. IPv6-Clients) nie in der Liste
+import ipaddress
+d = doc(verwaltung_netze=["172.16.0.0/12", "192.168.0.0/16"])
+liste = [ipaddress.ip_network(n) for n in d["http"]["middlewares"]["cme-lan"]["ipAllowList"]["sourceRange"]]
+drin = lambda ip: any(ipaddress.ip_address(ip) in n for n in liste)
+check(not drin("172.31.0.1"), "Gateway 172.31.0.1 ausgeschlossen")
+check(drin("172.31.0.2") and drin("172.31.0.0") and drin("172.16.0.1") and drin("172.31.255.255") and drin("192.168.1.5"),
+      "übrige Adressen der Netze bleiben erlaubt")
+check(doc()["http"]["middlewares"]["cme-lan"]["ipAllowList"]["sourceRange"] == NETZE, "Netz ohne Gateway: Liste unverändert")
+try:
+    t.erzeugen("172.31.0", ["172.31.0.1/32"], False, False); check(False, "nur das Gateway")
+except ValueError:
+    check(True, "nur das Gateway als Netz: ValueError statt leerer Liste")
 
 # Netze
 for schlecht in (["gibtsnicht"], ["10.0.0.0/33"], []):
@@ -64,6 +79,9 @@ for schlecht in (["gibtsnicht"], ["10.0.0.0/33"], []):
         check(True, f"ungültiges Netz {schlecht} -> ValueError")
 os.environ.pop("VERWALTUNG_NETZE", None)
 check("fc00::/7" in t.netze_aus_env(), "Standardnetze")
+for leer in ("", "  ", " , "):
+    os.environ["VERWALTUNG_NETZE"] = leer
+    check(t.netze_aus_env() == t.STANDARD_NETZE.split(","), f"VERWALTUNG_NETZE={leer!r}: Standardnetze")
 os.environ["VERWALTUNG_NETZE"] = "10.1.2.3/8, 192.168.1.0/24"
 check(t.netze_aus_env() == ["10.1.2.3/8", "192.168.1.0/24"], "VERWALTUNG_NETZE aus Umgebung")
 os.environ["VERWALTUNG_NETZE"] = "10.0.0.0/8,mist"

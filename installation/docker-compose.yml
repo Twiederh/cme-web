@@ -82,8 +82,10 @@ services:
     sysctls:
       net.ipv4.ip_unprivileged_port_start: 0
     ports:
-      - "80:80"
-      - "443:443"
+      # nur IPv4: Auf IPv6 nähme docker-proxy an, und cme-web sähe die Gateway-Adresse des Netzes statt des Clients.
+      # IPv6 von außen erst mit enable_ipv6 im Netz anlage (später).
+      - "0.0.0.0:80:80"
+      - "0.0.0.0:443:443"
     healthcheck:
       test: ["CMD", "traefik", "healthcheck", "--ping", "--ping.entryPoint=ping"]
       interval: 30s

@@ -1026,6 +1026,9 @@ class Agent:
                 return 400, {"fehler": f"Ungültiger Wert für {k}"}
             try:
                 _wert_schreiben(str(v))
+                if k == "VERWALTUNG_NETZE" and str(v).replace(",", "").strip():
+                    import traefik_dyn              # gleiche Prüfung wie für Traefik und cme-web
+                    traefik_dyn._pruefen(str(v).split(","))
             except ValueError as e:
                 return 400, {"fehler": f"{k}: {e}"}
             werte[k] = str(v)

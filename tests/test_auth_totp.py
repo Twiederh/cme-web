@@ -39,6 +39,8 @@ check(totp.pruefen("", "123456", T, None) is None, "leeres Geheimnis abgelehnt")
 check(totp.pruefen("!!kein-base32", "123456", T, None) is None, "Unsinn als Geheimnis abgelehnt")
 check(totp.pruefen(RFC, "", T, None) is None and totp.pruefen(RFC, "12345", T, None) is None
       and totp.pruefen(RFC, "١٢٣٤٥٦", T, None) is None, "leerer, kurzer, nicht-ASCII-Code abgelehnt")
+check(totp.pruefen(RFC, totp.code(RFC, T), T, "kaputt") is None and totp.pruefen(RFC, totp.code(RFC, T), T, [1]) is None,
+      "kaputter letzter Zeitschritt: abgelehnt statt Absturz")
 
 # ---------- öffentliche Adresse ----------
 check(not zugriff.oeffentlich("192.168.1.5") and not zugriff.oeffentlich("10.1.2.3")
@@ -50,7 +52,12 @@ os.environ["VERWALTUNG_NETZE"] = "192.168.7.0/24"
 check(zugriff.oeffentlich("192.168.1.5") and not zugriff.oeffentlich("192.168.7.9"), "VERWALTUNG_NETZE gilt")
 os.environ["VERWALTUNG_NETZE"] = "192.168.7.0/24,unsinn"
 check(zugriff.oeffentlich("192.168.7.9"), "ungültige Netzliste: alles öffentlich")
+for leer in ("", "  "):
+    os.environ["VERWALTUNG_NETZE"] = leer
+    check(not zugriff.oeffentlich("192.168.1.5") and zugriff.oeffentlich("203.0.113.5"), f"VERWALTUNG_NETZE={leer!r}: Standardnetze")
 os.environ.pop("VERWALTUNG_NETZE")
+check(zugriff.oeffentlich("172.31.0.1"), "Gateway des Docker-Netzes (aus TRAEFIK_IP) gilt als öffentlich")
+check(not zugriff.oeffentlich("172.31.0.11") and not zugriff.oeffentlich("172.30.0.1"), "übrige Adressen im Docker-Netz privat")
 
 # ---------- Anwendung ----------
 LAN, AUSSEN = "192.168.1.5", "203.0.113.5"
@@ -102,6 +109,12 @@ a2 = app_mit(cfg)
 os.environ["TRAEFIK_IP"] = TRAEFIK
 r = client(a2, TRAEFIK).get("/hooks/ip", headers={"X-Forwarded-For": AUSSEN})
 check(r.get_json()["ip"] == TRAEFIK, "ohne TRAEFIK_IP nie XFF")
+r = client(app, TRAEFIK).get("/hooks/ip", headers={"X-Forwarded-For": "2001:db8::1"})
+check(r.get_json()["ip"] == "2001:db8::1", "IPv6 über Traefik übernommen")
+r = client(app, TRAEFIK).post("/auth/local", json={"username": "admin", "password": PW}, headers={"X-Forwarded-For": "2001:db8::1"})
+check(r.status_code == 403, "IPv6 von außen über Traefik: öffentlich, 403")
+r = client(app, "172.31.0.1").post("/auth/local", json={"username": "admin", "password": PW})
+check(r.status_code == 403, "über das Docker-Gateway (docker-proxy): öffentlich, 403")
 
 # extern aus (Standard)
 c = client(app, AUSSEN)
@@ -146,15 +159,25 @@ try:
 except ImportError:
     print("Hinweis: segno fehlt, QR nicht geprüft")
 check(not db.get("anmeldung", {}).get("totp"), "vor dem Bestätigen nichts gespeichert")
+with lan.session_transaction() as sess:
+    check(geheim not in str(dict(sess)), "ausstehendes Geheimnis nicht im Sitzungscookie")
+check(db.get("anmeldung", {}).get("totp_neu", {}).get("geheim") == geheim, "ausstehendes Geheimnis serverseitig")
 check(lan.post("/api/zugriff/totp/bestaetigen", json={"code": "000000" if totp.code(geheim, time.time()) != "000000" else "111111"}).status_code == 400,
       "falscher Code: 400")
 r = lan.post("/api/zugriff/totp/bestaetigen", json={"code": totp.code(geheim, time.time())})
 check(r.status_code == 200, "richtiger Code: gespeichert")
 doc = db.get("anmeldung", {})
-check(doc.get("totp") == geheim and isinstance(doc.get("totp_letzter"), int) and doc.get("hash"), "Dokument anmeldung")
+check(doc.get("totp") == geheim and isinstance(doc.get("totp_letzter"), int) and doc.get("hash")
+      and "totp_neu" not in doc and doc.get("totp_gen") == 1, "Dokument anmeldung")
 check(lan.get("/api/zugriff").get_json()["totp"] is True, "totp: true")
+check(lan.post("/api/zugriff/totp/bestaetigen", json={"code": totp.code(geheim, time.time() + 30)}).status_code == 400,
+      "nach dem Bestätigen kein zweites Mal")
 r = lan.put("/api/zugriff", json={"extern": True})
-check(r.status_code == 200 and db.get("zugriff", {}) == {"extern": True}, "extern einschalten")
+check(r.status_code == 403 and db.get("zugriff", {}).get("extern") is not True, "extern einschalten ohne Passwort: 403")
+r = lan.put("/api/zugriff", json={"extern": True, "passwort": "falsch"})
+check(r.status_code == 403, "extern einschalten mit falschem Passwort: 403")
+r = lan.put("/api/zugriff", json={"extern": True, "passwort": PW})
+check(r.status_code == 200 and db.get("zugriff", {}) == {"extern": True}, "extern einschalten mit Passwort")
 
 # extern an: außen mit Code
 c = client(app, AUSSEN)
@@ -186,7 +209,61 @@ check(lan.get("/api/daten").status_code == 200, "LAN-Sitzung im LAN weiter frei"
 # extern wieder aus: auch die Sitzung von außen ist gesperrt
 check(lan.put("/api/zugriff", json={"extern": False}).status_code == 200, "extern ausschalten")
 check(c.get("/api/daten").status_code == 403, "Sitzung von außen bei extern aus: 403")
-check(lan.put("/api/zugriff", json={"extern": True}).status_code == 200, "extern wieder an")
+check(lan.put("/api/zugriff", json={"extern": True, "passwort": PW}).status_code == 200, "extern wieder an")
+
+time.sleep = lambda s: None      # ab hier ohne die Pausen nach Fehlversuchen
+
+# Neu einrichten: nur mit Passwort; die Sitzung von außen gilt danach nicht mehr
+check(lan.post("/api/zugriff/totp/start", json={}).status_code == 403, "Neu einrichten ohne Passwort: 403")
+check(lan.post("/api/zugriff/totp/start", json={"passwort": "falsch"}).status_code == 403, "Neu einrichten, falsches Passwort: 403")
+r = lan.post("/api/zugriff/totp/start", json={"passwort": PW})
+check(r.status_code == 200, "Neu einrichten mit Passwort: 200")
+geheim2 = r.get_json()["geheimnis"]
+check(db.get("anmeldung", {}).get("totp") == geheim, "bis zum Bestätigen gilt das alte Geheimnis")
+a = db.get("anmeldung", {}); a["totp_neu"]["seit"] -= 601; db.put("anmeldung", a)
+check(lan.post("/api/zugriff/totp/bestaetigen", json={"code": totp.code(geheim2, time.time())}).status_code == 400,
+      "ausstehendes Geheimnis nach 10 min verfallen")
+geheim2 = lan.post("/api/zugriff/totp/start", json={"passwort": PW}).get_json()["geheimnis"]
+check(lan.post("/api/zugriff/totp/bestaetigen", json={"code": totp.code(geheim2, time.time())}).status_code == 200,
+      "neues Geheimnis bestätigt")
+check(db.get("anmeldung", {}).get("totp") == geheim2 and db.get("anmeldung", {}).get("totp_gen") == 2, "ersetzt, totp_gen 2")
+check(c.get("/api/daten").status_code == 401, "Sitzung von außen mit altem Faktor: 401")
+geheim = geheim2
+
+# Bremse gegen Durchprobieren (nur von außen)
+def frisch():
+    return client(app, AUSSEN)
+check(db.get("anmeldung", {}).get("fehl_code") == 2, "Fehlversuche von oben gezählt (Code doppelt, +2 Schritte)")
+a = db.get("anmeldung", {}); a["fehl_code"] = a["fehl_passwort"] = 0; db.put("anmeldung", a)
+falsch_code = lambda: "000000" if totp.code(geheim, time.time()) != "000000" else "111111"
+for _ in range(4):
+    check(login(frisch(), code=falsch_code()).status_code == 401, "falscher Code")
+r = login(c := frisch(), code=totp.code(geheim, time.time() + 30))
+check(r.status_code == 200, "richtiger Code nach 4 Fehlversuchen: 200, Zähler zurück")
+check(c.get("/api/daten").status_code == 200, "neue Sitzung von außen gilt")
+for _ in range(4):
+    login(frisch(), code=falsch_code())
+check(db.get("anmeldung", {}).get("sperre_bis", 0) < time.time(), "4 falsche Codes nach Erfolg: noch keine Sperre")
+r = login(frisch(), code=falsch_code())
+check(r.status_code == 401, "5. falscher Code: 401")
+r = login(frisch(), code=totp.code(geheim, time.time()))
+check(r.status_code == 429 and r.get_json() == {"ok": False, "error": "Zu viele Fehlversuche, bitte in 15 Minuten erneut versuchen."},
+      "danach gesperrt: 429 auch mit richtigen Daten")
+check(login(client(app, LAN)).status_code == 200, "LAN nie gesperrt")
+a = db.get("anmeldung", {}); a["sperre_bis"] = time.time() - 1; db.put("anmeldung", a)
+for i in range(9):
+    login(frisch(), "falsch-" + str(i))
+check(db.get("anmeldung", {}).get("sperre_bis", 0) < time.time(), "9 falsche Passwörter: noch keine Sperre")
+check(login(frisch(), "falsch-x").status_code == 401, "10. falsches Passwort: 401")
+check(login(frisch(), code=totp.code(geheim, time.time() + 30)).status_code == 429, "10 falsche Passwörter: 429")
+for i in range(12):
+    login(client(app, LAN), "falsch")
+check(login(client(app, LAN)).status_code == 200, "Fehlversuche im LAN sperren nichts")
+a = db.get("anmeldung", {}); a["sperre_bis"] = time.time() - 1; a["totp_letzter"] = 0; db.put("anmeldung", a)
+r = login(frisch(), code=totp.code(geheim, time.time() + 30))
+check(r.status_code == 200, "nach Ablauf der Sperre: 200")
+a = db.get("anmeldung", {}); a["totp_letzter"] = "kaputt"; db.put("anmeldung", a)
+check(login(frisch(), code=totp.code(geheim, time.time())).status_code == 401, "kaputter totp_letzter in der DB: 401, kein 500")
 
 # TOTP entfernen: nur mit Passwort, schaltet extern aus
 r = lan.delete("/api/zugriff/totp", json={"passwort": "falsch"})

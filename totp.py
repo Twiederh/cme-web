@@ -52,6 +52,11 @@ def pruefen(geheimnis: str, code: str, zeit: int, letzter: int | None) -> int | 
     for s in range(jetzt - FENSTER, jetzt + FENSTER + 1):
         if hmac.compare_digest(_code_schritt(k, s), c) and treffer is None:
             treffer = s
-    if treffer is None or (letzter is not None and treffer <= int(letzter)):
+    if treffer is None:
         return None
+    if letzter is not None:
+        if isinstance(letzter, bool) or not isinstance(letzter, int):
+            return None          # kaputter Eintrag: lieber ablehnen
+        if treffer <= letzter:
+            return None
     return treffer

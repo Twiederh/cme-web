@@ -857,5 +857,8 @@ for inhalt, text in ((None, "nicht geladen"), (b"<html>", "unbrauchbar")):
 
 s, _ = Welt().anfrage("PUT", "/umgebung", {"SIP_GW_NAME": "gw.beispiel.test", "SIP_PUBLIC_DOMAIN": "gw.beispiel.test"})
 check(s == 200, "Umgebung: SIP_GW_NAME und SIP_PUBLIC_DOMAIN erlaubt")
+for netze, soll in (("10.0.0.0/8,192.168.1.0/24", 200), ("", 200), ("10.0.0.0/8,mist", 400), ("10.0.0.0/33", 400)):
+    s, _ = Welt().anfrage("PUT", "/umgebung", {"VERWALTUNG_NETZE": netze})
+    check(s == soll, f"Umgebung VERWALTUNG_NETZE={netze!r}: {soll}")
 s, r = Welt().anfrage("POST", "/neustart/traefik")
 check(s in (200, 202), f"Neustart traefik erlaubt ({s})")

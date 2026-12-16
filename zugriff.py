@@ -1,20 +1,37 @@
 """Anmeldung und Zugriff in der Installation (nur Einmal-/Eigen-Modus von auth.py): zweiter Faktor (TOTP) und
-„Verwaltung von außen“. Daten im DB-Dokument `anmeldung` (`totp`, `totp_letzter`) und `zugriff` (`extern`).
-Öffentliche Adresse = nicht in VERWALTUNG_NETZE (dieselbe Liste wie Traefik, traefik_dyn.netze_aus_env)."""
+„Verwaltung von außen“. Daten im DB-Dokument `anmeldung` (`totp`, `totp_letzter`, `totp_gen`, `totp_neu`, Fehlversuche, `sperre_bis`) und
+`zugriff` (`extern`). Öffentliche Adresse = nicht in VERWALTUNG_NETZE (dieselbe Liste wie Traefik,
+traefik_dyn.netze_aus_env) oder die Gateway-Adresse des Docker-Netzes (docker-proxy)."""
 import ipaddress
+import os
 import threading
 import time
 from pathlib import Path
 from urllib.parse import quote
 
-from flask import jsonify, request, session
+from flask import jsonify, request
 
 import totp
 import traefik_dyn
 
 AUSSTELLER = "CME-Anlage"
 BENUTZER = "admin"
-SPERRE = threading.Lock()      # Code prüfen und totp_letzter speichern in einem Zug (kein doppeltes Benutzen)
+SPERRE = threading.Lock()      # jedes Lesen-Ändern-Schreiben des Dokuments anmeldung (Code, Zähler, Passwort)
+NEU_GUELTIG = 600              # ausstehendes Geheimnis (Einrichten) verfällt nach 10 min
+GRENZE = {"passwort": 10, "code": 5}     # Fehlversuche von außen bis zur Sperre
+SPERRZEIT = 900
+ZU_VIELE = "Zu viele Fehlversuche, bitte in 15 Minuten erneut versuchen."
+EXTERN_AUS = "Anmeldung von außen ist ausgeschaltet."
+CODE_FRAGE = "Bitte den Code aus der Authenticator-App eingeben."
+
+
+def _gateway() -> str | None:
+    ip = os.environ.get("TRAEFIK_IP", "").strip()
+    try:
+        ipaddress.IPv4Address(ip)
+    except ValueError:
+        return None
+    return traefik_dyn.gateway(".".join(ip.split(".")[:3]))
 
 
 def oeffentlich(ip: str) -> bool:
@@ -26,6 +43,8 @@ def oeffentlich(ip: str) -> bool:
             a = a.ipv4_mapped
         netze = [ipaddress.ip_network(n, strict=False) for n in traefik_dyn.netze_aus_env()]
     except ValueError:
+        return True
+    if str(a) == _gateway():
         return True
     return not any(a.version == n.version and a in n for n in netze)
 
@@ -49,17 +68,52 @@ def geheimnis(cfgdir) -> str:
         return ""
 
 
-def code_pruefen(cfgdir, code: str) -> bool:
-    """Code gegen das gespeicherte Geheimnis; merkt sich den Zeitschritt (Wiederverwendung abgelehnt)."""
+def totp_gen(cfgdir) -> int:
+    """Zähler, der bei jedem Einrichten, Ersetzen und Entfernen des Faktors wächst; Sitzungen von außen merken ihn."""
+    try:
+        return int(_db(cfgdir).get("anmeldung", {}).get("totp_gen", 0) or 0)
+    except Exception:
+        return -1
+
+
+def _fehlversuch(doc: dict, art: str, jetzt: float) -> None:
+    doc[f"fehl_{art}"] = int(doc.get(f"fehl_{art}", 0) or 0) + 1
+    if doc[f"fehl_{art}"] >= GRENZE[art]:
+        doc["sperre_bis"] = jetzt + SPERRZEIT
+        doc["fehl_passwort"] = doc["fehl_code"] = 0
+
+
+def aussen_pruefen(cfgdir, passwort_richtig: bool, code: str):
+    """Anmeldung von einer öffentlichen Adresse (Verwaltung von außen ist an). Gibt (None, totp_gen) bei Erfolg zurück,
+    sonst (Status, Antwort). Zählt Fehlversuche (GRENZE) und sperrt dann SPERRZEIT lang; Erfolg setzt zurück.
+    Der benutzte Zeitschritt wird gespeichert (derselbe Code gilt nur einmal)."""
     with SPERRE:
         db = _db(cfgdir)
         doc = db.get("anmeldung", {})
-        schritt = totp.pruefen(doc.get("totp", ""), code, int(time.time()), doc.get("totp_letzter"))
+        jetzt = time.time()
+        try:
+            gesperrt = float(doc.get("sperre_bis", 0) or 0) > jetzt
+        except (TypeError, ValueError):
+            gesperrt = True
+        if gesperrt:
+            return 429, {"ok": False, "error": ZU_VIELE}
+        if not passwort_richtig:
+            _fehlversuch(doc, "passwort", jetzt)
+            db.put("anmeldung", doc)
+            return 401, {"ok": False, "error": "Benutzername oder Passwort falsch"}
+        if not doc.get("totp"):               # extern an ohne Faktor gibt es nicht; sicherheitshalber
+            return 403, {"ok": False, "error": EXTERN_AUS}
+        if not code:
+            return 401, {"ok": False, "totp": True, "error": CODE_FRAGE}
+        schritt = totp.pruefen(doc.get("totp", ""), code, int(jetzt), doc.get("totp_letzter"))
         if schritt is None:
-            return False
+            _fehlversuch(doc, "code", jetzt)
+            db.put("anmeldung", doc)
+            return 401, {"ok": False, "totp": True, "error": "Der Code stimmt nicht."}
         doc["totp_letzter"] = schritt
+        doc["fehl_passwort"] = doc["fehl_code"] = 0
         db.put("anmeldung", doc)
-        return True
+        return None, int(doc.get("totp_gen", 0) or 0)
 
 
 def otpauth(geheim: str) -> str:
@@ -87,6 +141,18 @@ def _traefik(cfgdir) -> None:
 def register(app, cfgdir, whoami, passwort_ok) -> None:
     """whoami() = angemeldeter Benutzer (auth.py); passwort_ok(pw) -> True/False/None (eigenes Passwort)."""
     cfgdir = Path(cfgdir)
+    try:
+        traefik_dyn.netze_aus_env()
+    except ValueError as e:
+        print(f"FEHLER: VERWALTUNG_NETZE ungültig ({e}) – cme-web behandelt jetzt ALLE Adressen als öffentlich "
+              "(Verwaltung nur noch von außen mit zweitem Faktor, sonst gesperrt). Wert in .env korrigieren.", flush=True)
+
+    def passwort_verlangen():
+        pw = str((request.get_json(silent=True) or {}).get("passwort", ""))
+        if passwort_ok(pw) is not True:
+            time.sleep(1.0)
+            return jsonify(ok=False, error="Das Passwort stimmt nicht."), 403
+        return None
 
     def nur_admin():
         u = whoami()
@@ -116,6 +182,8 @@ def register(app, cfgdir, whoami, passwort_ok) -> None:
             return jsonify(ok=False, error="extern muss true oder false sein."), 400
         if data["extern"] and not geheimnis(cfgdir):
             return jsonify(ok=False, error="Erst den zweiten Faktor einrichten."), 400
+        if data["extern"] and (f := passwort_verlangen()):
+            return f
         db = _db(cfgdir)
         doc = db.get("zugriff", {})
         doc["extern"] = data["extern"]
@@ -127,8 +195,14 @@ def register(app, cfgdir, whoami, passwort_ok) -> None:
     def totp_start():
         if (f := nur_admin()):
             return f
+        if geheimnis(cfgdir) and (f := passwort_verlangen()):     # Ersetzen nur mit Passwort
+            return f
         g = totp.neues_geheimnis()
-        session["totp_neu"] = g
+        with SPERRE:
+            db = _db(cfgdir)
+            doc = db.get("anmeldung", {})
+            doc["totp_neu"] = {"geheim": g, "seit": int(time.time())}     # serverseitig, nicht im Cookie
+            db.put("anmeldung", doc)
         url = otpauth(g)
         return jsonify(ok=True, geheimnis=g, otpauth=url, qr=_qr_svg(url))
 
@@ -136,34 +210,39 @@ def register(app, cfgdir, whoami, passwort_ok) -> None:
     def totp_bestaetigen():
         if (f := nur_admin()):
             return f
-        g = session.get("totp_neu")
-        if not g:
-            return jsonify(ok=False, error="Bitte zuerst „Einrichten“ wählen."), 400
         code = str((request.get_json(silent=True) or {}).get("code", ""))
         with SPERRE:
-            schritt = totp.pruefen(g, code, int(time.time()), None)
-            if schritt is None:
-                return jsonify(ok=False, error="Der Code stimmt nicht. Uhrzeit des Telefons prüfen."), 400
             db = _db(cfgdir)
             doc = db.get("anmeldung", {})
-            doc["totp"], doc["totp_letzter"] = g, schritt
+            neu = doc.get("totp_neu") if isinstance(doc.get("totp_neu"), dict) else {}
+            try:
+                frisch = time.time() - float(neu.get("seit", 0)) <= NEU_GUELTIG
+            except (TypeError, ValueError):
+                frisch = False
+            if not neu.get("geheim") or not frisch:
+                return jsonify(ok=False, error="Bitte zuerst „Einrichten“ wählen."), 400
+            schritt = totp.pruefen(neu["geheim"], code, int(time.time()), None)
+            if schritt is None:
+                return jsonify(ok=False, error="Der Code stimmt nicht. Uhrzeit des Telefons prüfen."), 400
+            doc["totp"], doc["totp_letzter"] = neu["geheim"], schritt
+            doc["totp_gen"] = int(doc.get("totp_gen", 0) or 0) + 1      # alte Sitzungen von außen gelten nicht mehr
+            doc.pop("totp_neu", None)
             db.put("anmeldung", doc)
-        session.pop("totp_neu", None)
         return jsonify(ok=True)
 
     @app.delete("/api/zugriff/totp")
     def totp_entfernen():
         if (f := nur_admin()):
             return f
-        pw = str((request.get_json(silent=True) or {}).get("passwort", ""))
-        if passwort_ok(pw) is not True:
-            time.sleep(1.0)
-            return jsonify(ok=False, error="Das Passwort stimmt nicht."), 403
-        db = _db(cfgdir)
-        doc = db.get("anmeldung", {})
-        doc.pop("totp", None)
-        doc.pop("totp_letzter", None)
-        db.put("anmeldung", doc)
+        if (f := passwort_verlangen()):
+            return f
+        with SPERRE:
+            db = _db(cfgdir)
+            doc = db.get("anmeldung", {})
+            for k in ("totp", "totp_letzter", "totp_neu"):
+                doc.pop(k, None)
+            doc["totp_gen"] = int(doc.get("totp_gen", 0) or 0) + 1
+            db.put("anmeldung", doc)
         z = db.get("zugriff", {})
         z["extern"] = False
         db.put("zugriff", z)
