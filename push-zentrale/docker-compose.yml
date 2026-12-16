@@ -5,8 +5,10 @@
 # Nur vorbereitet: Ausrollen macht Thomas (Spezifikation §7), auf einem Host mit Traefik (Netz `proxy`,
 # Entrypoint `https`, Zertifikatsauflöser `letsencrypt`). Kein Port auf dem Host, nur über Traefik.
 #
-# Vor dem ersten Start ins Volume zentrale-daten legen (lesbar für uid 10001):
+# Vor dem ersten Start neben diese Datei legen (lesbar für uid 10001, z. B. chown 10001 und chmod 0400):
 #   apns/AuthKey.p8   APNs-Schlüssel (.p8) des Apple-Kontos, dazu APNS_TEAM_ID und APNS_KEY_ID in .env
+# Der Schlüssel wird nur lesend über /data/apns/AuthKey.p8 eingebunden; das Volume zentrale-daten enthält
+# nur installationen.json und tokens.json.
 # Pflicht in .env: IMAGE_TAG (Commit-SHA einer Version aus main, nie latest), APNS_TEAM_ID, APNS_KEY_ID.
 #
 # Schlüssel je Installation (gespeichert wird nur der SHA-256, der Schlüssel erscheint einmal auf der Konsole):
@@ -35,6 +37,13 @@ services:
       TZ: Europe/Berlin
     volumes:
       - zentrale-daten:/data
+      - ./apns/AuthKey.p8:/data/apns/AuthKey.p8:ro   # APNs-Schlüssel nur lesbar
+    healthcheck:                            # im Image gibt es kein curl, nur python3
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8093/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     networks:
       - proxy
     labels:

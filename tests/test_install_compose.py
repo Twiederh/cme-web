@@ -221,7 +221,10 @@ check(ze["RELAY_DATA_DIR"] == "/data" and ze["APNS_KEY_PATH"] == "/data/apns/Aut
 check({"APNS_TEAM_ID", "APNS_KEY_ID", "TZ"} <= set(ze), "zentrale: APNS_TEAM_ID, APNS_KEY_ID, TZ")
 check("PUSH_ZENTRALE_URL" not in ze, "zentrale: leitet nicht weiter")
 check("ports" not in z and "network_mode" not in z, "zentrale: kein Port auf dem Host")
-check(z["volumes"] == ["zentrale-daten:/data"] and "zentrale-daten" in zs["volumes"], "zentrale: Volume zentrale-daten")
+check(z["volumes"] == ["zentrale-daten:/data", "./apns/AuthKey.p8:/data/apns/AuthKey.p8:ro"] and "zentrale-daten" in zs["volumes"],
+      "zentrale: Volume zentrale-daten, APNs-Schlüssel nur lesbar")
+hc = z["healthcheck"]["test"]
+check(hc[:2] == ["CMD", "python3"] and "http://127.0.0.1:8093/health" in " ".join(hc), "zentrale: Healthcheck GET /health mit python3")
 check(z["networks"] == ["proxy"] and zs["networks"]["proxy"]["external"] == "true", "zentrale: nur Netz proxy (extern)")
 lab = set(z["labels"])
 for l in ("traefik.enable=true", "traefik.docker.network=proxy",
