@@ -43,6 +43,12 @@ class Attrappe(BaseHTTPRequestHandler):
         self.rfile.read(laenge)
         auth = self.headers.get("Authorization", "")
         gesehen.append((methode, self.path, auth))
+        if self.path.startswith("/umleitung/"):       # 302 auf die echte Adresse: cme-web darf nicht folgen
+            self.send_response(302)
+            self.send_header("Location", URL + self.path[len("/umleitung"):])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.path == "/health" and methode == "GET":
             return self.antwort(*zentrale["health"])
         if auth != f"Bearer {SCHLUESSEL}":
@@ -101,6 +107,15 @@ try:
 except push_zentrale.PushZentraleFehler as e:
     check(str(e).startswith("Zentraler Push-Dienst nicht erreichbar: "), f"ich(): nicht erreichbar {e}")
 
+# Weiterleitungen: nie folgen, der Bearer-Header geht an kein anderes Ziel
+gesehen.clear()
+try:
+    push_zentrale.ich(URL + "/umleitung", SCHLUESSEL)
+    check(False, "ich() folgt einer Weiterleitung")
+except push_zentrale.PushZentraleFehler as e:
+    check("302" in str(e), f"ich(): 302 ist ein Fehler {e}")
+check(gesehen == [("GET", "/umleitung/v1/ich", f"Bearer {SCHLUESSEL}")], f"keine zweite Anfrage nach dem 302 {gesehen}")
+
 # ---------------------------------------------------------------- Routen
 j = c.get("/api/push-zentrale").get_json()
 check(j["url"] == URL and j["gesetzt"] is False and j["name"] == "" and j["meldung_an"] == "", f"GET leer {j}")
@@ -148,7 +163,30 @@ check(r.status_code == 400 and r.get_json()["error"] == "Kein zentraler Push-Die
       f"ohne PUSH_ZENTRALE_URL 400 {r.get_json()}")
 os.environ["PUSH_ZENTRALE_URL"] = URL
 
+app.config["PUSH_ZENTRALE"].ports_pruefen(100)
+check(c.get("/api/push-zentrale").get_json()["zustand"]["erreichbar"]["ip"] == "203.0.113.7", "vor DELETE: Ports bekannt")
+
+# Datei lässt sich nicht schreiben: 500, Dokument unverändert
+vorher = db.get("push-zentrale", None)
+echt = push_zentrale.datei_schreiben
+
+
+def kaputt(*a):
+    raise OSError("Datenträger voll")
+
+
+push_zentrale.datei_schreiben = kaputt
+db.put("push-zentrale", {"schluessel": GESPERRT[:-1] + "Y", "name": "Alt", "meldung_an": ""})
+vorher = db.get("push-zentrale", None)
+r = c.put("/api/push-zentrale", json={"schluessel": SCHLUESSEL})
+push_zentrale.datei_schreiben = echt
+check(r.status_code == 500 and "nicht geschrieben" in r.get_json()["error"] and SCHLUESSEL not in r.get_data(as_text=True),
+      f"Schreiben gescheitert: 500 mit Text {r.get_json()}")
+check(db.get("push-zentrale", None) == vorher, "Schreiben gescheitert: Dokument nicht gespeichert")
+check(c.put("/api/push-zentrale", json={"schluessel": SCHLUESSEL}).status_code == 200, "wieder gesetzt")
+
 r = c.delete("/api/push-zentrale")
+check(c.get("/api/push-zentrale").get_json()["zustand"]["erreichbar"] is None, "nach DELETE: keine Ports mehr")
 check(r.status_code == 200 and not datei.exists() and db.get("push-zentrale", None) is None, "DELETE: Datei und Dokument weg")
 check(c.get("/api/push-zentrale").get_json()["gesetzt"] is False, "GET nach DELETE: nicht gesetzt")
 check(c.delete("/api/push-zentrale").status_code == 200, "DELETE ohne Schlüssel: kein Fehler")
@@ -204,6 +242,9 @@ check(w.zustand()["ok"] is False and len(post) == 2, "ok false gilt als Ausfall 
 w2 = push_zentrale.Wache(wdb, "http://127.0.0.1:9", senden=senden)
 w2.pruefen(0)
 check(w2.zustand()["ok"] is False and w2.zustand()["fehler"], f"nicht erreichbar: Ausfall {w2.zustand()}")
+w2u = push_zentrale.Wache(wdb, URL + "/umleitung", senden=senden)
+w2u.pruefen(0)
+check(w2u.zustand()["ok"] is False and "302" in w2u.zustand()["fehler"], f"/health mit 302: Ausfall {w2u.zustand()}")
 
 # ohne meldung_an: E-Mail aus cme-acme
 post.clear()

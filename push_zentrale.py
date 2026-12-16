@@ -45,13 +45,23 @@ def url() -> str:
     return os.environ.get("PUSH_ZENTRALE_URL", "").strip().rstrip("/")
 
 
+class _KeineWeiterleitung(urllib.request.HTTPRedirectHandler):
+    """3xx nie folgen: der Bearer-Header geht an kein anderes Ziel, die Antwort zählt als Fehler (HTTPError)"""
+
+    def redirect_request(self, *a, **k):
+        return None
+
+
+_OEFFNER = urllib.request.build_opener(_KeineWeiterleitung)
+
+
 def _abruf(methode: str, adresse: str, schluessel: str = "", zeitlimit: float = ZEITLIMIT) -> tuple[int, dict | None]:
     """Eine Anfrage an die Zentrale: (Status, JSON oder None). Netzfehler: OSError."""
     req = urllib.request.Request(adresse, method=methode, data=b"" if methode == "POST" else None)
     if schluessel:
         req.add_header("Authorization", f"Bearer {schluessel}")
     try:
-        with urllib.request.urlopen(req, timeout=zeitlimit) as r:
+        with _OEFFNER.open(req, timeout=zeitlimit) as r:
             status, roh = r.status, r.read(65536)
     except urllib.error.HTTPError as e:
         status, roh = e.code, e.read(65536)
@@ -151,9 +161,9 @@ class Wache:
         return ""
 
     def pruefen(self, jetzt: float) -> None:
-        if not self.url or not gesetzt(self.db):
+        if not self.url or not gesetzt(self.db):    # kein Schlüssel (mehr): nichts bekannt, auch keine Ports
             with self._lock:
-                self._z.update(ok=None, seit=None, fehler="", gemeldet=False)
+                self._z.update(ok=None, seit=None, fehler="", gemeldet=False, erreichbar=None)
             return
         fehler = self._gesund()
         with self._lock:
@@ -274,9 +284,15 @@ def register(app, cfgdir: Path, data: Path) -> Wache:
             neu["schluessel"] = schluessel
         neu.setdefault("meldung_an", "")
         neu.setdefault("name", "")
+        if schluessel:      # erst die Datei für den Relay, dann das Dokument: nie ein gespeicherter Schlüssel ohne Datei
+            try:
+                datei_schreiben(data, schluessel)
+            except OSError as x:
+                log.warning("Schlüsseldatei für den Relay nicht geschrieben: %s", x.strerror or type(x).__name__)
+                return jsonify(ok=False, error="Schlüsseldatei für den Relay nicht geschrieben "
+                                               f"({x.strerror or x}). Nichts gespeichert."), 500
         db.put(DOKUMENT, neu)
         if schluessel:
-            datei_schreiben(data, schluessel)
             wache.url = adresse
             wache.pruefen(time.time())
             log.info("Schlüssel für den zentralen Push-Dienst gesetzt (%s)", neu["name"])
