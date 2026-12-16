@@ -23,6 +23,7 @@
 - `.github/workflows` nicht anfassen. Kein neues Image: `wg` läuft aus dem Kamailio-Image (`wireguard-tools`, `iproute2` dazu).
 - Keine E-Mail-Adressen und Passwörter in Code, Commits, Doku. Texte, Logs, Kommentare, Commits auf Deutsch, Commit-Trailer `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 - Neue Dienste in `docker-compose.anlage.yml` **und** `installation/docker-compose.yml` eintragen (Profil, das ohne `STANDORTE=1` nicht startet, oder Dienst, der ohne Standorte nichts tut und schläft – Entscheidung in Task 3).
+- Keine Einstellung nur über `.env` (Vorgabe Thomas): `WG_NETZ` bekommt in T1 einen Wert in der DB (Dokument `standorte`, Feld `wg_netz`, Standard `10.99.0`), den cme-web an `peers.conf`/Agent weitergibt; neue Umgebungsvariablen nur für Testhilfen und Interna. Die Karte dazu kommt in T2.
 - Python-Tests: `tests/run.sh` (alle) bzw. `tests/run.sh test_<name>`; Testanlage: `tests/anlage/los.sh [Abläufe]`.
 
 ## Review Focus

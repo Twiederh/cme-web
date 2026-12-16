@@ -70,6 +70,11 @@ Lesen des Codes ersetzt durch A, weil der Proxy damit keine Kennwörter braucht 
  └──────────────────────────────┘
 ```
 
+- **Keine Einstellung von Hand (Vorgabe Thomas, 16.12.):** Alles, was ein Betreiber einstellt, geht in der
+  Oberfläche; niemand muss eine `.env` bearbeiten. `STANDORTE` setzt cme-web selbst über den Agent beim ersten
+  Proxy, `WG_NETZ` steht in der Karte „Standorte“ (änderbar nur, solange kein Standort gekoppelt ist; cme-web setzt
+  es über den Agent), WireGuard-Port, Zentrale-Adresse und Notrufdaten kommen auf dem Proxy aus Kopplung und Abruf.
+  Umgebungsvariablen nur noch für Testhilfen (`NOTRUF_TEST`) und Interna (Tokens, Images).
 - **Tunnelnetz** `WG_NETZ` (Standard `10.99.0`, /24): Zentrale `.1`, Standorte ab `.2`. Je Standort ein Peer,
   `AllowedIPs` nur die Tunneladresse des Gegenübers (`/32`), keine Netze dahinter.
 - **Dienst `wg`** in beiden Stacks: läuft aus dem Kamailio-Image (`wireguard-tools` und `iproute2` kommen dazu, kein
