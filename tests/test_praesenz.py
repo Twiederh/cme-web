@@ -180,6 +180,39 @@ def test_termin_ende_und_bis():
     check(p.zustand("22")[0] == "frei", "kalender_weg")
 
 
+def test_nummern_fehler_liest_erneut():
+    d = Path(tempfile.mkdtemp())
+    uhr = Uhr()
+    zustand = {"fehler": True, "aufrufe": 0}
+
+    def nummern():
+        zustand["aufrufe"] += 1
+        if zustand["fehler"]:
+            raise OSError("weg")
+        return [{"number": "21", "name": "Thomas"}, {"number": "22", "name": "Küche"}]
+
+    p = P.Praesenz(DB.open_db(d), nummern, geheim.Geheim(d / "anlage.key"), uhr=uhr)
+    check(p.liste("21")["kollegen"] == [], "Fehler: leere Liste, kein Absturz")
+    zustand["fehler"] = False
+    uhr.t += 1
+    check([e["nummer"] for e in p.liste("21")["kollegen"]] == ["22"], "nächster Aufruf liest erneut")
+    n = zustand["aufrufe"]
+    p.liste("21")
+    check(zustand["aufrufe"] == n, "danach wieder zwischengespeichert")
+
+
+def test_beobachter_fehler_bricht_nicht_ab():
+    p, _, _ = neu()
+    n = []
+
+    def kaputt():
+        raise RuntimeError("x")
+    p.beobachter.append(kaputt)
+    p.beobachter.append(lambda: n.append(1))
+    p.gespraech("ami", "22", "a", "klingelt")
+    check(n == [1], "weitere Beobachter laufen trotz Fehler")
+
+
 if __name__ == "__main__":
     for n, f in list(globals().items()):
         if n.startswith("test_"):

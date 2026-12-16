@@ -6,6 +6,7 @@ Zustände: frei, klingelt, spricht, gehalten, termin, unbekannt.
 Von Terminen wird nur „bis“ gespeichert, nie Titel, Ort oder Teilnehmer.
 """
 import os
+import logging
 import re
 import threading
 import time
@@ -19,6 +20,7 @@ GESPRAECHSZUSTAENDE = ("klingelt", "spricht", "gehalten")
 GESPRAECHSQUELLEN = ("ami", "cme")
 VORRANG = {"spricht": 3, "gehalten": 2, "klingelt": 1}
 NUMMERN_TTL = 60.0
+log = logging.getLogger("praesenz")
 
 
 class Gesperrt(Exception):
@@ -71,11 +73,11 @@ class Praesenz:
         jetzt = self.uhr()
         if self._nr_zeit is None or jetzt - self._nr_zeit >= NUMMERN_TTL:
             try:
-                neu = [dict(n) for n in (self._nummern_fn() or [])]
-            except Exception:
-                neu = self._nr_cache
-            self._nr_cache = neu
-            self._nr_zeit = jetzt
+                self._nr_cache = [dict(n) for n in (self._nummern_fn() or [])]
+                self._nr_zeit = jetzt
+            except Exception as e:
+                # Zeit nicht setzen: der nächste Aufruf liest erneut
+                log.warning("Anschlussliste nicht lesbar (%s), alter Stand bleibt", type(e).__name__)
         return self._nr_cache
 
     # ---- Dokument ----------------------------------------------------
@@ -157,8 +159,8 @@ class Praesenz:
             for b in list(self.beobachter):
                 try:
                     b()
-                except Exception:
-                    pass
+                except Exception as e:
+                    log.warning("Beobachter der Besetztanzeige fehlgeschlagen (%s)", type(e).__name__)
 
     def tick(self) -> None:
         """Zeit weiterdrehen (Termine enden, Nummern neu lesen); für den Taktgeber."""
