@@ -1,6 +1,6 @@
 # Bericht: Installation B4 (zentraler Push-Dienst)
 
-Stand 16.12.2026. Zum Plan `docs/superpowers/plans/2026-12-16-installation-b4.md`, Entwurf `docs/superpowers/specs/2026-12-16-installation-design.md` §7. Auf Branch `installation-b4`, noch nicht in `main`, nicht ausgerollt. Die Zentrale läuft noch nirgends.
+Stand 16.12.2026. Zum Plan `docs/superpowers/plans/2026-12-16-installation-b4.md`, Entwurf `docs/superpowers/specs/2026-12-16-installation-design.md` §7. In `main`; die Zentrale ist nicht ausgerollt. Die Zentrale läuft noch nirgends.
 
 ## Ergebnis
 Installationen ohne eigenen APNs-Schlüssel wecken iPhones über einen zentralen Push-Dienst. Jede Installation hat dort einen eigenen Schlüssel und ein Mengenlimit. Ein Geräte-Token gehört der Installation, die es zuerst zustellt. cme-web überwacht den Dienst und meldet Ausfälle per Mail. Name und Nummer des Anrufers gehen für neue iOS-Apps nur verschlüsselt hinaus (AES-256-GCM, Schlüssel je Gerät); die Zentrale sieht nur Token, Anrufkennung und `enc`. Über die Zentrale prüft die Anlage auch ihre Ports von außen; die Zeile `ports` der Statusseite ist damit kein Platzhalter mehr.
@@ -129,4 +129,4 @@ Neue Python-Tests: `test_relay_zentral`, `test_push_enc`, `test_push_zentrale`, 
 - Alert-Pushes (gehalten, Lobby) verschlüsselt: braucht eine Notification Service Extension.
 - Erreichbarkeit nur über TCP und IPv4 geprüft (kein UDP 5067, kein IPv6).
 - Token-Konflikt bei einer Neuinstallation ohne Abmeldung der alten nur über `sperren` lösbar.
-- Browserprüfung von Karte und Assistent (Controller, mit `BLEIBT=1` nach I13).
+- Im Browser geprüft (16.12., Installation im „leeren Server“ nach I13): Tab Einrichtung (Zeilen Push, Zentrale, Ports), Karte im Tab Softphone (Speichern mit Name aus `/v1/ich`, falscher Schlüssel abgelehnt, Entfernen, gesperrter Schlüssel rot), Schritt Push im Assistenten. Der Schritt bleibt „übersprungen“, wenn der Schlüssel später im Tab Softphone eingetragen wird (Wahl des Nutzers wie in B3).
