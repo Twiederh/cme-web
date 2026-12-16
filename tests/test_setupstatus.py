@@ -179,6 +179,13 @@ if not ohne_flask:
     check(ea(zustand={1: "meldet sich an"})["leitung"]["state"] == "ok", "meldet sich an ist kein Ausfall")
     x = ea(standorte=[{**STO, "notruf_leitung": None}])["notruf"]
     check(x["state"] == "bad" and "keine Notrufleitung" in x["detail"], "Standort ohne Notrufleitung")
+    check(ea(zustand={})["notruf"]["state"] == "warn" and "unbekannt" in ea(zustand={})["notruf"]["detail"], "Zustand unbekannt -> WARN")
+    check(r["notruf"]["state"] == "ok", "Notruf in Ordnung")
+    x = ea(leitungen=[{**LEI, "kennwort_lesbar": False}])["leitung"]
+    check(x["state"] == "bad" and "Kennwort" in x["detail"], "Kennwort nicht lesbar")
+    check(ea(dns=("", "gw.example.de: öffentliche Adresse"))["dns"]["hint"] == "gw.example.de: öffentliche Adresse", "DNS-Hinweis")
+    check(ea(cert={"days": 0})["cert"]["state"] == "warn", "Zertifikat Tag 0")
+    check([ea(frei=v)["platz"]["state"] for v in (2 * G - 1, 2 * G, 5 * G - 1, 5 * G)] == ["bad", "warn", "warn", "ok"], "Platzgrenzen")
     check(ea(apns=False)["push"]["state"] == "info", "ohne APNs")
     check(ea(env={"VM_SMTP_HOST": "m"})["smtp"]["state"] == "info" and r["smtp"]["state"] == "ok", "SMTP")
     check(ea(agent=None)["agent"]["state"] == "off", "ohne Agent")

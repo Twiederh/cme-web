@@ -103,20 +103,45 @@ def _name(d: dict) -> str:
     return name
 
 
-def hinweise(d: waehlplan.Daten, zustand: dict, verbraucht: dict) -> list[dict]:
-    """Was an Leitungen und Notruf nicht stimmt (bad, warn) oder zu wissen ist (info), Wichtiges zuerst"""
-    out = []
-    def melde(stufe, text):
-        out.append({"stufe": stufe, "text": text})
-    kaputt = {}                                   # Leitung -> warum sie nicht geht
+def leitungen_kaputt(d: waehlplan.Daten, zustand: dict) -> dict:
+    """Leitung -> warum sie nicht geht"""
+    kaputt = {}
     for l in d.leitungen:
-        i, name = l["id"], l["name"]
+        i = l["id"]
         if not l["kennwort_lesbar"]:
             kaputt[i] = "Das gespeicherte Kennwort ist nicht mehr lesbar. Bitte das Kennwort neu eingeben."
         elif zustand.get(i) == "abgelehnt":
             kaputt[i] = "abgelehnt. Die Gegenstelle nimmt die Anmeldung nicht an, bitte Benutzername und Kennwort prüfen."
         elif zustand.get(i) == "nicht erreichbar":
             kaputt[i] = "nicht erreichbar. Bitte Server, Port und Transport prüfen."
+    return kaputt
+
+
+def notruf_pruefung(d: waehlplan.Daten, zustand: dict) -> list[tuple[str, str]]:
+    """(Stufe bad|warn, Text) je Standort, dessen Notrufleitung fehlt, nicht geht oder unbekannt ist"""
+    kaputt, out = leitungen_kaputt(d, zustand), []
+    for s in d.standorte:
+        i = s["notruf_leitung"]
+        name = next((l["name"] for l in d.leitungen if l["id"] == i), "")
+        if i is None:
+            out.append(("bad", f"Standort {s['name']}: keine Notrufleitung gewählt. 110 und 112 gehen über irgendeine Leitung und können "
+                               "bei der falschen Leitstelle ankommen."))
+        elif i in kaputt:
+            out.append(("bad", f"Standort {s['name']}: Die Notrufleitung {name} geht nicht. 110 und 112 gehen über eine andere Leitung, "
+                               "falls es eine gibt."))
+        elif not zustand.get(i):
+            out.append(("warn", f"Standort {s['name']}: Der Zustand der Notrufleitung {name} ist unbekannt."))
+    return out
+
+
+def hinweise(d: waehlplan.Daten, zustand: dict, verbraucht: dict) -> list[dict]:
+    """Was an Leitungen und Notruf nicht stimmt (bad, warn) oder zu wissen ist (info), Wichtiges zuerst"""
+    out = []
+    def melde(stufe, text):
+        out.append({"stufe": stufe, "text": text})
+    kaputt = leitungen_kaputt(d, zustand)
+    for l in d.leitungen:
+        i, name = l["id"], l["name"]
         if i in kaputt:
             melde("bad", f"Leitung {name}: {kaputt[i]}")
         if verbraucht.get(i, 0) >= l["minuten"] * 60:
@@ -131,17 +156,8 @@ def hinweise(d: waehlplan.Daten, zustand: dict, verbraucht: dict) -> list[dict]:
     if not d.leitungen:
         melde("bad", "Es gibt keine Leitung nach draußen, auch 110 und 112 sind nicht erreichbar.")
     else:
-        for s in d.standorte:
-            i = s["notruf_leitung"]
-            name = next((l["name"] for l in d.leitungen if l["id"] == i), "")
-            if i is None:
-                melde("bad", f"Standort {s['name']}: keine Notrufleitung gewählt. 110 und 112 gehen über irgendeine Leitung und können "
-                             "bei der falschen Leitstelle ankommen.")
-            elif i in kaputt:
-                melde("bad", f"Standort {s['name']}: Die Notrufleitung {name} geht nicht. 110 und 112 gehen über eine andere Leitung, "
-                             "falls es eine gibt.")
-            elif not zustand.get(i):
-                melde("warn", f"Standort {s['name']}: Der Zustand der Notrufleitung {name} ist unbekannt.")
+        for stufe, text in notruf_pruefung(d, zustand):
+            melde(stufe, text)
         ohne = [f"{a['nummer']} {a['name']}" for a in d.anschluesse if not a["abgehend"]]
         if ohne:
             melde("info", f"Ohne abgehende Nummer, nach draußen geht nur der Notruf: {', '.join(ohne)}.")

@@ -620,7 +620,7 @@ def evaluate_anlage(env: dict, cert: dict | None, name: str, dns: tuple[str, str
 
     # Leitungen und Notruf (Texte wie anlage_asterisk.hinweise)
     import waehlplan
-    from anlage_asterisk import hinweise
+    from anlage_asterisk import notruf_pruefung
     if not leitungen:
         if intern:
             zeile("leitung", "Telefonie", "Leitung nach draußen", WARN,
@@ -644,9 +644,11 @@ def evaluate_anlage(env: dict, cert: dict | None, name: str, dns: tuple[str, str
             zeile("leitung", "Telefonie", "Leitung nach draußen", OK,
                   ", ".join(f"{l['name']}: {zustand.get(l['id']) or 'Zustand unbekannt'}" for l in leitungen), tab="anlage")
         d = waehlplan.Daten(standorte=standorte, anschluesse=[], gruppen=[], rufnummern=[], leitungen=leitungen)
-        bad = [h["text"] for h in hinweise(d, zustand, {}) if h["stufe"] == "bad" and h["text"].startswith("Standort ")]
-        if bad:
-            zeile("notruf", "Telefonie", "Notruf 110/112", BAD, " ".join(bad), tab="anlage")
+        probleme = notruf_pruefung(d, zustand)
+        if any(st == "bad" for st, _ in probleme):
+            zeile("notruf", "Telefonie", "Notruf 110/112", BAD, " ".join(x for st, x in probleme if st == "bad"), tab="anlage")
+        elif probleme:
+            zeile("notruf", "Telefonie", "Notruf 110/112", WARN, " ".join(x for _, x in probleme), tab="anlage")
         else:
             zeile("notruf", "Telefonie", "Notruf 110/112", OK, "Notrufleitung je Standort gewählt und erreichbar.", tab="anlage")
 
@@ -692,8 +694,9 @@ def register_anlage(app, an, cfgdir: Path) -> None:
         with lock:
             if force or dns_cache["name"] != n or time.time() - dns_cache["ts"] > 600:
                 import acme
+                host = os.environ.get("VM_HOST_IP", "").strip()
                 try:
-                    dns_cache["res"] = acme.a_pruefung([n], os.environ.get("VM_HOST_IP", "").strip())
+                    dns_cache["res"] = acme.a_pruefung([n], host) if host else None
                 except Exception as e:  # noqa: BLE001
                     dns_cache["res"] = (f"Prüfung fehlgeschlagen: {type(e).__name__}: {e}", "")
                 dns_cache.update(ts=time.time(), name=n)
