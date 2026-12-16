@@ -14,6 +14,7 @@ import dataclasses
 import os
 import shutil
 import threading
+import time
 from pathlib import Path
 
 from flask import abort, jsonify, request
@@ -23,6 +24,7 @@ import waehlplan
 
 MB = 1048576
 ZEITLIMIT_AGENT = 600       # s, PUT /module: der Agent holt dabei womöglich ein Image (whisper ist groß)
+ABGLEICH_PAUSE = 60         # s zwischen zwei Versuchen, den Stand beim Start vom Agenten zu holen
 
 
 def _modul(name: str, container: bool, speicher_mb: int = 0, platz_mb: int = 0, hinweis: str = "") -> dict:
@@ -146,13 +148,19 @@ def _speicher_frei() -> int | None:
 
 
 ARBEITET_NOCH = "Der Dienste-Agent arbeitet noch; der Stand wird beim nächsten Laden übernommen."
+SCHALTET_SCHON = "Gerade wird schon ein Modul geschaltet, bitte gleich noch einmal."
 
 
 def register(app, an, client):
     """GET /api/module, PUT /api/module/<id>. an: AsteriskAnlage, client: dienste.Client oder None (ohne Agent).
-    Mit Agent: holt seinen Stand einmal im Hintergrund (Thread in app.config["MODULE_ABGLEICH"]). Ergebnis: Funktion
-    abgleichen() (Stand vom Agenten holen, merken, bei Änderung Wählplan schreiben) oder None ohne Agent."""
+    Mit Agent: holt seinen Stand im Hintergrund, alle ABGLEICH_PAUSE s bis zum ersten Erfolg (Thread in
+    app.config["MODULE_ABGLEICH"]). Ergebnis: Funktion abgleichen() (Stand vom Agenten holen, merken, bei Änderung
+    Wählplan schreiben; True bei Erfolg) oder None ohne Agent."""
     from dienste import AgentFehler
+
+    # Container-Module: /status lesen und PUT /module gehören zusammen, sonst überschreibt ein zweiter Schaltvorgang
+    # mit seiner alten Liste den ersten. Nicht warten: waitress hat nur wenige Threads, der PUT dauert bis zu 600 s.
+    schalten_lock = threading.Lock()
 
     def container_merken(liste: list[str]) -> bool:
         """Stand des Agenten speichern; True, wenn er sich geändert hat"""
@@ -175,12 +183,19 @@ def register(app, an, client):
             if container_merken(nur_container(status["module"])):
                 an.schreiben()
 
-    def abgleichen() -> None:
+    def abgleichen() -> bool:
         """Stand vom Agenten holen; Fehler nur ins Protokoll (das nächste Laden versucht es wieder)"""
         try:
             uebernehmen(client.aufruf("GET", "/status"))
+            return True
         except AgentFehler as e:
             print(f"Module: Stand des Dienste-Agenten nicht abgeglichen ({e.text})", flush=True)
+            return False
+
+    def beim_start() -> None:
+        """Bis zum ersten Erfolg wiederholen (der Agent startet womöglich später als cme-web), dann Schluss"""
+        while not abgleichen():
+            time.sleep(ABGLEICH_PAUSE)
 
     @app.get("/api/module")
     def module_get():
@@ -225,21 +240,25 @@ def register(app, an, client):
             return jsonify(ok=True, warnung=an.meldung)
         if client is None:
             return nein("Nur in der Installation mit Dienste-Agent.")
+        if not schalten_lock.acquire(blocking=False):
+            return jsonify(ok=False, error=SCHALTET_SCHON), 409
         try:
             vorher = nur_container(client.aufruf("GET", "/status").get("module") or [])
             liste = [m for m in vorher if m != kennung] + ([kennung] if ein else [])
             client.aufruf("PUT", "/module", {"an": liste}, zeitlimit=ZEITLIMIT_AGENT)
+            container_merken(nur_container(liste))
         except AgentFehler as e:
             if e.zeitablauf:        # Auftrag kam an, dauert aber länger als das Zeitlimit (Image-Pull)
                 return jsonify(ok=False, error=ARBEITET_NOCH), 504
             return jsonify(ok=False, error=e.text), e.status
-        container_merken(nur_container(liste))
+        finally:
+            schalten_lock.release()
         an.schreiben()
         return jsonify(ok=True, warnung=an.meldung)
 
     if client is None:
         return None
-    t = threading.Thread(target=abgleichen, daemon=True, name="module")
+    t = threading.Thread(target=beim_start, daemon=True, name="module")
     app.config["MODULE_ABGLEICH"] = t
     t.start()
     return abgleichen

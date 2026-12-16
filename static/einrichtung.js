@@ -34,6 +34,7 @@ async function api(path, opts = {}) {
   const WO = { name: ["softphone", "Tab Softphone, Karte „Zertifikat“"], anbindung: ["anlage", "Tab Anlage, Karte „Leitungen“"],
     nummern: ["anlage", "Tab Anlage"], module: ["module", "Tab Module"], push: ["softphone", "Tab Softphone"],
     testanruf: ["softphone", "Tab Softphone"] };
+  const ANLAGE = "/?anlage=1";      // Oberfläche der Anlage ohne Umleitung in den Assistenten (anlage_asterisk.index)
 
   let S = null;            // Antwort von GET /api/einrichtung
   let cur = "";            // Kennung des gezeigten Schritts
@@ -75,7 +76,7 @@ async function api(path, opts = {}) {
       <button type="button" data-nav="zurueck" ${idx() === 0 ? "disabled" : ""}>Zurück</button>
       <button type="button" data-nav="ueberspringen">Überspringen</button>
       <button type="button" class="primary" data-nav="weiter" ${frei ? "" : "disabled"}>${letzter ? "Fertig" : "Weiter"}</button></div>
-      <div class="hint">Später finden Sie das hier: ${esc(WO[s.id][1])}.
+      <div class="hint">Später finden Sie das hier: <a href="${ANLAGE}#${esc(WO[s.id][0])}" target="_blank" rel="noopener">${esc(WO[s.id][1])}</a>.
         ${s.erfuellt ? "" : "„Weiter“ geht, sobald der Schritt erledigt ist."}</div><div class="msg" id="fuss-msg"></div>`;
     el.querySelectorAll("button[data-nav]").forEach(b => b.addEventListener("click", () => navigieren(b.dataset.nav)));
   }
@@ -388,7 +389,7 @@ async function api(path, opts = {}) {
       <div>${da ? badge("ok", "eigener APNs-Schlüssel vorhanden") : badge("neutral", "kein eigener APNs-Schlüssel")}</div>
       ${da ? "" : `<div class="hint">Einen eigenen Schlüssel laden Sie im Tab Softphone hoch. Zentraler Push-Dienst folgt mit einer späteren Version.</div>`}
       ${da || P.ok ? "" : `<div class="msg bad">${esc(P.error || "Fehler")}</div>`}
-      <div class="actions"><a href="/#softphone" target="_blank" rel="noopener">Tab Softphone öffnen</a></div>`;
+      <div class="actions"><a href="${ANLAGE}#softphone" target="_blank" rel="noopener">Tab Softphone öffnen</a></div>`;
   }
 
   // ---------- 6. Testanruf ----------

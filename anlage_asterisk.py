@@ -981,7 +981,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     @app.get("/")
     def index():
         # Die Anmeldung (auth.require_login) kommt vorher: Erst mit eigenem Passwort geht es hier weiter
-        if agent_url and not assistent.stand()["abgeschlossen"]:
+        # ?anlage=1: Links aus dem Assistenten in die Tabs führen nicht wieder in den Assistenten
+        if agent_url and request.args.get("anlage") != "1" and not assistent.stand()["abgeschlossen"]:
             return redirect("/einrichtung")
         # eigene Startseite, nur Kopf und Stile aus der Oberfläche der CME
         kopf = (BASE / "static" / "index.html").read_text(encoding="utf-8").split("</head>", 1)[0]

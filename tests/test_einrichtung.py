@@ -1,5 +1,5 @@
 """Einrichtungsassistent (einrichtung.py): Stand, Echotest, Umleitung von /. Start: tests/run.sh test_einrichtung"""
-import os, sys, tempfile
+import os, sqlite3, sys, tempfile
 from pathlib import Path
 d = tempfile.mkdtemp()
 os.environ.update(ANLAGE="asterisk", CME_ANMELDUNG="offen", CME_DEMO="", VM_CONFIG_DIR=d + "/cfg", PHONEAPP_DATA_DIR=d + "/push",
@@ -88,6 +88,20 @@ check(e3.stand()["testanruf"]["echo"] is not None and e3.stand()["abgeschlossen"
 check(set(e3.stand()["schritte"].values()) == {"erledigt", "uebersprungen"} and e3.stand()["schritte"]["testanruf"] == "erledigt"
       and e3.stand()["schritte"]["name"] == "uebersprungen", "Echo schließt ab: offene Schritte übersprungen")
 
+# Erster Start: Dokument fehlt (Update einer Installation von vor dem Assistenten)
+cfg4 = Path(tempfile.mkdtemp())
+e4 = einrichtung.Einrichtung(open_db(cfg4))
+check(e4.erster_start(True) is True and e4.stand()["abgeschlossen"] is True
+      and set(e4.stand()["schritte"].values()) == {"offen"}, "erster Start mit Anschlüssen: abgeschlossen, Schritte offen")
+e4.neu()
+check(e4.erster_start(True) is False and e4.stand()["abgeschlossen"] is False, "zweiter Start: Dokument zählt, nichts geändert")
+cfg5 = Path(tempfile.mkdtemp())
+e5 = einrichtung.Einrichtung(open_db(cfg5))
+check(e5.erster_start(False) is True and e5.stand()["abgeschlossen"] is False and open_db(cfg5).get("einrichtung", None),
+      "erster Start ohne Anschlüsse: Dokument angelegt, Assistent offen")
+check(e5.erster_start(True) is False and e5.stand()["abgeschlossen"] is False,
+      "später Anschlüsse (im Assistenten angelegt), Neustart: Assistent bleibt offen")
+
 # Kaputtes Dokument: Stand neu
 open_db(cfg3).put("einrichtung", ["kaputt"])
 check(set(e3.stand()["schritte"].values()) == {"offen"}, "kaputtes Dokument: alles offen")
@@ -126,6 +140,10 @@ app, t = neue_app(AGENT_URL="http://127.0.0.1:9", AGENT_TOKEN="x")
 c = app.test_client()
 r = c.get("/")
 check(r.status_code == 302 and r.headers["Location"].endswith("/einrichtung"), "Installation, offen: / → /einrichtung")
+r = c.get("/?anlage=1")
+check(r.status_code == 200 and b'id="tab-softphone"' in r.data,
+      "Installation, offen: /?anlage=1 zeigt die Anlage (Links aus dem Assistenten in die Tabs)")
+check(c.get("/?anlage=0").status_code == 302, "Installation, offen: /?anlage=0 leitet weiter um")
 j = c.get("/api/einrichtung").get_json()
 check(j["installation"] is True and [x["id"] for x in j["schritte"]] == [s for s, _ in einrichtung.SCHRITTE], "GET /api/einrichtung")
 check(j["host_ip"] == "192.168.1.110", "GET /api/einrichtung: host_ip aus VM_HOST_IP")
@@ -141,7 +159,18 @@ c.put("/api/einrichtung/schritt/module", json={"zustand": "erledigt"})
 (t / "push" / "tls" / "cert.pem").write_text("x")
 (t / "push" / "apns").mkdir(parents=True)
 (t / "push" / "apns" / "AuthKey.p8").write_text("x")
+
+
+def push_beide():
+    """(Statusseite ok, Assistent erfüllt) für Push – beide müssen dasselbe sagen"""
+    zeile = next(x for x in c.get("/api/setup").get_json()["rows"] if x["id"] == "push")
+    schritt = next(x for x in c.get("/api/einrichtung").get_json()["schritte"] if x["id"] == "push")
+    return zeile["state"] == "ok", schritt["erfuellt"]
+
+
+check(push_beide() == (False, False), f"nur AuthKey.p8 ohne Key-ID: Statusseite und Assistent einig, Push fehlt {push_beide()}")
 (t / "push" / "apns" / "apns.json").write_text('{"key_id": "ABC"}')
+check(push_beide() == (True, True), f"mit Key-ID: Statusseite und Assistent einig, Push da {push_beide()}")
 an = app.config["ANLAGE"]
 code = c.put("/api/anlage/anschluss/21", json={"neu": True, "name": "Test", "standort": 1}).status_code
 erf = {x["id"]: x["erfuellt"] for x in c.get("/api/einrichtung").get_json()["schritte"]}
@@ -181,6 +210,17 @@ check(c.get("/").status_code == 200, "nach abschliessen: / 200")
 check(c.get("/static/einrichtung.js").status_code == 200, "einrichtung.js: 200")
 r = c.get("/einrichtung")
 check(r.status_code == 200 and b"einrichtung.js" in r.data and b"<title>Telefonanlage" in r.data, "GET /einrichtung: Seite mit Skript und Titel")
+
+# Update von B2: Anlage mit Anschluss, aber ohne Dokument einrichtung → keine Umleitung; ohne Anschluss → Assistent
+app, t = neue_app(AGENT_URL="http://127.0.0.1:9", AGENT_TOKEN="x")
+c = app.test_client()
+check(c.get("/").status_code == 302, "neue Installation ohne Anschluss: / → Assistent")
+check(c.put("/api/anlage/anschluss/21", json={"neu": True, "name": "Test", "standort": 1}).status_code == 200, "Anschluss angelegt")
+sqlite3.connect(t / "cfg" / "cme-web.db").execute("DELETE FROM dokument WHERE name = 'einrichtung'").connection.commit()
+c = cme_web.create_app(anlage_asterisk.KeineCme()).test_client()      # Neustart mit dem Stand von B2
+check(c.get("/").status_code == 200, "B2 → B3 mit Anschluss: / ohne Umleitung")
+j = c.get("/api/einrichtung").get_json()
+check(j["stand"]["abgeschlossen"] is True and j["stand"]["schritte"]["name"] == "offen", "B2 → B3: abgeschlossen, Schritte unverändert")
 
 # Ohne AGENT_URL (Testanlage): keine Umleitung, Assistent erreichbar
 os.environ.pop("AGENT_URL", None)

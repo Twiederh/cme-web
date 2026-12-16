@@ -264,6 +264,21 @@ c.get("/api/module")
 check(dokument()["container_an"] == ["aufzeichnung", "abschrift"] and b"SpeechCreate" not in ext.read_bytes(),
       "nächstes Laden übernimmt den Stand des Agenten")
 
+# Zwei Schaltvorgänge gleichzeitig: der zweite wartet nicht und überschreibt den ersten nicht (lokale Sperre)
+agent["put"] = "langsam"
+gesehen.clear()
+erst = {}
+t1 = threading.Thread(target=lambda: erst.update(r=schalten("sprache", True, app.test_client())))
+t1.start()
+time.sleep(0.5)                     # der erste hängt im PUT an die Attrappe (2 s)
+s, j = schalten("abschrift", False, app.test_client())
+check(s == 409 and j["error"] == modul.SCHALTET_SCHON, f"zweiter Schaltvorgang abgelehnt {j}")
+t1.join(10)
+agent["put"] = 200
+check(erst["r"][0] == 200 and [g[:2] for g in gesehen] == [("GET", "/status"), ("PUT", "/module")]
+      and agent["module"] == ["aufzeichnung", "abschrift", "sprache"], f"erster geschaltet, nur ein Auftrag {erst} {gesehen}")
+check(schalten("abschrift", True)[0] == 200, "danach wieder frei")
+
 # Karte „Dienste und Updates“ schaltet am Modul-Tab vorbei: Stand und Wählplan danach abgeglichen
 r = c.put("/api/dienste/module", json={"an": ["aufzeichnung", "abschrift", "sprache"]})
 check(r.status_code == 200 and dokument()["container_an"] == ["aufzeichnung", "abschrift", "sprache"]
@@ -295,6 +310,35 @@ check(s == 400 and j["error"] == "Nur in der Installation mit Dienste-Agent.", f
 j = oa.get("/api/module").get_json()
 check(j["agent"] is False and isinstance(j["frei"], int), f"ohne Agent: agent false, frei von der Platte {j}")
 check(schalten("voicemail", False, oa)[0] == 200 and schalten("voicemail", True, oa)[0] == 200, "ohne Agent: internes Modul schaltbar")
+
+# Agent beim Start nicht erreichbar: der Abgleich wiederholt sich im Hintergrund bis zum ersten Erfolg
+from dienste import AgentFehler
+
+
+class Wackelt:
+    def __init__(self, fehlschlaege):
+        self.rest, self.aufrufe = fehlschlaege, 0
+
+    def aufruf(self, methode, pfad, daten=None, zeitlimit=None):
+        self.aufrufe += 1
+        if self.rest:
+            self.rest -= 1
+            raise AgentFehler(503, "Dienste-Agent nicht erreichbar")
+        return {"module": ["aufzeichnung"], "frei": 0}
+
+
+modul.ABGLEICH_PAUSE, pause_vorher = 0.05, modul.ABGLEICH_PAUSE
+w = Wackelt(3)
+wa = Flask("wackelt")
+modul.register(wa, an, w)
+wa.config["MODULE_ABGLEICH"].join(5)
+check(not wa.config["MODULE_ABGLEICH"].is_alive() and w.aufrufe == 4 and dokument()["container_an"] == ["aufzeichnung"],
+      f"Abgleich: drei Fehlschläge, beim vierten übernommen, dann Ende ({w.aufrufe} Aufrufe)")
+time.sleep(0.2)
+check(w.aufrufe == 4, "nach dem Erfolg keine weiteren Abfragen")
+modul.ABGLEICH_PAUSE = pause_vorher
+check(pause_vorher == 60, "Pause zwischen den Versuchen: 60 s")
+c.get("/api/module")                # Stand der Attrappe wieder übernehmen
 
 # --- Eingaben ---
 check(schalten("gibtsnicht", False)[0] == 404, "unbekanntes Modul: 404")

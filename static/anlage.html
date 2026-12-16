@@ -33,6 +33,20 @@
 <script src="/static/phonebook.js"></script>
 <script src="/static/recording.js"></script>
 <script src="/static/module.js"></script>
-<script src="/static/setup.js"></script>
+<script>
+// Tab „Einrichtung“: setup.js erst beim ersten Öffnen laden, sonst fragt jede Seite /api/setup (mit CME lädt index.html es sofort)
+(() => {
+  let geladen = false;
+  const oeffnen = () => {
+    if (geladen || location.hash !== "#setup") return;
+    geladen = true;
+    const s = document.createElement("script");
+    s.src = "/static/setup.js";
+    document.body.appendChild(s);
+  };
+  addEventListener("hashchange", oeffnen);
+  oeffnen();
+})();
+</script>
 </body>
 </html>

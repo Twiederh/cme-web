@@ -679,6 +679,8 @@ def register_anlage(app, an, cfgdir: Path) -> None:
     import shutil
     from flask import jsonify, request, send_from_directory
 
+    import einrichtung      # Push: dieselbe Prüfung wie der Assistent (Schlüssel und Key-ID)
+
     base = Path(__file__).resolve().parent
     data = Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push"))
     dns_cache: dict = {"ts": 0.0, "res": None, "name": None}
@@ -738,5 +740,5 @@ def register_anlage(app, an, cfgdir: Path) -> None:
                 frei = None
         rows = evaluate_anlage(dict(os.environ), cert(), n, dns(n, request.args.get("dns") == "1"), d.leitungen,
                                an.zustand(d.leitungen), d.standorte, doc.get("anbindung") == "intern",
-                               (data / "apns" / "AuthKey.p8").exists(), ag, fehler, frei, bool(doc.get("abgeschlossen")))
+                               einrichtung.apns_da(data), ag, fehler, frei, bool(doc.get("abgeschlossen")))
         return jsonify(ok=True, rows=rows, ts=time.time())

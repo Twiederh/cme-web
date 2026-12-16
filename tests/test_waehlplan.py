@@ -394,7 +394,9 @@ for name, kk in (("anlage", anlage()), ("menues", kontexte(text_m)), ("raum", kr
             check("*43" not in "\n".join(zeilen), f"{name}: kein *43 in [{ctx}]")
 et = fest.split("[echotest]")[1].split("\n[")[0].splitlines()
 et = [z for z in et if z and not z.startswith(";")]
-check(et[0] == "exten => s,1,Gosub(anrufer,s,1)" and et[1].startswith(' same => n,GotoIf($["${ANLAGE_NR}" = ""]?verboten)'), f"Anrufer prüfen: {et[:2]}")
+check(et[0] == 'exten => s,1,GotoIf($["${CHANNEL(name):0:14}" = "PJSIP/leitung-"]?verboten)',
+      f"Kanal einer Leitung legt sofort auf, ohne Ereignis (wie [pruefen]): {et[0]}")
+check(et[1] == " same => n,Gosub(anrufer,s,1)" and et[2].startswith(' same => n,GotoIf($["${ANLAGE_NR}" = ""]?verboten)'), f"Anrufer prüfen: {et[1:3]}")
 t = "\n".join(et)
 check(t.index("Hangup(21)") > t.index("Echo()") and t.index("(verboten)") > t.index("Echo()"), "verboten steht hinter dem Echo")
 check(t.index("Answer()") > t.index("GotoIf") and t.index("Set(TIMEOUT(absolute)=120)") > t.index("Answer()")

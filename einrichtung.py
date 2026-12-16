@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -87,6 +88,18 @@ class Einrichtung:
             self.db.put(DOKUMENT, s)
             return s
 
+    def erster_start(self, eingerichtet: bool) -> bool:
+        """Beim Start: Fehlt das Dokument noch, wird es jetzt angelegt. Ist die Anlage schon eingerichtet (Anschlüsse da,
+        Update einer Installation von vor dem Assistenten), gilt der Assistent als abgeschlossen; die Schritte bleiben
+        offen. Danach zählt nur noch das Dokument. True, wenn es angelegt wurde."""
+        with self.lock:
+            if self.db.get(DOKUMENT, None) is not None:
+                return False
+            s = self._lesen()
+            s["abgeschlossen"] = bool(eingerichtet)
+            self.db.put(DOKUMENT, s)
+            return True
+
     def neu(self) -> dict:
         """Assistent noch einmal durchlaufen; die Schritte behalten ihren Zustand"""
         with self.lock:
@@ -149,6 +162,11 @@ def register(app, an, cfgdir: Path, installation: bool) -> Einrichtung:
 
     db = open_db(cfgdir)
     e = Einrichtung(db)
+    try:
+        if e.erster_start(bool(an.daten().anschluesse)) and e.stand()["abgeschlossen"]:
+            print("Einrichtung: Anlage hat schon Anschlüsse, Assistent gilt als abgeschlossen", flush=True)
+    except (OSError, sqlite3.Error) as x:     # Datenbank noch nicht bereit: beim nächsten Start
+        print(f"Einrichtung: Stand beim Start nicht geprüft ({x})", flush=True)
     data = Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push"))
 
     def nein(text: str):
