@@ -6,8 +6,6 @@ import os
 from pathlib import Path
 
 STANDARD_NETZE = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,fc00::/7"
-CERT = "/data/push/tls/cert.pem"
-KEY = "/data/push/tls/key.pem"
 DATEI = "cme.yml"
 
 
@@ -54,7 +52,9 @@ def _ohne(liste, ip):
 
 
 def erzeugen(netz, verwaltung_netze, extern, zertifikat):
-    """netz = erste drei Oktette (z. B. 172.31.0). Gibt den JSON-Text zurück."""
+    """netz = erste drei Oktette (z. B. 172.31.0). zertifikat = False oder (Zertifikat-PEM, Schlüssel-PEM) als Text.
+    Traefik beobachtet PEM-Dateien nicht, nur die dynamische Datei; der Inhalt steht deshalb in ihr selbst, so ändert
+    jede Erneuerung den Text. Gibt den JSON-Text zurück."""
     liste = _ohne(_pruefen(verwaltung_netze), gateway(netz))
     web = f"http://{netz}.11:8080"
     acme = f"http://{netz}.11:8089"
@@ -97,7 +97,7 @@ def erzeugen(netz, verwaltung_netze, extern, zertifikat):
     }
     doc = {"http": http}
     if zertifikat:
-        doc["tls"] = {"certificates": [{"certFile": CERT, "keyFile": KEY}]}
+        doc["tls"] = {"certificates": [{"certFile": zertifikat[0], "keyFile": zertifikat[1]}]}
     return json.dumps(doc, sort_keys=True, indent=2) + "\n"
 
 
@@ -112,7 +112,10 @@ def schreiben(ziel, **kw):
         pass
     ziel.parent.mkdir(parents=True, exist_ok=True)
     tmp = ziel.with_name(ziel.name + ".neu")
-    tmp.write_text(text)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)   # enthält den privaten Schlüssel
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(tmp, 0o600)
     os.replace(tmp, ziel)
     return True
 
@@ -135,7 +138,12 @@ def aktualisieren(cfgdir, wurzel=None, datadir=None):
     datadir = Path(datadir or os.environ.get("PHONEAPP_DATA_DIR", "/data/push"))
     from db import open_db
     extern = bool(open_db(cfgdir).get("zugriff", {}).get("extern", False))
-    zertifikat = (datadir / "tls" / "cert.pem").is_file() and (datadir / "tls" / "key.pem").is_file()
+    zertifikat = False
+    if (datadir / "tls" / "cert.pem").is_file() and (datadir / "tls" / "key.pem").is_file():
+        try:
+            zertifikat = ((datadir / "tls" / "cert.pem").read_text(), (datadir / "tls" / "key.pem").read_text())
+        except (OSError, ValueError) as e:
+            print(f"Traefik: Zertifikat nicht lesbar ({e}), es gilt Traefiks eigenes", flush=True)
     try:
         return schreiben(wurzel / "dyn" / DATEI, netz=netz, verwaltung_netze=netze_aus_env(), extern=extern,
                          zertifikat=zertifikat)

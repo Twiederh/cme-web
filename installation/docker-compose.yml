@@ -37,6 +37,8 @@ services:
       VM_AMI_HOST: ${NETZ:?NETZ = Netz der Anlage, z. B. 172.31.0}.10
       VM_AMI_SECRET: ${AMI_SECRET:?AMI_SECRET setzen}
       PHONEAPP_DATA_DIR: /data/push
+      SIP_GW_NAME: ${SIP_GW_NAME:-}          # setzt cme-web nach dem Zertifikat über den Agent (der erzeugt web dabei neu)
+      SIP_PUBLIC_DOMAIN: ${SIP_PUBLIC_DOMAIN:-}
       TRAEFIK_IP: ${NETZ}.14                # nur von dort gilt X-Forwarded-For (Einmal-/Eigen-Modus)
       VERWALTUNG_NETZE: ${VERWALTUNG_NETZE:-}
       VM_SPOOL_DIR: /data/voicemail

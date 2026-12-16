@@ -34,16 +34,19 @@
       ? `${badge(c.days > 30 ? "ok" : c.days > 7 ? "warn" : "bad", `gültig bis ${day(c.until)} (${c.days} Tage)`)}
          <span class="mono">${esc(c.names.join(", "))}</span> <span class="muted">${esc(c.issuer)}</span>`
       : badge("neutral", "noch keins von cme-web – Kamailio nutzt das Zertifikat von Traefik");
+    const haken = st.haken ? `<div class="msg bad" style="display:block">Warnung: Das Zertifikat ist da, aber die Nachbearbeitung
+      (Traefik, SIP-Gateway) meldete: ${esc(st.haken)}. Sie wird beim nächsten Start von cme-web und alle 6 Stunden wiederholt.</div>` : "";
     const run = st.running ? badge("warn", `${esc(st.action)} läuft …`)
       : st.ok === true ? badge("ok", "zuletzt erfolgreich") : st.ok === false ? badge("bad", "zuletzt fehlgeschlagen") : "";
     b.innerHTML = `
       <div>Zertifikat: ${certTxt}</div>
+      ${haken}
       <div class="hint">Kamailio nimmt es für TLS (Port 5061) unter dem Gateway-Namen und den SIP-Domains. Ausgestellt wird per DNS-Challenge:
         cme-web legt beim DNS-Anbieter kurz einen TXT-Eintrag <span class="mono">_acme-challenge</span> an – dafür sind keine Ports nötig.
         Alle Namen müssen beim selben Anbieter liegen. Kamailio übernimmt ein neues Zertifikat binnen 20 s, verlängert wird
         automatisch 30 Tage vor Ablauf.</div>
       <form id="f-ac">
-        <div><label>Namen im Zertifikat (kommagetrennt, Platzhalter wie *.example.de erlaubt)</label>
+        <div><label>Namen im Zertifikat (kommagetrennt, Platzhalter wie *.example.de erlaubt). Der erste Name wird der Name des SIP-Gateways.</label>
           <input name="domains" class="mono" value="${esc(s.domains.join(", "))}" placeholder="${esc(A.suggest.join(", "))}"></div>
         <div><label>Prüfung</label><select name="methode">
           <option value="http" ${s.methode === "http" ? "selected" : ""}>HTTP (Port 80)</option>
@@ -94,12 +97,12 @@
     f.onsubmit = async (e) => {
       e.preventDefault();
       const r = await post("/api/acme", body());
-      showMsg($("#m-ac"), r.ok, r.ok ? "Gespeichert." + (r.warnung ? " Achtung: " + r.warnung : "") : r.error);
+      showMsg($("#m-ac"), r.ok, r.ok ? "Gespeichert." + ((r.warnung ? " Achtung: " + r.warnung : "") + (r.hinweis ? " Hinweis: " + r.hinweis : "")) : r.error);
       if (r.ok) setTimeout(load, 800);
     };
     $("#ac-issue").onclick = async () => {
       let r = await post("/api/acme", body());
-      const warn = r.ok && r.warnung ? ` Achtung: ${r.warnung}` : "";
+      const warn = (r.ok && r.warnung ? ` Achtung: ${r.warnung}` : "") + (r.ok && r.hinweis ? ` Hinweis: ${r.hinweis}` : "");
       if (r.ok) r = await post("/api/acme/issue", {});
       const dauer = f.methode.value === "http" ? "etwa eine Minute"
         : `etwa ${Math.ceil((+f.wait.value * f.domains.value.split(/[,;\s]+/).filter(Boolean).length + 60) / 60)} Minuten (der DNS-Eintrag muss sich verbreiten)`;

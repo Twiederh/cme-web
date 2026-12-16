@@ -11,6 +11,7 @@ Einstellungen (mit den Zugangsdaten) in der Datenbank (db.py, cme-acme). Verlän
 from __future__ import annotations
 
 import os
+import ipaddress
 import re
 import shutil
 import socket
@@ -139,33 +140,48 @@ def lego_args(path: str, email: str, provider: str, domains: list[str], resolver
     return a + (["renew", "--days", str(RENEW_DAYS), "--no-random-sleep"] if renew else ["run"])
 
 
-def aufloesen(domain: str, zeitlimit: float = 4.0) -> list[str]:
-    """IPv4-Adressen von domain; leer bei Fehler oder Zeitüberschreitung (getaddrinfo kennt kein Zeitlimit)"""
-    erg: list[str] = []
+def aufloesen(domain: str, zeitlimit: float = 4.0) -> tuple[list[str], list[str]]:
+    """(IPv4-, IPv6-Adressen) von domain über den System-Resolver; leer bei Fehler oder Zeitüberschreitung
+    (getaddrinfo kennt kein Zeitlimit)"""
+    v4: list[str] = []
+    v6: list[str] = []
 
     def arbeit():
         try:
-            erg.extend(sorted({i[4][0] for i in socket.getaddrinfo(domain, None, socket.AF_INET)}))
+            for fam, _t, _p, _c, adr in socket.getaddrinfo(domain, None):
+                if fam == socket.AF_INET:
+                    v4.append(adr[0])
+                elif fam == socket.AF_INET6:
+                    v6.append(adr[0])
         except OSError:
             pass
     t = threading.Thread(target=arbeit, daemon=True)
     t.start()
     t.join(zeitlimit)
-    return list(erg)
+    return sorted(set(v4)), sorted(set(v6))
 
 
-def a_warnung(domains: list[str], host_ip: str) -> str:
-    """Hinweis, wenn ein Name nicht auf host_ip zeigt (kein Fehler: hinter einem Router steht dort die öffentliche IP)"""
-    if not host_ip:
-        return ""
-    schlecht = []
+def a_pruefung(domains: list[str], host_ip: str) -> tuple[str, str]:
+    """(Warnung, Hinweis) zu den DNS-Einträgen der Namen. host_ip ist die LAN-Adresse der Anlage. Kein Fehler:
+    Let's Encrypt prüft erst bei der Ausstellung, der Hinweis soll nur früh auf die üblichen Fehler zeigen."""
+    warn, hinweis = [], []
     for d in domains:
-        if aufloesen(d) != [host_ip]:
-            schlecht.append(d)
-    if not schlecht:
-        return ""
-    return (f"{', '.join(schlecht)} zeigt nicht auf {host_ip} (oder ist nicht auflösbar). Let's Encrypt muss die Anlage "
-            "über Port 80 erreichen: Name und Weiterleitung am Router prüfen, sonst scheitert die Ausstellung.")
+        v4, v6 = aufloesen(d)
+        if not v4:
+            warn.append(f"{d} ist nicht auflösbar (kein A-Eintrag).")
+            continue
+        if host_ip in v4:
+            pass
+        elif any(ipaddress.ip_address(a).is_private for a in v4):
+            warn.append(f"{d} zeigt auf {', '.join(v4)}, die Anlage hat die Adresse {host_ip}.")
+        else:
+            hinweis.append(d)
+        if v6:
+            warn.append(f"{d} hat einen AAAA-Eintrag: Let's Encrypt prüft dann über IPv6, die Anlage ist über IPv6 "
+                        "nicht erreichbar.")
+    return " ".join(warn), (
+        f"{', '.join(hinweis)}: öffentliche Adresse – sie muss die öffentliche Adresse des Routers sein, "
+        "Port 80 dorthin weiterleiten." if hinweis else "")
 
 
 def cert_info(pem: bytes) -> dict:
@@ -193,7 +209,7 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
     acme_dir = data / "acme"
     tls_dir = data / "tls"
     lock = threading.Lock()
-    state = {"running": False, "log": "", "time": 0, "ok": None, "action": ""}
+    state = {"running": False, "log": "", "time": 0, "ok": None, "action": "", "haken": ""}
 
     def default_domains() -> list[str]:
         names = [os.environ.get("SIP_GW_NAME", "").strip().lower()]
@@ -224,6 +240,25 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
             os.chmod(tmp, mode)
             tmp.replace(tls_dir / name)
 
+    def nachlauf(domains: list[str]) -> str:
+        """Haken ausführen (idempotent); Fehler stören weder die Ausstellung noch die anderen Haken. Gibt die Fehler
+        als Text zurück, damit die Oberfläche sie zeigt."""
+        fehler = []
+        for haken in list(nach_ausstellung):
+            try:
+                haken(list(domains))
+            except Exception as e:  # noqa: BLE001
+                print(f"Zertifikat: Nachbearbeitung fehlgeschlagen ({e})", flush=True)
+                fehler.append(str(e) or e.__class__.__name__)
+        return "; ".join(fehler)
+
+    def heilen() -> None:
+        """Haken erneut, wenn ein Zertifikat da ist (Start von cme-web, Schleife der Verlängerung): holt nach, was ein
+        Abbruch oder ein Fehler beim Ausstellen liegen ließ"""
+        s = settings()
+        if nach_ausstellung and s.get("domains") and current():
+            state.update(haken=nachlauf(list(s["domains"])))
+
     def run(renew: bool) -> None:
         s = settings()
         try:
@@ -240,7 +275,7 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
             env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "TZ", "SSL_CERT_FILE")}
             env.update(s.get("env", {}))
             p = subprocess.run(args, capture_output=True, text=True, env=env,
-                               timeout=900 + s["wait"] * len(s["domains"]))     # lego wartet je Name
+                               timeout=300 if methode == "http" else 900 + s["wait"] * len(s["domains"]))   # DNS: lego wartet je Name
             log = (p.stdout + p.stderr)[-6000:]
             for v in s.get("env", {}).values():      # Zugangsdaten nie im Protokoll
                 if len(v) >= 4:
@@ -250,11 +285,7 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
             install(s["domains"][0])
             state.update(ok=True, log=log)
             print(f"Zertifikat: {'verlängert' if renew else 'ausgestellt'} für {', '.join(s['domains'])}", flush=True)
-            for haken in list(nach_ausstellung):
-                try:
-                    haken(list(s["domains"]))
-                except Exception as e:  # noqa: BLE001 – ein Haken darf weder die Ausstellung noch die anderen stören
-                    print(f"Zertifikat: Nachbearbeitung fehlgeschlagen ({e})", flush=True)
+            state.update(haken=nachlauf(list(s["domains"])))
         except (AcmeError, OSError, subprocess.TimeoutExpired) as e:
             state.update(ok=False, log=str(e))
             print(f"Zertifikat: {e}", flush=True)
@@ -265,7 +296,7 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
         with lock:
             if state["running"]:
                 return False
-            state.update(running=True, action=action, log="", ok=None)
+            state.update(running=True, action=action, log="", ok=None, haken="")
         threading.Thread(target=run, args=(renew,), daemon=True).start()
         return True
 
@@ -318,9 +349,11 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
                     raise AcmeError("Platzhalter-Namen (*.) gehen nur mit der Prüfung über einen DNS-Anbieter.")
                 s.update(neu, methode=methode)
             save(s)
-            warnung = a_warnung(s["domains"], os.environ.get("HOST_IP") or os.environ.get("VM_HOST_IP", "")) \
-                if methode == "http" else ""
-        return jsonify(ok=True, warnung=warnung) if warnung else jsonify(ok=True)
+            domains = list(s["domains"])
+        warnung, hinweis = a_pruefung(domains, os.environ.get("HOST_IP") or os.environ.get("VM_HOST_IP", "")) \
+            if methode == "http" and (os.environ.get("HOST_IP") or os.environ.get("VM_HOST_IP")) else ("", "")
+        extra = {k: v for k, v in (("warnung", warnung), ("hinweis", hinweis)) if v}
+        return jsonify(ok=True, **extra)
 
     @app.post("/api/acme/issue")
     def acme_issue():
@@ -334,11 +367,17 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
     def auto_renew() -> None:
         while True:
             time.sleep(6 * 3600)
+            heilen()
             s = settings()
             c = current()
             if s.get("auto", True) and s.get("email") and s.get("domains") and c and c["days"] < RENEW_DAYS \
                     and (acme_dir / "certificates").exists():
                 start(True, "verlängern")
 
+    def beim_start() -> None:
+        time.sleep(float(os.environ.get("ACME_START_VERZOEGERUNG", "20")))     # Haken werden nach register() gesetzt
+        heilen()
+
     if not demo:
         threading.Thread(target=auto_renew, daemon=True).start()
+        threading.Thread(target=beim_start, daemon=True).start()

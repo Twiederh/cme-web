@@ -87,7 +87,7 @@ check(dienste == set(agent.DIENSTE), f"Dienstnamen wie agent.DIENSTE ({sorted(di
 ALT = {"web": "anlage-web", "asterisk": "anlage-asterisk", "kamailio": "anlage-kamailio",
        "rtpengine": "anlage-rtpengine", "relay": "anlage-relay", "sprache": "sprache", "recorder": "anlage-recorder"}
 # Abweichungen: nur Anmeldung (Einmal-Passwort statt CME_WEB_PASS) und der Agent
-ERLAUBT_NEU = {"web": {"AGENT_URL", "AGENT_TOKEN", "TRAEFIK_IP", "VERWALTUNG_NETZE"},
+ERLAUBT_NEU = {"web": {"AGENT_URL", "AGENT_TOKEN", "TRAEFIK_IP", "VERWALTUNG_NETZE", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN"},
                "kamailio": {"SIP_GW_NAME", "SIP_PUBLIC_DOMAIN"}}
 ERLAUBT_ALT = {"web": {"CME_WEB_USER", "CME_WEB_PASS"}}
 for d, a in ALT.items():
@@ -142,6 +142,8 @@ check(t["user"] == "10001:10001", "traefik: als uid 10001 (liest key.pem von cme
 check(str(t["sysctls"]["net.ipv4.ip_unprivileged_port_start"]) == "0", "traefik: Ports < 1024 ohne Capability")
 w_env = neu["services"]["web"]["environment"]
 check(w_env["TRAEFIK_IP"] == "${NETZ}.14" and w_env["VERWALTUNG_NETZE"] == "${VERWALTUNG_NETZE:-}", "web: TRAEFIK_IP, VERWALTUNG_NETZE")
+check(w_env["SIP_GW_NAME"] == "${SIP_GW_NAME:-}" and w_env["SIP_PUBLIC_DOMAIN"] == "${SIP_PUBLIC_DOMAIN:-}",
+      "web: Gateway-Name aus .env (Vergleich im Haken)")
 check("traefik:/data/traefik" in neu["services"]["web"]["volumes"], "web: Volume traefik schreibbar")
 check("traefik" in neu["volumes"], "Volume traefik vorhanden")
 k_env = neu["services"]["kamailio"]["environment"]

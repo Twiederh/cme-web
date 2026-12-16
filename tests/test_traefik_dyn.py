@@ -42,9 +42,10 @@ check(h["routers"]["cme-web-tls"]["middlewares"] == ["cme-lan", "cme-rate-web", 
 check("cme-lan" not in h["routers"]["cme-app"]["middlewares"], "cme-app von überall")
 
 # mit Zertifikat
-d = doc(zertifikat=True)
+PEM = ("-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n", "-----BEGIN PRIVATE KEY-----\nBBB\n-----END PRIVATE KEY-----\n")
+d = doc(zertifikat=PEM)
 h = d["http"]
-check(d["tls"]["certificates"] == [{"certFile": "/data/push/tls/cert.pem", "keyFile": "/data/push/tls/key.pem"}], "Zertifikatspfade")
+check(d["tls"]["certificates"] == [{"certFile": PEM[0], "keyFile": PEM[1]}], "Zertifikat als Inhalt, nicht als Pfad")
 check("cme-web" not in h["routers"] and "cme-app" not in h["routers"], "web bedient nichts außer ACME und Umleitung")
 u = h["routers"]["cme-umleitung"]
 check(u["entryPoints"] == ["web"] and u["priority"] < h["routers"]["cme-acme"]["priority"], "Umleitung hinter ACME")
@@ -99,7 +100,11 @@ kw = dict(netz="172.31.0", verwaltung_netze=NETZE, extern=False, zertifikat=Fals
 check(t.schreiben(ziel, **kw) is True, "erstes Schreiben: geändert")
 check(t.schreiben(ziel, **kw) is False, "zweites Schreiben mit gleichen Werten: False")
 check(os.listdir(os.path.dirname(ziel)) == ["cme.yml"], "keine Reste der atomaren Datei")
-check(t.schreiben(ziel, **dict(kw, zertifikat=True)) is True, "andere Werte: geändert")
+check(t.schreiben(ziel, **dict(kw, zertifikat=PEM)) is True, "andere Werte: geändert")
+check(oct(os.stat(ziel).st_mode)[-3:] == "600", "Datei nur für den Eigentümer lesbar (enthält den Schlüssel)")
+PEM2 = (PEM[0].replace("AAA", "CCC"), PEM[1])
+check(t.schreiben(ziel, **dict(kw, zertifikat=PEM2)) is True, "erneuertes Zertifikat: Text ändert sich, wird geschrieben")
+check(t.schreiben(ziel, **dict(kw, zertifikat=PEM2)) is False, "gleiches Zertifikat: nicht erneut")
 check(json.load(open(ziel))["tls"]["certificates"], "Datei enthält Zertifikat")
 check(t.erzeugen(**kw) == t.erzeugen(**kw), "deterministisch")
 
@@ -115,10 +120,20 @@ d = json.loads((wurzel / "dyn" / "cme.yml").read_text())
 check(d["http"]["services"]["cme-web"]["loadBalancer"]["servers"][0]["url"] == "http://172.31.7.11:8080", "Netz aus TRAEFIK_IP")
 check("tls" not in d and "cme-lan" in d["http"]["routers"]["cme-web-tls"]["middlewares"], "ohne Zertifikat, Verwaltung nur aus Netzen")
 check(t.aktualisieren(cfg, wurzel, daten) is False, "unverändert: False")
-(daten / "tls").mkdir(); (daten / "tls" / "cert.pem").write_text("x")
+(daten / "tls").mkdir(); (daten / "tls" / "cert.pem").write_text(PEM[0])
 check(t.aktualisieren(cfg, wurzel, daten) is False, "nur cert.pem ohne key.pem: kein Zertifikat")
-(daten / "tls" / "key.pem").write_text("x")
+(daten / "tls" / "key.pem").write_text(PEM[1])
 check(t.aktualisieren(cfg, wurzel, daten) is True and "tls" in json.loads((wurzel / "dyn" / "cme.yml").read_text()), "mit Zertifikat")
+check(json.loads((wurzel / "dyn" / "cme.yml").read_text())["tls"]["certificates"] == [{"certFile": PEM[0], "keyFile": PEM[1]}]
+      and oct((wurzel / "dyn" / "cme.yml").stat().st_mode)[-3:] == "600", "Inhalt aus den PEM-Dateien, Datei 0600")
+(daten / "tls" / "cert.pem").write_text(PEM2[0])
+check(t.aktualisieren(cfg, wurzel, daten) is True, "Erneuerung (neue cert.pem): Datei ändert sich")
+os.chmod(daten / "tls" / "key.pem", 0)
+if os.geteuid() != 0:
+    check(t.aktualisieren(cfg, wurzel, daten) is True and "tls" not in json.loads((wurzel / "dyn" / "cme.yml").read_text()),
+          "key.pem nicht lesbar: wie kein Zertifikat")
+os.chmod(daten / "tls" / "key.pem", 0o600)
+t.aktualisieren(cfg, wurzel, daten)
 db.open_db(cfg).put("zugriff", {"extern": True})
 check(t.aktualisieren(cfg, wurzel, daten) is True
       and "cme-lan" not in json.loads((wurzel / "dyn" / "cme.yml").read_text())["http"]["routers"]["cme-web-tls"]["middlewares"],

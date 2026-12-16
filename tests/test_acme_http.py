@@ -40,13 +40,20 @@ check(A.lego_args("/d", "x@example.de", "allinkl", ["a.example.de", "b.example.d
       "ohne methode identisch zu vorher")
 check("ipv64" in A.PROVIDERS and A.PROVIDERS["ipv64"][1] == ["IPV64_API_KEY"], "ipv64 in der Anbieterliste")
 
-# A-Eintrag
+# DNS-Prüfung
 orig = A.aufloesen
-A.aufloesen = lambda d, zeitlimit=4.0: ["192.168.1.5"] if d == "ok.example.de" else (["8.8.8.8"] if d == "falsch.example.de" else [])
-check(A.a_warnung(["ok.example.de"], "192.168.1.5") == "", "A-Eintrag passt: keine Warnung")
-w = A.a_warnung(["ok.example.de", "falsch.example.de", "weg.example.de"], "192.168.1.5")
-check("falsch.example.de" in w and "weg.example.de" in w and "ok.example.de" not in w, "Warnung nennt nur die falschen Namen")
-check(A.a_warnung(["falsch.example.de"], "") == "", "ohne HOST_IP keine Warnung")
+TAB = {"ok.example.de": (["192.168.1.5"], []), "privat.example.de": (["192.168.9.9"], []),
+       "oeff.example.de": (["8.8.8.8"], []), "v6.example.de": (["192.168.1.5"], ["2001:db8::1"])}
+A.aufloesen = lambda d, zeitlimit=4.0: TAB.get(d, ([], []))
+check(A.a_pruefung(["ok.example.de"], "192.168.1.5") == ("", ""), "HOST_IP: alles ok")
+w, h = A.a_pruefung(["privat.example.de"], "192.168.1.5")
+check("privat.example.de" in w and "192.168.1.5" in w and h == "", "private Adresse ungleich HOST_IP: Warnung")
+w, h = A.a_pruefung(["weg.example.de"], "192.168.1.5")
+check("nicht auflösbar" in w, "nicht auflösbar: Warnung")
+w, h = A.a_pruefung(["oeff.example.de"], "192.168.1.5")
+check(w == "" and "oeff.example.de" in h and "Port 80" in h and "Router" in h, "öffentliche Adresse: nur Hinweis")
+w, h = A.a_pruefung(["v6.example.de"], "192.168.1.5")
+check("AAAA" in w and "IPv6" in w, "AAAA-Eintrag: Warnung")
 
 # Ablauf mit Attrappe
 from cryptography import x509
@@ -79,15 +86,19 @@ A.register(app, True, cfg, data)
 web = app.test_client()
 os.environ["HOST_IP"] = "192.168.1.5"
 body = {"methode": "http", "domains": "ok.example.de", "email": "x@example.de"}
+A.aufloesen = lambda d, zeitlimit=4.0: TAB.get(d, ([], [])) if d != "falsch.example.de" else (["192.168.7.7"], [])
 r = web.post("/api/acme", json=body).get_json()
 check(r["ok"] and "warnung" not in r, "HTTP speichern ohne Anbieter, A-Eintrag passt")
 r = web.post("/api/acme", json={**body, "domains": "falsch.example.de"}).get_json()
 check(r["ok"] and "falsch.example.de" in r["warnung"], "falscher A-Eintrag: Warnung, kein Fehler")
+r = web.post("/api/acme", json={**body, "domains": "oeff.example.de"}).get_json()
+check(r["ok"] and "warnung" not in r and "Router" in r["hinweis"], "öffentliche Adresse: Hinweis in der Antwort")
 r = web.post("/api/acme", json={**body, "domains": "weg.example.de"}).get_json()
 check(r["ok"] and r["warnung"], "nicht auflösbar: Warnung")
 check(web.post("/api/acme", json={**body, "domains": "*.example.de"}).status_code == 400, "Platzhalter bei HTTP abgelehnt (Speichern)")
 check(web.post("/api/acme", json={**body, "methode": "x"}).status_code == 400, "unbekannte Methode abgelehnt (Speichern)")
 web.post("/api/acme", json=body)
+A.aufloesen = lambda d, zeitlimit=4.0: TAB.get(d, ([], []))
 check(web.get("/api/acme").get_json()["settings"]["methode"] == "http", "Methode gespeichert")
 
 gerufen = []
@@ -113,6 +124,17 @@ web.post("/api/acme/issue")
 st = warten()
 check(st["state"]["ok"] is True and (data / "tls" / "cert.pem").exists(), "ausgestellt")
 check(gerufen == [("a", ["ok.example.de"]), ("c", ["ok.example.de"])], "alle Haken mit den Domains, Fehler im Haken stört nicht")
+check("division by zero" in st["state"]["haken"], "Hakenfehler im Status (Ausstellung bleibt ok)")
+gerufen.clear()
+A.nach_ausstellung[:] = [lambda dm: gerufen.append(dm)]
+os.environ["ACME_START_VERZOEGERUNG"] = "0"
+app5 = flask.Flask("t5")
+A.register(app5, False, cfg, data)         # Start im Betrieb: Haken laufen einmal nach, weil ein Zertifikat da ist
+for _ in range(50):
+    if gerufen:
+        break
+    time.sleep(0.1)
+check(gerufen == [["ok.example.de"]], "beim Start laufen die Haken erneut (Zertifikat vorhanden)")
 
 # Einstellungen von früher ohne methode: DNS
 from db import open_db
@@ -145,19 +167,20 @@ class Agent:
         return {}
 
 
-cfg3 = d / "cfg3"
-cfg3.mkdir()
 for v in ("SIP_GW_NAME", "SIP_PUBLIC_DOMAIN"):
     os.environ.pop(v, None)
 ag = Agent()
-check(AA.gateway_namen_setzen(cfg3, ["sip.example.de", "x.example.de"], ag) is True, "Name neu: Agent gerufen")
+cfg3 = d / "cfg3"
+check(AA.gateway_namen_setzen(cfg3, ["sip.example.de", "x.example.de"], ag) is True, "Name weicht von der Umgebung ab: Agent gerufen")
 check(ag.calls == [("PUT", "/umgebung", {"SIP_GW_NAME": "sip.example.de", "SIP_PUBLIC_DOMAIN": "sip.example.de"})],
       f"PUT /umgebung mit beiden Schlüsseln {ag.calls}")
-check(AA.gateway_namen_setzen(cfg3, ["sip.example.de"], ag) is False and len(ag.calls) == 1, "gleicher Name: kein zweiter Aufruf")
+os.environ["SIP_GW_NAME"] = os.environ["SIP_PUBLIC_DOMAIN"] = "sip.example.de"      # web neu erzeugt
+check(AA.gateway_namen_setzen(cfg3, ["sip.example.de"], ag) is False and len(ag.calls) == 1, "Umgebung hat den Namen: kein Aufruf")
 check(AA.gateway_namen_setzen(cfg3, ["neu.example.de"], ag) is True and len(ag.calls) == 2, "anderer Name: Aufruf")
-os.environ["SIP_GW_NAME"] = os.environ["SIP_PUBLIC_DOMAIN"] = "env.example.de"
-check(AA.gateway_namen_setzen(d / "cfg4", ["env.example.de"], ag) is False, "Umgebung hat den Namen schon")
+os.environ["SIP_PUBLIC_DOMAIN"] = "anders.example.de"
+check(AA.gateway_namen_setzen(cfg3, ["sip.example.de"], ag) is True, "nur ein Schlüssel stimmt: Aufruf")
 check(AA.gateway_namen_setzen(cfg3, ["*.example.de"], ag) is False, "Platzhalter nie als Gateway-Name")
+os.environ.pop("AGENT_URL", None)
 check(AA.gateway_namen_setzen(cfg3, ["a.example.de"], None) is False, "ohne AGENT_URL nichts")
 
 
@@ -170,5 +193,16 @@ try:
     AA.gateway_namen_setzen(cfg3, ["b.example.de"], Kaputt())
     check(False, "Fehler wird durchgereicht")
 except RuntimeError:
-    check(open_db(cfg3).get("cme-acme", {}).get("gw_gesetzt") == "neu.example.de", "Agent-Fehler: Marke nicht gesetzt (nächster Versuch)")
+    check(True, "Agent-Fehler wird durchgereicht (Haken-Schleife meldet ihn)")
+
+# Haken über die Registrierung: ruft wirklich traefik_dyn.aktualisieren, Reihenfolge Traefik, dann Gateway
+import traefik_dyn
+reihe = []
+traefik_dyn.aktualisieren = lambda cfgdir, *a, **k: reihe.append(("traefik", cfgdir))
+AA.gateway_namen_setzen = lambda cfgdir, domains, client=None: reihe.append(("gateway", domains))
+AA.acme_haken_setzen(cfg3)
+check(len(A.nach_ausstellung) == 2, "zwei Haken registriert")
+for hk in A.nach_ausstellung:
+    hk(["z.example.de"])
+check(reihe == [("traefik", cfg3), ("gateway", ["z.example.de"])], f"Traefik-Datei zuerst, Gateway zuletzt {reihe}")
 print("alles ok")
