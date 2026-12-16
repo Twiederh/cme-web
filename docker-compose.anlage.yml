@@ -172,7 +172,7 @@ networks:
     ipam:
       config:
         - subnet: ${NETZ:-172.30.77}.0/24
-          ip_range: ${NETZ:-172.30.77}.128/25   # freie Adressen nur oben, die festen (.10, .12, Tests .20–.31) bleiben frei
+          ip_range: ${NETZ:-172.30.77}.128/25   # freie Adressen nur oben, die festen (.10, .12, Tests .20–.32) bleiben frei
 
 volumes:
   config:

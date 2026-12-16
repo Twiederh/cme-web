@@ -154,6 +154,7 @@ telephony-service
         <div class="actions"><button class="primary" type="submit">Speichern</button></div>
         <div class="msg" id="m-pa-set"></div>
       </form>
+      ${ohneCme ? "" : '<div id="pa-domains"></div>'}
 
       <h3>APNs (Push über Apple, unterwegs)</h3>
       <form id="f-pa-apns">
@@ -192,6 +193,11 @@ telephony-service
           ${fc.configured ? '<button type="button" class="danger" data-act="del-fcm">Schlüssel löschen</button>' : ""}</div>
         <div class="msg" id="m-pa-fcm"></div>
       </form>`;
+    const dk = $("#pa-domains");
+    if (dk) {
+      if (window.domainKarte) window.domainKarte(dk);
+      else { const sc = document.createElement("script"); sc.src = "/static/domains.js"; sc.onload = () => window.domainKarte(dk); document.body.appendChild(sc); }
+    }
     const f = $("#f-pa-apns");
     f.keyfile.addEventListener("change", () => {
       const m = (f.keyfile.files[0]?.name || "").toUpperCase().match(/([A-Z0-9]{10})\.P8$/);

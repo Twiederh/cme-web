@@ -147,6 +147,27 @@ def aufnahme_kontext(d: Daten) -> list[str]:
     return out
 
 
+# Bindestrich zuerst: am Ende gilt er in FILTER als Bereich ab @ und fällt weg (in Asterisk 20 geprüft)
+ADRESSE_MERKEN = ["Set(__ADRESSE=${FILTER(-a-z0-9._+@,${PJSIP_HEADER(read,X-CME-Adresse)})})",
+                  'ExecIf($["${ADRESSE}" = ""]?Hangup(1))',
+                  "Set(CALLERID(num)=${ADRESSE})"]
+
+
+def von_adresse(d: Daten) -> list[str]:
+    """[von-adresse]: Anrufe von draußen über eine Adresse (name@<eigene Domain>, Ziel aus X-CME-Ziel). Nur ausdrücklich
+    erzeugte interne Ziele, kein Muster: Nichts führt nach draußen, an 110/112, *98, *8 oder *43. Anschlüsse und Gruppen
+    klingeln über die Marke klingeln, also ohne Gosub(anrufer): Der Anrufer wird nie als Gerät erkannt. Die Adresse
+    (vererbt) wird Anrufernummer, so passt auch keine Nummer eines Anschlusses (ein Anrufer sip:21@… ist nicht Anschluss 21);
+    [anrufer] lässt Kanäle mit ADRESSE ohne Rechte, [zum-geraet] gibt sie Kamailio als X-CME-Adresse mit."""
+    ziele = [*((x["nummer"], f"Goto(von-geraet,{x['nummer']},klingeln)") for x in [*d.anschluesse, *d.gruppen]),
+             *((m["number"], f"Goto(ivr-{m['id']},s,1)") for m in d.menues),
+             *((r["number"], f"Goto(conf-{r['id']},s,1)") for r in d.konferenzen)]
+    out = ["", "; Anrufe von draußen über eine Adresse: nur interne Ziele, alles andere legt auf", "[von-adresse]"]
+    for nummer, sprung in ziele:
+        out += [f"exten => {nummer},1,{ADRESSE_MERKEN[0]}", *(f" same => n,{z}" for z in [*ADRESSE_MERKEN[1:], sprung])]
+    return out + ["exten => adresse,1,Hangup(1)", "exten => _X!,1,Hangup(1)", "exten => s,1,Hangup(1)"]
+
+
 def extensions(d: Daten) -> str:
     faecher = _postfaecher(d)
 
@@ -160,6 +181,9 @@ def extensions(d: Daten) -> str:
            "exten => *8,1,Goto(holen,s,1)",
            *(["exten => *98,1,Goto(abfragen,s,1)", "exten => _*98X!,1,Goto(abfragen,${EXTEN:3},1)"] if d.voicemail else []),
            f"exten => {ECHOTEST},1,Goto(echotest,s,1)",
+           # Anruf von draußen an name@<eigene Domain>: Kamailio nennt das Ziel (nur Ziffern) und die Adresse des Anrufers.
+           # Ein Gerät, das selbst adresse wählt, kommt ohne X-CME-Ziel an und landet in [von-adresse] beim Auflegen.
+           "exten => adresse,1,Goto(von-adresse,${FILTER(0-9,${PJSIP_HEADER(read,X-CME-Ziel)})},1)",
            "exten => 110,1,Goto(notruf,110,1)",
            "exten => 112,1,Goto(notruf,112,1)"]
     # Interne Nummern haben höchstens 5 Stellen und gehen vor. Alles andere prüft der Kontext raus.
@@ -174,6 +198,7 @@ def extensions(d: Daten) -> str:
         out += [f"exten => {g['nummer']},1,Gosub(anrufer,s,1)", _klingeln(g["mitglieder"], g["sekunden"]), *danach(g["nummer"])]
     out += [f"exten => {m['number']},1,Goto(ivr-{m['id']},s,1)" for m in d.menues]
     out += [f"exten => {r['number']},1,Goto(conf-{r['id']},s,1)" for r in d.konferenzen]
+    out += von_adresse(d)
     out += ["", "; eingeschaltete Postfächer", "[postfach]", *(f"exten => {n},1,Return()" for n in faecher)]
     out += ["", "; Nummer und Name am Kanal eines Anschlusses, für den Anrufer und den Angerufenen", "[anschluss]"]
     for a in d.anschluesse:

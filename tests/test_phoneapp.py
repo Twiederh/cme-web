@@ -292,6 +292,15 @@ c.post("/api/phoneapp/settings", json={"sip_domains": ""}, headers=HX)
 c.delete("/api/users/anna.b@example.de", headers=HX)
 al = [open(p + "/sip-aliases").read() for p in (d + "/push", P) if os.path.exists(p + "/sip-aliases")]
 check(al[0] == "version:1\n", "Benutzer gelöscht -> Adresse weg")
+# Domain-Regel (Dokument domains) als @m/@x-Zeilen; ohne Dokument oder mit Modus alle keine
+DB.put("domains", {"modus": "nur", "liste": ["fremd.test"]})
+c.post("/api/phoneapp/settings", json={"sip_domains": ""}, headers=HX)
+al = [open(p + "/sip-aliases").read() for p in (d + "/push", P) if os.path.exists(p + "/sip-aliases")]
+check(al[0] == "version:1\n@m nur\n@x fremd.test\n", f"Domain-Regel in sip-aliases {al}")
+DB.put("domains", {"modus": "alle", "liste": ["fremd.test"]})
+c.post("/api/phoneapp/settings", json={"sip_domains": ""}, headers=HX)
+al = [open(p + "/sip-aliases").read() for p in (d + "/push", P) if os.path.exists(p + "/sip-aliases")]
+check(al[0] == "version:1\n", "Modus alle -> keine @m/@x-Zeilen")
 check(c.get("/client/v1/info?ext=21&tls=1", headers=H).get_json()["gateway"]["transport"] == "tcp", "Gateway als IP -> TCP (Zertifikat passt nicht)")
 os.environ["SIP_GW_NAME"] = "sip-gw.wiederhol.de"
 c.post("/api/phoneapp/settings", json={"gateway_host": "sip-gw.wiederhol.de", "gateway_port": 5062, "localpush_port": 5072}, headers=HX)

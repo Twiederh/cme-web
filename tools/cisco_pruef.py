@@ -5,7 +5,9 @@ Prüfstand für ein Cisco-Enterprise-Telefon (78xx/88xx) ohne CME.
 - HTTP 6970 und TFTP 69: liefert Dateien aus <dir>, protokolliert jede Anfrage (auch fehlende).
 - SIP 5070 (UDP und TCP): nimmt alles an, beantwortet REGISTER mit 200 (ohne Digest),
   protokolliert jede Nachricht vollständig.
-- Steuerung auf 127.0.0.1:6999: /restart, /reset (NOTIFY service-control), /status.
+- Steuerung auf 127.0.0.1:6999: /restart, /reset (NOTIFY service-control), /status,
+  /dialog/<zustand> (NOTIFY Event: dialog an das Abo des Telefons, Format wie die CME):
+  klingelt, aktiv, gehalten, ende, leer; ?nr=<Nummer des Anrufers>&name=<Name>
 
 Nur zum Beobachten, kein Gesprächsaufbau. Bericht: docs/superpowers/specs/2026-12-16-cisco-telefone-pruefung.md
 Aufruf: python3 tools/cisco_pruef.py --ip <IP des Rechners> --dir <Ordner mit SEP<MAC>.cnf.xml> --log pruef.log
@@ -21,11 +23,13 @@ import socketserver
 import struct
 import threading
 import time
+import urllib.parse
 import uuid
 
 LOG_LOCK = threading.Lock()
 LOGF = None
 REG: dict = {}          # letzte Anmeldung: callid, contact, transport, addr, conn
+DLG: dict = {}          # Abo Event: dialog des Telefons und zuletzt gemeldeter Zustand
 
 
 def log(kind: str, text: str) -> None:
@@ -215,10 +219,10 @@ class Sip:
             self.udp.sendto(b, addr)
 
     def reply(self, req: str, code: str, addr, transport, conn, extra: str = "", body: str = "",
-              ctype: str = "") -> None:
+              ctype: str = "", totag: str = "") -> None:
         to = hdr(req, "To|t")
         if ";tag=" not in to:
-            to += f";tag={uuid.uuid4().hex[:10]}"
+            to += f";tag={totag or uuid.uuid4().hex[:10]}"
         lines = [f"SIP/2.0 {code}"]
         lines += [f"Via: {v}" for v in hdrs(req, "Via|v")]
         lines += [f"From: {hdr(req, 'From|f')}", f"To: {to}", f"Call-ID: {hdr(req, 'Call-ID|i')}",
@@ -253,8 +257,25 @@ class Sip:
                 return
             self.reply(msg, "200 OK", addr, transport, conn, extra, body)
         elif method == "SUBSCRIBE":
+            ev = hdr(msg, "Event|o").split(";")[0].strip().lower()
+            exp = hdr(msg, "Expires") or "3600"
+            if ev == "dialog":
+                cid = hdr(msg, "Call-ID|i")
+                if DLG.get("callid") != cid:
+                    DLG.clear()
+                    DLG.update(callid=cid, totag=uuid.uuid4().hex[:10], version=0)
+                m = re.search(r"<([^>]+)>", hdr(msg, "Contact|m"))
+                DLG.update(addr=addr, transport=transport, conn=conn, from_=hdr(msg, "From|f"),
+                           to=re.sub(r";tag=[^;>]*", "", hdr(msg, "To|t")), contact=m.group(1) if m else "",
+                           expires=exp)
+                self.reply(msg, "202 Accepted", addr, transport, conn,
+                           f"Expires: {exp}\r\nContact: <sip:pruef@{self.ip}:{self.port};transport={transport}>",
+                           totag=DLG["totag"])
+                self.notify_dialog(DLG.get("zustand", "leer"), DLG.get("nr", ""), DLG.get("name", ""),
+                                   ende=exp == "0")
+                return
             self.reply(msg, "202 Accepted", addr, transport, conn,
-                       f"Expires: {hdr(msg, 'Expires') or '3600'}\r\nContact: <sip:pruef@{self.ip}:{self.port}>")
+                       f"Expires: {exp}\r\nContact: <sip:pruef@{self.ip}:{self.port}>")
         elif method == "PUBLISH":
             self.reply(msg, "200 OK", addr, transport, conn,
                        f"SIP-ETag: {uuid.uuid4().hex[:8]}\r\nExpires: {hdr(msg, 'Expires') or '3600'}")
@@ -290,15 +311,57 @@ class Sip:
         return f"NOTIFY {action} gesendet"
 
 
+    def notify_dialog(self, zustand: str, nr: str = "", name: str = "", ende: bool = False) -> str:
+        """NOTIFY im Abo Event: dialog, Inhalt wie die CME ihn schickt (pval, nicht pvalue)"""
+        if not DLG.get("callid"):
+            return "kein dialog-Abo"
+        DLG.update(zustand=zustand, nr=nr or DLG.get("nr") or "01790000000", name=name or DLG.get("name") or "Pruef")
+        DLG["version"] += 1
+        ent = re.search(r"sip:([^>;]+)", DLG["to"]).group(1)
+        nummer = ent.split("@")[0]
+        d = ""
+        if zustand in ("klingelt", "aktiv", "gehalten", "ende"):
+            st = {"klingelt": "early", "aktiv": "confirmed", "gehalten": "confirmed", "ende": "terminated"}[zustand]
+            rend = '<param pname="+sip.rendering" pval="no"/>' if zustand == "gehalten" else ""
+            # wie die CME: Cisco-Erweiterung call:instance/orientation/lock, sonst zeigt das 8845 nichts an
+            d = (f'<dialog id="77" call-id="pruef77@{self.ip}" local-tag="lt77" remote-tag="rt77" '
+                 f'direction="recipient"><state>{st}</state><call:instance>1</call:instance>'
+                 f'<call:orientation>From</call:orientation><call:lock>unlocked</call:lock>'
+                 f'<local><identity display="{nummer}">sip:{nummer}@{self.ip}:5060</identity>'
+                 f'<target uri="sip:{nummer}@{self.ip}:5060">{rend}</target></local>'
+                 f'<remote><identity display="{DLG["name"]}">sip:{DLG["nr"]}@{self.ip}</identity></remote></dialog>')
+        body = ('<?xml version="1.0" encoding="UTF-8"?><dialog-info xmlns="urn:ietf:params:xml:ns:dialog-info" '
+                'xmlns:call="urn:x-cisco:parmams:xml:ns:dialog-info:dialog:callinfo-dialog" '
+                'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+                'xsi:schemaLocation="urn:ietf:params:xml:ns:dialog-info" '
+                f'version="{DLG["version"]}" notify-state="{"partial" if d else "full"}" '
+                f'entity="sip:{nummer}@{self.ip}">{d}</dialog-info>')
+        self.cseq += 1
+        sub = "terminated;reason=timeout" if ende else f"active;expires={DLG.get('expires', '3600')}"
+        txt = (f"NOTIFY {DLG['contact']} SIP/2.0\r\n"
+               f"Via: SIP/2.0/{DLG['transport'].upper()} {self.ip}:{self.port};"
+               f"branch=z9hG4bK{uuid.uuid4().hex[:12]};rport\r\n"
+               f"From: {DLG['to']};tag={DLG['totag']}\r\nTo: {DLG['from_']}\r\n"
+               f"Call-ID: {DLG['callid']}\r\nCSeq: {self.cseq} NOTIFY\r\nMax-Forwards: 70\r\n"
+               f"Event: dialog\r\nSubscription-State: {sub}\r\n"
+               f"Contact: <sip:pruef@{self.ip}:{self.port};transport={DLG['transport']}>\r\n"
+               f"Content-Type: application/dialog-info+xml\r\nContent-Length: {len(body.encode())}\r\n\r\n{body}")
+        self.send(txt, DLG["addr"], DLG["transport"], DLG["conn"])
+        return f"NOTIFY dialog {zustand} gesendet (Version {DLG['version']})"
+
+
 def control(sip: Sip, port: int) -> None:
     class C(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
 
         def do_GET(self):
-            p = self.path.strip("/")
+            u = urllib.parse.urlsplit(self.path)
+            p, q = u.path.strip("/"), dict(urllib.parse.parse_qsl(u.query))
             if p in ("restart", "reset"):
                 out = sip.notify_service(p)
+            elif p.startswith("dialog/"):
+                out = sip.notify_dialog(p.split("/", 1)[1], q.get("nr", ""), q.get("name", ""))
             else:
                 out = repr({k: v for k, v in REG.items() if k != "conn"})
             self.send_response(200)

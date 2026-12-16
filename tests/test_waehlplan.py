@@ -31,7 +31,7 @@ def kontexte(text):
 
 k = kontexte(extensions(daten()))
 nummern = [m.group(1) for z in k["von-geraet"] if (m := re.match(r"exten => ([^,]+),1,", z))]
-check(sorted(nummern) == sorted(["21", "22", "30", "*8", "uebernehmen", "110", "112", "*98", "_*98X!", "*43", "_+X.", "_0X.", "_[1-9]XXXX!", "_11X"]), f"je Nummer ein Eintrag: {nummern}")
+check(sorted(nummern) == sorted(["21", "22", "30", "*8", "uebernehmen", "adresse", "110", "112", "*98", "_*98X!", "*43", "_+X.", "_0X.", "_[1-9]XXXX!", "_11X"]), f"je Nummer ein Eintrag: {nummern}")
 t = "\n".join(k["von-geraet"])
 check("Dial(PJSIP/21@kamailio,60," in t, "Anschluss klingelt an allen Geräten über Kamailio")
 check("Dial(PJSIP/21@kamailio&PJSIP/22@kamailio,25," in t, "Gruppe klingelt gemeinsam, eigene Dauer")
@@ -404,4 +404,47 @@ check(t.index("Answer()") > t.index("GotoIf") and t.index("Set(TIMEOUT(absolute)
       "erst Prüfung, dann Answer, Zeitgrenze, Ereignis, Echo")
 for modul in ("app_echo.so", "app_userevent.so", "func_timeout.so"):
     check(f"load => {modul}" in mods, f"{modul} wird geladen (Echotest)")
+
+# --- Anrufe von draußen über Adressen (name@eigene-Domain): [von-adresse] kennt nur interne Ziele ---
+ADRESSE_ZEILE = "exten => adresse,1,Goto(von-adresse,${FILTER(0-9,${PJSIP_HEADER(read,X-CME-Ziel)})},1)"
+SET_ADRESSE = "Set(__ADRESSE=${FILTER(-a-z0-9._+@,${PJSIP_HEADER(read,X-CME-Adresse)})})"
+check(sum(z == ADRESSE_ZEILE for z in kontexte(extensions(daten()))["von-geraet"]) == 1, "adresse in von-geraet springt nach von-adresse")
+da_ = Daten(daten().standorte, daten().anschluesse, daten().gruppen, [], [],
+            menues=[menue(7, "40", {"1": {"action": "dial", "target": "21"}})],
+            konferenzen=[{**raum, "id": 8, "number": "50"}])
+ka_ = kontexte(extensions(da_))
+va = ka_["von-adresse"]
+ziele = [m.group(1) for z in va if (m := re.match(r"exten => ([^,]+),1,", z))]
+check(sorted(ziele) == sorted(["21", "22", "30", "40", "50", "adresse", "_X!", "s"]), f"genau die internen Ziele und die Auffänger: {ziele}")
+check(taste(va, "21")[-1] == "Goto(von-geraet,21,klingeln)" and taste(va, "22")[-1] == "Goto(von-geraet,22,klingeln)",
+      "Anschluss klingelt, ohne den Anrufer als Gerät zu prüfen")
+check(taste(va, "30")[-1] == "Goto(von-geraet,30,klingeln)", "Gruppe klingelt")
+check(taste(va, "40")[-1] == "Goto(ivr-7,s,1)" and taste(va, "50")[-1] == "Goto(conf-8,s,1)", "Menü und Raum")
+for nr in ("21", "22", "30", "40", "50"):
+    sc = taste(va, nr)
+    check(sc[0] == SET_ADRESSE and sc[1] == "ExecIf($[\"${ADRESSE}\" = \"\"]?Hangup(1))" and sc[2] == "Set(CALLERID(num)=${ADRESSE})"
+          and len(sc) == 4, f"{nr}: erst Adresse merken (ohne: auflegen) und als Anrufer setzen, dann springen: {sc}")
+for nr in ("adresse", "_X!", "s"):
+    check(taste(va, nr) == ["Hangup(1)"], f"{nr}: auflegen")
+tva = "\n".join(va)
+for verboten in ("110", "112", "*98", "*43", "*8", "_+X.", "_0X.", "_[1-9]", "_11X", "raus", "notruf", "abfragen", "echotest",
+                 "holen", "anrufer", "Dial("):
+    check(verboten not in tva, f"[von-adresse] ohne {verboten}")
+# Klingeln über die Marke: Anschluss und Gruppe haben sie, Priorität 1 (Gosub anrufer) wird übersprungen
+vg_ = ka_["von-geraet"]
+for nr in ("21", "22", "30"):
+    i = vg_.index(f"exten => {nr},1,Gosub(anrufer,s,1)")
+    check(vg_[i + 1].startswith(" same => n(klingeln),Dial("), f"{nr}: Marke klingeln direkt hinter der Prüfung")
+leer = kontexte(extensions(Daten([], [], [], [], [])))["von-adresse"]
+check(leer == ["exten => adresse,1,Hangup(1)", "exten => _X!,1,Hangup(1)", "exten => s,1,Hangup(1)"], f"ohne Anschlüsse nur auflegen: {leer}")
+# Module aus: Menüs und Räume fallen auch hier weg
+import modul
+ohne = kontexte(extensions(modul.fuer_waehlplan(da_, {"ansagemenue", "konferenzen"})))["von-adresse"]
+check(not any("ivr-" in z or "conf-" in z for z in ohne) and any(z.startswith("exten => 21,1,") for z in ohne), f"Module aus: {ohne}")
+# fester Teil: Anrufer über eine Adresse bekommt nie die Rechte eines Anschlusses, das Gerät sieht die Adresse
+an_ = [z for z in fester("anrufer").splitlines() if z and not z.startswith(";")]
+check(an_[1] == ' same => n,GotoIf($["${ADRESSE}" != ""]?extern)' and "Gosub(anschluss" in an_[3],
+      f"anrufer: über eine Adresse nie als Anschluss erkannt (auch nach REFER oder Menü): {an_}")
+zg = fester("zum-geraet")
+check('ExecIf($["${ADRESSE}" != ""]?Set(PJSIP_HEADER(add,X-CME-Adresse)=${ADRESSE}))' in zg, "zum-geraet: X-CME-Adresse für Kamailio")
 print("ok")

@@ -110,8 +110,10 @@ class Dialog:
         self.phone, self.call_id = phone, call_id
         self.local_tag, self.remote_tag = secrets.token_hex(5), ""
         self.state, self.status = "ringing", 0
+        self.antwort = ""                          # Statuszeile der endgültigen Antwort auf den eigenen Anruf
         self.grund = ""                            # Reason im CANCEL
         self.refer_status = 0                      # Ausgang des Weiterverbindens (NOTIFY)
+        self.anfragen: list[str] = []              # Anfragen der Gegenseite im Gespräch (Methoden, außer ACK/BYE/INVITE)
         self.provisional: list[int] = []           # vorläufige Antworten auf den eigenen Anruf
         self.cseq = 1
         self.target, self.routes = "", []
@@ -367,9 +369,10 @@ class Phone:
 
     def call(self, number: str, replaces: str | None = None, extra: tuple[str, ...] = (), call_id: str = "") -> Dialog:
         d = Dialog(self, call_id or secrets.token_hex(12))
-        d.remote_uri = f"<sip:{number}@{self.domain}>"
+        ziel = number if "@" in number else f"{number}@{self.domain}"     # Adresse (name@domain) oder Nummer
+        d.remote_uri = f"<sip:{ziel}>"
         d.local_uri = f"<sip:{self.number}@{self.domain}>"
-        d.target = f"sip:{number}@{self.domain}"
+        d.target = f"sip:{ziel}"
         self.dialogs[d.call_id] = d
         threading.Thread(target=self._call, args=(d, [*extra, *([f"Replaces: {replaces}"] if replaces else [])]), daemon=True).start()
         return d
@@ -391,6 +394,7 @@ class Phone:
             auth = [self._auth(r, "INVITE", uri)]
             d.cseq += 1
         d.status = r.status if r else 408
+        d.antwort = r.start if r else ""
         if not r or r.status >= 300:
             d._set("ended")
             return
@@ -520,6 +524,8 @@ class Phone:
             if d:
                 d._set("ended")
         else:
+            if d:
+                d.anfragen.append(m.method)
             if m.method == "MESSAGE":
                 self.texte.append(m.body)
             if m.method == "NOTIFY" and m.header("event").startswith("message-summary"):

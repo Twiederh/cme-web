@@ -22,7 +22,10 @@
 #   CME (dort Dial-Peer "incoming uri via" auf ${HOST_IP}:${CONF_PORT}). Von draußen: <name>@${PUBLIC_DOMAIN}.
 # - Ohne CME (nur mit WITH_ASTERISK, ANLAGE=asterisk): Asterisk steht an der Stelle der CME (${CME_IP}:${CME_PORT}).
 #   Kamailio passt dann zusätzlich auf, dass ein Gerät nur Gespräche der eigenen Nummer übernimmt (htable own), und
-#   gibt Asterisk den geprüften Anmeldenamen mit (X-CME-Geraet). SIP-Adressen von draußen sind abgeschaltet.
+#   gibt Asterisk den geprüften Anmeldenamen mit (X-CME-Geraet). SIP-Adressen (WITH_EXT): Anrufe von draußen an
+#   <name>@${PUBLIC_DOMAIN} gehen an Asterisk auf die Extension "adresse" (Ziel in X-CME-Ziel, Anrufer in
+#   X-CME-Adresse), Anrufe der Apps an fremde Adressen direkt nach draußen wie mit CME (an Asterisk vorbei). Kein
+#   *9-Kürzel, Konferenzen von draußen (Jigasi) und Rückrufe über die CME gibt es nicht.
 
 ####### Global ##########
 debug=${LOG_LEVEL}
@@ -338,6 +341,18 @@ route[WITHINDLG] {
 			$sht(own=>$ci) = $sht(own=>$ci);   # Ablauf erneuern
 		}
 		if ($si != "${CME_IP}") {
+#!ifdef WITH_EXT
+			# Anrufer draußen über eine Adresse (FROM_EXT) darf nicht verbinden: Asterisk verbände sonst das Gerät
+			# mit einem Ziel seiner Wahl, im Kontext der Geräte (auch nach draußen). Ebenso die Gegenstelle eines
+			# Anrufs nach draußen (ext 3, Absender nicht die App in xo): ein Tischtelefon, das Blind Transfer
+			# befolgt, wählte sonst mit eigenen Rechten (Leitungen, 110).
+			if (is_method("REFER") && $var(extsock) && $sht(ext=>$ci) != $null
+			    && ($sht(ext=>$ci) != 3 || $si != $sht(xo=>$ci))) {
+				xlog("L_WARN", "Verbinden von draußen abgelehnt ($si)\n");
+				sl_send_reply("403", "Verbinden nicht erlaubt");
+				exit;
+			}
+#!endif
 			route(GERAET_HDR);
 			remove_hf("Replaces");             # gilt nur beim Aufbau, dort prüft NUR_EIGENE
 			if (is_method("REFER")) {
@@ -542,6 +557,7 @@ route[FROM_CME] {
 		exit;
 	}
 #!ifdef WITH_EXT
+#!ifndef WITH_ASTERISK
 	# Anrufer draußen (Kürzel aus FROM_EXT): echte Adresse für die Apps
 	if ($fU =~ "^\*9[0-9]{8}$" && $sht(xn=>$fU) != $null) {
 		$var(xa) = "sip:" + $sht(xn=>$fU);
@@ -549,8 +565,19 @@ route[FROM_CME] {
 		xlog("L_INFO", "Anrufer für die Apps: $var(xa)\n");
 	}
 #!endif
+#!endif
 #!ifdef WITH_ASTERISK
 	$sht(own=>$ci) = $rU;
+	# Anrufer draußen über eine Adresse (FROM_EXT -> Asterisk -> hier): seine Adresse als From für die Apps
+	if (is_present_hf("X-CME-Adresse")) {
+		$var(xa) = $(hdr(X-CME-Adresse){s.trim}{s.tolower});
+		remove_hf("X-CME-Adresse");
+		if ($var(xa) =~ "^[a-z0-9+][a-z0-9._+-]*@[a-z0-9][a-z0-9.-]*$") {
+			$var(xa) = "sip:" + $var(xa);
+			uac_replace_from("$var(xa)");
+			xlog("L_INFO", "Anrufer für die Apps: $var(xa)\n");
+		}
+	}
 	if (is_present_hf("X-CME-Call")) {
 		route(HINWEIS_RUF);
 	}
@@ -776,8 +803,6 @@ route[FROM_APP] {
 #!endif
 	consume_credentials();
 #!ifdef WITH_ASTERISK
-	route(GERAET_HDR);
-	append_hf("X-CME-Geraet: $var(geraet)\r\n");
 	route(NUR_EIGENE);
 	if (is_method("INVITE")) {
 		$sht(own=>$ci) = $fU;
@@ -816,6 +841,11 @@ route[FROM_APP] {
 		}
 	}
 #!endif
+#!ifdef WITH_ASTERISK
+	# erst hier: ein Anruf nach draußen (TO_EXT_OUT) nimmt den geprüften Anmeldenamen nicht mit
+	route(GERAET_HDR);
+	append_hf("X-CME-Geraet: $var(geraet)\r\n");
+#!endif
 	if (is_method("INVITE") && has_body("application/sdp")) {
 		if (search_body("a=crypto:")) {
 			$sht(srtp=>$ci) = 1;
@@ -849,6 +879,8 @@ route[GERAET_HDR] {
 	remove_hf("Remote-Party-ID");
 	remove_hf("Diversion");
 	remove_hf("X-CME-Geraet");
+	remove_hf("X-CME-Ziel");
+	remove_hf("X-CME-Adresse");
 }
 
 # Neue Anfrage eines Geräts: ein Gespräch übernehmen darf nur ein Gerät derselben Nummer. Ohne diese Prüfung bekäme
@@ -1012,8 +1044,22 @@ route[AST_CONTACT] {
 # Medien: rtpengine zwischen App (SRTP) und draußen (RTP, a=crypto nehmen Gegenstellen wie Webex nicht immer an).
 route[TO_EXT_OUT] {
 #!ifdef WITH_ASTERISK
-	sl_send_reply("403", "Adressen von draussen sind abgeschaltet");
-	exit;
+	# Ohne CME wie mit: direkt hinaus, an Asterisk vorbei (keine Aufzeichnung, keine Minutengrenzen). Interne
+	# Kopfzeilen des Geräts nicht nach draußen (P-Asserted-Identity usw. ersetzt EXT_OUT_HDR).
+	remove_hf("X-CME-Geraet");
+	remove_hf("X-CME-Ziel");
+	remove_hf("X-CME-Adresse");
+	remove_hf("Diversion");
+	# Eigene Domain mit Punkt am Ende (anna@anlage.test.): FROM_APP vergleicht ohne Punkt-Normalisierung, der
+	# Anruf ginge sonst an die eigene Domain hinaus
+	$var(od) = $(rd{s.tolower}{re.subst,/\.$//});
+	$var(dk) = "@d=" + $var(od);
+	if ($var(od) == "${SIP_DOMAIN}" || $var(od) == "${PUBLIC_DOMAIN}" || $var(od) == "${EXT_NAME}"
+	    || $sht(alias=>$var(dk)) != $null) {
+		xlog("L_INFO", "Wahl nach draußen an die eigene Domain ($var(od)) abgelehnt\n");
+		sl_send_reply("404", "Nicht gefunden");
+		exit;
+	}
 #!endif
 	$var(rk) = "r=" + $fU;
 	if ($sht(alias=>$var(rk)) == $null) {
@@ -1022,6 +1068,13 @@ route[TO_EXT_OUT] {
 		exit;
 	}
 	$var(lo) = $sht(alias=>$var(rk));
+	$var(pdom) = $rd;
+	route(DOMAIN_PRUEFEN);
+	if ($var(dok) == 0) {
+		xlog("L_INFO", "Domain nicht erlaubt: $var(pdom) ($var(dgrund))\n");
+		sl_send_reply("403", "Domain nicht erlaubt");
+		exit;
+	}
 	route(EXT_OUT_ID);
 	$sht(ext=>$ci) = 3;
 	$sht(xo=>$ci) = $si;
@@ -1067,6 +1120,13 @@ route[CME_TO_EXT] {
 	} else {
 		xlog("L_WARN", "Rückruf an $var(to): keine Adresse für $fU im Tab Benutzer\n");
 		sl_send_reply("403", "Keine Adresse fuer draussen");
+		exit;
+	}
+	$var(pdom) = $(var(to){s.select,1,@});
+	route(DOMAIN_PRUEFEN);
+	if ($var(dok) == 0) {
+		xlog("L_INFO", "Domain nicht erlaubt: $var(pdom) ($var(dgrund))\n");
+		sl_send_reply("403", "Domain nicht erlaubt");
 		exit;
 	}
 	record_route();
@@ -1181,6 +1241,44 @@ route[EXT_CHECK] {
 	force_rport();
 }
 
+# Domain-Regel des Administrators (Tab Softphone, sip-aliases "@m nur|ausser", "@x <eintrag>"; Modus „alle“ = kein
+# @m): darf mit $var(pdom) telefoniert werden? Ergebnis $var(dok) 1/0, $var(dgrund) fürs Protokoll. Eigene Domains
+# (${PUBLIC_DOMAIN}, ${EXT_NAME}, weitere SIP-Domains "@d", ${SIP_DOMAIN}) sind immer erlaubt. "*.example.com" trifft
+# nur Unterdomains, nie example.com selbst; "*.<eine Ebene>" gibt es nicht (cme-web lehnt es ab).
+route[DOMAIN_PRUEFEN] {
+	$var(dok) = 1;
+	$var(dgrund) = "";
+	if ($sht(alias=>@m) == $null) return;
+	if ($var(pdom) != "") {
+		$var(pdom) = $(var(pdom){s.tolower}{re.subst,/\.$//});
+	}
+	$var(dk) = "@d=" + $var(pdom);
+	if ($var(pdom) == "${PUBLIC_DOMAIN}" || $var(pdom) == "${EXT_NAME}" || $var(pdom) == "${SIP_DOMAIN}"
+	    || $sht(alias=>$var(dk)) != $null) {
+		return;
+	}
+	$var(hit) = 0;
+	$var(dk) = "@x=" + $var(pdom);
+	if ($sht(alias=>$var(dk)) != $null) {
+		$var(hit) = 1;
+	}
+	$var(rest) = $var(pdom);
+	while ($var(hit) == 0 && $var(rest) =~ "\.") {
+		$var(rest) = $(var(rest){re.subst,/^[^.]*\.//});
+		$var(dk) = "@x=*." + $var(rest);
+		if ($var(rest) =~ "\." && $sht(alias=>$var(dk)) != $null) {
+			$var(hit) = 1;
+		}
+	}
+	if ($sht(alias=>@m) == "nur") {
+		$var(dok) = $var(hit);
+		$var(dgrund) = "nicht in der Liste";
+	} else {
+		$var(dok) = 1 - $var(hit);
+		$var(dgrund) = "in der Liste";
+	}
+}
+
 # Neue Anfragen von draußen: Anrufe an <name>@${PUBLIC_DOMAIN} zur CME; über TLS auch die Apps (FROM_APP)
 route[FROM_OUTSIDE] {
 	if (is_method("OPTIONS") && ($rU == $null || $rU == "")) {
@@ -1192,9 +1290,27 @@ route[FROM_OUTSIDE] {
 	if (($rd == "${PUBLIC_DOMAIN}" || $rd == "${EXT_NAME}" || $sht(alias=>$var(dk)) != $null) && $rU != $null) {
 		$var(ck) = "=" + $(rU{s.tolower});
 		if ($sht(conf=>$var(ck)) != $null) {
+			$var(pdom) = $fd;
+			route(DOMAIN_PRUEFEN);
+			if ($var(dok) == 0) {
+				xlog("L_INFO", "Domain nicht erlaubt: $var(pdom) ($var(dgrund))\n");
+				sl_send_reply("403", "Domain nicht erlaubt");
+				exit;
+			}
 			route(FROM_EXT_CONF);
 		}
 		if ($sht(alias=>$(rU{s.tolower})) != $null) {
+			$var(pdom) = $fd;
+			route(DOMAIN_PRUEFEN);
+			if ($var(dok) == 0) {
+				xlog("L_INFO", "Domain nicht erlaubt: $var(pdom) ($var(dgrund))\n");
+				sl_send_reply("403", "Domain nicht erlaubt");
+				exit;
+			}
+#!ifdef WITH_ASTERISK
+			# Identität und Ziel bei Asterisk setzt nur Kamailio (FROM_EXT)
+			route(GERAET_HDR);
+#!endif
 			route(FROM_EXT);
 		}
 	}
@@ -1230,11 +1346,8 @@ route[EXT_SDP] {
 }
 
 # Anruf aus dem Internet an <name>@${PUBLIC_DOMAIN}: an die Rufnummer bei der CME über ${HOST_IP}:${CME_EXT_PORT}
+# (ohne CME: an Asterisk, Extension "adresse", Ziel in X-CME-Ziel)
 route[FROM_EXT] {
-#!ifdef WITH_ASTERISK
-	sl_send_reply("403", "Adressen von draussen sind abgeschaltet");
-	exit;
-#!endif
 	$var(num) = $sht(alias=>$(rU{s.tolower}));
 	if (!is_method("INVITE")) {
 		sl_send_reply("405", "Method Not Allowed");
@@ -1252,6 +1365,31 @@ route[FROM_EXT] {
 	remove_hf("Referred-By");
 	record_route();
 	xlog("L_INFO", "Anruf von draußen: $fu an $rU@$rd -> $var(num)\n");
+#!ifdef WITH_ASTERISK
+	# Asterisk kann URIs: kein Kürzel. Es springt von der Extension "adresse" in einen Kontext, der nur interne Ziele
+	# kennt (X-CME-Ziel), und gibt X-CME-Adresse beim Klingeln an die Geräte weiter (FROM_CME setzt daraus den From).
+	# Den From selbst nimmt Asterisk für diese Anrufe nicht als Nummer eines Anschlusses.
+	if (!($var(num) =~ "^[0-9]+$")) {
+		$var(f2b) = "unbekanntes Ziel";
+		route(F2B);
+		sl_send_reply("404", "Not Found");
+		exit;
+	}
+	$var(xa) = "";
+	if ($fU != $null && $fU != "" && $fd != $null && $fd != "") {
+		$var(xa) = $(fU{s.tolower}) + "@" + $(fd{s.tolower});
+	}
+	if (!($var(xa) =~ "^[a-z0-9+][a-z0-9._+-]*@[a-z0-9][a-z0-9.-]*$")) {
+		xlog("L_INFO", "Absender von draußen nicht unterstützt (Domain $fd)\n");
+		sl_send_reply("403", "Absender nicht unterstuetzt");
+		exit;
+	}
+	$ru = "sip:adresse@${CME_IP}:${CME_PORT}";
+	append_hf("X-CME-Ziel: $var(num)\r\n");
+	append_hf("X-CME-Adresse: $var(xa)\r\n");
+	# Klingeldauer bestimmt Asterisk (wie FROM_APP), sonst endete der Anruf nach 30 s (fr_inv_timer) mit 408
+	t_set_fr(125000, 5000);
+#!else
 	# Die CME kann keine URIs (sie ersetzt die Domain des Anrufers durch ihre IP und kürzt den Benutzerteil auf
 	# 32 Zeichen). Deshalb bekommt sie als Absender ein Kürzel *9 + 8 Ziffern (immer dasselbe je Adresse). Für die
 	# Apps setzt FROM_CME die echte Adresse wieder ein, 8845/Gigaset können das Kürzel zurückrufen (CME_TO_EXT).
@@ -1271,6 +1409,7 @@ route[FROM_EXT] {
 		xlog("L_INFO", "Absender für die CME: $var(xu) ($var(xa))\n");
 	}
 	$ru = "sip:" + $var(num) + "@${CME_IP}:${CME_PORT}";
+#!endif
 	$du = "sip:${CME_IP}:${CME_PORT};transport=udp";
 	if ($var(pubsrc)) {
 		rtpengine_offer("RTP/AVP rtcp-mux-demux replace-origin replace-session-connection ICE=remove direction=ext direction=int");

@@ -117,13 +117,21 @@ require_certificate = no
 TLS
 
 HOST_IP_RE=$(printf '%s' "$HOST_IP" | sed 's/\./\\\\./g')
+# Domains klein (Kamailio vergleicht mit $(rd{s.tolower}), sonst sperrte „nur“ die eigene Domain bei SIP_PUBLIC_DOMAIN
+# mit Großbuchstaben). Das Zertifikat sucht cert_update weiter unter dem Namen wie gesetzt. SIP_DOMAIN bleibt: Sie ist
+# der Realm des Digest, cme-web rechnet die HA1 mit dem Wert wie gesetzt.
+PUBLIC_DOMAIN_K=$(printf '%s' "$PUBLIC_DOMAIN" | tr 'A-Z' 'a-z')
+EXT_NAME_K=$(printf '%s' "$EXT_NAME" | tr 'A-Z' 'a-z')
+case "$SIP_DOMAIN" in
+  *[A-Z]*) echo "kamailio: WARNUNG SIP_DOMAIN=$SIP_DOMAIN mit Großbuchstaben - Adressen und Domain-Regel vergleichen klein" >&2 ;;
+esac
 sed -e "s|\${HOST_IP}|${HOST_IP}|g" -e "s|\${HOST_IP_RE}|${HOST_IP_RE}|g" -e "s|\${CME_IP}|${CME_IP}|g" \
     -e "s|\${CME_PORT}|${CME_PORT}|g" -e "s|\${SIP_DOMAIN}|${SIP_DOMAIN}|g" -e "s|\${APP_PORT}|${APP_PORT}|g" \
     -e "s|\${CME_SIDE_PORT}|${CME_SIDE_PORT}|g" -e "s|\${RPC_PORT}|${RPC_PORT}|g" -e "s|\${WAIT_PORT}|${WAIT_PORT}|g" \
     -e "s|\${RELAY_PORT}|${RELAY_PORT}|g" -e "s|\${SHARED_LINE_PORT}|${SHARED_LINE_PORT}|g" -e "s|\${RTPENGINE_NG_PORT}|${RTPENGINE_NG_PORT}|g" \
     -e "s|\${APP_MEDIA}|${APP_MEDIA}|g" -e "s|\${LOG_LEVEL}|${LOG_LEVEL}|g" -e "s|\${DBDIR}|${DBDIR}|g" \
-    -e "s|\${USRLOC_DB_MODE}|${USRLOC_DB_MODE}|g" -e "s|\${PUBLIC_DOMAIN}|${PUBLIC_DOMAIN:-invalid}|g" \
-    -e "s|\${EXT_NAME}|${EXT_NAME:-invalid}|g" -e "s|\${EXT_TCP_PORT}|${EXT_TCP_PORT}|g" -e "s|\${EXT_TLS_PORT}|${EXT_TLS_PORT}|g" \
+    -e "s|\${USRLOC_DB_MODE}|${USRLOC_DB_MODE}|g" -e "s|\${PUBLIC_DOMAIN}|${PUBLIC_DOMAIN_K:-invalid}|g" \
+    -e "s|\${EXT_NAME}|${EXT_NAME_K:-invalid}|g" -e "s|\${EXT_TCP_PORT}|${EXT_TCP_PORT}|g" -e "s|\${EXT_TLS_PORT}|${EXT_TLS_PORT}|g" \
     -e "s|\${EXT_ADV_TCP}|${EXT_ADV_TCP}|g" -e "s|\${EXT_ADV_TLS}|${EXT_ADV_TLS}|g" -e "s|\${CME_EXT_PORT}|${CME_EXT_PORT}|g" \
     -e "s|\${EXT_UDP_PORT}|${EXT_UDP_PORT}|g" -e "s|\${EXT_ADV_UDP}|${EXT_ADV_UDP}|g" -e "s|\${CONF_PORT}|${CONF_PORT}|g" -e "s|\${ASTERISK_SIP}|${ASTERISK_SIP}|g" \
     /usr/local/share/kamailio/kamailio.cfg.template > /run/kamailio/kamailio.cfg
