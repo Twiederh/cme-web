@@ -23,7 +23,20 @@ Die Installation hat Traefik vor cme-web, ein Zertifikat für Web und SIP, Zugri
 |---|---|
 | I9 | Verwaltung von außen über HTTP und HTTPS 403, auch mit gefälschtem `X-Forwarded-For`/`X-Real-Ip`; `/client/v1/` erreichbar (401) |
 | I10 | Zertifikat per HTTP-01 gegen Pebble: 443 und 5061 liefern es; zweite Ausstellung: neue Seriennummer ohne Neustart von Traefik und Kamailio |
-| I11 | Von außen ohne Code 401, mit Code 200, derselbe Code noch einmal 401 |
+| I11 | Von außen ohne Code 401, direkt an :8080 403 (auch mit Sitzung), mit Code 200 und Cookie `Secure`, derselbe Code noch einmal 401 |
+
+## Fix-Welle nach dem Abschluss-Review
+- **Kein Aussperren auf einem VPS:** `HOST_IP` gilt immer als Verwaltungsnetz (`traefik_dyn.host_netz`/`verwaltung_netze`, in `zugriff.oeffentlich` und in Traefiks `cme-lan`), auch bei ungültigem `VERWALTUNG_NETZE`. web bekommt `HOST_IP`. Weg auf einem VPS: `ssh -L 8080:<HOST_IP>:8080`, dann `http://localhost:8080`; `install.sh` nennt den Befehl. Der E2E-Test setzt `HOST_IP/32` nicht mehr selbst.
+- **Von außen nur mit TLS:** „Verwaltung von außen“ nur mit Zertifikat (400 „Erst ein Zertifikat ausstellen.“, Karte zeigt den Hinweis). Öffentliche Anfragen außer `OPEN_PATHS` nur über Traefik mit `X-Forwarded-Proto: https`, sonst 403 „Von außen nur über HTTPS“ (auch direkt an `WEB_PORT` und auch `/auth/local`, strenger als die Vorgabe). Router `cme-web` auf :80 behält `cme-lan` immer.
+- **rtpengine** bekommt `SIP_GW_NAME`, `SIP_PUBLIC_DOMAIN` und `SIP_PUBLIC_IP` (wie `docker-compose.traefik.yml`). `SIP_PUBLIC_IP` nur von Hand in `.env`, nicht über den Agent: Der Entrypoint löst sonst den Gateway-Namen über 1.1.1.1 auf.
+- **Update B1 → B2 durch den Agent von B1:** Der Agent von B2 legt beim Start `traefik/traefik.yml` aus seinem Image an (auch statt eines Ordners) und erzeugt traefik neu; `install.sh` ebenso.
+- **Zurück auf einen Stand ohne Traefik:** danach `docker rm -f cme-anlage-traefik`. `compose rm -sf traefik` (Vorgabe) geht nicht, weil die eingespielte Compose-Datei den Dienst nicht mehr kennt.
+- **waitress-Threads:** während der Sperre 429 ohne Pause; die Pause nach Fehlversuchen nur für höchstens 4 Anfragen gleichzeitig. Eigener Router `cme-anmeldung` (`/auth/`) mit Ratenbegrenzung 10/40.
+- **Cookie `Secure`** über HTTPS (Einmal-Modus), LAN über :8080 ohne. Umgesetzt über das SessionInterface, weil Flask das Cookie erst nach `after_request` setzt.
+- **Karte Zertifikat:** Texte je nach Methode, HTTP nur mit eigenem Traefik (`http_moeglich`); im CME-Stack weder Auswahl noch Speichern.
+- **install.sh:** UDP 5067 in Portprüfung und Abschlussmeldung; scheitert `ss`, Abbruch statt „Ports frei“.
+- **Agent:** Scheitert „Traefik neu erzeugen“, steht der Fehler im Auftrag; die neue Version bleibt.
+- **Passwort ändern** erhöht `totp_gen`: andere Sitzungen von außen enden, die eigene bleibt.
 
 ## Entscheidungen
 - Datei `cme.yml` mit JSON-Inhalt: Der File-Provider ignoriert `.json` still (live belegt).
