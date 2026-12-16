@@ -43,6 +43,8 @@ from aiohttp import web
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
+import pushenc
+
 log = logging.getLogger("relay")
 
 # ---------------------------------------------------------------------------
@@ -218,6 +220,8 @@ def voip_payload(call: dict) -> dict:
         "display-name": call.get("display-name", ""),
         "pn_ttl": 30,
         "customPayload": {},
+        # verschluesselter Name und Nummer (pushenc); from-uri, display-name und loc-args sind dann leer
+        **({"enc": call["enc"]} if call.get("enc") else {}),
         # zusaetzlich oben (aeltere Auswertungen)
         "call-id": call["call-id"],
         # Video angeboten: CallKit meldet einen Videoanruf (iOS holt die App nach dem Annehmen nach vorn)
@@ -557,6 +561,7 @@ async def outbox_loop(cfg: Config, apns: APNs, every: float = 1.0, fcm: "FCMSend
 def build_app(cfg: Config, hub: LocalPushHub, apns: APNs, fcm: "FCMSender | None" = None) -> web.Application:
     app = web.Application()
     fcm = fcm or FCMSender(cfg)
+    geraete = pushenc.GeraeteSchluessel(Path(cfg.data_dir) / "zentrale" / "geraete.json")
 
     async def push(request: web.Request) -> web.Response:
         q = dict(request.query)
@@ -568,7 +573,12 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs, fcm: "FCMSender | None
                 pass
         if hexa := q.pop("from-name-hex", ""):
             q["from-name"] = anrufername(hexa)
-        log.info("push-request: %s", {k: (v[:16] + "…" if k == "token" and len(v) > 16 else v) for k, v in q.items()})
+        # verschluesselt (App meldet cme-enc=1 und cme-web hat ihren Schluessel): Name und Nummer nicht ins Protokoll
+        gkey = None
+        if q.get("enc", "") == "1" and not q.get("cancel", ""):
+            gkey = geraete.fuer(pushenc.instanz_id(q.get("uid", "")))
+        log.info("push-request: %s", {k: (v[:16] + "…" if k == "token" and len(v) > 16 else v)
+                                      for k, v in q.items() if not (gkey and k in ("from-uri", "from-name"))})
 
         if q.get("pn-provider", "") == "fcm":
             return await fcm_push(q)
@@ -588,13 +598,21 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs, fcm: "FCMSender | None
         if cancel:
             call["cancel"] = True
 
-        hub.last_push = {"time": int(time.time()), "from": call["display-name"] or call["from-uri"], "via": ""}
+        hub.last_push = {"time": int(time.time()), "via": "",
+                         "from": "" if gkey else call["display-name"] or call["from-uri"]}
 
         # 1) Local Push (nur Anrufe; den Abbruch kennt die Extension nicht, er geht über APNs)
         if not cancel and await hub.notify(token, call):
             hub.last_push["via"] = "local-push"
             log.info("Anruf %s per Local Push zugestellt", call["call-id"][:12])
             return web.json_response({"delivered": "local-push"})
+
+        # Ab hier nach aussen (APNs): mit Geraeteschluessel Name und Nummer nur verschluesselt
+        call_aussen = call
+        if gkey and not cancel:
+            call_aussen = {**call, "from-uri": "", "display-name": "",
+                           "enc": pushenc.verschluesseln(gkey, call["call-id"], {
+                               "display-name": call["display-name"], "from-uri": call["from-uri"]})}
 
         # 2) APNs
         if not apns.configured:
@@ -607,12 +625,12 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs, fcm: "FCMSender | None
             sandbox = ".dev" in hint or "dev" == q.get("env", "")
         else:
             sandbox = env == "sandbox"
-        status, text = await apns.send_voip(token, call, sandbox)
+        status, text = await apns.send_voip(token, call_aussen, sandbox)
         log.info("APNs (%s) -> %s %s", "sandbox" if sandbox else "prod", status, text[:200])
         if status == 400 and "BadDeviceToken" in text and env == "auto":
             # Token gehört zur anderen Umgebung (Debug-Build vs. TestFlight/Ad-hoc)
             sandbox = not sandbox
-            status, text = await apns.send_voip(token, call, sandbox)
+            status, text = await apns.send_voip(token, call_aussen, sandbox)
             log.info("APNs-Retry (%s) -> %s %s", "sandbox" if sandbox else "prod", status, text[:200])
         apns.last_result = f"{time.strftime('%H:%M:%S')} {'sandbox' if sandbox else 'production'}: {status} {text[:120]}"
         hub.last_push["via"] = f"apns {status}"

@@ -70,6 +70,10 @@ for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}):
     assert 'change_reply_status("603", "Decline");' in antwort
     assert antwort.count("route(PUSH_CANCEL);") == 2
 
+    # Push (B4): cme-enc der App geht an den Relay, nur im Weckruf, nicht im Abbruch-Push
+    assert '$var(url) = $var(url) + "&enc=" + $(var(addr){uri.param,cme-enc});' in r["route[PUSH]"]
+    assert not any("&enc=" in z for z in r["route[PUSH_CANCEL]"])
+
     # SIP-Adressen von außen sind abgeschaltet: die erste Anweisung ist die Ablehnung
     for n in ("FROM_EXT", "FROM_EXT_CONF", "TO_EXT_OUT", "CME_TO_EXT") if "WITH_EXT" in gesetzt else ():
         assert r[f"route[{n}]"][0].startswith('sl_send_reply("403"'), n
