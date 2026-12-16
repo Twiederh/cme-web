@@ -85,6 +85,8 @@ et.handle({"Event": "Hangup", "Nummer": "21", "Geraet": "EINtest"})
 check(e3.stand()["testanruf"]["echo"] is None, "anderes Ereignis wirkt nicht")
 et.handle({"Event": "UserEvent", "UserEvent": "Echotest", "Nummer": "21", "Geraet": "EINtest"})
 check(e3.stand()["testanruf"]["echo"] is not None and e3.stand()["abgeschlossen"], "UserEvent Echotest wirkt")
+check(set(e3.stand()["schritte"].values()) == {"erledigt", "uebersprungen"} and e3.stand()["schritte"]["testanruf"] == "erledigt"
+      and e3.stand()["schritte"]["name"] == "uebersprungen", "Echo schließt ab: offene Schritte übersprungen")
 
 # Kaputtes Dokument: Stand neu
 open_db(cfg3).put("einrichtung", ["kaputt"])
@@ -154,7 +156,10 @@ check(j["ok"] and "127.0.0.1" in j["ips"] and "warnung" in j and "hinweis" in j,
 # Testanruf
 check(c.post("/api/einrichtung/testanruf", json={"geraet": "Unbekannt"}).status_code == 400, "Testanruf: unbekanntes Gerät 400")
 check(c.post("/api/einrichtung/testanruf", json={}).status_code == 400, "Testanruf: ohne Gerät 400")
-open_db(t / "cfg").put("cme-phoneapp-mobile", {"EINtest": {"number": "21"}})
+open_db(t / "cfg").put("cme-phoneapp-mobile", {"EINtest": {"number": "21"}, "OhneAn": {"number": "99"}})
+r = c.post("/api/einrichtung/testanruf", json={"geraet": "ohnean"})
+check(r.status_code == 400 and r.get_json()["error"] == "Die Nummer des Geräts hat keinen Anschluss."
+      and c.get("/api/einrichtung/testanruf").get_json()["geraet"] is None, "Testanruf: Nummer ohne Anschluss 400, nichts gemerkt")
 r = c.post("/api/einrichtung/testanruf", json={"geraet": "eintest"})
 check(r.status_code == 200 and r.get_json()["nummer"] == "*43", "Testanruf gestartet: *43")
 j = c.get("/api/einrichtung/testanruf").get_json()
@@ -172,7 +177,9 @@ check(c.get("/").status_code == 302, "neu: / leitet wieder um")
 r = c.post("/api/einrichtung/abschliessen", json={})
 check(r.status_code == 200 and r.get_json()["stand"]["abgeschlossen"] is True, "POST abschliessen")
 check(c.get("/").status_code == 200, "nach abschliessen: / 200")
-check(c.get("/static/einrichtung.js").status_code in (200, 404), "einrichtung.js: Route da")
+check(c.get("/static/einrichtung.js").status_code == 200, "einrichtung.js: 200")
+r = c.get("/einrichtung")
+check(r.status_code == 200 and b"einrichtung.js" in r.data and b"<title>Telefonanlage" in r.data, "GET /einrichtung: Seite mit Skript und Titel")
 
 # Ohne AGENT_URL (Testanlage): keine Umleitung, Assistent erreichbar
 os.environ.pop("AGENT_URL", None)

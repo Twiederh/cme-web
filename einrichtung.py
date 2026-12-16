@@ -112,6 +112,7 @@ class Einrichtung:
                 return False
             t["echo"] = jetzt
             s["schritte"]["testanruf"] = "erledigt"
+            s["schritte"] = {k: "uebersprungen" if v == "offen" else v for k, v in s["schritte"].items()}
             s["abgeschlossen"] = True
             self.db.put(DOKUMENT, s)
             return True
@@ -224,6 +225,9 @@ def register(app, an, cfgdir: Path, installation: bool) -> Einrichtung:
         name = next((k for k in (mobil if isinstance(mobil, dict) else {}) if k.lower() == geraet.strip().lower()), None)
         if name is None:
             return nein("Unbekanntes Gerät.")
+        nummer = str((mobil[name] or {}).get("number", "")) if isinstance(mobil[name], dict) else ""
+        if not any(a["nummer"] == nummer for a in an.daten().anschluesse):
+            return nein("Die Nummer des Geräts hat keinen Anschluss.")
         e.warten(name, time.time())
         return jsonify(ok=True, nummer=waehlplan.ECHOTEST)
 
