@@ -224,6 +224,8 @@ services:
       SIP_GW_NAME: ${SIP_GW_NAME:-}          # mit Zertifikat: Kamailio hört auch von außen (TLS 5061)
       SIP_PUBLIC_DOMAIN: ${SIP_PUBLIC_DOMAIN:-}
       KAMAILIO_LOG_LEVEL: ${KAMAILIO_LOG_LEVEL:-2}
+      STANDORTE: ${STANDORTE:-}              # Standort-Proxys: TCP ${WG_NETZ}.1:5060 im Tunnel (Dienst wg)
+      WG_NETZ: ${WG_NETZ:-10.99.0}
       TZ: Europe/Berlin
     volumes:
       - kamailio:/data/kamailio
@@ -244,6 +246,8 @@ services:
       SIP_GW_NAME: ${SIP_GW_NAME:-}
       SIP_PUBLIC_DOMAIN: ${SIP_PUBLIC_DOMAIN:-}
       SIP_PUBLIC_IP: ${SIP_PUBLIC_IP:-}
+      STANDORTE: ${STANDORTE:-}              # Schnittstelle "tunnel" (${WG_NETZ}.1) für Geräte an den Standorten
+      WG_NETZ: ${WG_NETZ:-10.99.0}
       TZ: Europe/Berlin
 
   relay:

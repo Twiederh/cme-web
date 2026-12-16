@@ -46,6 +46,34 @@ ASTERISK_SIP="${ASTERISK_SIP:-${HOST_IP}:5060}"
 CONFERENCES="${CONFERENCES_FILE:-/data/push/conferences}"
 ACME_JSON="${ACME_JSON:-/data/acme/acme.json}"
 TLSDIR=/run/kamailio/tls
+VORLAGE="${KAMAILIO_VORLAGE:-/usr/local/share/kamailio/kamailio.cfg.template}"
+# Standort-Proxys (cme-web: Datei standorte, "<id> <wg_ip>"), nur ohne CME mit STANDORTE=1
+STANDORTE_DATEI="${STANDORTE_FILE:-/data/push/standorte}"
+
+# Standorte: Tunnel cme-wg (Dienst wg) mit ${WG_NETZ}.1. Kamailio hört dort auf TCP 5060 (Geräte und Leitungen hinter
+# den Standort-Proxys) und braucht die Adresse schon beim Start: bis WG_WARTEN (30) s warten. Kommt sie nicht, startet
+# Kamailio ohne Standorte und beendet sich, sobald sie da ist (Docker startet neu, dann mit Standorten).
+STANDORT=0
+WG_WARTET=0
+WG_NETZ_K=10.99.0
+if [ "$ANLAGE" = asterisk ] && [ "${STANDORTE:-}" = 1 ]; then
+  WG_NETZ_K="${WG_NETZ:-10.99.0}"
+  printf '%s\n' "$WG_NETZ_K" | grep -Eq '^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){2}$' || {
+    echo "kamailio: WG_NETZ=$WG_NETZ_K ungültig: genau drei Stellen 0–255, z. B. 10.99.0" >&2; exit 1; }
+fi
+WG_IP="$WG_NETZ_K.1"
+WG_NETZ_RE=$(printf '%s.' "$WG_NETZ_K" | sed 's/\./\\\\./g')
+wg_da() { ip -4 -o addr show 2>/dev/null | grep -q " inet $WG_IP/"; }
+if [ "$ANLAGE" = asterisk ] && [ "${STANDORTE:-}" = 1 ]; then
+  i=0
+  until wg_da || [ "$i" -ge "${WG_WARTEN:-30}" ]; do sleep 1; i=$((i + 1)); done
+  if wg_da; then
+    STANDORT=1
+  else
+    WG_WARTET=1
+    echo "kamailio: WARNUNG Tunneladresse $WG_IP fehlt (Dienst wg?) - zunächst ohne Standorte" >&2
+  fi
+fi
 
 mkdir -p /run/kamailio "$DBDIR"
 # db_text-Tabellen (usrloc, topos) beim ersten Start aus dem Paket
@@ -73,6 +101,8 @@ fi
 
 python3 /usr/local/bin/passwd2htable.py --aliases "$ALIASES" "$DBDIR" >/dev/null || true
 python3 /usr/local/bin/passwd2htable.py --conf "$CONFERENCES" "$DBDIR" >/dev/null || true
+python3 /usr/local/bin/passwd2htable.py --standorte "$STANDORTE_DATEI" "$DBDIR" >/dev/null || \
+  { [ -f "$DBDIR/standort_wg" ] || printf 'key_name(str) key_type(int) value_type(int) key_value(str) expires(int)\n' > "$DBDIR/standort_wg"; }
 # Rückruf-Kürzel für Anrufer draußen (htable xn): "XN:"-Zeilen aus dem Protokoll (siehe unten), 90 Tage
 CALLBACKS="$DATA/callbacks"
 python3 /usr/local/bin/passwd2htable.py --callbacks "$CALLBACKS" "$DBDIR" >/dev/null || \
@@ -134,18 +164,24 @@ sed -e "s|\${HOST_IP}|${HOST_IP}|g" -e "s|\${HOST_IP_RE}|${HOST_IP_RE}|g" -e "s|
     -e "s|\${EXT_NAME}|${EXT_NAME_K:-invalid}|g" -e "s|\${EXT_TCP_PORT}|${EXT_TCP_PORT}|g" -e "s|\${EXT_TLS_PORT}|${EXT_TLS_PORT}|g" \
     -e "s|\${EXT_ADV_TCP}|${EXT_ADV_TCP}|g" -e "s|\${EXT_ADV_TLS}|${EXT_ADV_TLS}|g" -e "s|\${CME_EXT_PORT}|${CME_EXT_PORT}|g" \
     -e "s|\${EXT_UDP_PORT}|${EXT_UDP_PORT}|g" -e "s|\${EXT_ADV_UDP}|${EXT_ADV_UDP}|g" -e "s|\${CONF_PORT}|${CONF_PORT}|g" -e "s|\${ASTERISK_SIP}|${ASTERISK_SIP}|g" \
-    /usr/local/share/kamailio/kamailio.cfg.template > /run/kamailio/kamailio.cfg
+    -e "s|\${WG_IP}|${WG_IP}|g" -e "s|\${WG_NETZ_RE}|${WG_NETZ_RE}|g" \
+    "$VORLAGE" > /run/kamailio/kamailio.cfg
 # Zugang von außen einschalten (Präprozessor: #!ifdef WITH_EXT)
 [ "$EXT" = 1 ] && sed -i '1a #!define WITH_EXT' /run/kamailio/kamailio.cfg
 [ "$ANLAGE" = asterisk ] && sed -i '1a #!define WITH_ASTERISK' /run/kamailio/kamailio.cfg
+# Standorte (Präprozessor: #!ifdef WITH_STANDORTE, nur zusammen mit WITH_ASTERISK) und Socket im Tunnel
+[ "$STANDORT" = 1 ] && sed -i -e '1a #!define WITH_STANDORTE' -e "1a listen=tcp:${WG_IP}:5060" /run/kamailio/kamailio.cfg
 if grep -n '\${' /run/kamailio/kamailio.cfg; then
   echo "kamailio: Platzhalter nicht ersetzt (siehe oben)" >&2
   exit 1
 fi
 [ "$EXT" = 1 ] && echo "kamailio: von außen ${EXT_NAME} TCP ${EXT_TCP_PORT}/TLS ${EXT_TLS_PORT}/UDP ${EXT_UDP_PORT} (hier ${HOST_IP}), Adressen @${PUBLIC_DOMAIN}, zur CME über ${HOST_IP}:${CME_EXT_PORT}"
+[ "$STANDORT" = 1 ] && echo "kamailio: Standorte über den Tunnel ${WG_IP} TCP 5060"
 echo "kamailio: Apps ${HOST_IP}:${APP_PORT}, CME ${CME_IP}:${CME_PORT} über ${HOST_IP}:${CME_SIDE_PORT}, Konferenzen (Jitsi) über ${HOST_IP}:${CONF_PORT}, Medien zu den Apps: ${APP_MEDIA%% *}, Anmeldungen ${USRLOC_DB_MODE:+gespeichert (db_mode $USRLOC_DB_MODE)}"
 
 [ "${1:-}" = "check" ] && exec kamailio -c -f /run/kamailio/kamailio.cfg
+# nur die Datei erzeugen (tests/test_kamailio_cfg.py)
+[ "${1:-}" = "erzeugen" ] && exit 0
 
 # fail2ban: Fehlversuche aus dem Internet (Kamailio-Zeilen "F2B: … von <IP>", route F2B) – nach F2B_MAXRETRY
 # Versuchen in F2B_FINDTIME wird die Adresse für F2B_BANTIME an den Ports von draußen gesperrt (nftables, eigene
@@ -163,6 +199,8 @@ if [ "$F2B_ON" = 1 ]; then
   : > "$F2BLOG"
   rm -f /etc/fail2ban/jail.d/*.conf /etc/fail2ban/jail.d/*.local
   IGNORE="127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 ${HOST_IP} ${SIP_PUBLIC_IP:-} ${F2B_IGNOREIP:-}"
+  # Tunnel der Standorte nie sperren (sonst sperrt ein falsch eingestelltes Telefon den ganzen Standort)
+  [ "$STANDORT" = 1 ] && IGNORE="$IGNORE ${WG_NETZ_K}.0/24"
   cat > /etc/fail2ban/filter.d/cme-sip.conf <<'F2BF'
 [Definition]
 failregex = ^.*F2B: .* von <HOST>$
@@ -246,6 +284,19 @@ while kill -0 $KPID 2>/dev/null; do
   if out=$(python3 /usr/local/bin/passwd2htable.py --conf "$CONFERENCES" "$DBDIR" 2>/dev/null) && [ "$out" = "changed" ]; then
     kamcmd -s unix:/run/kamailio/kamailio_ctl htable.reload conf >/dev/null 2>&1 || true
     echo "kamailio: Konferenzräume (Jitsi) aktualisiert"
+  fi
+  if out=$(python3 /usr/local/bin/passwd2htable.py --standorte "$STANDORTE_DATEI" "$DBDIR" 2>/dev/null) && [ "$out" = "changed" ]; then
+    kamcmd -s unix:/run/kamailio/kamailio_ctl htable.reload standort >/dev/null 2>&1 || true
+    echo "kamailio: Standorte aktualisiert"
+  fi
+  # Tunneladresse kam erst nach dem Start: neu starten (Docker), dann mit Standorten
+  if [ "$WG_WARTET" = 1 ] && wg_da; then
+    echo "kamailio: Tunneladresse $WG_IP ist da - Neustart mit Standorten"
+    db_dump
+    kill -TERM $KPID 2>/dev/null || true
+    wait $KPID || true
+    [ "$F2B_ON" = 1 ] && fail2ban-client stop >/dev/null 2>&1 || true
+    exit 1
   fi
   # Datei für fail2ban klein halten (fail2ban merkt das Kürzen und liest von vorn)
   if [ "$F2B_ON" = 1 ] && [ "$(wc -c < "$F2BLOG")" -gt 1048576 ]; then : > "$F2BLOG"; fi

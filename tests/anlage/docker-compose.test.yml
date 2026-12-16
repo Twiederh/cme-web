@@ -49,6 +49,7 @@ services:
       SIP_PUBLIC_DOMAIN: anlage.test
       SIP_GW_NAME: sip.anlage.test
       TLS_CERT_DIR: /tls
+      STANDORTE: "1"                   # Standorte (WITH_STANDORTE) in allen Abläufen
   anlage-rtpengine:
     build: ./rtpengine
     image: ${PROJEKT:-anlagetest}-rtpengine
@@ -56,6 +57,7 @@ services:
     network_mode: !override service:netz
     environment:
       SIP_PUBLIC_IP: ${HOST_IP}        # Schnittstelle "ext" für Anrufe nach/von draußen (Abläufe D), ohne DNS-Abfrage
+      STANDORTE: "1"
   wg:                           # Tunnel der Zentrale, im Netzwerkraum der Anlage wie Kamailio
     image: ${PROJEKT:-anlagetest}-kamailio
     container_name: !reset null

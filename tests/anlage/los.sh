@@ -20,26 +20,35 @@ AMI_SECRET=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); export AMI_SECRET
 OHNE_KURZ="S1 S4 S12 A1 E1"
 dc() { docker compose --project-directory . -p "$PROJEKT" -f docker-compose.anlage.yml -f tests/anlage/docker-compose.test.yml \
   ${OHNE_EXT:+-f tests/anlage/docker-compose.ohne-ext.yml} "$@"; }
-# Kamailio-Vorlage ohne CME mit und ohne WITH_EXT: kamailio -c (Syntax, Module, Routen). Nicht in tests/run.sh,
-# dessen Image hat kein Kamailio; hier ist das Image der Testanlage schon gebaut.
+# Kamailio-Vorlage ohne CME mit und ohne WITH_EXT, mit und ohne Standorte (WITH_STANDORTE, Tunneladresse 10.99.0.1
+# im Prüfcontainer an lo): kamailio -c (Syntax, Module, Routen). Nicht in tests/run.sh, dessen Image hat kein
+# Kamailio; hier ist das Image der Testanlage schon gebaut.
 kamailio_pruefen() {
+  for st in 0 1; do
   for ext in 0 1; do
-    if aus=$(docker run --rm --network none --entrypoint sh -e ANLAGE=asterisk -e HOST_IP="$HOST_IP" -e CME_IP="$NETZ.10" \
-        -e SIP_DOMAIN="$SIP_DOMAIN" -e EXT="$ext" "$PROJEKT-kamailio" -c '
+    if aus=$(docker run --rm --network none --cap-add NET_ADMIN --entrypoint sh -e ANLAGE=asterisk -e HOST_IP="$HOST_IP" \
+        -e CME_IP="$NETZ.10" -e SIP_DOMAIN="$SIP_DOMAIN" -e EXT="$ext" -e ST="$st" "$PROJEKT-kamailio" -c '
         if [ "$EXT" = 1 ]; then
           mkdir -p /tls && openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=sip.anlage.test \
             -keyout /tls/key.pem -out /tls/cert.pem 2>/dev/null || exit 1
           export SIP_PUBLIC_DOMAIN=anlage.test SIP_GW_NAME=sip.anlage.test TLS_CERT_DIR=/tls
         fi
+        if [ "$ST" = 1 ]; then
+          ip addr add 10.99.0.1/32 dev lo || exit 1
+          export STANDORTE=1 WG_NETZ=10.99.0
+        fi
         /usr/local/bin/kamailio-entrypoint check >/tmp/k.log 2>&1 || { cat /tmp/k.log; exit 1; }
         if grep -q "kamailio: von außen" /tmp/k.log; then ist=1; else ist=0; fi
-        [ "$ist" = "$EXT" ] || { echo "WITH_EXT ist $ist, erwartet $EXT"; exit 1; }' 2>&1); then
-      echo "Kamailio-Vorlage WITH_ASTERISK, WITH_EXT=$ext: kamailio -c ok"
+        [ "$ist" = "$EXT" ] || { echo "WITH_EXT ist $ist, erwartet $EXT"; exit 1; }
+        if grep -q "^#!define WITH_STANDORTE" /run/kamailio/kamailio.cfg; then ist=1; else ist=0; fi
+        [ "$ist" = "$ST" ] || { echo "WITH_STANDORTE ist $ist, erwartet $ST"; exit 1; }' 2>&1); then
+      echo "Kamailio-Vorlage WITH_ASTERISK, WITH_EXT=$ext, WITH_STANDORTE=$st: kamailio -c ok"
     else
-      printf '%s\n' "$aus" | grep -E "ERROR|CRITICAL|WITH_EXT|error" | head -5
-      echo "Kamailio-Vorlage WITH_ASTERISK, WITH_EXT=$ext: kamailio -c FEHLER"
+      printf '%s\n' "$aus" | grep -E "ERROR|CRITICAL|WITH_EXT|WITH_STANDORTE|error" | head -5
+      echo "Kamailio-Vorlage WITH_ASTERISK, WITH_EXT=$ext, WITH_STANDORTE=$st: kamailio -c FEHLER"
       return 1
     fi
+  done
   done
 }
 weg() { dc --profile test down -v --remove-orphans >/dev/null 2>&1; }

@@ -26,6 +26,12 @@
 #   <name>@${PUBLIC_DOMAIN} gehen an Asterisk auf die Extension "adresse" (Ziel in X-CME-Ziel, Anrufer in
 #   X-CME-Adresse), Anrufe der Apps an fremde Adressen direkt nach draußen wie mit CME (an Asterisk vorbei). Kein
 #   *9-Kürzel, Konferenzen von draußen (Jigasi) und Rückrufe über die CME gibt es nicht.
+# - Standorte (nur mit WITH_STANDORTE, ANLAGE=asterisk und STANDORTE=1): Geräte und Leitungen (Fritz!Box) an einem
+#   Standort mit Proxy kommen über den Tunnel cme-wg (TCP ${WG_IP}:5060). Der Proxy nennt die echte Adresse des
+#   Geräts in X-CME-Quelle (route GERAET_ADR) und meldet es mit Path an; Kamailio erreicht es über den Proxy.
+#   Leitungen am Standort: Asterisk schickt mit Route-Parameter cme-st/cme-ln (route ZU_STANDORT), die Leitung
+#   kommt mit line in der R-URI und X-CME-Leitung zurück (route VON_STANDORT_LEITUNG). Medien über die Schnittstelle
+#   "tunnel" von rtpengine.
 
 ####### Global ##########
 debug=${LOG_LEVEL}
@@ -140,6 +146,12 @@ modparam("htable", "htable", "fertig=>size=8;autoexpire=120;")
 modparam("htable", "htable", "halt=>size=8;autoexpire=120;")
 # Hinweis-Anruf „Gehalten: …“ nur an Tischtelefone: Call-ID -> Adresse des haltenden Geräts oder "-"
 modparam("htable", "htable", "hinweis=>size=8;autoexpire=120;")
+#!ifdef WITH_STANDORTE
+# Standorte mit Proxy (cme-web: standorte): <id> -> Tunneladresse, ip=<Tunneladresse> -> id
+modparam("htable", "htable", "standort=>size=4;dbtable=standort_wg;")
+# Anmeldename klein -> Standort, über den das Gerät zuletzt angemeldet ist
+modparam("htable", "htable", "geraet_st=>size=8;autoexpire=700000;")
+#!endif
 #!endif
 
 modparam("usrloc", "db_url", "text://${DBDIR}")
@@ -153,6 +165,11 @@ modparam("registrar", "received_avp", "$avp(RECEIVED)")
 # (UPDATE nach Annahme, BYE beim Übernehmen) gingen dann an cme.local (nicht auflösbar, 478)
 modparam("registrar", "gruu_enabled", 0)
 modparam("nathelper", "received_avp", "$avp(RECEIVED)")
+#!ifdef WITH_STANDORTE
+# Geräte hinter einem Standort-Proxy: Path speichern, lookup schickt über den Proxy (Supported: path ist Pflicht)
+modparam("registrar", "use_path", 1)
+modparam("registrar", "path_mode", 2)
+#!endif
 
 modparam("auth", "nonce_expire", 600)
 
@@ -203,6 +220,9 @@ request_route {
 		xlog("L_WARN", "kaputte Anfrage von $si:$sp\n");
 		exit;
 	}
+#!ifdef WITH_ASTERISK
+	route(GERAET_ADR);
+#!endif
 
 #!ifdef WITH_EXT
 	route(EXT_CHECK);
@@ -223,6 +243,18 @@ request_route {
 	if (!is_method("ACK")) {
 		t_check_trans();
 	}
+#!ifdef WITH_STANDORTE
+	route(ZU_STANDORT);
+	if ($var(leitung) != "") {
+		route(VON_STANDORT_LEITUNG);
+	}
+	# Path setzt nur ein Standort-Proxy (Tunnel); von jedem anderen wäre es ein Umweg an ihm vorbei
+	if (is_method("REGISTER") && is_present_hf("Path") && $var(tunnel) != 1) {
+		xlog("L_WARN", "REGISTER mit Path nicht aus dem Tunnel: $si:$sp\n");
+		sl_send_reply("403", "Path nicht erlaubt");
+		exit;
+	}
+#!endif
 
 	if (is_method("REGISTER")) {
 #!ifdef WITH_EXT
@@ -255,10 +287,17 @@ route[WITHINDLG] {
 	if (!has_totag()) return;
 #!ifdef WITH_EXT
 	# SDP vom Anrufer draußen: vor loose_route (msg_apply_changes verträgt keine Route-Änderungen davor)
+#!ifdef WITH_ASTERISK
+	if ($var(extsock) && ($sht(ext=>$ci) == 1 || ($sht(ext=>$ci) == 3 && $var(gip) != $sht(xo=>$ci)))
+	    && has_body("application/sdp")) {
+		route(EXT_SDP);
+	}
+#!else
 	if ($var(extsock) && ($sht(ext=>$ci) == 1 || ($sht(ext=>$ci) == 3 && $si != $sht(xo=>$ci)))
 	    && has_body("application/sdp")) {
 		route(EXT_SDP);
 	}
+#!endif
 #!endif
 	$var(toast) = 0;
 #!ifdef WITH_EXT
@@ -327,6 +366,12 @@ route[WITHINDLG] {
 			}
 		}
 #!endif
+#!ifdef WITH_STANDORTE
+		# Gerät oder Leitung hinter einem Standort-Proxy: über den Socket im Tunnel (der Proxy nimmt nur von dort an)
+		if ($nh(d) =~ "^${WG_NETZ_RE}[0-9]+$") {
+			force_send_socket(tcp:${WG_IP}:5060);
+		}
+#!endif
 #!ifndef WITH_ASTERISK
 		# Halten/Fortsetzen einer App: Bei angenommenen Anrufen steht im From unsere IP statt der der CME. Die CME
 		# bestätigt das Halten dann nur, meldet es aber nicht an die Shared Line. Das 8845 schickt dazu diese
@@ -347,7 +392,7 @@ route[WITHINDLG] {
 			# Anrufs nach draußen (ext 3, Absender nicht die App in xo): ein Tischtelefon, das Blind Transfer
 			# befolgt, wählte sonst mit eigenen Rechten (Leitungen, 110).
 			if (is_method("REFER") && $var(extsock) && $sht(ext=>$ci) != $null
-			    && ($sht(ext=>$ci) != 3 || $si != $sht(xo=>$ci))) {
+			    && ($sht(ext=>$ci) != 3 || $var(gip) != $sht(xo=>$ci))) {
 				xlog("L_WARN", "Verbinden von draußen abgelehnt ($si)\n");
 				sl_send_reply("403", "Verbinden nicht erlaubt");
 				exit;
@@ -359,7 +404,7 @@ route[WITHINDLG] {
 				route(REFER_PRUEFEN);
 			}
 			if (is_method("INVITE")) {
-				$sht(halt=>$ci) = $si + ":" + $sp;
+				$sht(halt=>$ci) = $var(gadr);
 			}
 		}
 #!endif
@@ -401,7 +446,11 @@ route[MEDIA_OFFER] {
 	}
 	# Anruf einer App nach draußen: von der App -> RTP nach draußen, von draußen -> SRTP zur App
 	if ($sht(ext=>$ci) == 3) {
+#!ifdef WITH_ASTERISK
+		if ($var(gip) == $sht(xo=>$ci) || $sht(xo=>$ci) == "${CME_IP}") {
+#!else
 		if ($si == $sht(xo=>$ci) || $sht(xo=>$ci) == "${CME_IP}") {
+#!endif
 			rtpengine_manage("RTP/AVP rtcp-mux-demux replace-origin replace-session-connection ICE=remove");
 		} else {
 			rtpengine_manage("${APP_MEDIA} replace-origin replace-session-connection ICE=remove");
@@ -445,9 +494,25 @@ route[REGISTER] {
 		exit;
 	}
 	consume_credentials();
+#!ifdef WITH_STANDORTE
+	if ($var(tunnel) == 1) {
+		# hinter dem Proxy: die echte Adresse des Geräts (X-CME-Quelle) als received, erreicht wird es über Path
+		if ($var(quelle) != 1) {
+			xlog("L_WARN", "REGISTER aus dem Tunnel ohne Quelle: $au von $si\n");
+			sl_send_reply("403", "Quelle fehlt");
+			exit;
+		}
+		$avp(RECEIVED) = "sip:" + $var(gadr);
+		$sht(geraet_st=>$(au{s.tolower})) = $var(standort);
+	} else {
+		fix_nated_register();
+		sht_rm("geraet_st", "$(au{s.tolower})");
+	}
+#!else
 	fix_nated_register();
+#!endif
 #!ifdef WITH_ASTERISK
-	$sht(adr=>$(au{s.tolower})) = $si + ":" + $sp;
+	$sht(adr=>$(au{s.tolower})) = $var(gadr);
 #!endif
 	# RFC 5626 (Mac, baresip sipnat=outbound, reg-id im Contact): libre überwacht die Verbindung (CRLF-Ping,
 	# Kamailio antwortet per tcp_crlf_ping) nur mit "Require: outbound" in der Antwort. Ohne das merkte der Mac
@@ -482,18 +547,45 @@ route[REGISTER] {
 	# Frühere Anmeldungen desselben Geräts (gleiche Geräte-Kennung oder, nach Neuinstallation der App, gleiche
 	# private Adresse) mit anderer Call-ID entfernen, beim Abmelden alle. Sonst
 	# bekam ein abgemeldetes Gerät („Nicht stören“) über den alten Contact weiter Pushes und klingelte.
+#!ifdef WITH_STANDORTE
+	$var(weg) = "";
+	if ($var(tunnel) == 1) {
+		$var(weg) = $si;
+	}
+#!endif
 	if ($var(inst) != "" && reg_fetch_contacts("location", "sip:$tU@${SIP_DOMAIN}", "r")) {
 		$var(i) = 0;
 		while ($var(i) < $(ulc(r=>count))) {
 			$var(same) = 0;
 			if ($(ulc(r=>instance)[$var(i)]) =~ "$var(inst)") {
 				$var(same) = 1;
+#!ifdef WITH_ASTERISK
+			} else if ($var(gip) =~ "^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)") {
+				$var(rcv) = $(ulc(r=>received)[$var(i)]);
+				if ($(var(rcv){uri.host}) == $var(gip)) {
+					$var(same) = 1;
+				}
+#!ifdef WITH_STANDORTE
+				# Tunneladressen sind nie ein Gerät; gleiche private Adresse zählt nur über denselben Weg (direkt bzw.
+				# derselbe Proxy), die LANs der Standorte haben womöglich dieselben Adressen
+				$var(pf) = $(ulc(r=>path)[$var(i)]);
+				$var(ph) = "";
+				if ($var(pf) != $null && $var(pf) != "") {
+					$var(ph) = $(var(pf){nameaddr.uri}{uri.host});
+				}
+				if ($var(gip) =~ "^${WG_NETZ_RE}" || $var(ph) != $var(weg)) {
+					$var(same) = 0;
+				}
+#!endif
+			}
+#!else
 			} else if ($si =~ "^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)") {
 				$var(rcv) = $(ulc(r=>received)[$var(i)]);
 				if ($(var(rcv){uri.host}) == $si) {
 					$var(same) = 1;
 				}
 			}
+#!endif
 			if ($var(same) == 1 && $(ulc(r=>callid)[$var(i)]) != $var(keep)) {
 				$var(ruid) = $(ulc(r=>ruid)[$var(i)]);
 				unregister("location", "sip:$tU@${SIP_DOMAIN}", "$var(ruid)");
@@ -519,10 +611,23 @@ route[REGISTER] {
 	$uac_req(ruri) = "sip:cme-web@${HOST_IP}:${SHARED_LINE_PORT}";
 	$uac_req(furi) = "sip:kamailio@${HOST_IP}";
 	$uac_req(turi) = "sip:cme-web@${HOST_IP}";
+#!ifdef WITH_ASTERISK
+	$uac_req(hdrs) = "Event: x-cme-app\r\nX-CME-Device: " + $au + "\r\nX-CME-Number: " + $tU
+		+ "\r\nX-CME-Expires: " + $var(exp) + "\r\nX-CME-Source: " + $var(gip) + "\r\nX-CME-UA: " + $ua + "\r\n";
+#!ifdef WITH_STANDORTE
+	if ($var(tunnel) == 1) {
+		$uac_req(hdrs) = $uac_req(hdrs) + "X-CME-Standort: " + $var(standort) + "\r\n";
+	}
+#!endif
+#!else
 	$uac_req(hdrs) = "Event: x-cme-app\r\nX-CME-Device: " + $au + "\r\nX-CME-Number: " + $tU
 		+ "\r\nX-CME-Expires: " + $var(exp) + "\r\nX-CME-Source: " + $si + "\r\nX-CME-UA: " + $ua + "\r\n";
+#!endif
 	uac_req_send();
 	# wartet ein Anruf auf dieses Gerät (Push), jetzt anhängen
+#!ifdef WITH_STANDORTE
+	$var(aor) = $tU;                     # für TUNNEL_ZIEL im Zweig, den ts_append anlegt
+#!endif
 	$var(tsa) = ts_append("location", "sip:$tU@${SIP_DOMAIN}");
 	xlog("L_INFO", "ts_append $tU nach Anmeldung von $si:$sp: $var(tsa)\n");
 	exit;
@@ -552,6 +657,9 @@ route[FROM_CME] {
 #!endif
 	record_route();
 	$ru = "sip:" + $rU + "@${SIP_DOMAIN}";
+#!ifdef WITH_STANDORTE
+	$var(aor) = $rU;                     # für TUNNEL_ZIEL in den Zweigen
+#!endif
 	if (!t_newtran()) {
 		sl_reply_error();
 		exit;
@@ -635,6 +743,9 @@ branch_route[TO_APP] {
 	if ($var(ziel) == $null || $var(ziel) == "") {
 		$var(ziel) = $ru;
 	}
+#!ifdef WITH_STANDORTE
+	route(TUNNEL_ZIEL);
+#!endif
 	route(SELBST);
 	if ($var(selbst) == 1) {
 		drop;
@@ -647,8 +758,17 @@ branch_route[TO_APP] {
 	}
 #!endif
 	xlog("L_INFO", "Zweig $T_branch_idx an $ru über $du\n");
+#!ifdef WITH_STANDORTE
+	# Gerät hinter einem Standort-Proxy: über den Tunnel, Verbindung zum Proxy notfalls neu aufbauen
+	if ($var(tziel) == 1) {
+		force_send_socket(tcp:${WG_IP}:5060);
+	} else {
+		set_forward_no_connect();
+	}
+#!else
 	# tote TCP-Verbindung (App schläft): nicht selbst aufbauen, der Push weckt das Gerät
 	set_forward_no_connect();
+#!endif
 	if (!has_body("application/sdp")) {
 		return;
 	}
@@ -661,6 +781,11 @@ branch_route[TO_APP] {
 	}
 	if (!($(var(dst){uri.host}) =~ "^(10\.|127\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)")) {
 		$var(rtpdir) = " direction=int direction=ext";
+	}
+#!endif
+#!ifdef WITH_STANDORTE
+	if ($var(tziel) == 1) {
+		$var(rtpdir) = " direction=int direction=tunnel";
 	}
 #!endif
 	# SRTP für Apps, die es können: Contact mit cme-srtp=1 (Mac und iOS ab Build 353) oder pn-provider (ältere iOS-Builds)
@@ -676,6 +801,21 @@ onreply_route[TO_APP] {
 	if ($rm == "INVITE") {
 		xlog("L_INFO", "Antwort $rs $rr von $si:$sp\n");
 	}
+#!ifdef WITH_ASTERISK
+	# Adresse des antwortenden Geräts (pc_keep): hinter einem Standort-Proxy aus X-CME-Quelle, sonst aus dem Contact
+	$var(gip) = $si;
+#!ifdef WITH_STANDORTE
+	if ($Ri == "${WG_IP}" && $si =~ "^${WG_NETZ_RE}[0-9]+$") {
+		$var(q) = $(hdr(X-CME-Quelle){s.trim});
+		if ($hdrc(X-CME-Quelle) == 1 && $var(q) =~ "^[0-9]{1,3}(\.[0-9]{1,3}){3}:[0-9]{1,5}$") {
+			$var(gip) = $(var(q){s.select,0,:});
+		} else if (is_present_hf("Contact")) {
+			$var(gip) = $(ct{nameaddr.uri}{uri.host});
+		}
+	}
+	remove_hf("X-CME-Quelle");
+#!endif
+#!endif
 #!ifdef WITH_EXT
 	if (!($si =~ "^(10\.|127\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)") && nat_uac_test("18")) {
 		set_contact_alias();
@@ -718,7 +858,7 @@ onreply_route[TO_APP] {
 			change_reply_status("603", "Decline");
 		}
 		if ($rs == 302 || $rs == 603) {
-			$var(pc_keep) = $si;
+			$var(pc_keep) = $var(gip);
 			route(PUSH_CANCEL);
 		}
 	}
@@ -729,7 +869,11 @@ onreply_route[TO_APP] {
 	# Angenommen: die übrigen geweckten Apps hören auf zu klingeln. Zweige zu angemeldeten Apps bricht tm selbst
 	# ab, Apps, die nach dem Push noch nicht angemeldet waren, klingelten sonst bis zu ihrer Push-Wartezeit weiter.
 	if (t_check_status("2[0-9][0-9]") && $rm == "INVITE") {
+#!ifdef WITH_ASTERISK
+		$var(pc_keep) = $var(gip);
+#!else
 		$var(pc_keep) = $si;
+#!endif
 		route(PUSH_CANCEL);
 	}
 	if (has_body("application/sdp")) {
@@ -798,7 +942,7 @@ route[FROM_APP] {
 #!ifdef WITH_ASTERISK
 	$var(geraet) = $au;
 	if ($sht(adr=>$(var(geraet){s.tolower})) == $null) {
-		$sht(adr=>$(var(geraet){s.tolower})) = $si + ":" + $sp;   # Kamailio neu gestartet, Anmeldung gilt noch
+		$sht(adr=>$(var(geraet){s.tolower})) = $var(gadr);   # Kamailio neu gestartet, Anmeldung gilt noch
 	}
 #!endif
 	consume_credentials();
@@ -856,6 +1000,11 @@ route[FROM_APP] {
 			$var(rtpdir) = " direction=ext direction=int";
 		}
 #!endif
+#!ifdef WITH_STANDORTE
+		if ($var(tunnel) == 1) {
+			$var(rtpdir) = " direction=tunnel direction=int";
+		}
+#!endif
 		rtpengine_manage("RTP/AVP rtcp-mux-demux replace-origin replace-session-connection ICE=remove$var(rtpdir)");
 	}
 	$du = "sip:${CME_IP}:${CME_PORT};transport=udp";
@@ -882,6 +1031,131 @@ route[GERAET_HDR] {
 	remove_hf("X-CME-Ziel");
 	remove_hf("X-CME-Adresse");
 }
+
+# Geräteadresse, einmal am Anfang jeder Anfrage: $var(gadr) = ip:port, $var(gip) = ip des Geräts. Alles, was ein
+# Gerät an seiner Adresse erkennt (adr, halt, xo, pc_keep, Bereinigung in REGISTER, X-CME-Source), nimmt diese Werte.
+# Ohne Standorte immer $si:$sp. Asterisk erkennt Leitungen am line-Parameter der R-URI (Registrierung mit line=yes):
+# von Geräten (und jedem außer einer Leitung am Standort) nie durchlassen, sonst käme ein Gerät mit dem Token in den
+# Kontext der Leitung.
+route[GERAET_ADR] {
+	$var(gadr) = $si + ":" + $sp;
+	$var(gip) = $si;
+	$var(leitung) = "";
+#!ifdef WITH_STANDORTE
+	# Aus dem Tunnel (WireGuard garantiert die Quelle) kommt ein Standort-Proxy: Er nennt die Adresse des Geräts in
+	# X-CME-Quelle (ip:port) und bei Leitungen die ID in X-CME-Leitung. Von allen anderen gelten beide nicht.
+	$var(tunnel) = 0;
+	$var(quelle) = 0;
+	$var(standort) = "";
+	if ($Ri == "${WG_IP}" && $si =~ "^${WG_NETZ_RE}[0-9]+$") {
+		$var(tk) = "ip=" + $si;
+		if ($sht(standort=>$var(tk)) == $null) {
+			xlog("L_WARN", "Anfrage aus dem Tunnel von unbekanntem Standort $si\n");
+			sl_send_reply("403", "Standort unbekannt");
+			exit;
+		}
+		$var(tunnel) = 1;
+		$var(standort) = $sht(standort=>$var(tk));
+		$var(q) = $(hdr(X-CME-Quelle){s.trim});
+		if ($hdrc(X-CME-Quelle) == 1 && $var(q) =~ "^[0-9]{1,3}(\.[0-9]{1,3}){3}:[0-9]{1,5}$"
+		    && !($var(q) =~ "^${WG_NETZ_RE}")) {
+			$var(gadr) = $var(q);
+			$var(gip) = $(var(q){s.select,0,:});
+			$var(quelle) = 1;
+		}
+		$var(ln) = $(hdr(X-CME-Leitung){s.trim});
+		if ($hdrc(X-CME-Leitung) == 1 && $var(ln) =~ "^[0-9]{1,9}$" && !has_totag()
+		    && $(ru{uri.param,line}) =~ "^[A-Za-z0-9]+$") {
+			$var(leitung) = $var(ln);
+		}
+	}
+	remove_hf("X-CME-Quelle");
+	remove_hf("X-CME-Leitung");
+#!endif
+	if ($var(leitung) == "" && $(ru{s.unescape.param}{s.tolower}) =~ ";line(=|;|[?]|$)") {
+		$ru = $(ru{re.subst,/;line(=[^;?]*)?(;|[?]|$)/\2/gi});
+		if ($(ru{s.unescape.param}{s.tolower}) =~ ";line(=|;|[?]|$)") {
+			xlog("L_WARN", "$rm mit Parameter line abgelehnt: $si:$sp\n");
+			sl_send_reply("403", "Parameter line nicht erlaubt");
+			exit;
+		}
+		xlog("L_INFO", "Parameter line aus der R-URI entfernt: $rm von $si:$sp\n");
+	}
+}
+
+#!ifdef WITH_STANDORTE
+# Ziel eines Zweigs hinter einem Standort-Proxy ($du = Path, Tunneladresse): $var(ziel) = echte Adresse des Geräts
+# (received aus der Anmeldung, wie in adr/halt), $var(tziel) = 1. Kontakt der Nummer $var(aor) mit gleicher Adresse
+# und gleichem Proxy.
+route[TUNNEL_ZIEL] {
+	$var(tziel) = 0;
+	if (!($(var(ziel){uri.host}) =~ "^${WG_NETZ_RE}[0-9]+$")) return;
+	$var(tziel) = 1;
+	$var(tph) = $(var(ziel){uri.host});
+	if (!reg_fetch_contacts("location", "sip:$var(aor)@${SIP_DOMAIN}", "t")) return;
+	$var(j) = 0;
+	while ($var(j) < $(ulc(t=>count))) {
+		$var(pf) = $(ulc(t=>path)[$var(j)]);
+		if ($(ulc(t=>addr)[$var(j)]) == $ru && $var(pf) != $null && $(var(pf){nameaddr.uri}{uri.host}) == $var(tph)) {
+			$var(ziel) = $(ulc(t=>received)[$var(j)]);
+			$var(j) = $(ulc(t=>count));
+		}
+		$var(j) = $var(j) + 1;
+	}
+}
+
+# Asterisk -> Leitung an einem Standort mit Proxy: Asterisk schickt über outbound_proxy mit Route-Parametern cme-st
+# (Standort) und cme-ln (Leitung). Durch den Tunnel an den Proxy, die R-URI (Adresse der Leitung im LAN des Standorts)
+# bleibt; der Proxy bekommt die Leitung in X-CME-Leitung.
+route[ZU_STANDORT] {
+	if ($si != "${CME_IP}" || $sp != ${CME_PORT} || has_totag() || !is_present_hf("Route")) return;
+	$var(st) = $(hdr(Route){nameaddr.uri}{uri.param,cme-st});
+	if ($var(st) == "") return;
+	$var(ln) = $(hdr(Route){nameaddr.uri}{uri.param,cme-ln});
+	if (!($var(st) =~ "^[0-9]{1,9}$") || $sht(standort=>$var(st)) == $null) {
+		xlog("L_WARN", "$rm an Standort $var(st): unbekannt\n");
+		sl_send_reply("404", "Standort unbekannt");
+		exit;
+	}
+	remove_hf("Route");
+	if ($var(ln) =~ "^[0-9]{1,9}$") {
+		append_hf("X-CME-Leitung: $var(ln)\r\n");
+	}
+	if (is_method("INVITE|SUBSCRIBE|REFER")) {
+		record_route();
+	}
+	$du = "sip:" + $sht(standort=>$var(st)) + ":5060;transport=tcp";
+	force_send_socket(tcp:${WG_IP}:5060);
+	if (has_body("application/sdp")) {
+		rtpengine_manage("RTP/AVP replace-origin replace-session-connection ICE=remove direction=int direction=tunnel");
+	}
+	xlog("L_INFO", "$rm an Leitung $var(ln) am Standort $var(st) ($ru) über $du\n");
+	t_on_reply("MANAGE");
+	t_on_failure("FROM_APP");
+	route(RELAY);
+}
+
+# Leitung am Standort (Fritz!Box) -> Asterisk: Der Proxy stellt die R-URI mit line wieder her und nennt die Leitung in
+# X-CME-Leitung (GERAET_ADR hat beides geprüft). Asterisk erkennt die Leitung am line-Parameter.
+route[VON_STANDORT_LEITUNG] {
+	# Identität der Leitung (P-Asserted-Identity usw.) bleibt wie bei Leitungen an der Zentrale, nur die eigenen nicht
+	remove_hf("X-CME-Geraet");
+	remove_hf("X-CME-Ziel");
+	remove_hf("X-CME-Adresse");
+	if (is_method("INVITE|SUBSCRIBE|REFER")) {
+		record_route();
+	}
+	if (has_body("application/sdp")) {
+		rtpengine_manage("RTP/AVP replace-origin replace-session-connection ICE=remove direction=tunnel direction=int");
+	}
+	xlog("L_INFO", "$rm von Leitung $var(leitung) am Standort $var(standort) an Asterisk\n");
+	$du = "sip:${CME_IP}:${CME_PORT};transport=udp";
+	force_send_socket(udp:${HOST_IP}:${CME_SIDE_PORT});
+	t_on_reply("MANAGE");
+	t_on_failure("FROM_APP");
+	route(RELAY);
+}
+#!endif
 
 # Neue Anfrage eines Geräts: ein Gespräch übernehmen darf nur ein Gerät derselben Nummer. Ohne diese Prüfung bekäme
 # jeder das Gespräch, der Call-ID und Tags kennt. Eine fremde Call-ID wiederzuverwenden, würde das Gespräch in own
@@ -933,6 +1207,9 @@ route[TO_TELEFON] {
 	remove_hf("X-CME-Call");
 	record_route();              # ohne verstümmelt topos die Antwort, und Asterisk wiederholt die Nachricht
 	$ru = "sip:" + $rU + "@${SIP_DOMAIN}";
+#!ifdef WITH_STANDORTE
+	$var(aor) = $rU;
+#!endif
 	if (!lookup("location")) {
 		sl_send_reply("480", "Temporarily Unavailable");
 		exit;
@@ -972,6 +1249,17 @@ branch_route[TO_TELEFON] {
 	if ($du == $null || $du == "") {
 		$var(za) = $rd + ":" + $rp;
 	}
+#!ifdef WITH_STANDORTE
+	$var(ziel) = $du;
+	if ($var(ziel) == $null || $var(ziel) == "") {
+		$var(ziel) = $ru;
+	}
+	route(TUNNEL_ZIEL);
+	if ($var(tziel) == 1) {
+		$var(za) = $(var(ziel){uri.host}) + ":" + $(var(ziel){uri.port});
+		force_send_socket(tcp:${WG_IP}:5060);
+	}
+#!endif
 	if ($ru =~ "pn-provider=|cme-srtp=1" || $var(za) == $var(halt)) {
 		drop;
 	}
@@ -1019,6 +1307,9 @@ route[AUTH_FAILED] {
 # Fehlversuch aus dem Internet: fail2ban (entrypoint.sh) liest diese Zeilen und sperrt die Adresse nach
 # F2B_MAXRETRY Versuchen per nftables. Die Adresse steht immer am Zeilenende (Muster in der Filterdatei).
 route[F2B] {
+#!ifdef WITH_STANDORTE
+	if ($si =~ "^${WG_NETZ_RE}[0-9]+$") return;   # Tunnel der Standorte: ein Telefon sperrte sonst den Standort
+#!endif
 #!ifdef WITH_EXT
 	if ($var(pubsrc)) {
 		xlog("L_WARN", "F2B: $var(f2b) ($rm über $pr) von $si\n");
@@ -1077,7 +1368,11 @@ route[TO_EXT_OUT] {
 	}
 	route(EXT_OUT_ID);
 	$sht(ext=>$ci) = 3;
+#!ifdef WITH_ASTERISK
+	$sht(xo=>$ci) = $var(gip);
+#!else
 	$sht(xo=>$ci) = $si;
+#!endif
 	$ru = "sip:" + $rU + "@" + $(rd{s.tolower}) + ";transport=tls";
 	$du = $null;
 	if ($var(pubsrc)) {
@@ -1085,6 +1380,11 @@ route[TO_EXT_OUT] {
 	} else {
 		$var(rtpdir) = " direction=int direction=ext";
 	}
+#!ifdef WITH_STANDORTE
+	if ($var(tunnel) == 1) {
+		$var(rtpdir) = " direction=tunnel direction=ext";
+	}
+#!endif
 	rtpengine_manage("RTP/AVP rtcp-mux-demux replace-origin replace-session-connection ICE=remove$var(rtpdir)");
 	xlog("L_INFO", "Wahl nach draußen: $fU als $var(id) an $ru\n");
 	force_send_socket(tls:${HOST_IP}:${EXT_TLS_PORT});
@@ -1226,6 +1526,9 @@ failure_route[FROM_APP] {
 route[EXT_CHECK] {
 	$var(extsock) = 0;
 	$var(pubsrc) = 0;
+#!ifdef WITH_STANDORTE
+	if ($Ri == "${WG_IP}") return;        # TCP 5060 im Tunnel: Standorte, nicht draußen
+#!endif
 	if ($Rp != ${EXT_TCP_PORT} && $Rp != ${EXT_TLS_PORT} && $Rp != ${EXT_UDP_PORT}) return;
 	$var(extsock) = 1;
 	if ($si =~ "^(10\.|127\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)") return;

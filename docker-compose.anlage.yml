@@ -139,6 +139,8 @@ services:
       CME_IP: ${NETZ:-172.30.77}.10
       SIP_DOMAIN: ${SIP_DOMAIN:-anlage.local}
       KAMAILIO_LOG_LEVEL: ${KAMAILIO_LOG_LEVEL:-2}
+      STANDORTE: ${STANDORTE:-}        # Standort-Proxys: TCP ${WG_NETZ}.1:5060 im Tunnel (Dienst wg)
+      WG_NETZ: ${WG_NETZ:-10.99.0}
       TZ: Europe/Berlin
     volumes:
       - kamailio:/data/kamailio
@@ -154,6 +156,8 @@ services:
     restart: unless-stopped
     environment:
       HOST_IP: ${HOST_IP}
+      STANDORTE: ${STANDORTE:-}        # Schnittstelle "tunnel" (${WG_NETZ}.1) für Geräte an den Standorten
+      WG_NETZ: ${WG_NETZ:-10.99.0}
       TZ: Europe/Berlin
 
   anlage-relay:
