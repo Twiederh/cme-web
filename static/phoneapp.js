@@ -336,7 +336,7 @@ telephony-service
     const zz = z.zustand || {}, er = zz.erreichbar;
     const zustand = !z.gesetzt ? badge("neutral", "kein Schlüssel eingetragen")
       : zz.ok === true ? badge("ok", "erreichbar")
-      : zz.ok === false ? badge("bad", `nicht erreichbar seit ${zz.seit ? new Date(zz.seit * 1000).toLocaleString("de-DE") : "?"}: ${zz.fehler || "unbekannt"}`)
+      : zz.ok === false ? badge("bad", `${zz.fehler === "Schlüssel ungültig oder gesperrt" ? "Fehler" : "nicht erreichbar"} seit ${zz.seit ? new Date(zz.seit * 1000).toLocaleString("de-DE") : "?"}: ${zz.fehler || "unbekannt"}`)
       : badge("neutral", "noch nicht geprüft");
     let ports = '<span class="muted">–</span>';
     if (er && er.ports) {
@@ -344,7 +344,10 @@ telephony-service
       ports = (zu.length ? badge("warn", `nicht erreichbar: TCP ${zu.join(", ")}`) : badge("ok", `erreichbar: TCP ${Object.keys(er.ports).join(", ")}`))
         + ` <span class="muted">von <span class="mono">${esc(er.ip)}</span>, ${esc(ago(er.zeit))}</span>`;
     }
-    zKarte.innerHTML = `<h2>Zentraler Push-Dienst</h2><div class="body">
+    // .kv hat sonst kein Layout: Bezeichnung und Wert nebeneinander mit Abstand (nur diese Karte)
+    zKarte.innerHTML = `<style>#push-zentrale-card .kv{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline;margin:4px 0}
+      #push-zentrale-card .kv>span:first-child{min-width:140px}</style>
+      <h2>Zentraler Push-Dienst</h2><div class="body">
       <div class="hint">Ohne eigenen APNs-Schlüssel weckt der zentrale Push-Dienst die iPhones für Anrufe.
         Name und Nummer des Anrufers gehen dabei für neue Apps nur verschlüsselt hinaus. Ein eigener APNs-Schlüssel (oben) geht vor.</div>
       <div class="kv"><span class="muted">Adresse</span><span class="mono">${z.url ? esc(z.url) : '<span class="muted">keine (PUSH_ZENTRALE_URL fehlt)</span>'}</span></div>
