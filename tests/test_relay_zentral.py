@@ -520,14 +520,20 @@ class Oertlich:
         box.mkdir(exist_ok=True)
         (box / f"{name}.json").write_text(json.dumps(job))
 
-    async def outbox_einmal(self):
+    async def outbox_einmal(self, dauer=None):
         t = asyncio.create_task(relay.outbox_loop(self.cfg, self.apns, every=0.01, weiter=self.weiter))
-        for _ in range(500):
-            await asyncio.sleep(0.01)
-            if not list((self.daten / "outbox").glob("*.json")):
-                break
-        await asyncio.sleep(0.3)
+        if dauer is not None:
+            await asyncio.sleep(dauer)
+        else:
+            for _ in range(500):
+                await asyncio.sleep(0.01)
+                if not list((self.daten / "outbox").glob("*.json")):
+                    break
+            await asyncio.sleep(0.3)
         t.cancel()
+
+    def auftraege(self):
+        return [json.loads(f.read_text()) for f in sorted((self.daten / "outbox").glob("*.json"))]
 
 
 async def test_kette_voip():
@@ -721,6 +727,81 @@ async def test_abmelden_auftrag():
     assert set(json.loads((z.ordner / "gesendet.json").read_text())) == {U_INST}
     assert oct((z.ordner / "gesendet.json").stat().st_mode & 0o777) == "0o600"
     await z.schliessen()
+
+
+async def test_abmelden_wiederholen():
+    import socket
+    zu = socket.socket()
+    zu.bind(("127.0.0.1", 0))
+    tot = "http://127.0.0.1:%d" % zu.getsockname()[1]
+    zu.close()
+    async with Umgebung() as u:
+        _, a = u.neu("Alt")
+        _, b = u.neu("Neu")
+        async with Oertlich(u.url, a) as o:
+            assert (await o.c.get("/push", params=o.kamailio())).json() == {"delivered": "zentrale"}
+            # Zentrale weg: Auftrag bleibt mit Versuchszähler und frühestem Zeitpunkt
+            o.weiter.url = tot
+            o.auftrag({"time": _zeit.time(), "art": "abmelden", "instanz": U_INST, "tokens": [TOK2, "kein-token"]})
+            await o.outbox_einmal(dauer=0.5)
+            jobs = o.auftraege()
+            assert len(jobs) == 1, jobs
+            j = jobs[0]
+            assert j["art"] == "abmelden" and j["versuch"] == 1 and sorted(j["tokens"]) == sorted([TOK, TOK2]), j
+            assert 50 < j["ab"] - _zeit.time() <= 60, j
+            assert (await u.push(b)).status_code == 403
+            # noch nicht fällig: bleibt liegen, auch mit Zentrale
+            o.weiter.url = u.url
+            await o.outbox_einmal(dauer=0.3)
+            assert o.auftraege() == [j], o.auftraege()
+            # fällig, Zentrale wieder da: abgemeldet (TOK2 gehörte niemandem: 200 abgemeldet=false), Auftrag weg
+            j["ab"] = _zeit.time() - 1
+            for f in (o.daten / "outbox").glob("*.json"):
+                f.write_text(json.dumps(j))
+            await o.outbox_einmal()
+            assert o.auftraege() == [], o.auftraege()
+        assert (await u.push(b)).status_code == 200
+    # höchstens 5 Versuche, Abstände 1, 5, 30, 30 min; danach aufgeben mit Warnung
+    z = weiterleitung.Zentrale(tot, Path(tempfile.mkdtemp()) / "zentrale")
+    z.ordner.mkdir(parents=True)
+    (z.ordner / "zentrale.json").write_text(json.dumps({"schluessel": "cpz1.00000000." + "A" * 43}))
+    box = Path(tempfile.mkdtemp())
+    job = {"art": "abmelden", "instanz": U_INST, "tokens": [TOK]}
+    abstaende = []
+    for versuch in range(1, 6):
+        t0 = _zeit.time()
+        await relay.abmelden_auftrag(z, job, box)
+        neu = [json.loads(f.read_text()) for f in box.glob("*.json")]
+        for f in box.glob("*.json"):
+            f.unlink()
+        if versuch < 5:
+            assert len(neu) == 1 and neu[0]["versuch"] == versuch and neu[0]["tokens"] == [TOK], neu
+            abstaende.append(round((neu[0]["ab"] - t0) / 60))
+            job = neu[0]
+        else:
+            assert neu == [], neu
+    assert abstaende == [1, 5, 30, 30], abstaende
+    assert any("aufgegeben" in zl for zl in MIT.zeilen), MIT.zeilen[-5:]
+    await z.schliessen()
+
+
+async def test_enc_langer_name():
+    async with Umgebung() as u:
+        _, s = u.neu()
+        async with Oertlich(u.url, s, geraete={U_INST: GKEY}) as o:
+            for name, uri in (("N" * 300, "sip:" + "1" * 300 + "@example.de"),
+                              ("Ä" * 300, "sip:" + "ü" * 300 + "@example.de"),
+                              ("😀" * 300, "sip:" + "😀" * 300 + "@example.de")):
+                cid = "c" * 250
+                r = await o.c.get("/push", params=o.kamailio(**{"from-name-hex": name.encode().hex(),
+                                                                 "from-uri": uri, "call-id": cid}))
+                assert r.status_code == 200 and r.json() == {"delivered": "zentrale"}, (name[:3], r.text)
+                a = u.attrappe.anfragen[-1]["json"]
+                assert len(a["enc"]) <= 1024 and a["aps"]["call-id"] == cid[:200], len(a["enc"])
+                # verschlüsselt mit der Call-ID, die bei der App ankommt
+                klar = pushenc.entschluesseln(GKEY, cid[:200], a["enc"])
+                assert name.startswith(klar["display-name"]) and uri.startswith(klar["from-uri"]), klar
+                assert len(klar["display-name"]) <= 200 and len(klar["display-name"]) >= 50, klar
 
 
 async def alle():

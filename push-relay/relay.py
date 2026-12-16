@@ -528,6 +528,7 @@ async def outbox_loop(cfg: Config, apns: APNs, every: float = 1.0, fcm: "FCMSend
                       weiter: "weiterleitung.Zentrale | None" = None) -> None:
     box = Path(cfg.data_dir) / "outbox"
     weiter = weiter or weiterleitung.Zentrale(cfg.zentrale_url, Path(cfg.data_dir) / "zentrale")
+    abmeldungen: set[asyncio.Task] = set()   # laufen nebenher, Mitteilungen warten nicht darauf
     while True:
         await asyncio.sleep(every)
         try:
@@ -539,13 +540,18 @@ async def outbox_loop(cfg: Config, apns: APNs, every: float = 1.0, fcm: "FCMSend
                 job = json.loads(f.read_text())
             except (OSError, ValueError):
                 job = None
+            abmelden = isinstance(job, dict) and job.get("art") == "abmelden"
+            if abmelden and _zahl(job.get("ab")) > time.time():
+                continue                        # Wiederholung noch nicht fällig: liegen lassen
             try:
                 f.unlink()
             except OSError:
                 pass
-            if isinstance(job, dict) and job.get("art") == "abmelden":
+            if abmelden:
                 # Gerät in cme-web gelöscht: Tokens bei der Zentrale freigeben (eilt nicht, gilt auch verspätet)
-                await abmelden_auftrag(weiter, job)
+                t = asyncio.create_task(abmelden_auftrag(weiter, job, box))
+                abmeldungen.add(t)
+                t.add_done_callback(abmeldungen.discard)
                 continue
             if not job or time.time() - float(job.get("time", 0)) > 60:
                 continue
@@ -584,20 +590,71 @@ async def outbox_loop(cfg: Config, apns: APNs, every: float = 1.0, fcm: "FCMSend
                 log.warning("Mitteilung an %s… fehlgeschlagen: %s", token[:10], e)
 
 
-async def abmelden_auftrag(weiter: "weiterleitung.Zentrale", job: dict) -> None:
+ENC_HOECHSTENS = 1024        # Grenze der Zentrale für "enc"
+TEXT_HOECHSTENS = 200        # Grenze der Zentrale für call-id, display-name und from-uri
+
+
+def verschluesselt(gkey: bytes, call: dict) -> dict:
+    """Anruf mit Name und Nummer nur in "enc". Gekürzt, damit die Zentrale ihn annimmt: Call-ID (zugleich AAD)
+    und Texte auf 200 Zeichen, bei vielen Mehrbyte-Zeichen weiter, bis "enc" höchstens 1024 Zeichen hat."""
+    cid = call["call-id"][:TEXT_HOECHSTENS]
+    name, uri = call["display-name"][:TEXT_HOECHSTENS], call["from-uri"][:TEXT_HOECHSTENS]
+    while True:
+        enc = pushenc.verschluesseln(gkey, cid, {"display-name": name, "from-uri": uri})
+        if len(enc) <= ENC_HOECHSTENS or not (name or uri):
+            break
+        if len(name.encode()) >= len(uri.encode()):
+            name = name[:len(name) * 4 // 5]
+        else:
+            uri = uri[:len(uri) * 4 // 5]
+    return {**call, "call-id": cid, "from-uri": "", "display-name": "", "enc": enc}
+
+
+ABMELDEN_PAUSEN = (60, 300, 1800, 1800)   # vor dem 2. bis 5. Versuch; danach aufgeben
+
+
+def _zahl(wert) -> float:
+    try:
+        return float(wert or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _auftrag_schreiben(box: Path, job: dict) -> None:
+    box.mkdir(parents=True, exist_ok=True)
+    ziel = box / f"abmelden-{time.time_ns()}-{secrets.token_hex(3)}.json"
+    tmp = ziel.with_suffix(".tmp")
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(job, f)
+    tmp.replace(ziel)
+
+
+async def abmelden_auftrag(weiter: "weiterleitung.Zentrale", job: dict, box: Path) -> None:
     """{"art": "abmelden", "instanz", "tokens"}: zugestellte VoIP-Tokens der Instanz und die übergebenen Tokens
-    (Mitteilungen) bei der Zentrale abmelden. Ohne Zentrale nichts zu tun."""
+    (Mitteilungen) bei der Zentrale abmelden. Erledigt ist ein Token mit 200 (abgemeldet) oder 403 (gehört einer
+    anderen Installation); die übrigen kommen als neuer Auftrag mit "versuch" und "ab" zurück in die Outbox
+    (höchstens 5 Versuche). Ohne Zentrale nichts zu tun."""
     instanz = pushenc.instanz_id(str(job.get("instanz", ""))) or str(job.get("instanz", ""))
     if not weiter.aktiv:
         weiter.vergessen(instanz)
         return
     tokens = weiter.tokens_von(instanz)
     for t in job.get("tokens") or []:
-        if isinstance(t, str) and (t := t.strip().lower()) and t not in tokens:
+        if isinstance(t, str) and (t := t.strip().lower()) and t not in tokens and zentrale.TOKEN_RE.fullmatch(t):
             tokens.append(t)
-    for t in tokens:
-        await weiter.abmelden(t)
+    offen = [t for t in tokens if await weiter.abmelden(t) not in (200, 403)]
     weiter.vergessen(instanz)
+    if not offen:
+        return
+    versuch = int(_zahl(job.get("versuch"))) + 1
+    if versuch >= 1 + len(ABMELDEN_PAUSEN):
+        log.warning("Abmelden bei der Zentrale aufgegeben nach %d Versuchen: %d Token(s), z. B. %s…",
+                    versuch, len(offen), offen[0][:8])
+        return
+    _auftrag_schreiben(box, {"time": time.time(), "art": "abmelden", "instanz": instanz, "tokens": offen,
+                             "versuch": versuch, "ab": time.time() + ABMELDEN_PAUSEN[versuch - 1]})
+    log.info("Abmelden bei der Zentrale: %d Token(s) offen, Versuch %d in %d s", len(offen), versuch + 1,
+             ABMELDEN_PAUSEN[versuch - 1])
 
 
 # ---------------------------------------------------------------------------
@@ -660,9 +717,7 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs, fcm: "FCMSender | None
         # Ab hier nach aussen (APNs): mit Geraeteschluessel Name und Nummer nur verschluesselt
         call_aussen = call
         if gkey and not cancel:
-            call_aussen = {**call, "from-uri": "", "display-name": "",
-                           "enc": pushenc.verschluesseln(gkey, call["call-id"], {
-                               "display-name": call["display-name"], "from-uri": call["from-uri"]})}
+            call_aussen = verschluesselt(gkey, call)
 
         env = apns.env
         if env == "auto":

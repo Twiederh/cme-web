@@ -89,7 +89,7 @@ class Zentrale:
 
     async def voip(self, token: str, call: dict, umgebung: str, wechseln: bool) -> tuple[int, str]:
         # nur die Felder, die die Zentrale annimmt (sie lehnt unbekannte ab)
-        c = {"call-id": call["call-id"]}
+        c = {"call-id": str(call["call-id"])[:200]}
         for k in ("uuid", "enc", "from-uri", "display-name"):
             if call.get(k):
                 c[k] = str(call[k])
