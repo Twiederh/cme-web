@@ -709,7 +709,7 @@ ANRUFER_URI = "sip:+4969123456789@anlage.test"
 
 
 def env_setzen(schluessel, wert):
-    """Eine Zeile in .env setzen (von Hand wie ein Betreiber; der Agent darf PUSH_ZENTRALE_URL nicht ändern)"""
+    """Eine Zeile in .env setzen (von Hand wie ein Betreiber)"""
     zeilen = [z for z in (ZIEL / ".env").read_text().splitlines() if not z.startswith(schluessel + "=")]
     (ZIEL / ".env").write_text("\n".join(zeilen + [f"{schluessel}={wert}"]) + "\n")
 

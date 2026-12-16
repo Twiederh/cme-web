@@ -8,7 +8,8 @@ Einziger Prozess mit Zugriff auf Docker. HTTP auf Port 9095 im internen Netz, je
   GET  /protokoll/<dienst>?zeilen=n   letzte n (≤ 2000) Zeilen
   POST /neustart/<dienst>       docker compose restart <dienst>
   PUT  /module {"an": [...]}    COMPOSE_PROFILES setzen, up -d --remove-orphans
-  PUT  /umgebung {k: v}         nur Schlüssel aus UMGEBUNG_ERLAUBT, danach up -d
+  GET  /umgebung                Werte der Schlüssel aus UMGEBUNG_ERLAUBT (Kennwort nur als „gesetzt“)
+  PUT  /umgebung {k: v}         geprüft (umgebung_pruefen); geändert: Auftrag (up -d, gesund, sonst zurück)
   GET  /versionen[?frisch=1]    Commits auf main mit allen Images (≤ 20), 10 min zwischengespeichert
   POST /update {"version": sha} Auftrag (Antwort sofort): main und Images prüfen, Sicherung, Compose-Datei,
                                 IMAGE_TAG, pull, up -d, /healthz; sonst zurück. Läuft schon Update/Zurück: 409
@@ -51,7 +52,28 @@ DIENSTE = ("web", "asterisk", "kamailio", "rtpengine", "relay", "sprache", "reco
 MODULE = {"sprache": "sprache", "aufzeichnung": "recorder", "abschrift": "whisper"}
 WHISPER_URL = "http://whisper:9000"      # in die .env, solange das Modul abschrift an ist
 UMGEBUNG_ERLAUBT = ("SIP_DOMAIN", "CME_PUBLIC_URL", "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD",
-                    "SMTP_FROM", "WHISPER_URL", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN", "VERWALTUNG_NETZE")
+                    "SMTP_FROM", "WHISPER_URL", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN", "VERWALTUNG_NETZE",
+                    "HOST_IP", "WEB_PORT", "SIP_PUBLIC_IP", "PUSH_ZENTRALE_URL", "KAMAILIO_LOG_LEVEL",
+                    "VM_WHISPER_MODEL")
+# Welche Dienste eine Änderung neu erzeugt (aus installation/docker-compose.yml; Compose erzeugt nur sie neu).
+# Die Oberfläche warnt damit vor abgebrochenen Gesprächen, der Agent prüft danach, ob sie laufen.
+UMGEBUNG_DIENSTE = {
+    "HOST_IP": ("web", "asterisk", "kamailio", "rtpengine"), "WEB_PORT": ("web",), "CME_PUBLIC_URL": ("web",),
+    "SIP_DOMAIN": ("web", "kamailio"), "SIP_PUBLIC_IP": ("rtpengine",), "KAMAILIO_LOG_LEVEL": ("kamailio",),
+    "SIP_GW_NAME": ("web", "kamailio", "rtpengine"), "SIP_PUBLIC_DOMAIN": ("web", "kamailio", "rtpengine"),
+    "SMTP_HOST": ("web", "asterisk", "recorder"), "SMTP_PORT": ("web", "asterisk", "recorder"),
+    "SMTP_USER": ("web", "asterisk", "recorder"), "SMTP_PASSWORD": ("web", "asterisk", "recorder"),
+    "SMTP_FROM": ("web", "asterisk", "recorder"), "VERWALTUNG_NETZE": ("web",),
+    "PUSH_ZENTRALE_URL": ("web", "relay"), "VM_WHISPER_MODEL": ("whisper",), "WHISPER_URL": ("asterisk", "recorder"),
+}
+# Vorgaben der Compose-Datei (${K:-wert}): Ein fehlender Schlüssel gilt mit diesem Wert
+UMGEBUNG_STANDARD = {"WEB_PORT": "8080", "SMTP_PORT": "587", "SIP_DOMAIN": "anlage.local", "KAMAILIO_LOG_LEVEL": "2",
+                     "VM_WHISPER_MODEL": "small", "PUSH_ZENTRALE_URL": "https://push.wiederhol.de"}
+UMGEBUNG_GEHEIM = ("SMTP_PASSWORD",)               # nie in einer Antwort
+WHISPER_MODELLE = ("tiny", "base", "small", "medium", "large-v3")
+# Ports, die die Anlage auf dem Host selbst belegt (Compose, Kamailio und rtpengine im Host-Netz): nicht für WEB_PORT
+FESTE_PORTE = ((80, 80), (443, 443), (5060, 5080), (9091, 9091), (9095, 9095), (40000, 40399))
+UMGEBUNG_LAUFEN = 10            # s nach up -d: dann müssen die betroffenen Dienste laufen (zweimal geprüft)
 KERN = ("web", "asterisk", "kamailio", "rtpengine", "relay", "traefik", "agent")   # ohne Profil, laufen immer
 VOLUMES = ("config", "softphone", "kamailio", "asterisk", "spool")       # in die Sicherung, Aufnahmen nicht
 BILDER = ("cme-web", "cme-voicemail", "cme-kamailio", "cme-rtpengine", "cme-push-relay", "cme-recorder")
@@ -190,6 +212,113 @@ def env_setzen(p, werte):
         aus.append(z)
     aus += [f"{k}={w}" for k, w in offen.items()]
     _atomar_schreiben(p, ("\n".join(aus) + "\n").encode(), 0o600)
+
+
+_HOSTNAME = re.compile(r"(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*")
+
+
+def _ipv4(w, leer_ok=False):
+    import ipaddress
+    if not w and leer_ok:
+        return ""
+    try:
+        ip = ipaddress.IPv4Address(w)
+    except ValueError:
+        raise ValueError("keine IPv4-Adresse")
+    if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_reserved or ip.is_link_local:
+        raise ValueError("Adresse nicht verwendbar")
+    return str(ip)
+
+
+def _hostname(w, leer_ok=True):
+    w = w.lower()
+    if not w and leer_ok:
+        return ""
+    if not _HOSTNAME.fullmatch(w):
+        raise ValueError("kein gültiger Name")
+    return w
+
+
+def _port(w, unten=1):
+    if not re.fullmatch(r"\d{1,5}", w) or not unten <= int(w) <= 65535:
+        raise ValueError(f"Port muss eine Zahl von {unten} bis 65535 sein")
+    return str(int(w))
+
+
+def _url(w):
+    if not w:
+        return ""
+    teile = urllib.parse.urlsplit(w)
+    if teile.scheme not in ("http", "https") or not teile.hostname or " " in w or teile.query or teile.fragment:
+        raise ValueError("Adresse muss mit http:// oder https:// beginnen")
+    try:
+        _ipv4(teile.hostname)
+    except ValueError:
+        _hostname(teile.hostname, leer_ok=False)
+    try:
+        teile.port
+    except ValueError:
+        raise ValueError("ungültiger Port")
+    return w.rstrip("/")
+
+
+def umgebung_pruefen(k, v):
+    """Prüft und normalisiert einen Wert für die .env (ValueError mit deutschem Text). Für Agent und cme-web."""
+    if k not in UMGEBUNG_ERLAUBT:
+        raise ValueError("Schlüssel nicht erlaubt")
+    if isinstance(v, bool) or not isinstance(v, (str, int)):
+        raise ValueError("ungültiger Wert")
+    w = str(v)
+    _wert_schreiben(w)                    # Zeilenumbruch, Hochkomma
+    if k not in UMGEBUNG_GEHEIM:
+        w = w.strip()
+    if k == "HOST_IP":
+        return _ipv4(w)
+    if k == "SIP_PUBLIC_IP":
+        return _ipv4(w, leer_ok=True)
+    if k == "WEB_PORT":
+        w = _port(w, 1024)
+        if any(a <= int(w) <= b for a, b in FESTE_PORTE):
+            raise ValueError("Port wird von der Anlage selbst benutzt")
+        return w
+    if k == "SMTP_PORT":
+        return _port(w)
+    if k in ("CME_PUBLIC_URL", "PUSH_ZENTRALE_URL", "WHISPER_URL"):
+        return _url(w)
+    if k == "SIP_DOMAIN":
+        if not w:
+            raise ValueError("darf nicht leer sein")
+        try:
+            return _ipv4(w)
+        except ValueError:
+            return _hostname(w, leer_ok=False)
+    if k in ("SIP_GW_NAME", "SIP_PUBLIC_DOMAIN", "SMTP_HOST"):
+        return _hostname(w)
+    if k == "SMTP_FROM":
+        if w and "@" not in w:
+            raise ValueError("keine E-Mail-Adresse")
+        return w
+    if k == "KAMAILIO_LOG_LEVEL":
+        if not re.fullmatch(r"-?\d", w) or not -5 <= int(w) <= 3:
+            raise ValueError("Stufe von -5 bis 3")
+        return str(int(w))
+    if k == "VM_WHISPER_MODEL":
+        if w not in WHISPER_MODELLE:
+            raise ValueError("Modell: " + ", ".join(WHISPER_MODELLE))
+        return w
+    if k == "VERWALTUNG_NETZE":
+        netze = [n.strip() for n in w.split(",") if n.strip()]
+        if netze:
+            import traefik_dyn              # gleiche Prüfung wie für Traefik und cme-web
+            traefik_dyn._pruefen(netze)
+        return ",".join(netze)
+    return w                               # SMTP_USER, SMTP_PASSWORD: frei (ohne Zeilenumbruch und Hochkomma)
+
+
+def umgebung_wirksam(env):
+    """Werte der erlaubten Schlüssel, wie die Dienste sie sehen (fehlend = Vorgabe der Compose-Datei)"""
+    return {k: env.get(k) if env.get(k) not in (None, "") or k not in UMGEBUNG_STANDARD else UMGEBUNG_STANDARD[k]
+            for k in UMGEBUNG_ERLAUBT}
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -359,6 +488,7 @@ class Agent:
         self._auffrischen_fehler = -1e9          # Zeitpunkt des letzten Fehlschlags (monotonic)
         self._anlegen = threading.Lock()       # Prüfen und Anlegen von Update/Zurück in einem Schritt
         self._eingegriffen = False             # Update hat Compose-Datei oder .env schon geändert
+        self._umgebung_werte = {}              # Auftrags-ID → Werte (nur im Speicher: Kennwort nie in auftraege.json)
         self.aktiv = None                      # ID des laufenden Auftrags
         self._auftraege = self._auftraege_laden()
         threading.Thread(target=self._arbeiter, name="auftraege", daemon=True).start()
@@ -464,8 +594,11 @@ class Agent:
             self._speichern()
 
     def auftrag_anlegen(self, art, **felder):
+        werte = felder.pop("_werte", None)       # nur im Speicher (Kennwort)
         a = {"id": uuid.uuid4().hex[:12], "art": art, "zustand": "wartet", "schritte": [], "meldung": "",
              "angelegt": _jetzt(), **felder}
+        if werte is not None:
+            self._umgebung_werte[a["id"]] = werte
         with self._daten:
             self._auftraege.append(a)
             self._speichern()
@@ -957,6 +1090,8 @@ class Agent:
                 nur("PUT")
                 return self._module_setzen(self._koerper(environ))
             if pfad == "/umgebung":
+                if methode == "GET":
+                    return 200, self._umgebung_lesen()
                 nur("PUT")
                 return self._umgebung_setzen(self._koerper(environ))
             if pfad == "/versionen":
@@ -1057,29 +1192,79 @@ class Agent:
             return status[0], dict(status[1], module=an)
         return self._exklusiv(arbeit)
 
+    def _umgebung_lesen(self):
+        werte = umgebung_wirksam(env_lesen(self.env_datei))
+        return {"werte": {k: (v or "") for k, v in werte.items() if k not in UMGEBUNG_GEHEIM and k != "WHISPER_URL"},
+                "gesetzt": {k: bool(werte.get(k)) for k in UMGEBUNG_GEHEIM}}
+
     def _umgebung_setzen(self, daten):
-        if not daten:
+        """Prüft alle Werte (400), lässt unveränderte weg (alles gleich: 200 ohne Neustart) und legt sonst einen
+        Auftrag an (202): cme-web wird dabei neu erzeugt, die Oberfläche verfolgt den Auftrag."""
+        if not isinstance(daten, dict) or not daten:
             return 400, {"fehler": "Keine Werte"}
         werte = {}
         for k, v in daten.items():
             if k not in UMGEBUNG_ERLAUBT:
                 return 400, {"fehler": f"Schlüssel nicht erlaubt: {k}"}
-            if isinstance(v, bool) or not isinstance(v, (str, int)):
-                return 400, {"fehler": f"Ungültiger Wert für {k}"}
             try:
-                _wert_schreiben(str(v))
-                if k == "VERWALTUNG_NETZE" and str(v).replace(",", "").strip():
-                    import traefik_dyn              # gleiche Prüfung wie für Traefik und cme-web
-                    traefik_dyn._pruefen(str(v).split(","))
+                werte[k] = umgebung_pruefen(k, v)
             except ValueError as e:
                 return 400, {"fehler": f"{k}: {e}"}
-            werte[k] = str(v)
+        jetzt = umgebung_wirksam(env_lesen(self.env_datei))
+        geaendert = {k: w for k, w in werte.items() if (jetzt.get(k) or "") != w}
+        if not geaendert:
+            return 200, {"ok": True, "geaendert": []}
+        with self._anlegen:
+            a = self.auftrag_anlegen("umgebung", schluessel=list(geaendert), _werte=geaendert)
+        return 202, {"auftrag": a["id"]}
 
-        def arbeit():
-            env_setzen(self.env_datei, werte)
-            dienste = self._dienste_ohne_agent(env_lesen(self.env_datei))
-            return self._ausfuehren(self.compose("up", "-d", *dienste), "Start")
-        return self._exklusiv(arbeit)
+    def _auftrag_umgebung(self, a):
+        """.env setzen, betroffene Dienste neu, cme-web gesund und die betroffenen Dienste laufen; sonst alte .env
+        zurück und erneut up -d (falsche HOST_IP, belegter WEB_PORT …)."""
+        aid = a["id"]
+        werte = self._umgebung_werte.pop(aid, None)
+        if werte is None:
+            raise Fehler("Werte verloren (Agent neu gestartet), bitte erneut speichern.")
+        alt = self.env_datei.read_bytes()
+        self._schritt(aid, "Einstellungen schreiben: " + ", ".join(werte))
+        env_setzen(self.env_datei, werte)
+        env = env_lesen(self.env_datei)
+        dienste = self._dienste_ohne_agent(env)
+        betroffen = [d for d in dict.fromkeys(x for k in werte for x in UMGEBUNG_DIENSTE.get(k, ())) if d in dienste]
+        self._schritt(aid, "Dienste neu: " + ", ".join(betroffen))
+        rc, out = self.docker(self.compose("up", "-d", *dienste))
+        grund = f"Start fehlgeschlagen: {_ende(out, 300)}" if rc != 0 else ""
+        if not grund and not self._gesund_warten(aid):
+            grund = "cme-web meldet sich nicht"
+        if not grund:
+            grund = self._laufen_pruefen(aid, betroffen, env)
+        if not grund:
+            return
+        self._schritt(aid, "Zurücknehmen")
+        _atomar_schreiben(self.env_datei, alt, 0o600)
+        rc2, out2 = self.docker(self.compose("up", "-d", *self._dienste_ohne_agent(env_lesen(self.env_datei))))
+        nach = "" if rc2 == 0 else f" Neustart mit den alten Werten fehlgeschlagen: {_ende(out2, 200)}"
+        raise Fehler(f"{grund}. Änderung zurückgenommen.{nach}")
+
+    def _laufen_pruefen(self, aid, dienste, env):
+        """Zweimal im Abstand die betroffenen Dienste: laufen und starten nicht neu (Kamailio und rtpengine im Host-Netz
+        scheitern an einer falschen HOST_IP erst beim Binden). Leer = in Ordnung, sonst Grund."""
+        if not dienste:
+            return ""
+        self._schritt(aid, "Prüfen, ob die Dienste laufen")
+        vorher = None
+        for _ in range(2):
+            self.schlafen(UMGEBUNG_LAUFEN / 2)
+            try:
+                stand = {d["dienst"]: d for d in self._dienste_status(env)}
+            except (Fehler, ValueError) as e:
+                return f"Zustand der Dienste nicht lesbar: {e}"
+            schlecht = [d for d in dienste if (stand.get(d) or {}).get("zustand") != "running"
+                        or (vorher and stand[d].get("neustarts") != vorher[d].get("neustarts"))]
+            if schlecht:
+                return "Dienst startet nicht: " + ", ".join(schlecht)
+            vorher = stand
+        return ""
 
 
 class _Methode(Exception):
