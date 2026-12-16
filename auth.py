@@ -176,7 +176,10 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
 
     def eigener_hash() -> str:
         from db import open_db
-        return str(open_db(einmal_dir).get("anmeldung", {}).get("hash", "") or "")
+        try:
+            return str(open_db(einmal_dir).get("anmeldung", {}).get("hash", "") or "")
+        except Exception:      # Ordner fehlt, Datenbank unlesbar: kein eigenes Passwort bekannt
+            return ""
 
     def einmal_pruefen(pw: str) -> bool | None:
         """True/False = Passwort stimmt (nicht); None = es gibt noch gar keins. Wirkt nur im Einmal-Modus."""
@@ -285,6 +288,8 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
                 return jsonify(ok=False, error="Das bisherige Passwort stimmt nicht."), 403
             if len(neu) < PASSWORT_MIN:
                 return jsonify(ok=False, error=f"Das neue Passwort braucht mindestens {PASSWORT_MIN} Zeichen."), 400
+            if secrets.compare_digest(neu.encode("utf-8"), alt.encode("utf-8")):
+                return jsonify(ok=False, error="Das neue Passwort muss sich vom bisherigen unterscheiden."), 400
             from db import open_db
             db = open_db(einmal_dir)
             doc = db.get("anmeldung", {})

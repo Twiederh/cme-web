@@ -50,11 +50,17 @@ EP = "Abcd2345Efgh"
 c = app_mit(cfg).test_client()
 check(login(c, "falsch").status_code == 401, "falsches Passwort 401")
 check(login(c, EP, "root").status_code == 401, "falscher Benutzer 401")
+import base64
+basic = {"Authorization": "Basic " + base64.b64encode(f"admin:{EP}".encode()).decode()}
+check(c.get("/api/daten", headers=basic).status_code == 401, "Basic mit dem Einmal-Passwort 401")
 r = login(c, EP)
 check(r.status_code == 200 and r.get_json()["ok"], "Einmal-Passwort 200")
 check(c.get("/api/auth/info").get_json()["passwort_setzen"] is True, "info.passwort_setzen true")
 r = c.get("/api/daten")
 check(r.status_code == 403 and r.get_json()["error"] == "Bitte zuerst ein eigenes Passwort setzen.", "API gesperrt: 403")
+r = c.get("/")
+check(r.status_code == 302 and r.headers["Location"].endswith("/login?passwort=1"), "GET / mit Einmal-Sitzung: Weiterleitung")
+check(c.post("/api/auth/passwort", json={"alt": EP, "neu": EP}).status_code == 400, "neu = Einmal-Passwort: 400")
 check(c.post("/api/auth/passwort", json={"alt": EP, "neu": "kurz12345"}).status_code == 400, "9 Zeichen: 400")
 check(c.post("/api/auth/passwort", json={"alt": "falsch", "neu": "langes-passwort"}).status_code == 403, "falsches altes Passwort: 403")
 check((cfg / auth.EINMAL_DATEI).exists(), "Datei noch da")
@@ -75,6 +81,8 @@ check(r.status_code == 200 and not r.get_json()["passwort_setzen"], "neues Passw
 check(c2.get("/api/daten").status_code == 200, "danach volle Rechte")
 r = c2.post("/api/auth/passwort", json={"alt": "zehn-zeichen", "neu": "noch-ein-neues"})
 check(r.status_code == 200 and login(app_mit(cfg).test_client(), "noch-ein-neues").status_code == 200, "Passwort ändern")
+r = c2.post("/api/auth/passwort", json={"alt": "noch-ein-neues", "neu": "noch-ein-neues"})
+check(r.status_code == 400 and "unterscheiden" in r.get_json()["error"], "neu = bisheriges: 400")
 
 # Mit CME_WEB_PASS: wie bisher
 cfg2 = Path(tempfile.mkdtemp())
@@ -95,11 +103,17 @@ import cme_web
 os.environ.pop("CME_ANMELDUNG", None)
 os.environ["VM_CONFIG_DIR"] = str(cfg2)
 os.environ["ANLAGE"] = "asterisk"
-check(cme_web._einmal_dir("") is None, "Asterisk ohne Datei und Schalter: kein Einmal-Modus")
+check(cme_web._einmal_dir("") == cfg2, "Asterisk ohne CME_WEB_PASS: immer Einmal-Modus (auch ohne Datei und Hash)")
+os.environ["CME_ANMELDUNG"] = "offen"
+check(cme_web._einmal_dir("") is None, "CME_ANMELDUNG=offen: ausdrücklich ohne")
 os.environ["CME_ANMELDUNG"] = "eigen"
 check(cme_web._einmal_dir("") == cfg2, "CME_ANMELDUNG=eigen: Einmal-Modus")
 check(cme_web._einmal_dir("x") is None, "mit CME_WEB_PASS: nie")
 check(cme_web._einmal_dir("", demo=True) is None, "Demo: nie")
 os.environ["ANLAGE"] = "cme"
 check(cme_web._einmal_dir("") is None, "ANLAGE=cme: nie")
+
+# Ordner fehlt: kein Absturz, Login 401
+c = app_mit(Path(tempfile.gettempdir()) / "gibt-es-nicht" / "x").test_client()
+check(login(c, "irgendwas").status_code == 401, "Ordner fehlt: Login 401")
 print("alles ok")
