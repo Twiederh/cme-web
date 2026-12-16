@@ -75,10 +75,54 @@ for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}):
     assert not any('"&enc=" +' in z for z in r["route[PUSH]"])     # nie der rohe Wert der App
     assert not any("&enc=" in z for z in r["route[PUSH_CANCEL]"])
 
-    # SIP-Adressen von außen sind abgeschaltet: die erste Anweisung ist die Ablehnung
-    for n in ("FROM_EXT", "FROM_EXT_CONF", "TO_EXT_OUT", "CME_TO_EXT") if "WITH_EXT" in gesetzt else ():
+    # Konferenzen von draußen und Rückruf über das *9-Kürzel gibt es ohne CME nicht: zuerst die Ablehnung
+    for n in ("FROM_EXT_CONF", "CME_TO_EXT") if "WITH_EXT" in gesetzt else ():
         assert r[f"route[{n}]"][0].startswith('sl_send_reply("403"'), n
         assert r[f"route[{n}]"][1] == "exit;", n
+
+    # GERAET_HDR entfernt auch die Kopfzeilen für Adressen (nur Kamailio setzt sie, Review-Fokus 1)
+    for h in ("X-CME-Ziel", "X-CME-Adresse"):
+        assert f'remove_hf("{h}");' in weg, h
+    # Asterisk -> Gerät: Adresse des Anrufers draußen als From für die Apps, Kopfzeile nicht weitergeben
+    assert 'remove_hf("X-CME-Adresse");' in cme
+    i = cme.index('remove_hf("X-CME-Adresse");')
+    assert any(z.startswith("uac_replace_from(") for z in cme[i:]), "From aus X-CME-Adresse"
+    # das Gerät setzt X-CME-Geraet erst nach der Entscheidung „nach draußen“: geht nie hinaus
+    assert app.index('append_hf("X-CME-Geraet: $var(geraet)\\r\\n");') > max(
+        j for j, z in enumerate(app) if "route(TO_EXT_OUT);" in z) if "WITH_EXT" in gesetzt else True
+
+    # SIP-Adressen von draußen und nach draußen (WITH_EXT): über Asterisk bzw. direkt hinaus
+    if "WITH_EXT" in gesetzt:
+        aus = r["route[FROM_OUTSIDE]"]
+        ext = r["route[FROM_EXT]"]
+        out = r["route[TO_EXT_OUT]"]
+        for inhalt, n in ((ext, "FROM_EXT"), (out, "TO_EXT_OUT")):
+            assert not inhalt[0].startswith('sl_send_reply("403"'), n
+            assert not any("Adressen von draussen sind abgeschaltet" in z for z in inhalt), n
+        # FROM_OUTSIDE: Kopfzeilen des Anrufers weg, bevor es zu Asterisk geht
+        g = aus.index("route(GERAET_HDR);")
+        assert g < aus.index("route(FROM_EXT);")
+        assert g > max(j for j, z in enumerate(aus) if z == "route(DOMAIN_PRUEFEN);"), "erst die Domain"
+        # FROM_EXT: feste Extension adresse bei Asterisk, Ziel und Adresse in Kopfzeilen
+        text_ext = "\n".join(ext)
+        assert '$ru = "sip:adresse@${CME_IP}:${CME_PORT}";' in ext
+        assert any(z.startswith('append_hf("X-CME-Ziel: ') for z in ext)
+        assert any(z.startswith('append_hf("X-CME-Adresse: ') for z in ext)
+        assert '$du = "sip:${CME_IP}:${CME_PORT};transport=udp";' in ext
+        assert 't_on_failure("FROM_APP");' in ext and "route(RELAY);" in ext
+        assert "direction=ext direction=int" in text_ext
+        assert "remove_hf(\"Replaces\");" in ext and "record_route();" in ext
+        # Ziel nur Ziffern, Adresse nur aus harmlosen Zeichen (wird zum From für die Apps)
+        assert '$var(num) =~ "^[0-9]+$"' in text_ext
+        # kein *9-Kürzel und kein XN: ohne CME
+        for n in ("FROM_EXT", "FROM_CME", "FROM_APP"):
+            assert not any("XN:" in z or '"*9"' in z or "\\*9" in z or "*9" in z for z in r[f"route[{n}]"]), n
+        # nach draußen: interne Kopfzeilen weg, sonst wie mit CME (Domain-Prüfung, Absender, TLS)
+        for h in ("X-CME-Geraet", "X-CME-Ziel", "X-CME-Adresse", "Diversion"):
+            assert f'remove_hf("{h}");' in out, h
+        assert out.index("route(DOMAIN_PRUEFEN);") < out.index("route(EXT_OUT_ID);") < out.index("route(RELAY);")
+        # Anrufer draußen (Adresse) darf nicht verbinden (REFER): Asterisk wählte sonst für das Gerät neu
+        assert any("is_method(\"REFER\") && $var(extsock)" in z for z in dlg)
 
 # --- Domain-Regeln (alle Betriebsarten mit Zugang von außen) ---
 for gesetzt in ({"WITH_EXT"}, {"WITH_ASTERISK", "WITH_EXT"}, set(), {"WITH_ASTERISK"}):
