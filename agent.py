@@ -9,8 +9,9 @@ Einziger Prozess mit Zugriff auf Docker. HTTP auf Port 9095 im internen Netz, je
   POST /neustart/<dienst>       docker compose restart <dienst>
   PUT  /module {"an": [...]}    COMPOSE_PROFILES setzen, up -d --remove-orphans
   PUT  /umgebung {k: v}         nur Schlüssel aus UMGEBUNG_ERLAUBT, danach up -d
-  GET  /versionen               Commits auf main mit allen Images (≤ 20)
-  POST /update {"version": sha} Auftrag: Sicherung, Compose-Datei, IMAGE_TAG, pull, up -d, /healthz; sonst zurück
+  GET  /versionen[?frisch=1]    Commits auf main mit allen Images (≤ 20), 10 min zwischengespeichert
+  POST /update {"version": sha} Auftrag (Antwort sofort): main und Images prüfen, Sicherung, Compose-Datei,
+                                IMAGE_TAG, pull, up -d, /healthz; sonst zurück. Läuft schon Update/Zurück: 409
   POST /zurueck                 Auftrag: vorige Version samt Sicherung von vor dem Update einspielen
   GET  /sicherungen, POST /sicherung
   GET  /auftrag/<id>
@@ -48,8 +49,8 @@ from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 DIENSTE = ("web", "asterisk", "kamailio", "rtpengine", "relay", "sprache", "recorder", "whisper", "agent")
 MODULE = {"sprache": "sprache", "aufzeichnung": "recorder", "abschrift": "whisper"}
-UMGEBUNG_ERLAUBT = ("SIP_DOMAIN", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN", "CME_PUBLIC_URL", "SMTP_HOST", "SMTP_PORT",
-                    "SMTP_USER", "SMTP_PASSWORD", "SMTP_FROM", "WHISPER_URL")
+UMGEBUNG_ERLAUBT = ("SIP_DOMAIN", "CME_PUBLIC_URL", "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD",
+                    "SMTP_FROM", "WHISPER_URL")
 KERN = ("web", "asterisk", "kamailio", "rtpengine", "relay", "agent")   # ohne Profil, laufen immer
 VOLUMES = ("config", "softphone", "kamailio", "asterisk", "spool")       # in die Sicherung, Aufnahmen nicht
 BILDER = ("cme-web", "cme-voicemail", "cme-kamailio", "cme-rtpengine", "cme-push-relay", "cme-recorder")
@@ -90,6 +91,10 @@ EINSPIELEN_SH = ("set -e\n"
                  "  mv /q/config/sicherung.db /q/config/cme-web.db\n"
                  "  rm -f /q/config/cme-web.db-wal /q/config/cme-web.db-shm\n"
                  "fi\n")
+
+# Sicherung im kurzlebigen Container (root): Archiv nur für root lesbar, es enthält .env mit allen Geheimnissen.
+# $1 = Name der Sicherung.
+SICHERN_SH = 'umask 077 && exec tar -czf "/z/$1" -C /q .'
 
 SICHERUNG_NAME = re.compile(r"\d{8}-\d{6}-[0-9a-z]{1,12}\.tar\.gz")
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -235,18 +240,21 @@ FEHLER_GILT = 60
 
 
 def registry_pruefen(prefix, name, tag):
-    """Gibt es <prefix>/<name>:<tag>? ghcr.io anonym mit Token, andere Registries (Tests) ohne Anmeldung."""
+    """Gibt es <prefix>/<name>:<tag>? ghcr.io anonym mit Token, andere Registries (Tests) ohne Anmeldung.
+    Nur 404 heißt „fehlt“ (False). 401, 403, 429, 5xx und Netzfehler sind Fehler („Registry nicht erreichbar“):
+    Sonst würde etwa eine Ratenbegrenzung still eine Version aus der Liste nehmen. Fehler gelten 60 s je Host."""
     host, _, pfad = prefix.partition("/")
     fehler = _REGISTRY_FEHLER.get(host)
     if fehler and time.monotonic() - fehler[0] < FEHLER_GILT:
-        raise fehler[1]
+        raise Fehler(fehler[1])
     try:
         return _registry_abfragen(host, pfad, name, tag)
-    except urllib.error.HTTPError:
-        raise
+    except urllib.error.HTTPError as e:
+        grund = f"Registry nicht erreichbar (HTTP {e.code})"
     except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
-        _REGISTRY_FEHLER[host] = (time.monotonic(), e)
-        raise
+        grund = f"Registry nicht erreichbar ({getattr(e, 'reason', None) or e})"
+    _REGISTRY_FEHLER[host] = (time.monotonic(), grund)
+    raise Fehler(grund)
 
 
 def _registry_abfragen(host, pfad, name, tag):
@@ -257,23 +265,22 @@ def _registry_abfragen(host, pfad, name, tag):
                                  "application/vnd.docker.distribution.manifest.list.v2+json",
                                  "application/vnd.docker.distribution.manifest.v2+json",
                                  "application/vnd.oci.image.manifest.v1+json"))}
+    if host == "ghcr.io":
+        token, zeit = _REGISTRY_TOKEN.get(repo, ("", 0.0))
+        if not token or time.monotonic() - zeit > TOKEN_GILT:
+            req = urllib.request.Request(f"https://ghcr.io/token?scope=repository:{repo}:pull",
+                                         headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                token = json.loads(r.read())["token"]
+            _REGISTRY_TOKEN[repo] = (token, time.monotonic())
+        kopf["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(f"{schema}://{host}/v2/{repo}/manifests/{tag}", headers=kopf, method="HEAD")
     try:
-        if host == "ghcr.io":
-            token, zeit = _REGISTRY_TOKEN.get(repo, ("", 0.0))
-            if not token or time.monotonic() - zeit > TOKEN_GILT:
-                req = urllib.request.Request(f"https://ghcr.io/token?scope=repository:{repo}:pull",
-                                             headers={"User-Agent": UA})
-                with urllib.request.urlopen(req, timeout=20) as r:
-                    token = json.loads(r.read())["token"]
-                _REGISTRY_TOKEN[repo] = (token, time.monotonic())
-            kopf["Authorization"] = "Bearer " + token
-        req = urllib.request.Request(f"{schema}://{host}/v2/{repo}/manifests/{tag}", headers=kopf, method="HEAD")
         with urllib.request.urlopen(req, timeout=20):
             return True
     except urllib.error.HTTPError as e:
-        if 400 <= e.code < 500:
+        if e.code == 404:
             return False
-        _REGISTRY_FEHLER[host] = (time.monotonic(), e)
         raise
 
 
@@ -322,12 +329,21 @@ class Agent:
         self.ordner = self.ziel / "agent"
         self.auftraege_datei = self.ordner / "auftraege.json"
         self.vorige_datei = self.ordner / "vorige.json"
-        self.ordner.mkdir(parents=True, exist_ok=True)
-        self.sicherungen.mkdir(parents=True, exist_ok=True)
+        # Sicherungen und Auftragsdaten enthalten Geheimnisse (.env): nur für root, auch wenn es sie schon gibt.
+        for ordner in (self.ordner, self.sicherungen):
+            ordner.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(ordner, 0o700)
+        for p in self.sicherungen.iterdir():
+            if p.is_file() and not p.is_symlink():
+                os.chmod(p, 0o600)
         self._sperre = threading.Lock()        # alles, was Dienste oder Dateien der Anlage ändert
         self._daten = threading.Lock()         # Auftragsliste
         self._schlange = queue.Queue()
         self._versionen = (0.0, None)
+        self._auffrischen = None               # Thread, der die Versionsliste für /status holt
+        self._auffrischen_sperre = threading.Lock()
+        self._anlegen = threading.Lock()       # Prüfen und Anlegen von Update/Zurück in einem Schritt
+        self._eingegriffen = False             # Update hat Compose-Datei oder .env schon geändert
         self.aktiv = None                      # ID des laufenden Auftrags
         self._auftraege = self._auftraege_laden()
         threading.Thread(target=self._arbeiter, name="auftraege", daemon=True).start()
@@ -452,9 +468,9 @@ class Agent:
                 finally:
                     self.aktiv = None
 
-    def _nachfolger_starten(self):
+    def _nachfolger_starten(self, aid):
         """Kurzlebiger Container des neuen Images ersetzt den Agent (`agent.py --nachfolger`). Er wartet 3 s,
-        bis dahin ist der Auftrag abgeschlossen und gespeichert."""
+        bis dahin ist der Auftrag abgeschlossen und gespeichert. Scheitert der Start, steht es im Auftrag."""
         env = env_lesen(self.env_datei)
         ziel = str(self.ziel)
         rc, out = self.docker(["run", "-d", "--rm", "--user", "0",
@@ -462,6 +478,9 @@ class Agent:
                                "-e", f"CME_ZIEL={ziel}", self._bild(env), "python3", "agent.py", "--nachfolger"])
         if rc != 0:
             print("Nachfolger des Agents nicht gestartet:", _ende(out), file=sys.stderr)
+            self._schritt(aid, f"Agent nicht erneuert: {_ende(out, 200)}")
+            self._aendern(aid, meldung="Die Dienste laufen mit der neuen Version, der Dienste-Agent noch mit der alten. "
+                                       "Erneuern: install.sh erneut ausführen.")
 
     # -- Sicherung -------------------------------------------------------------------------------------------
 
@@ -506,13 +525,14 @@ class Agent:
         for v in VOLUMES:
             args += ["-v", f"{PROJEKT}_{v}:/q/{v}:ro"]
         args += ["-v", f"{self.env_datei}:/q/.env:ro", "-v", f"{self.compose_datei}:/q/docker-compose.yml:ro",
-                 "-v", f"{self.sicherungen}:/z", bild, "tar", "-czf", f"/z/{name}", "-C", "/q", "."]
+                 "-v", f"{self.sicherungen}:/z", bild, "sh", "-c", SICHERN_SH, "sh", name]
         rc2, out = self.docker(args)
         if rc == 0:
             self.docker(self.compose("exec", "-T", "web", "rm", "-f", SICHERUNG_DB))
         if rc2 != 0:
             (self.sicherungen / name).unlink(missing_ok=True)
             raise Fehler(f"Sicherung fehlgeschlagen: {_ende(out)}")
+        os.chmod(self.sicherungen / name, 0o600)
         self._aufraeumen()
         return name
 
@@ -585,25 +605,64 @@ class Agent:
         name = self._sicherung_anlegen(a["id"])
         self._aendern(a["id"], sicherung=name)
 
+    def _auf_main(self, sha):
+        """Steht der Commit auf main? Erst in der zwischengespeicherten Versionsliste, sonst in einer frisch geholten
+        Liste der Commits (nur GitHub, ohne Registry)."""
+        zeit, liste = self._versionen
+        if liste is not None and time.monotonic() - zeit <= VERSIONEN_CACHE and any(v["sha"] == sha for v in liste):
+            return True
+        try:
+            daten = json.loads(self.github(versionen_adresse()))
+        except Exception as e:  # noqa: BLE001
+            raise Fehler(f"Versionen nicht abrufbar: {e}")
+        return isinstance(daten, list) and any(isinstance(c, dict) and c.get("sha") == sha for c in daten)
+
     def _auftrag_update(self, a):
         aid, sha = a["id"], a["version"]
         alt_tag = env_lesen(self.env_datei).get("IMAGE_TAG", "")
+        self._schritt(aid, "Version prüfen")
+        if not self._auf_main(sha):
+            raise Fehler("Unbekannte Version (nicht auf main)")
         self._schritt(aid, "Images prüfen")
         try:
             fehlt = [b for b in BILDER if not self.registry(b, sha)]
+        except Fehler:
+            raise
         except Exception as e:  # noqa: BLE001
             raise Fehler(f"Registry nicht erreichbar: {e}")
         if fehlt:
             raise Fehler("Für diese Version fehlen Images: " + ", ".join(fehlt))
         name = self._sicherung_anlegen(aid)
         vorher = self._vorige()
-        # Zwischenstand vor dem ersten Eingriff: Stirbt der Agent ab hier, spielt er beim Start die Sicherung ein.
-        self._vorige_schreiben({"tag": alt_tag, "sicherung": name, "version": sha, "unterbrochen": True})
+        self._eingegriffen = False
         try:
+            # Zwischenstand vor dem ersten Eingriff: Stirbt der Agent ab hier, spielt er beim Start die Sicherung ein.
+            self._vorige_schreiben({"tag": alt_tag, "sicherung": name, "version": sha, "unterbrochen": True})
             self._update_ausfuehren(aid, sha, alt_tag, name)
         except Fehler:
             self._vorige_schreiben(vorher)
             raise
+        except Exception as e:  # noqa: BLE001 – unerwartet (OSError …): nicht halb umgestellt stehen lassen
+            traceback.print_exc()
+            raise Fehler(self._nach_ausnahme(aid, e, sha, alt_tag, name, vorher))
+
+    def _nach_ausnahme(self, aid, e, sha, alt_tag, name, vorher):
+        """Unerwartete Ausnahme im Update nach der Sicherung: Wurde schon eingegriffen, sofort zurückspielen wie bei
+        einem Fehler. Der Zwischenstand bleibt nie auf „unterbrochen“ (sonst spielte der Agent bei jedem Start ein)."""
+        if not self._eingegriffen:
+            self._vorige_schreiben(vorher)
+            return f"Interner Fehler: {e}. Es wurde nichts geändert, Version bleibt {alt_tag[:7]}."
+        self._schritt(aid, f"Zurück auf {alt_tag[:7]}")
+        try:
+            self._einspielen(aid, name)
+            wieder = self._gesund_warten(aid)
+        except Exception as e2:  # noqa: BLE001
+            self._vorige_schreiben({"tag": alt_tag, "sicherung": name, "version": sha, "unterbrochen": False})
+            return (f"Interner Fehler: {e}. Sicherung {name} nicht zurückgespielt: {e2}. "
+                    "„Zurück zur vorigen Version“ versucht es erneut.")
+        self._vorige_schreiben(vorher)
+        return (f"Interner Fehler: {e}. Sicherung {name} zurückgespielt, Version {alt_tag[:7]}"
+                + ("." if wieder else ", cme-web meldet sich aber nicht."))
 
     def _update_ausfuehren(self, aid, sha, alt_tag, name):
         self._schritt(aid, "Compose-Datei laden")
@@ -614,6 +673,7 @@ class Agent:
         if b"services:" not in inhalt:
             raise Fehler("Compose-Datei der Version ist unbrauchbar")
         alt_compose = self.compose_datei.read_bytes()
+        self._eingegriffen = True
         _atomar_schreiben(self.compose_datei, inhalt)
         env_setzen(self.env_datei, {"IMAGE_TAG": sha})
         self._schritt(aid, "Images laden")
@@ -632,7 +692,7 @@ class Agent:
             self._vorige_schreiben({"tag": alt_tag, "sicherung": name, "version": sha, "unterbrochen": False})
             self._version_merken(sha)
             self._schritt(aid, "Agent erneuern")
-            self._nachfolger_starten()
+            self._nachfolger_starten(aid)
             return
         self._schritt(aid, f"Zurück auf {alt_tag[:7]}")
         try:
@@ -658,18 +718,34 @@ class Agent:
         self._version_merken(vorige.get("tag", ""))
         gesund = self._gesund_warten(aid)
         self._schritt(aid, "Agent erneuern")
-        self._nachfolger_starten()
+        self._nachfolger_starten(aid)
         if not gesund:
             raise Fehler("Vorige Version eingespielt, cme-web meldet sich aber nicht")
 
     # -- Abfragen --------------------------------------------------------------------------------------------
 
     def versionen_holen(self, frisch=False):
+        """Versionsliste; 10 min aus dem Zwischenspeicher, frisch nur auf ausdrücklichen Wunsch (Knopf)."""
         zeit, liste = self._versionen
         if frisch or liste is None or time.monotonic() - zeit > VERSIONEN_CACHE:
             liste = versionen(self.github, self.registry, BILDER)
             self._versionen = (time.monotonic(), liste)
         return liste
+
+    def _versionen_im_hintergrund(self):
+        """Für /status: abgelaufene Liste in einem Thread holen, die Antwort wartet nicht darauf (GitHub und Registry
+        können lange brauchen)."""
+        with self._auffrischen_sperre:
+            if self._auffrischen and self._auffrischen.is_alive():
+                return
+
+            def holen_():
+                try:
+                    self.versionen_holen()
+                except Exception as e:  # noqa: BLE001
+                    print("Versionen nicht abrufbar:", e, file=sys.stderr)
+            self._auffrischen = threading.Thread(target=holen_, name="versionen", daemon=True)
+            self._auffrischen.start()
 
     def _dienste_status(self, env):
         rc, out = self.docker(self.compose("ps", "-a", "--format", "json"))
@@ -715,12 +791,12 @@ class Agent:
             aus["dienste"] = self._dienste_status(env)
         except (Fehler, ValueError) as e:
             aus["dienste_fehler"] = str(e)
-        try:
-            liste = self.versionen_holen()
-            if liste and liste[0]["sha"] != tag:
-                aus["neuer"] = liste[0]
-        except Exception as e:  # noqa: BLE001 – Status geht auch ohne GitHub
-            aus["versionen_fehler"] = str(e)
+        zeit, liste = self._versionen
+        if liste is None or time.monotonic() - zeit > VERSIONEN_CACHE:
+            aus["versionen_laden"] = True
+            self._versionen_im_hintergrund()
+        if liste and liste[0]["sha"] != tag:
+            aus["neuer"] = liste[0]
         return aus
 
     # -- HTTP ------------------------------------------------------------------------------------------------
@@ -806,8 +882,9 @@ class Agent:
                 return self._umgebung_setzen(self._koerper(environ))
             if pfad == "/versionen":
                 nur("GET")
+                frisch = urllib.parse.parse_qs(environ.get("QUERY_STRING", "")).get("frisch") == ["1"]
                 try:
-                    liste = self.versionen_holen(frisch=True)
+                    liste = self.versionen_holen(frisch=frisch)
                 except Exception as e:  # noqa: BLE001
                     return 502, {"fehler": f"Versionen nicht abrufbar: {e}"}
                 return 200, {"versionen": liste, "aktuell": env_lesen(self.env_datei).get("IMAGE_TAG", "")}
@@ -818,19 +895,15 @@ class Agent:
                     return 400, {"fehler": "Version muss ein vollständiger Commit-SHA sein"}
                 if sha == env_lesen(self.env_datei).get("IMAGE_TAG"):
                     return 400, {"fehler": "Diese Version läuft bereits."}
-                try:
-                    bekannt = {v["sha"] for v in self.versionen_holen(frisch=True)}
-                except Exception as e:  # noqa: BLE001
-                    return 502, {"fehler": f"Versionen nicht abrufbar: {e}"}
-                if sha not in bekannt:
-                    return 400, {"fehler": "Unbekannte Version"}
-                return 202, {"auftrag": self.auftrag_anlegen("update", version=sha)["id"]}
+                # main und Images prüft der Auftrag: Die Antwort kommt sofort, ein Zeitlimit von cme-web lässt
+                # keinen Auftrag zurück, von dem die Oberfläche nichts weiß.
+                return self._versionsauftrag("update", version=sha)
             if pfad == "/zurueck":
                 nur("POST")
                 vorige = self._vorige()
                 if not vorige or not (self.sicherungen / vorige.get("sicherung", "")).is_file():
                     return 409, {"fehler": "Keine vorige Version mit Sicherung vorhanden"}
-                return 202, {"auftrag": self.auftrag_anlegen("zurueck")["id"]}
+                return self._versionsauftrag("zurueck")
             if pfad == "/sicherungen":
                 nur("GET")
                 liste = []
@@ -850,6 +923,16 @@ class Agent:
         except _Methode:
             return 405, {"fehler": "Methode nicht erlaubt"}
         return 404, {"fehler": "Unbekannter Aufruf"}
+
+    def _versionsauftrag(self, art, **felder):
+        """Update oder Zurück anlegen, außer eines wartet oder läuft schon (zweiter Klick): dann 409."""
+        with self._anlegen:
+            with self._daten:
+                offen = any(a.get("art") in ("update", "zurueck") and a.get("zustand") in ("wartet", "läuft")
+                            for a in self._auftraege)
+            if offen:
+                return 409, {"fehler": "Ein Update oder Zurück läuft bereits."}
+            return 202, {"auftrag": self.auftrag_anlegen(art, **felder)["id"]}
 
     def _ausfuehren(self, args, was):
         rc, out = self.docker(args)
