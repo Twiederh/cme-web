@@ -32,6 +32,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -44,6 +45,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 import pushenc
+import zentrale
 
 log = logging.getLogger("relay")
 
@@ -73,6 +75,18 @@ class Config:
     # Leer = <RELAY_DATA_DIR>/fcm/firebase-sa.json (cme-web legt die Datei dort ab, wie den APNs-Schlüssel)
     fcm_sa_path: str = os.getenv("FCM_SERVICE_ACCOUNT", "")
     fcm_project: str = os.getenv("FCM_PROJECT", "softphone-3f8d8")
+    # Rolle: "oertlich" (wie bisher, neben Kamailio) oder "zentral" (zentraler Push-Dienst, zentrale.py)
+    rolle: str = os.getenv("RELAY_ROLLE", "") or "oertlich"
+    # Zentraler Push-Dienst, an den der oertliche Relay ohne eigenen APNs-Schluessel weiterreicht
+    zentrale_url: str = os.getenv("PUSH_ZENTRALE_URL", "")
+    # Nur fuer Tests: APNs-Attrappe statt der Apple-Hosts (leer = Apple)
+    apns_url: str = os.getenv("APNS_URL", "")
+    # Rolle zentral: Pushes je Installation und gleitender Minute, Tage bis ein Token ohne Push frei wird
+    limit_minute: int = int(os.getenv("RELAY_LIMIT_MINUTE", "120"))
+    token_tage: int = int(os.getenv("RELAY_TOKEN_TAGE", "90"))
+    # Rolle zentral: Absender, deren X-Forwarded-For gilt (Reverse-Proxy davor)
+    proxy_netze: list = field(default_factory=lambda: [n.strip() for n in os.getenv(
+        "RELAY_PROXY_NETZE", "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8").split(",") if n.strip()])
 
     def secret(self) -> str:
         """Local-Push-Secret: aus cme-web (Datei im Volume), sonst aus der Umgebung."""
@@ -466,11 +480,15 @@ class APNs:
         self._jwt = (now, self.keys.version, tok)
         return tok
 
+    def _basis(self, sandbox: bool) -> str:
+        if self.cfg.apns_url:
+            return self.cfg.apns_url.rstrip("/")
+        return "https://api.sandbox.push.apple.com" if sandbox else "https://api.push.apple.com"
+
     async def send_voip(self, token: str, call: dict, sandbox: bool) -> tuple[int, str]:
-        host = "api.sandbox.push.apple.com" if sandbox else "api.push.apple.com"
         payload = voip_payload(call)
         r = await self.client.post(
-            f"https://{host}/3/device/{token}",
+            f"{self._basis(sandbox)}/3/device/{token}",
             json=payload,
             headers={
                 "authorization": f"bearer {self._token()}",
@@ -485,7 +503,6 @@ class APNs:
     async def send_app(self, token: str, payload: dict, sandbox: bool, alert: bool = True,
                        collapse: str = "") -> tuple[int, str]:
         """Normaler Push an die App (Topic = Bundle-ID): Mitteilung (alert) oder still (background)."""
-        host = "api.sandbox.push.apple.com" if sandbox else "api.push.apple.com"
         headers = {
             "authorization": f"bearer {self._token()}",
             "apns-topic": self.cfg.apns_bundle_id,
@@ -495,7 +512,7 @@ class APNs:
         }
         if collapse:
             headers["apns-collapse-id"] = collapse[:64]
-        r = await self.client.post(f"https://{host}/3/device/{token}", json=payload, headers=headers)
+        r = await self.client.post(f"{self._basis(sandbox)}/3/device/{token}", json=payload, headers=headers)
         return r.status_code, r.text
 
 
@@ -726,8 +743,13 @@ async def main():
         level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
     cfg = Config()
-    hub = LocalPushHub(cfg)
     apns = APNs(cfg)
+    if cfg.rolle == "zentral":
+        if not apns.configured:
+            log.warning("APNs nicht konfiguriert – der zentrale Dienst antwortet bis dahin mit 503.")
+        await zentrale.dienst(cfg, apns)
+        return
+    hub = LocalPushHub(cfg)
 
     if not cfg.secret():
         log.warning("Kein Local-Push-Secret – jeder im Netz kann sich als Gerät anmelden! (cme-web, Tab Softphone)")
@@ -747,4 +769,6 @@ async def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["installation"]:
+        sys.exit(zentrale.cli(sys.argv[1:], Config()))
     asyncio.run(main())
