@@ -11,6 +11,9 @@ ANSCHLUESSE = {"21": "Thomas", "22": "Küche", "23": "Büro"}
 GRUPPEN = {"30": ["21", "22"]}
 GERAETE = {"LABa": "21", "LABb": "21", "LABc": "22", "LABd": "23"}
 TELEFONE = {"LABgig": "21"}
+# Adressen <name>@anlage.test (Tab Benutzer, Abläufe D). notruf zeigt absichtlich auf 110: Ein Anruf von draußen
+# darf trotzdem nie den Notruf erreichen (Ablauf D7).
+ADRESSEN = {"anna@anlage.test": "21", "notruf@anlage.test": "110"}
 
 
 def ruf(methode: str, pfad: str, daten=None, schluessel: str = "") -> dict:
@@ -43,6 +46,10 @@ def einrichten() -> tuple[str, dict[str, tuple[str, str]]]:
         for name, nr in liste.items():
             if name not in haben:
                 ruf("POST", "/api/phoneapp/mobiles", {"name": name, "dn": nr, "art": art})
+    benutzer = {u["key"]: u["numbers"] for u in ruf("GET", "/api/users")["users"]}
+    for adresse, nr in ADRESSEN.items():
+        if benutzer.get(adresse) != [nr]:
+            ruf("PUT", f"/api/users/{adresse}", {"numbers": [nr]})
     for _ in range(60):                       # Asterisk braucht beim ersten Start etwas
         if not ruf("GET", "/api/anlage")["meldung"]:
             break

@@ -8,6 +8,8 @@ services:
     image: python:3.12-slim
     command: sleep infinity
     init: true
+    # Domains der Gegenstelle (Abläufe D) für Kamailio (teilt sich diesen Netzwerkraum): DNS der Gegenstelle
+    dns: ["${NETZ:-172.30.77}.32"]
     networks:
       anlage:
         ipv4_address: ${NETZ:-172.30.77}.20
@@ -21,6 +23,8 @@ services:
     ports: !reset []
     environment:
       CME_WEB_USER: ""
+      SIP_PUBLIC_DOMAIN: anlage.test      # Adressen <name>@anlage.test (Abläufe D)
+      SIP_GW_NAME: sip.anlage.test
       MENUE_SPRACHE_ERSATZ: "6"   # kein Internet für die Stimmen: 6 s Stille statt Piper (Sätze 1 s), Sprechen
                                   # während der Ansage bricht sie hörbar früher ab (Ablauf M10)
   anlage-asterisk:
@@ -34,11 +38,19 @@ services:
     image: anlagetest-kamailio
     container_name: !reset null
     network_mode: !override service:netz
+    # Zugang von außen (WITH_EXT, Abläufe D): selbstsigniertes Zertifikat für sip.anlage.test bei jedem Start
+    entrypoint: ["sh", "-c", "mkdir -p /tls && openssl req -x509 -newkey rsa:2048 -nodes -days 3 -subj /CN=sip.anlage.test -keyout /tls/key.pem -out /tls/cert.pem 2>/dev/null && exec /usr/local/bin/kamailio-entrypoint"]
+    environment:
+      SIP_PUBLIC_DOMAIN: anlage.test
+      SIP_GW_NAME: sip.anlage.test
+      TLS_CERT_DIR: /tls
   anlage-rtpengine:
     build: ./rtpengine
     image: anlagetest-rtpengine
     container_name: !reset null
     network_mode: !override service:netz
+    environment:
+      SIP_PUBLIC_IP: ${HOST_IP}        # Schnittstelle "ext" für Anrufe nach/von draußen (Abläufe D), ohne DNS-Abfrage
   anlage-relay:
     build: ./push-relay
     image: anlagetest-relay
@@ -66,6 +78,21 @@ services:
     networks:
       anlage:
         ipv4_address: ${NETZ:-172.30.77}.30
+  gegenstelle:                  # Gegenstelle draußen per TLS (Abläufe D): fremd.test, gesperrt.test, a.gesperrt.test, badgesperrt.test
+    image: anlagetest-asterisk
+    entrypoint: ["sh", "/gegenstelle/start.sh"]
+    environment:
+      AMI_SECRET: ${AMI_SECRET}
+      ANLAGE_IP: ${HOST_IP}
+      TZ: Europe/Berlin
+      DNS_NAMEN: "anlage.test=${HOST_IP},sip.anlage.test=${HOST_IP},fremd.test=${NETZ:-172.30.77}.32,gesperrt.test=${NETZ:-172.30.77}.32,a.gesperrt.test=${NETZ:-172.30.77}.32,badgesperrt.test=${NETZ:-172.30.77}.32"
+    dns: ["${NETZ:-172.30.77}.32"]
+    volumes:
+      - ./tests/anlage/gegenstelle:/gegenstelle:ro
+    depends_on: [anlage-asterisk]
+    networks:
+      anlage:
+        ipv4_address: ${NETZ:-172.30.77}.32
   sprache:                      # Spracherkennung (Vosk), aus dem cme-web-Image, Adresse wie im Stack (.12)
     image: anlagetest-web
     container_name: !reset null
@@ -93,6 +120,7 @@ services:
       ASTERISK: ${NETZ:-172.30.77}.10
       AMT: ${NETZ:-172.30.77}.30
       FREMD: ${NETZ:-172.30.77}.31
+      GEGENSTELLE: ${NETZ:-172.30.77}.32
       SPRACHE: ${NETZ:-172.30.77}.12:9091
       AMT_KENNWORT: ${AMI_SECRET}
       PYTHONDONTWRITEBYTECODE: "1"

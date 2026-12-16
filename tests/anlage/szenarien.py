@@ -2651,6 +2651,277 @@ def r9_raum_ueber_leitung(lab):
         raeume_weg()
 
 
+# ---------- Domain-Regeln und Adressen ohne CME, gegen die Gegenstelle draußen per TLS (gegenstelle/) ----------
+
+GEGEN = os.environ.get("GEGENSTELLE", "")
+BOESE = "boese@boese.test"                 # gefälschte X-CME-Adresse (Ablauf D6)
+
+
+def gegen(*aktionen: str) -> str:
+    """AMI-Aktionen an die Gegenstelle, Ergebnis: alles, was sie antwortet"""
+    with socket.create_connection((GEGEN, 5038), 5) as s:
+        s.sendall("".join(a + "\r\n\r\n" for a in (
+            f"Action: Login\r\nUsername: gegen\r\nSecret: {os.environ['AMT_KENNWORT']}\r\nEvents: off", *aktionen,
+            "Action: Logoff")).encode())
+        out = b""
+        while data := s.recv(65536):
+            out += data
+    return out.decode("utf-8", "replace")
+
+
+def gegen_befehl(b: str) -> str:
+    return "\n".join(z.removeprefix("Output: ") for z in gegen(f"Action: Command\r\nCommand: {b}").splitlines())
+
+
+def gegen_gesehen() -> list[list[str]]:
+    """Anrufe der Anlage bei der Gegenstelle: [Request-URI, To, From, PAI, X-CME-Geraet, X-CME-Ziel, X-CME-Adresse]"""
+    zeilen = [z.partition("/gegen/")[2] for z in gegen_befehl("database show gegen").splitlines()]
+    return [w.split("|") for _, w in sorted((int(k), w.strip()) for k, _, w in (z.partition(":") for z in zeilen if z))]
+
+
+def gegen_wert(schluessel: str) -> str:
+    """Wert aus der AstDB der Gegenstelle (Familie ruf), "" wenn nicht da"""
+    m = re.search(r"^Value: (.*?)\r?$", gegen_befehl(f"database get ruf {schluessel}"), re.M)
+    return m[1] if m else ""
+
+
+def gegen_gespraeche() -> int:
+    return sum("PJSIP/" in z for z in gegen_befehl("core show channels concise").splitlines())
+
+
+def gegen_auflegen() -> None:
+    gegen("Action: Hangup\r\nChannel: /^(Local|PJSIP)//")
+    warten(lambda: gegen_gespraeche() == 0, "Gegenstelle hängt noch", 5)
+
+
+def gegen_ruft(name: str, von: str = "anlage", ziel: str = "", adresse: str = "") -> None:
+    """Gegenstelle ruft <name>@anlage.test als bob@fremd.test (von="gesperrt": bob@a.gesperrt.test) und spielt nach
+    dem Annehmen Echo; ziel/adresse: gefälschte X-CME-Ziel/X-CME-Adresse"""
+    variablen = [f"VON={von}"] + [f"__ZIELKOPF={ziel}"] * bool(ziel) + [f"__ADRKOPF={adresse}"] * bool(adresse)
+    gegen(f"Action: Originate\r\nChannel: Local/ruf-{name}@raus\r\nApplication: Echo\r\nAsync: true\r\nTimeout: 40000\r\n"
+          "CallerID: <bob>" + "".join(f"\r\nVariable: {v}" for v in variablen))
+
+
+def kamailio_rpc(methode: str, *params) -> object:
+    r = urllib.request.Request(f"http://{HOST_IP}:5069/RPC", method="POST", headers={"Content-Type": "application/json"},
+                               data=json.dumps({"jsonrpc": "2.0", "method": methode, "params": list(params), "id": 1}).encode())
+    with urllib.request.urlopen(r, timeout=5) as a:
+        return json.loads(a.read()).get("result")
+
+
+def alias_tabelle() -> dict[str, str]:
+    """htable alias in Kamailio: Name -> Wert"""
+    out: dict[str, str] = {}
+
+    def lauf(x):
+        if isinstance(x, dict):
+            if "name" in x and "value" in x:
+                out[str(x["name"])] = str(x["value"])
+            for v in x.values():
+                lauf(v)
+        elif isinstance(x, list):
+            for v in x:
+                lauf(v)
+    lauf(kamailio_rpc("htable.dump", "alias"))
+    return out
+
+
+def regel(modus: str = "alle", liste: list[str] | None = None) -> None:
+    """Domain-Regel speichern (wie die Karte) und warten, bis Kamailio sie hat (lädt alle 20 s)"""
+    liste = liste or []
+    r = ruf("PUT", "/api/domains", {"modus": modus, "liste": liste})
+    check(r.get("modus") == modus and r.get("liste") == liste, f"Regel nicht gespeichert: {r}")
+    soll = {f"@x={e}" for e in liste} | ({"@m"} if modus != "alle" else set())
+
+    def da() -> bool:
+        t = alias_tabelle()
+        return ({k for k in t if k == "@m" or k.startswith("@x=")} == soll and t.get("@m", "alle") == modus
+                and t.get("anna") == "21" and t.get("notruf") == "110")
+    warten(da, f"Kamailio übernimmt die Regel {modus} {liste} nicht", 45)
+
+
+def anlage_anrufe() -> int:
+    """Kanäle, die Asterisk der Anlage bisher angelegt hat ("… calls processed")"""
+    r = ami("Command", Command="core show channels count")
+    return int(re.search(r"(\d+) calls? processed", r.get("Output", "")).group(1))
+
+
+def adresslauf(mit_amt: bool = False):
+    """Abläufe D: Regel vorher und nachher „alle“, AstDB der Gegenstelle leer; mit_amt: Leitungen wie in den
+    Abläufen A (110 und Nummern nach draußen gingen ans simulierte Amt)"""
+    def deko(f):
+        def lauf(lab):
+            if mit_amt:
+                leitungen_anlegen()
+            warten(lambda: gegen_gespraeche() == 0, "bei der Gegenstelle läuft noch ein Gespräch")
+            gegen_befehl("database deltree gegen")
+            gegen_befehl("database deltree ruf")
+            regel()
+            try:
+                return f(lab)
+            finally:
+                regel()
+        lauf.__name__ = f.__name__
+        return scenario(lauf)
+    return deko
+
+
+def nicht_erlaubt(p: Phone, adresse: str) -> None:
+    """Wahl von adresse: 403 „Domain nicht erlaubt“, die Gegenstelle sieht nichts"""
+    vorher = len(gegen_gesehen())
+    d = p.call(adresse)
+    check(d.wait_state("ended", 8), f"{adresse} nicht abgelehnt ({d.state})")
+    check(d.status == 403 and "Domain nicht erlaubt" in d.antwort, f"{adresse}: {d.antwort or d.status}")
+    check(len(gegen_gesehen()) == vorher, f"{adresse} kam bei der Gegenstelle an")
+
+
+def hinaus(p: Phone, adresse: str, domain: str = "fremd.test") -> None:
+    """Wahl von adresse kommt bei der Gegenstelle an (Echo), dann auflegen"""
+    d = waehlen(p, adresse)
+    g = gegen_gesehen()[-1]
+    check(f"@{domain}" in g[1].lower(), f"{adresse}: die Gegenstelle sieht To {g[1]}")
+    echo(d, f"{adresse}: ")
+    d.hangup()
+    warten(lambda: gegen_gespraeche() == 0, f"{adresse}: Gespräch bei der Gegenstelle bleibt", 5)
+
+
+def eingehend(lab, *geraete: Phone, name: str = "anna", **w) -> list:
+    """Gegenstelle ruft name@anlage.test: alle geraete klingeln, Absender bob@fremd.test, keine Kopfzeilen X-CME-*"""
+    gegen_ruft(name, **w)
+    rufe = [p.wait_incoming(8) for p in geraete]
+    check(all(rufe), f"nicht alle Geräte klingeln ({[p.device for p, r in zip(geraete, rufe) if not r]})")
+    for r in rufe:
+        von = r.invite.header("from")
+        check("<sip:bob@fremd.test>" in von, f"{r.phone.device}: Absender {von}")
+        check(not [k for k, _ in r.invite.headers if k.startswith("x-cme")], f"{r.phone.device}: Kopfzeilen X-CME-* "
+              f"{[k for k, _ in r.invite.headers if k.startswith('x-cme')]}")
+    return rufe
+
+
+@adresslauf()
+def d1_adresse_hinaus(lab):
+    """App 21 (Adresse anna@anlage.test) wählt bob@fremd.test, Modus „alle“: über TLS zur Gegenstelle, Ton in beide
+    Richtungen, Absender anna@anlage.test, keine internen Kopfzeilen nach draußen"""
+    a = lab.phone("LABa")
+    hinaus(a, "bob@fremd.test")
+    uri, to, von, pai, *intern = gegen_gesehen()[-1]
+    check("bob@fremd.test" in uri, f"Request-URI {uri}")
+    check("<sip:anna@anlage.test>" in von and "<sip:anna@anlage.test>" in pai, f"Absender: From {von}, PAI {pai}")
+    check(intern == ["", "", ""], f"interne Kopfzeilen nach draußen: {intern}")
+
+
+@adresslauf()
+def d2_nur_andere_domain(lab):
+    regel("nur", ["anderes.test"])
+    nicht_erlaubt(lab.phone("LABa"), "bob@fremd.test")
+
+
+@adresslauf()
+def d3_ausser_unterdomains(lab):
+    """„*.gesperrt.test“ sperrt nur Unterdomains (nicht gesperrt.test, nicht badgesperrt.test); Schreibweise
+    (Groß/klein, Punkt am Ende) ändert nichts; „nur“ mit leerer Liste sperrt alles Fremde"""
+    a = lab.phone("LABa")
+    regel("ausser", ["*.gesperrt.test"])
+    for adresse in ("x@a.gesperrt.test", "x@A.Gesperrt.TEST", "x@A.Gesperrt.TEST."):
+        nicht_erlaubt(a, adresse)
+    hinaus(a, "bob@fremd.test")
+    hinaus(a, "x@gesperrt.test", "gesperrt.test")
+    hinaus(a, "x@badgesperrt.test", "badgesperrt.test")
+    regel("ausser", ["fremd.test"])
+    for adresse in ("bob@fremd.test", "Bob@Fremd.TEST", "Bob@Fremd.TEST."):
+        nicht_erlaubt(a, adresse)
+    regel("nur", ["fremd.test"])
+    hinaus(a, "Bob@Fremd.TEST")
+    nicht_erlaubt(a, "x@gesperrt.test")
+    for adresse, erlaubt in (("bob@Fremd.TEST.", True), ("x@a.gesperrt.test", False)):
+        r = ruf("POST", "/api/domains/pruefen", {"adresse": adresse})
+        check(r["erlaubt"] is erlaubt, f"Prüfen {adresse}: {r}")
+    regel("nur", [])
+    nicht_erlaubt(a, "bob@fremd.test")
+
+
+@adresslauf()
+def d4_von_draussen(lab):
+    """Gegenstelle ruft anna@anlage.test (Alias auf 21): beide Apps klingeln mit Absender bob@fremd.test, Ton in beide
+    Richtungen. Nach draußen kein Name und keine Nummer des Anschlusses (Antwort, Folgeanfragen)"""
+    a, b = lab.phone("LABa"), lab.phone("LABb")
+    gegen_befehl("pjsip set history clear")
+    gegen_befehl("pjsip set history on")
+    ra, rb = eingehend(lab, a, b)
+    ra.answer()
+    check(rb.wait_state("ended"), "LABb klingelt weiter")
+    echo(ra)
+    time.sleep(2)                                  # Folgeanfragen der Anlage (Connected Line) abwarten
+    kanal = next((z.partition(": ")[2] for z in gegen("Action: CoreShowChannels").splitlines()
+                  if z.startswith("Channel: PJSIP/")), "")
+    check(kanal, "die Gegenstelle hat kein Gespräch")
+    verbunden = "|".join(re.search(r"^Value: (.*?)\r?$", gegen(f"Action: Getvar\r\nChannel: {kanal}\r\n"
+                                                                f"Variable: CONNECTEDLINE({x})"), re.M)[1]
+                         for x in ("name", "num"))
+    ra.hangup()
+    warten(lambda: gegen_wert("ende").startswith("ANSWER"), f"Gegenstelle: {gegen_wert('ende')}", 5)
+    gegen_befehl("pjsip set history off")
+    verlauf = [gegen_befehl(f"pjsip show history entry {n}") for n in
+               re.findall(r"^\s*(\d+)\s", gegen_befehl("pjsip show history"), re.M)]
+    check(verlauf, "kein SIP-Verlauf bei der Gegenstelle")
+    for text in (gegen_wert("pai"), gegen_wert("rpid"), verbunden, *verlauf):
+        for intern in ("Thomas", "sip:21@", "sip:22@", "X-CME", "<sip:21>"):
+            check(intern not in text, f"nach draußen: {intern!r} in {text[:600]!r}")
+    check("anna@anlage.test" in gegen_wert("pai"), f"PAI der Antwort: {gegen_wert('pai')!r}")
+    return f"ok, verbunden mit {verbunden!r}"
+
+
+@adresslauf()
+def d5_von_gesperrter_domain(lab):
+    a, b = lab.phone("LABa"), lab.phone("LABb")
+    regel("ausser", ["*.gesperrt.test"])
+    vorher = anlage_anrufe()
+    gegen_ruft("anna", von="gesperrt")
+    warten(lambda: gegen_wert("ende"), "die Gegenstelle bekommt keine Antwort", 10)
+    check("403" in gegen_wert("ende") and "Domain nicht erlaubt" in gegen_wert("ende"),
+          f"Gegenstelle: {gegen_wert('ende')}")
+    niemand_klingelt(a, b, sekunden=2)
+    check(anlage_anrufe() == vorher, "Asterisk hat einen Kanal angelegt")
+    eingehend(lab, a, b)                           # Gegenprobe: aus fremd.test klingelt es
+    gegen_auflegen()
+
+
+@adresslauf(mit_amt=True)
+def d6_gefaelschte_kopfzeilen(lab):
+    """X-CME-Ziel/X-CME-Adresse von draußen oder von einem Gerät: zählen nie, nichts geht zum Notruf oder Amt"""
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    for ziel, adresse in (("110", ""), ("110", BOESE), ("", BOESE)):
+        rufe = eingehend(lab, a, b, ziel=ziel, adresse=adresse)
+        gegen_auflegen()
+        check(all(r.wait_state("ended") for r in rufe), "nach dem Auflegen klingelt es weiter")
+    for extra in (("X-CME-Ziel: 110",), ("X-CME-Ziel: 110", f"X-CME-Adresse: {BOESE}")):
+        dc = c.call("21", extra=extra)
+        ra = a.wait_incoming()
+        check(ra, f"21 klingelt nicht ({dc.status})")
+        check("sip:22@" in ra.invite.header("from") and BOESE not in ra.invite.header("from"),
+              f"Absender {ra.invite.header('from')}")
+        dc.hangup()
+        check(ra.wait_state("ended"), "21 klingelt nach dem Auflegen weiter")
+        b.wait_incoming(1)
+    for ziel in ("110", "21"):                     # Extension "adresse" vom Gerät aus: legt auf
+        dc = c.call("adresse", extra=(f"X-CME-Ziel: {ziel}", f"X-CME-Adresse: {BOESE}"))
+        check(dc.wait_state("ended", 5) and dc.status != 200, f"adresse mit Ziel {ziel}: {dc.state}, {dc.status}")
+        niemand_klingelt(a, b, sekunden=1)
+    check(gesehen() == [] and amt_gespraeche() == 0, f"beim Amt angekommen: {gesehen()}")
+
+
+@adresslauf(mit_amt=True)
+def d7_alias_auf_notruf(lab):
+    """notruf@anlage.test zeigt per Alias auf 110: aufgelegt, nichts beim Amt"""
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    gegen_ruft("notruf")
+    warten(lambda: gegen_wert("ende"), "die Gegenstelle bekommt keine Antwort", 10)
+    check(not gegen_wert("ende").startswith("ANSWER"), f"Gegenstelle: {gegen_wert('ende')}")
+    niemand_klingelt(a, c, sekunden=2)
+    check(gesehen() == [] and amt_gespraeche() == 0, f"beim Amt angekommen: {gesehen()}")
+    return f"ok, Gegenstelle: {gegen_wert('ende')}"
+
+
 def anrufen(number: str, dauer: float = 600) -> None:
     lab = Lab()
     try:
