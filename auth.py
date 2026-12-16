@@ -27,6 +27,7 @@ Konfiguration ueber Umgebungsvariablen:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import secrets
 import time
@@ -67,16 +68,48 @@ def load_providers() -> list[dict]:
     return providers
 
 
-def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "") -> dict:
-    """Richtet die Anmeldung ein. Gibt eine kurze Beschreibung der aktiven Verfahren zurueck."""
+EINMAL_DATEI = "einmal-passwort"
+PASSWORT_MIN = 10
+_SCRYPT = dict(n=2**14, r=8, p=1)
+
+
+def passwort_hash(pw: str) -> str:
+    """scrypt-Hash im Format scrypt$<Salz-hex>$<Hash-hex> (16 Byte Salz)"""
+    salz = os.urandom(16)
+    h = hashlib.scrypt(pw.encode("utf-8"), salt=salz, **_SCRYPT)
+    return f"scrypt${salz.hex()}${h.hex()}"
+
+
+def passwort_pruefen(pw: str, h: str) -> bool:
+    try:
+        art, salz, soll = h.split("$")
+        if art != "scrypt":
+            return False
+        ist = hashlib.scrypt(pw.encode("utf-8"), salt=bytes.fromhex(salz), **_SCRYPT)
+        return secrets.compare_digest(ist, bytes.fromhex(soll))
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "",
+               einmal_dir: Path | None = None) -> dict:
+    """Richtet die Anmeldung ein. Gibt eine kurze Beschreibung der aktiven Verfahren zurueck.
+
+    einmal_dir (Konfigurationsordner von cme-web, nur ohne web_pass): Anmeldung mit Einmal-Passwort aus der Datei
+    einmal-passwort, danach mit eigenem Passwort (Hash im Dokument "anmeldung"). Ohne beides kommt niemand lokal hinein."""
     from werkzeug.middleware.proxy_fix import ProxyFix
+
+    einmal = einmal_dir is not None and not web_pass
+    if einmal:
+        einmal_dir = Path(einmal_dir)
+        web_user = web_user or "admin"
 
     providers = load_providers()
     allowed_groups = {g.lower() for g in _split(os.environ.get("OIDC_ALLOWED_GROUPS", ""))}
     allowed_users = {u.lower() for u in _split(os.environ.get("OIDC_ALLOWED_USERS", ""))}
     admin_groups = {g.lower() for g in _split(os.environ.get("CME_ADMIN_GROUPS", "cme-admins"))}
     public_url = os.environ.get("CME_PUBLIC_URL", "").strip().rstrip("/")
-    enabled = bool(providers or web_user)
+    enabled = bool(providers or web_user)   # im Einmal-Modus ist web_user schon gesetzt
 
     secret_key = os.environ.get("CME_SECRET_KEY", "").strip()
     if not secret_key:
@@ -138,7 +171,30 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
             return {"name": web_user, "email": "", "provider": "lokal", "admin": True, "key": web_user.lower()}
         return None
 
+    def einmal_pfad() -> Path:
+        return einmal_dir / EINMAL_DATEI
+
+    def eigener_hash() -> str:
+        from db import open_db
+        try:
+            return str(open_db(einmal_dir).get("anmeldung", {}).get("hash", "") or "")
+        except Exception:      # Ordner fehlt, Datenbank unlesbar: kein eigenes Passwort bekannt
+            return ""
+
+    def einmal_pruefen(pw: str) -> bool | None:
+        """True/False = Passwort stimmt (nicht); None = es gibt noch gar keins. Wirkt nur im Einmal-Modus."""
+        h = eigener_hash()
+        if h:
+            return passwort_pruefen(pw, h)
+        try:
+            soll = einmal_pfad().read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        return bool(soll) and secrets.compare_digest(pw.encode("utf-8"), soll.encode("utf-8"))
+
     def basic_ok() -> bool:
+        if einmal:
+            return False
         a = request.authorization
         return bool(web_user and a and secrets.compare_digest(a.username or "", web_user)
                     and secrets.compare_digest(a.password or "", web_pass))
@@ -163,6 +219,12 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
         if path.startswith(OPEN_PATHS):
             return None
         if current_user() or basic_ok():
+            u = current_user()
+            if einmal and u and u.get("einmal") and not path.startswith("/api/auth/"):
+                # Einmal-Passwort: erst ein eigenes setzen
+                if path.startswith("/api/"):
+                    return jsonify(ok=False, error="Bitte zuerst ein eigenes Passwort setzen."), 403
+                return redirect("/login?passwort=1")
             # Schutz gegen CSRF: aendernde API-Aufrufe nur als JSON (Browser senden das
             # von fremden Seiten nicht ohne CORS-Freigabe).
             # Datei-Uploads (multipart) tragen stattdessen den Kopf X-CME-Request, den fremde
@@ -185,7 +247,7 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
     def auth_info():
         return jsonify(enabled=enabled, local=bool(web_user),
                        providers=[{"name": p["name"], "label": p["label"]} for p in providers],
-                       user=whoami())
+                       user=whoami(), passwort_setzen=bool(einmal and (current_user() or {}).get("einmal")))
 
     @app.get("/api/me")
     def me():
@@ -194,7 +256,16 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
     @app.post("/auth/local")
     def local_login():
         data = request.get_json(silent=True) or {}
-        if web_user and secrets.compare_digest(str(data.get("username", "")), web_user) \
+        if einmal:
+            ok = secrets.compare_digest(str(data.get("username", "")), web_user) \
+                and einmal_pruefen(str(data.get("password", ""))) is True
+            if ok:
+                session.clear()
+                session.permanent = True
+                session["user"] = {"name": web_user, "email": "", "provider": "lokal", "ts": int(time.time()),
+                                   "admin": True, "einmal": not eigener_hash()}
+                return jsonify(ok=True, next=safe_next(data.get("next")), passwort_setzen=not eigener_hash())
+        elif web_user and secrets.compare_digest(str(data.get("username", "")), web_user) \
                 and secrets.compare_digest(str(data.get("password", "")), web_pass):
             session.clear()
             session.permanent = True
@@ -202,6 +273,36 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
             return jsonify(ok=True, next=safe_next(data.get("next")))
         time.sleep(1.0)   # Raten erschweren
         return jsonify(ok=False, error="Benutzername oder Passwort falsch"), 401
+
+    if einmal:
+        @app.post("/api/auth/passwort")
+        def passwort_aendern():
+            """Eigenes Passwort setzen (auch aendern); das Einmal-Passwort wird dabei ungueltig."""
+            data = request.get_json(silent=True) or {}
+            u = current_user()
+            if not u or u.get("provider") != "lokal":
+                return jsonify(ok=False, error="Nicht angemeldet", login="/login"), 401
+            alt, neu = str(data.get("alt", "")), str(data.get("neu", ""))
+            if einmal_pruefen(alt) is not True:
+                time.sleep(1.0)
+                return jsonify(ok=False, error="Das bisherige Passwort stimmt nicht."), 403
+            if len(neu) < PASSWORT_MIN:
+                return jsonify(ok=False, error=f"Das neue Passwort braucht mindestens {PASSWORT_MIN} Zeichen."), 400
+            if secrets.compare_digest(neu.encode("utf-8"), alt.encode("utf-8")):
+                return jsonify(ok=False, error="Das neue Passwort muss sich vom bisherigen unterscheiden."), 400
+            from db import open_db
+            db = open_db(einmal_dir)
+            doc = db.get("anmeldung", {})
+            doc["hash"] = passwort_hash(neu)
+            db.put("anmeldung", doc)
+            try:
+                einmal_pfad().unlink()
+            except FileNotFoundError:
+                pass
+            u = dict(u)
+            u["einmal"] = False
+            session["user"] = u
+            return jsonify(ok=True)
 
     def redirect_uri(name: str) -> str:
         if public_url:

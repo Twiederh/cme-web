@@ -868,6 +868,17 @@ class DemoRouter:
 # Web-App
 # --------------------------------------------------------------------------
 
+def _einmal_dir(web_pass: str, demo: bool = False) -> Path | None:
+    """Konfigurationsordner für die Anmeldung mit Einmal-/eigenem Passwort: im Betrieb ohne CME und ohne CME_WEB_PASS
+    immer (ohne Einmal-Passwort und Hash kommt niemand lokal hinein). Offen nur mit ausdrücklichem CME_ANMELDUNG=offen."""
+    import anlage
+    if demo or web_pass or anlage.betrieb() != "asterisk":
+        return None
+    if os.environ.get("CME_ANMELDUNG", "").strip().lower() == "offen":
+        return None
+    return Path(os.environ.get("VM_CONFIG_DIR", "/data/asterisk"))
+
+
 def create_app(router, web_user: str = "", web_pass: str = "") -> Flask:
     app = Flask(__name__, static_folder=None)
     state = {"cache": None, "cache_ts": 0.0, "dirty": False}
@@ -878,7 +889,8 @@ def create_app(router, web_user: str = "", web_pass: str = "") -> Flask:
         return "ok"
 
     from auth import setup_auth
-    app.config["AUTH"] = setup_auth(app, BASE, web_user, web_pass)
+    einmal_dir = _einmal_dir(web_pass, demo=isinstance(router, DemoRouter))
+    app.config["AUTH"] = setup_auth(app, BASE, web_user, web_pass, einmal_dir=einmal_dir)
 
     @app.errorhandler(InputError)
     def on_input_error(e):

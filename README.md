@@ -202,6 +202,36 @@ Oben im Tab stehen Hinweise, solange etwas fehlt, zum Beispiel eine Notrufleitun
   gegen ein simuliertes Amt, TCP und TLS zum Anbieter noch gar nicht.
 - **Fehlt noch:** Aufzeichnung, Ansagemenüs und Konferenzen ohne CME.
 
+## Installation auf einem eigenen Server
+
+Stand B1 (16.12.): Ein Befehl richtet die Anlage ohne CME auf einem leeren Server ein. Die Verwaltung läuft noch über HTTP auf Port 8080 im LAN. Traefik und Zertifikate kommen mit B2, der Assistent mit B3.
+
+```
+curl -fsSL https://raw.githubusercontent.com/Twiederh/cme-web/main/installation/install.sh | sudo bash
+```
+
+**Voraussetzungen:** Debian 12 oder 13, Ubuntu 22.04 oder 24.04, x86-64, mindestens 2 GB RAM, 10 GB frei unter `/opt`. Docker aus der Distribution (`docker.io`) ohne Compose v2, Snap-Docker und `podman-docker` lehnt das Skript ab; es nennt, was zu entfernen ist. Ohne Docker holt es Docker CE aus dem offiziellen Repository.
+
+**Was das Skript tut:**
+1. Prüft System, Platz und Ports. Belegte Ports nennt es mit dem Prozess und bricht ab: TCP 80, 443, 5060, 5061, 5062, 8080 (bzw. `WEB_PORT`), 8092; UDP 5060, 5062, 5064, 5066, 5068, 5074, 5080; 40000–40399.
+2. Wählt den neuesten Stand von `main`, für den alle Images unter `ghcr.io/twiederh` da sind (Tag = Commit-SHA, nie `latest`).
+3. Legt `/opt/cme-anlage` an (`CME_ZIEL` ändert den Ort): `docker-compose.yml`, `.env` (Zufallsgeheimnisse, Rechte 0600), `version`.
+4. Zieht die Images, legt das Einmal-Passwort ab und startet den Stack (Projekt `cme`, Container `cme-anlage-*`). Es wartet bis zu 5 min auf `/healthz`.
+
+**Erste Anmeldung:** Am Ende nennt das Skript die Adresse (`http://<Server-IP>:8080`) und das Einmal-Passwort (12 Zeichen). Benutzer ist `admin`. Nach der Anmeldung verlangt die Seite ein neues Passwort (mindestens 10 Zeichen); danach ist das Einmal-Passwort ungültig und die Datei gelöscht. Bis dahin sind alle Abfragen außer der Anmeldung gesperrt. Das Passwort steht auch im Protokoll `/var/log/cme-anlage-install.log` (Rechte 0600). Nach der ersten Anmeldung löschen: `rm /var/log/cme-anlage-install.log`.
+
+**Die Verwaltung gehört nicht ins offene Internet.** Solange HTTP ohne Zertifikat läuft, Port 8080 in der Firewall des Anbieters gesperrt lassen und per SSH-Tunnel oder VPN arbeiten. Das Skript warnt bei einer öffentlichen Adresse.
+
+**Zweiter Lauf:** Das Skript lässt sich jederzeit erneut starten. Es repariert und ergänzt, ändert aber weder Geheimnisse in `.env` noch Daten und sucht keine neue Version. Ist das Einmal-Passwort noch nicht ersetzt, nennt es dasselbe erneut. Solange der Dienste-Agent einen Auftrag (Update, Zurück, Sicherung) ausführt, bricht es ab.
+
+**Updates:** Im Tab Anlage, Karte „Dienste und Updates“. Sie zeigt die Version, neuere Stände von `main` (bis zu 10 min alt, „Nach Updates suchen“ fragt neu), die Dienste (Neustart, Protokoll) und die Sicherungen.
+- „Update auf diese Version“ sichert zuerst, spielt dann die neuen Images ein und prüft `/healthz`. Wird die Anlage nicht binnen 5 min gesund, geht sie selbst mit der Sicherung auf die alte Version zurück.
+- „Zurück zur vorigen Version“ spielt die Sicherung von vor dem Update ein. **Was seitdem geändert wurde (Anschlüsse, Nachrichten, Einstellungen), geht dabei verloren. Auch das Passwort von `admin` ist danach wieder das von damals.**
+- Sicherungen liegen in `/opt/cme-anlage/sicherungen/<Datum>-<Zeit>-<sha7>.tar.gz` (Volumes `config softphone kamailio asterisk spool`, dazu `.env` und `docker-compose.yml`; keine Aufnahmen). Die letzten 5 bleiben, dazu die Sicherung des letzten Updates (für „Zurück“). Sie enthalten alle Geheimnisse aus `.env` und sind nur für root lesbar (Ordner 0700, Dateien 0600).
+- Module mit eigenem Container (Spracherkennung, Aufzeichnung, Abschrift) schaltet der Agent über Compose-Profile; eine Oberfläche dafür kommt mit B3.
+
+Laufende Gespräche brechen bei einem Update ab.
+
 ## Ohne Docker (zum Testen auf dem Mac)
 
 ```

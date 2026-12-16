@@ -1,0 +1,502 @@
+"""Installationsskript installation/install.sh: einzelne Schritte über `bash install.sh --nur <funktion>`.
+Start: tests/run.sh test_install_sh
+Ohne Netz und ohne Docker: ip, ss, df, uname, curl und docker sind Attrappen im PATH."""
+import json, os, re, stat, subprocess, sys, tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import agent
+
+SKRIPT = ROOT / "installation" / "install.sh"
+ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
+TMP = Path(tempfile.mkdtemp())
+ATTRAPPEN = TMP / "bin"
+ATTRAPPEN.mkdir()
+
+
+def check(cond, msg):
+    print("✓" if cond else "✗", msg)
+    assert cond, msg
+
+
+def attrappe(name, inhalt):
+    p = ATTRAPPEN / name
+    p.write_text("#!/bin/bash\n" + inhalt)
+    p.chmod(0o755)
+
+
+def lauf(*args, **umgebung):
+    env = {"PATH": f"{ATTRAPPEN}:/usr/local/bin:/usr/bin:/bin", "HOME": str(TMP), "CME_PRUEFUNG_ARCH": "0",
+           "CME_ZIEL": str(TMP / "ziel")}
+    env.update({k: str(v) for k, v in umgebung.items()})
+    return subprocess.run(["bash", str(SKRIPT), "--nur", *args], capture_output=True, text=True, env=env, timeout=60)
+
+
+# --- pruefe_system -------------------------------------------------------------------------------------------
+def os_release(id_, ver, name):
+    p = TMP / f"os-{id_}-{ver}"
+    p.write_text(f'PRETTY_NAME="{name}"\nNAME="{name}"\nVERSION_ID="{ver}"\nID={id_}\n')
+    return p
+
+
+for id_, ver in (("debian", "12"), ("debian", "13"), ("ubuntu", "22.04"), ("ubuntu", "24.04")):
+    r = lauf("pruefe_system", CME_OS_RELEASE=os_release(id_, ver, f"{id_} {ver}"))
+    check(r.returncode == 0, f"pruefe_system: {id_} {ver} unterstützt ({r.stderr.strip()})")
+for id_, ver, name in (("debian", "11", "Debian GNU/Linux 11 (bullseye)"), ("alpine", "3.19.1", "Alpine Linux v3.19"),
+                       ("ubuntu", "20.04", "Ubuntu 20.04.6 LTS")):
+    r = lauf("pruefe_system", CME_OS_RELEASE=os_release(id_, ver, name))
+    check(r.returncode != 0 and f"{name} wird nicht unterstützt" in r.stderr, f"pruefe_system: {name} abgelehnt")
+r = lauf("pruefe_system", CME_OS_RELEASE=TMP / "gibtsnicht")
+check(r.returncode != 0 and "unbekanntes System" in r.stderr, "pruefe_system: ohne os-release abgelehnt")
+
+deb12 = os_release("debian", "12", "Debian GNU/Linux 12 (bookworm)")
+attrappe("uname", 'echo "${UNAME_M:-x86_64}"\n')
+r = lauf("pruefe_system", CME_OS_RELEASE=deb12, CME_PRUEFUNG_ARCH=1, UNAME_M="aarch64")
+check(r.returncode != 0 and "x86-64" in r.stderr, "pruefe_system: arm64 abgelehnt")
+r = lauf("pruefe_system", CME_OS_RELEASE=deb12, CME_PRUEFUNG_ARCH=1, UNAME_M="x86_64")
+check(r.returncode == 0, "pruefe_system: x86-64 angenommen")
+r = lauf("pruefe_system", CME_OS_RELEASE=deb12, UNAME_M="aarch64")
+check(r.returncode == 0, "pruefe_system: CME_PRUEFUNG_ARCH=0 schaltet die Prüfung ab")
+
+# --- pruefe_ressourcen ---------------------------------------------------------------------------------------
+attrappe("df", 'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"\n'
+               'echo "/dev/sda1 50000000 1000 ${DF_FREI:-20000000} 1% /"\n')
+
+
+def meminfo(kb):
+    p = TMP / f"meminfo-{kb}"
+    p.write_text(f"MemTotal:       {kb} kB\nMemFree:          100000 kB\n")
+    return p
+
+
+r = lauf("pruefe_ressourcen", CME_MEMINFO=meminfo(2014000))
+check(r.returncode == 0, f"pruefe_ressourcen: 2 GB und 20 GB frei ok ({r.stderr.strip()})")
+r = lauf("pruefe_ressourcen", CME_MEMINFO=meminfo(1015000))
+check(r.returncode != 0 and "Arbeitsspeicher" in r.stderr, "pruefe_ressourcen: 1 GB abgelehnt")
+r = lauf("pruefe_ressourcen", CME_MEMINFO=meminfo(4000000), DF_FREI=5000000)
+check(r.returncode != 0 and "Zu wenig Platz" in r.stderr, "pruefe_ressourcen: 5 GB frei abgelehnt")
+
+# --- pruefe_ports --------------------------------------------------------------------------------------------
+# ss -Hlntp / -Hlnup: Zeilen aus SS_TCP / SS_UDP (Dateien); docker ps: Anlage läuft, wenn DOCKER_PS gesetzt
+attrappe("ss", 'case "$1" in *t*) f="$SS_TCP" ;; *) f="$SS_UDP" ;; esac\n[ -n "$f" ] && cat "$f"\nexit 0\n')
+attrappe("docker", 'echo "$*" >>"${DOCKER_LOG:-/dev/null}"\n'
+                   'case "$1" in ps) echo "${DOCKER_PS:-}" ;; esac\nexit 0\n')
+
+
+def ss(name, zeilen):
+    p = TMP / f"ss-{name}"
+    p.write_text("".join(z + "\n" for z in zeilen))
+    return p
+
+
+tcp_frei = ss("tcp-frei", ['LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=500,fd=3))',
+                           'LISTEN 0 128 [::]:22 [::]:* users:(("sshd",pid=500,fd=4))'])
+udp_frei = ss("udp-frei", ['UNCONN 0 0 0.0.0.0:68 0.0.0.0:* users:(("dhclient",pid=400,fd=6))'])
+r = lauf("pruefe_ports", SS_TCP=tcp_frei, SS_UDP=udp_frei)
+check(r.returncode == 0, f"pruefe_ports: SSH und DHCP stören nicht ({r.stderr.strip()})")
+
+tcp_nginx = ss("tcp-nginx", ['LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=900,fd=6),("nginx",pid=901,fd=6))',
+                             'LISTEN 0 511 [::]:8080 [::]:* users:(("java",pid=77,fd=9))'])
+udp_rtp = ss("udp-rtp", ['UNCONN 0 0 192.168.1.5:40100 0.0.0.0:* users:(("rtpengine",pid=1200,fd=30))'])
+r = lauf("pruefe_ports", SS_TCP=tcp_nginx, SS_UDP=udp_rtp)
+check(r.returncode != 0, "pruefe_ports: belegte Ports → Abbruch")
+for t in ("TCP 443 (nginx)", "TCP 8080 (java)", "UDP 40100 (rtpengine)", "Ports belegt"):
+    check(t in r.stderr, f"pruefe_ports: Meldung nennt {t}")
+
+# Zweiter Lauf: Anlage läuft, ihre Prozesse sitzen auf den Ports
+tcp_anlage = ss("tcp-anlage", ['LISTEN 0 4096 192.168.1.5:8080 0.0.0.0:* users:(("docker-proxy",pid=3000,fd=4))',
+                               'LISTEN 0 128 192.168.1.5:5062 0.0.0.0:* users:(("kamailio",pid=3100,fd=8))',
+                               'LISTEN 0 128 127.0.0.1:8092 0.0.0.0:* users:(("python3",pid=3200,fd=3))'])
+udp_anlage = ss("udp-anlage", ['UNCONN 0 0 192.168.1.5:5062 0.0.0.0:* users:(("kamailio",pid=3100,fd=7))',
+                               'UNCONN 0 0 192.168.1.5:40000 0.0.0.0:* users:(("rtpengine",pid=3300,fd=40))'])
+r = lauf("pruefe_ports", SS_TCP=tcp_anlage, SS_UDP=udp_anlage, DOCKER_PS="0123456789ab")
+check(r.returncode == 0, f"pruefe_ports: zweiter Lauf, Ports der Anlage ok ({r.stderr.strip()})")
+r = lauf("pruefe_ports", SS_TCP=tcp_anlage, SS_UDP=udp_anlage)
+check(r.returncode != 0 and "UDP 5062 (kamailio)" in r.stderr, "pruefe_ports: ohne laufende Anlage zählt kamailio als fremd")
+r = lauf("pruefe_ports", SS_TCP=tcp_nginx, SS_UDP=udp_anlage, DOCKER_PS="0123456789ab")
+check(r.returncode != 0 and "TCP 443 (nginx)" in r.stderr, "pruefe_ports: fremder Prozess auch beim zweiten Lauf")
+
+# WEB_PORT (Umgebung oder .env) statt 8080
+tcp_8080 = ss("tcp-8080", ['LISTEN 0 511 [::]:8080 [::]:* users:(("java",pid=77,fd=9))'])
+tcp_9000 = ss("tcp-9000", ['LISTEN 0 511 [::]:9000 [::]:* users:(("java",pid=77,fd=9))'])
+r = lauf("pruefe_ports", SS_TCP=tcp_8080, SS_UDP=udp_frei, WEB_PORT=9000)
+check(r.returncode == 0, f"pruefe_ports: WEB_PORT=9000, 8080 darf belegt sein ({r.stderr.strip()})")
+r = lauf("pruefe_ports", SS_TCP=tcp_9000, SS_UDP=udp_frei, WEB_PORT=9000)
+check(r.returncode != 0 and "TCP 9000 (java)" in r.stderr, "pruefe_ports: WEB_PORT=9000 belegt → Abbruch")
+mit_port = TMP / "ziel-port"
+mit_port.mkdir()
+(mit_port / ".env").write_text("WEB_PORT=9000\n")
+r = lauf("pruefe_ports", SS_TCP=tcp_9000, SS_UDP=udp_frei, CME_ZIEL=mit_port)
+check(r.returncode != 0 and "TCP 9000 (java)" in r.stderr, "pruefe_ports: WEB_PORT aus .env")
+r = lauf("pruefe_ports", SS_TCP=tcp_8080, SS_UDP=udp_frei, CME_ZIEL=mit_port)
+check(r.returncode == 0, "pruefe_ports: WEB_PORT aus .env, 8080 frei für anderes")
+r = lauf("pruefe_ports", SS_TCP=tcp_9000, SS_UDP=udp_frei, CME_ZIEL=mit_port, WEB_PORT=8080)
+check(r.returncode != 0 and "TCP 9000" in r.stderr, "pruefe_ports: .env geht vor der Umgebung (die ändert .env nicht)")
+r = lauf("pruefe_ports", SS_TCP=tcp_frei, SS_UDP=udp_frei, WEB_PORT="80x")
+check(r.returncode != 0 and "WEB_PORT" in r.stderr, "pruefe_ports: ungültiger WEB_PORT abgelehnt")
+
+# --- host_ip, freies_netz ------------------------------------------------------------------------------------
+attrappe("ip", 'case "$*" in\n'
+               '  "-4 route get 1.1.1.1") [ -n "$IP_GET" ] && echo "$IP_GET" ;;\n'
+               '  "-4 route show") [ -n "$IP_ROUTEN" ] && cat "$IP_ROUTEN" ;;\n'
+               '  "-4 -o addr show") [ -n "$IP_ADR" ] && cat "$IP_ADR" ;;\n'
+               'esac\nexit 0\n')
+r = lauf("host_ip", IP_GET="1.1.1.1 via 192.168.1.1 dev eth0 src 192.168.1.5 uid 0")
+check(r.returncode == 0 and r.stdout.strip() == "192.168.1.5", f"host_ip: Quelladresse der Standardroute ({r.stdout!r})")
+r = lauf("host_ip", IP_GET="")
+check(r.returncode != 0 and "Standardroute" in r.stderr, "host_ip: ohne Route Abbruch")
+
+
+def datei(name, text):
+    p = TMP / name
+    p.write_text(text)
+    return p
+
+
+routen = datei("routen", "default via 192.168.1.1 dev eth0 proto dhcp src 192.168.1.5 metric 100\n"
+                         "172.17.0.0/16 dev docker0 proto kernel scope link src 172.17.0.1 linkdown\n"
+                         "172.30.0.0/24 dev br-1 proto kernel scope link src 172.30.0.1\n"
+                         "172.30.1.0/24 dev br-2 proto kernel scope link src 172.30.1.1 linkdown\n"
+                         "192.168.1.0/24 dev eth0 proto kernel scope link src 192.168.1.5\n")
+adr = datei("adr", "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n"
+                   "2: eth0    inet 192.168.1.5/24 brd 192.168.1.255 scope global eth0\n"
+                   "7: wg0    inet 172.30.2.5/24 scope global wg0\n")
+r = lauf("freies_netz", IP_ROUTEN=routen, IP_ADR=adr)
+check(r.returncode == 0 and r.stdout.strip() == "172.30.3", f"freies_netz: 172.30.0–2 belegt → 172.30.3 ({r.stdout!r})")
+r = lauf("freies_netz", IP_ROUTEN=datei("routen-leer", "default via 10.0.0.1 dev eth0\n"), IP_ADR=datei("adr-leer", ""))
+check(r.stdout.strip() == "172.30.0", "freies_netz: Standardroute belegt nichts")
+r = lauf("freies_netz", IP_ROUTEN=datei("routen-23", "172.30.0.0/23 dev br-a\nunreachable 172.30.2.0/24\n"),
+         IP_ADR=datei("adr-leer", ""))
+check(r.stdout.strip() == "172.30.3", "freies_netz: /23-Netz belegt zwei, unreachable-Route zählt mit")
+r = lauf("freies_netz", IP_ROUTEN=datei("routen-16", "172.30.0.0/16 dev br-b\n"), IP_ADR=datei("adr-leer", ""))
+check(r.returncode != 0 and "Kein freies Netz" in r.stderr, "freies_netz: 172.30.0.0/16 belegt alles")
+
+# --- schreibe_env --------------------------------------------------------------------------------------------
+ziel = TMP / "ziel"
+SHA1 = "1" * 40
+SHA2 = "2" * 40
+r = lauf("schreibe_env", SHA1, "192.168.1.5", "172.30.3", IMAGE_PREFIX="ghcr.io/twiederh")
+check(r.returncode == 0, f"schreibe_env: erster Lauf ({r.stderr.strip()})")
+env_datei = ziel / ".env"
+check(stat.S_IMODE(env_datei.stat().st_mode) == 0o600, "schreibe_env: Rechte 0600")
+werte = agent.env_lesen(env_datei)
+for k, v in (("IMAGE_TAG", SHA1), ("HOST_IP", "192.168.1.5"), ("NETZ", "172.30.3"), ("SIP_DOMAIN", "192.168.1.5"),
+             ("WEB_PORT", "8080"), ("COMPOSE_PROFILES", ""), ("IMAGE_PREFIX", "ghcr.io/twiederh"),
+             ("CME_ZIEL", str(ziel))):
+    check(werte.get(k) == v, f"schreibe_env: {k}={v!r} ({werte.get(k)!r})")
+geheim = {k: werte.get(k, "") for k in ("AMI_SECRET", "CME_SECRET_KEY", "AGENT_TOKEN")}
+for k, v in geheim.items():
+    check(re.fullmatch(r"[0-9a-f]{64}", v) is not None, f"schreibe_env: {k} 64 Hex-Zeichen")
+check(len(set(geheim.values())) == 3, "schreibe_env: Geheimnisse verschieden")
+check("CME_WEB_PASS" not in werte, "schreibe_env: kein CME_WEB_PASS (Einmal-Passwort-Anmeldung)")
+# Compose verlangt diese Werte (${…:?}); alle da
+compose = (ROOT / "installation" / "docker-compose.yml").read_text()
+for k in sorted(set(re.findall(r"\$\{([A-Z_]+):\?", compose))):
+    check(werte.get(k), f"schreibe_env: Pflichtwert {k} der Compose-Datei gesetzt")
+
+# Zweiter Lauf: Agent hat inzwischen Werte gesetzt (auch mit Hochkommas), ein Schlüssel fehlt
+agent.env_setzen(env_datei, {"SMTP_PASSWORD": "ge heim$#x", "COMPOSE_PROFILES": "sprache", "IMAGE_TAG": SHA2})
+text = env_datei.read_text()
+env_datei.write_text("\n".join(z for z in text.splitlines() if not z.startswith("AGENT_TOKEN=")))  # ohne \n am Ende
+env_datei.chmod(0o644)
+vorher = agent.env_lesen(env_datei)
+r = lauf("schreibe_env", "3" * 40, "10.9.9.9", "172.30.9", IMAGE_PREFIX="ghcr.io/twiederh")
+check(r.returncode == 0, f"schreibe_env: zweiter Lauf ({r.stderr.strip()})")
+nachher = agent.env_lesen(env_datei)
+check(all(nachher[k] == v for k, v in vorher.items()), "schreibe_env: vorhandene Werte unverändert")
+check(nachher["IMAGE_TAG"] == SHA2 and nachher["HOST_IP"] == "192.168.1.5" and nachher["NETZ"] == "172.30.3",
+      "schreibe_env: IMAGE_TAG, HOST_IP, NETZ nicht überschrieben")
+check(nachher["SMTP_PASSWORD"] == "ge heim$#x", "schreibe_env: Wert in Hochkommas bleibt")
+check(re.fullmatch(r"[0-9a-f]{64}", nachher.get("AGENT_TOKEN", "")) is not None, "schreibe_env: fehlender Schlüssel ergänzt")
+zeilen = [z.split("=", 1)[0] for z in env_datei.read_text().splitlines() if "=" in z and not z.startswith("#")]
+check(len(zeilen) == len(set(zeilen)), "schreibe_env: kein Schlüssel doppelt")
+check(stat.S_IMODE(env_datei.stat().st_mode) == 0o600, "schreibe_env: Rechte wieder 0600")
+r = lauf("env_wert", "SMTP_PASSWORD")
+check(r.stdout == "ge heim$#x", f"env_wert liest Werte des Agent ({r.stdout!r})")
+r = lauf("env_wert", "COMPOSE_PROFILES")
+check(r.stdout == "sprache", "env_wert: COMPOSE_PROFILES")
+r = lauf("schreibe_env", "", "", "", CME_ZIEL=TMP / "leer")
+check(r.returncode != 0 and not (TMP / "leer" / ".env").exists(), "schreibe_env: ohne IMAGE_TAG keine halbe .env")
+
+# --- version_schreiben, compose_holen ------------------------------------------------------------------------
+r = lauf("version_schreiben", SHA1)
+zeilen = (ziel / "version").read_text().split("\n")
+check(r.returncode == 0 and zeilen[0] == SHA1 and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d", zeilen[1])
+      and zeilen[2] == "", f"version: \"<sha>\\n<Zeit>\\n\" wie im Agent ({zeilen!r})")
+lauf("version_schreiben", SHA2)
+check((ziel / "version").read_text().startswith(SHA1), "version: zweiter Lauf lässt sie stehen")
+
+quelle = TMP / "quelle"
+(quelle / SHA1).mkdir(parents=True)
+(quelle / SHA1 / "docker-compose.yml").write_text("name: cme\nservices:\n  web: {}\n")
+r = lauf("compose_holen", SHA1, CME_QUELLE=quelle)
+check(r.returncode == 0 and (ziel / "docker-compose.yml").read_text().startswith("name: cme"),
+      "compose_holen: Datei aus CME_QUELLE/<sha>/")
+r = lauf("compose_holen", SHA2, CME_QUELLE=quelle)
+check(r.returncode != 0 and "nicht erreichbar" in r.stderr, "compose_holen: fehlende Version → Abbruch")
+
+# --- einmal_passwort -----------------------------------------------------------------------------------------
+gesehen = set()
+for _ in range(30):
+    r = lauf("einmal_passwort")
+    pw = r.stdout.strip()
+    assert r.returncode == 0 and len(pw) == 12 and all(c in ALPHABET for c in pw), pw
+    gesehen.add(pw)
+check(len(gesehen) == 30, "einmal_passwort: 30 Läufe, 30 verschiedene, alle 12 Zeichen aus dem Alphabet")
+
+# --- waehle_version ------------------------------------------------------------------------------------------
+# curl-Attrappe: Token-Endpunkt von ghcr.io, HEAD auf Manifeste → 200, wenn $FAKE_REG/<repo>/<tag> existiert
+attrappe("curl", 'echo "$*" >>"$CURL_LOG"\n'
+                 'url="${@: -1}"\n'
+                 'case "$url" in\n'
+                 '  https://ghcr.io/token*) echo \'{"token":"t0k"}\' ;;\n'
+                 '  */healthz) [ -n "$HEALTH_KAPUTT" ] && exit 7; exit 0 ;;\n'
+                 '  *) [ -n "$REG_KAPUTT" ] && { echo -n 000; exit 7; }\n'
+                 '     [ -n "$REG_CODE" ] && { echo -n "$REG_CODE"; exit 0; }\n'
+                 '     case "$url" in https://ghcr.io/*) [[ "$*" == *"Authorization: Bearer t0k"* ]] || { echo -n 401; exit 0; } ;; esac\n'
+                 '     pfad="${url#*/v2/}"; repo="${pfad%/manifests/*}"; tag="${pfad##*/manifests/}"\n'
+                 '     if [ -e "$FAKE_REG/$repo/$tag" ]; then echo -n 200; else echo -n 404; fi ;;\n'
+                 'esac\n')
+NEU, MITTE, ALT = "a" * 40, "b" * 40, "c" * 40
+quelle_v = TMP / "quelle-v"
+quelle_v.mkdir()
+(quelle_v / "versionen.json").write_text(json.dumps([
+    {"sha": NEU, "commit": {"message": "neu", "committer": {"date": "2026-12-16T10:00:00Z"}}},
+    {"sha": "kein-sha"},
+    {"sha": MITTE, "commit": {"message": "mitte"}},
+    {"sha": ALT, "commit": {"message": "alt"}},
+]))
+reg = TMP / "reg"
+for name in agent.BILDER:
+    for sha in (MITTE, ALT):
+        (reg / "twiederh" / name).mkdir(parents=True, exist_ok=True)
+        (reg / "twiederh" / name / sha).touch()
+    if name != "cme-recorder":
+        (reg / "twiederh" / name / NEU).touch()
+curl_log = TMP / "curl.log"
+r = lauf("waehle_version", CME_QUELLE=quelle_v, FAKE_REG=reg, CURL_LOG=curl_log, IMAGE_PREFIX="ghcr.io/twiederh")
+check(r.returncode == 0 and r.stdout.strip() == MITTE,
+      f"waehle_version: neuester Commit mit allen Images ({r.stdout.strip()!r}, {r.stderr.strip()})")
+check("cme-recorder fehlt" in r.stderr, "waehle_version: nennt das fehlende Image")
+log = curl_log.read_text()
+check("https://ghcr.io/token?scope=repository:twiederh/cme-web:pull" in log, "waehle_version: anonymes ghcr-Token")
+check(f"https://ghcr.io/v2/twiederh/cme-web/manifests/{MITTE}" in log and " -I " in f" {log} ",
+      "waehle_version: HEAD auf das Manifest")
+check("api.github.com" not in log, "waehle_version: mit CME_QUELLE keine Anfrage an GitHub")
+check(log.count("ghcr.io/token?scope=repository:twiederh/cme-web:pull") == 1, "waehle_version: Token je Repo einmal")
+
+curl_log.write_text("")
+r = lauf("waehle_version", CME_QUELLE=quelle_v, FAKE_REG=TMP / "reg-lokal", CURL_LOG=curl_log,
+         IMAGE_PREFIX="localhost:5000/twiederh", AGENT_REGISTRY_HTTP=1)
+check(r.returncode != 0 and "Keine der letzten 20 Versionen" in r.stderr, "waehle_version: keine vollständige → Abbruch")
+check(f"http://localhost:5000/v2/twiederh/cme-web/manifests/{NEU}" in curl_log.read_text()
+      and "token" not in curl_log.read_text(), "waehle_version: eigene Registry per http, ohne Token")
+(TMP / "reg-lokal").symlink_to(reg)
+r = lauf("waehle_version", CME_QUELLE=quelle_v, FAKE_REG=TMP / "reg-lokal", CURL_LOG=curl_log,
+         IMAGE_PREFIX="localhost:5000/twiederh", AGENT_REGISTRY_HTTP=1)
+check(r.stdout.strip() == MITTE, "waehle_version: eigene Registry (IMAGE_PREFIX) entscheidet")
+r = lauf("waehle_version", CME_QUELLE=quelle_v, FAKE_REG=reg, CURL_LOG=curl_log, REG_KAPUTT=1)
+check(r.returncode != 0 and "nicht erreichbar" in r.stderr and not r.stdout, "waehle_version: Registry weg → Abbruch")
+for code, prefix in (("429", "ghcr.io/twiederh"), ("401", "localhost:5000/twiederh"), ("403", "ghcr.io/twiederh"),
+                     ("500", "ghcr.io/twiederh")):
+    r = lauf("waehle_version", CME_QUELLE=quelle_v, FAKE_REG=reg, CURL_LOG=curl_log, REG_CODE=code, IMAGE_PREFIX=prefix)
+    check(r.returncode != 0 and f"HTTP {code}" in r.stderr and "nicht erreichbar" in r.stderr and not r.stdout,
+          f"waehle_version: Registry antwortet {code} → Abbruch statt ältere Version")
+(quelle_v / "versionen.json").write_text('{"message": "API rate limit exceeded"}')
+r = lauf("waehle_version", CME_QUELLE=quelle_v, FAKE_REG=reg, CURL_LOG=curl_log)
+check(r.returncode != 0 and "Unerwartete Antwort" in r.stderr, "waehle_version: Fehlerantwort von GitHub → Abbruch")
+
+# Mehr als 20 Commits: nur die 20 neuesten zählen
+viele = [f"{i:040x}" for i in range(1, 26)]
+(quelle_v / "versionen.json").write_text(json.dumps([{"sha": s} for s in viele]))
+for name in agent.BILDER:
+    (reg / "twiederh" / name / viele[22]).touch()
+r = lauf("waehle_version", CME_QUELLE=quelle_v, FAKE_REG=reg, CURL_LOG=curl_log)
+check(r.returncode != 0, "waehle_version: höchstens 20 Commits zurück")
+
+# --- Hauptablauf mit Attrappen: erster und zweiter Lauf --------------------------------------------------------
+# docker: ps aus DOCKER_PS, compose ok, Volume fehlt beim ersten Lauf, run gibt beim ersten Lauf das neue Passwort (stdin)
+# zurück, beim zweiten das schon abgelegte.
+attrappe("docker", 'echo "$*" >>"$DOCKER_LOG"\n'
+                   'case "$1" in\n'
+                   '  ps) echo "${DOCKER_PS:-}" ;;\n'
+                   '  compose) [ "$2" = version ] && [ -n "$DOCKER_OHNE_COMPOSE" ] && exit 1 ;;\n'
+                   '  volume) [ "$2" = inspect ] && [ -z "$VOLUME_DA" ] && exit 1 ;;\n'
+                   '  run) if [ -z "$VOLUME_DA" ]; then cat; else cat >/dev/null; printf "%s" "$EINMAL_ALT"; fi ;;\n'
+                   'esac\nexit 0\n')
+for name in agent.BILDER:
+    (reg / "twiederh" / name / NEU).touch()
+(quelle_v / "versionen.json").write_text(json.dumps([{"sha": NEU}, {"sha": MITTE}]))
+(quelle_v / NEU).mkdir()
+(quelle_v / NEU / "docker-compose.yml").write_text("name: cme\nservices:\n  web: {}\n")
+haupt = dict(CME_ZIEL=TMP / "anlage", CME_QUELLE=quelle_v, FAKE_REG=reg, CURL_LOG=curl_log, DOCKER_LOG=TMP / "docker.log",
+             CME_LOG=TMP / "log" / "install.log", CME_OS_RELEASE=deb12, CME_MEMINFO=meminfo(4000000),
+             SS_TCP=tcp_frei, SS_UDP=udp_frei, IP_GET="1.1.1.1 via 192.168.1.1 dev eth0 src 192.168.1.5",
+             IP_ROUTEN=routen, IP_ADR=adr, VOLUME_DA="", EINMAL_ALT="")
+
+
+def haupt_lauf(**mehr):
+    env = {"PATH": f"{ATTRAPPEN}:/usr/local/bin:/usr/bin:/bin", "HOME": str(TMP)}
+    env.update({k: str(v) for k, v in {**haupt, **mehr}.items()})
+    return subprocess.run(["bash", str(SKRIPT)], capture_output=True, text=True, env=env, timeout=60)
+
+
+r = haupt_lauf()
+aus = r.stdout + r.stderr
+check(r.returncode == 0, f"Hauptablauf: erster Lauf ({aus[-400:]})")
+anlage = TMP / "anlage"
+werte = agent.env_lesen(anlage / ".env")
+check(werte["IMAGE_TAG"] == NEU and werte["NETZ"] == "172.30.3" and werte["HOST_IP"] == "192.168.1.5",
+      "Hauptablauf: .env mit Version, Netz, Adresse")
+check((anlage / "docker-compose.yml").read_text().startswith("name: cme"), "Hauptablauf: Compose-Datei der Version")
+check((anlage / "version").read_text().startswith(NEU + "\n"), "Hauptablauf: version")
+pw = re.search(r"Einmal-Passwort: (\S+)", aus)
+check(pw is not None and len(pw.group(1)) == 12 and all(c in ALPHABET for c in pw.group(1)),
+      "Hauptablauf: Einmal-Passwort ausgegeben")
+check("http://192.168.1.5:8080" in aus, "Hauptablauf: Adresse der Verwaltung")
+dlog = (TMP / "docker.log").read_text().splitlines()
+compose_kopf = f"compose -p cme --project-directory {anlage} -f {anlage}/docker-compose.yml"
+reihe = [i for i, z in enumerate(dlog) if z in (f"{compose_kopf} pull", f"{compose_kopf} up -d --remove-orphans")
+         or z.startswith("run ")]
+check(len(reihe) == 3 and dlog[reihe[0]].endswith(" pull") and dlog[reihe[1]].startswith("run ")
+      and dlog[reihe[2]].endswith("up -d --remove-orphans"), "Hauptablauf: pull, Passwort ablegen, up -d")
+lauf_run = dlog[reihe[1]]
+check(f"-v cme_config:/data/asterisk" in lauf_run and f"ghcr.io/twiederh/cme-web:{NEU}" in lauf_run
+      and "--network none" in lauf_run, "Hauptablauf: Passwort über das cme-web-Image ins Volume config")
+check(pw.group(1) not in "\n".join(dlog), "Hauptablauf: Passwort nicht in den Argumenten von docker")
+check(any(z.startswith("volume create --label com.docker.compose.project=cme") for z in dlog),
+      "Hauptablauf: Volume mit Compose-Kennzeichen angelegt")
+for ordner in ("sicherungen", "agent"):
+    check(stat.S_IMODE((anlage / ordner).stat().st_mode) == 0o700, f"Hauptablauf: Ordner {ordner} 0700")
+log_datei = TMP / "log" / "install.log"
+check(log_datei.exists() and stat.S_IMODE(log_datei.stat().st_mode) == 0o600, "Hauptablauf: Protokoll nur für root")
+
+# Zweiter Lauf auf der laufenden Anlage: .env und Compose-Datei bleiben, kein neues Passwort
+env_vorher = (anlage / ".env").read_bytes()
+(anlage / "sicherungen").chmod(0o755)
+(anlage / "agent").chmod(0o755)
+(anlage / "sicherungen" / "20260101-120000-aaaaaaa.tar.gz").write_bytes(b"x")
+(anlage / "sicherungen" / "20260101-120000-aaaaaaa.tar.gz").chmod(0o644)
+(anlage / "docker-compose.yml").write_text("name: cme\nservices:\n  web: {} # eigene Änderung\n")
+(TMP / "docker.log").write_text("")
+curl_log.write_text("")
+r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage)
+aus = r.stdout + r.stderr
+check(r.returncode == 0, f"Hauptablauf: zweiter Lauf ({aus[-400:]})")
+check((anlage / ".env").read_bytes() == env_vorher, "Hauptablauf: zweiter Lauf lässt .env Byte für Byte gleich")
+check("eigene Änderung" in (anlage / "docker-compose.yml").read_text(), "Hauptablauf: Compose-Datei bleibt")
+check("Einmal-Passwort:" not in aus and "eigenen Passwort" in aus, "Hauptablauf: kein neues Einmal-Passwort")
+check("manifests" not in curl_log.read_text(), "Hauptablauf: zweiter Lauf sucht keine Version")
+dlog = (TMP / "docker.log").read_text().splitlines()
+check(f"{compose_kopf} up -d --remove-orphans" in dlog, "Hauptablauf: zweiter Lauf startet mit up -d")
+check(not any(z.startswith("volume create") for z in dlog), "Hauptablauf: vorhandenes Volume bleibt")
+check(all(stat.S_IMODE((anlage / o).stat().st_mode) == 0o700 for o in ("sicherungen", "agent"))
+      and stat.S_IMODE((anlage / "sicherungen" / "20260101-120000-aaaaaaa.tar.gz").stat().st_mode) == 0o600,
+      "Hauptablauf: zweiter Lauf setzt bestehende Ordner auf 0700, Sicherungen auf 0600")
+
+# Zweiter Lauf, während der Agent einen Auftrag ausführt: Abbruch vor jeder Änderung
+auftraege = anlage / "agent" / "auftraege.json"
+for zustand in ("läuft", "wartet"):
+    auftraege.write_text(json.dumps([{"id": "111111111111", "art": "update", "zustand": zustand}], ensure_ascii=False, indent=1))
+    (TMP / "docker.log").write_text("")
+    r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage)
+    aus = r.stdout + r.stderr
+    check(r.returncode != 0 and "Auftrag" in aus and (anlage / ".env").read_bytes() == env_vorher
+          and "pull" not in (TMP / "docker.log").read_text(), f"Hauptablauf: Auftrag {zustand} → Abbruch ohne Änderung")
+auftraege.write_text(json.dumps([{"id": "111111111111", "art": "update", "zustand": "fertig"}], ensure_ascii=False, indent=1))
+r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage)
+check(r.returncode == 0, "Hauptablauf: abgeschlossene Aufträge stören nicht")
+auftraege.write_text(json.dumps([{"id": "111111111111", "art": "update", "zustand": "läuft"}], ensure_ascii=False, indent=1))
+r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="", SS_TCP=tcp_frei, SS_UDP=udp_frei)
+check(r.returncode == 0, f"Hauptablauf: Agent läuft nicht → alter Stand „läuft“ hindert die Reparatur nicht ({(r.stdout + r.stderr)[-300:]})")
+auftraege.unlink()
+r = haupt_lauf(VOLUME_DA=1, EINMAL_ALT="Abc23456789x")
+check("Einmal-Passwort: Abc23456789x" in r.stdout + r.stderr, "Hauptablauf: noch gültiges Einmal-Passwort erneut genannt")
+aus = r.stdout + r.stderr
+check(f"{log_datei}" in aus and "nach dem ersten Anmelden löschen" in aus, "Hauptablauf: Hinweis, das Protokoll zu löschen")
+check(log_datei.read_text().rstrip().endswith(aus.rstrip().splitlines()[-1]),
+      "Hauptablauf: Protokoll vollständig, wenn das Skript endet (wartet auf tee)")
+
+# Zweiter Lauf: zu wenig RAM/Platz nur Warnung; erster Lauf: Abbruch
+r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage, CME_MEMINFO=meminfo(1015000),
+               DF_FREI=5000000)
+aus = r.stdout + r.stderr
+check(r.returncode == 0 and "WARNUNG: Zu wenig Arbeitsspeicher" in aus and "WARNUNG: Zu wenig Platz" in aus,
+      f"Hauptablauf: zweiter Lauf warnt bei RAM/Platz nur ({aus[-300:]})")
+r = haupt_lauf(CME_ZIEL=TMP / "anlage-klein", CME_MEMINFO=meminfo(1015000))
+check(r.returncode != 0 and "FEHLER: Zu wenig Arbeitsspeicher" in r.stdout + r.stderr, "Hauptablauf: erster Lauf bricht ab")
+
+# Verwaltung antwortet nicht: Hinweis auf erneuten Aufruf
+r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage, HEALTH_KAPUTT=1,
+               CME_GESUND_WARTEN=0)
+aus = r.stdout + r.stderr
+check(r.returncode != 0 and "Erneuter Aufruf von install.sh zeigt das Einmal-Passwort wieder" in aus,
+      "Hauptablauf: healthz-Zeitüberschreitung mit Hinweis")
+
+# Zwei gleichzeitige Läufe: der zweite bricht ab
+import fcntl
+with open(anlage / ".install.lock", "w") as sperre:
+    fcntl.flock(sperre, fcntl.LOCK_EX)
+    r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage)
+check(r.returncode != 0 and "läuft bereits" in r.stdout + r.stderr, "Hauptablauf: Sperre gegen zweiten Lauf")
+
+# --- Fremde Docker-Installationen ----------------------------------------------------------------------------
+attrappe("snap", '[ "$1 $2" = "list docker" ] && [ -n "$SNAP_DOCKER" ] && { echo "docker 24.0.5 2915 latest/stable"; exit 0; }\n'
+                 'exit 1\n')
+attrappe("dpkg", 'case "$1" in\n'
+                 '  --print-architecture) echo amd64 ;;\n'
+                 '  -s) [[ " $DPKG_DA " == *" $2 "* ]] || exit 1; echo "Package: $2"; echo "Status: install ok installed" ;;\n'
+                 'esac\nexit 0\n')
+attrappe("apt-get", 'echo "$*" >>"$APT_LOG"\nexit 0\n')
+attrappe("gpg", 'echo "${GNUPGHOME:-}" >>"$GPG_LOG"\nexit 0\n')
+apt_log, gpg_log = TMP / "apt.log", TMP / "gpg.log"
+fremd = dict(CME_OS_RELEASE=deb12, DOCKER_OHNE_COMPOSE=1, APT_LOG=apt_log, GPG_LOG=gpg_log, CURL_LOG=curl_log,
+             DOCKER_LOG=TMP / "docker.log")
+for art, mehr, text in (("Snap", {"SNAP_DOCKER": 1}, "Docker aus Snap"),
+                        ("docker.io", {"DPKG_DA": "docker.io"}, "docker.io"),
+                        ("podman-docker", {"DPKG_DA": "podman-docker"}, "podman-docker")):
+    apt_log.write_text("")
+    r = lauf("docker_installieren", **fremd, **mehr)
+    check(r.returncode != 0 and text in r.stderr and "entfernen" in r.stderr and "download.docker.com" in r.stderr,
+          f"docker_installieren: {art} erkannt, Abbruch mit Anleitung ({r.stderr.strip()[:200]})")
+    check(art != "docker.io" or "docker-compose-plugin" in r.stderr, f"docker_installieren: {art}: Weg mit Compose-Plugin")
+    check(apt_log.read_text() == "", f"docker_installieren: bei {art} nichts installiert")
+# Snap und podman-docker bringen ein funktionierendes 'docker compose' mit: trotzdem Abbruch
+ohne_compose_fehler = {k: v for k, v in fremd.items() if k != "DOCKER_OHNE_COMPOSE"}
+for art, mehr in (("Snap", {"SNAP_DOCKER": 1}), ("podman-docker", {"DPKG_DA": "podman-docker"})):
+    apt_log.write_text("")
+    r = lauf("docker_installieren", **ohne_compose_fehler, **mehr)
+    check(r.returncode != 0 and "entfernen" in r.stderr and apt_log.read_text() == "",
+          f"docker_installieren: {art} mit funktionierendem Compose → Abbruch, kein apt")
+r = lauf("docker_installieren", **ohne_compose_fehler, DPKG_DA="docker.io")
+check(r.returncode == 0 and "vorhanden" in r.stderr, "docker_installieren: docker.io mit Compose v2 ist in Ordnung")
+r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage, SNAP_DOCKER=1, APT_LOG=apt_log)
+aus = r.stdout + r.stderr
+check(r.returncode != 0 and "Docker aus Snap" in aus and "Ports frei" not in aus,
+      "Hauptablauf: fremdes Docker vor Hilfsprogrammen und Portprüfung erkannt")
+apt_log.write_text("")
+gpg_log.write_text("")
+r = lauf("docker_installieren", **fremd, DPKG_DA="docker.io-doc")
+check("update" in apt_log.read_text(), "docker_installieren: ohne fremde Installation geht es los")
+g = gpg_log.read_text().strip()
+check(g.startswith("/") and ".gnupg" not in g and not Path(g).exists(), f"docker_installieren: gpg mit eigenem, danach gelöschtem GNUPGHOME ({g!r})")
+check("unerwarteten Fingerabdruck" in r.stderr, "docker_installieren: falscher Schlüssel → Abbruch")
+
+# --- ss/ip fehlen --------------------------------------------------------------------------------------------
+leer = TMP / "bin-leer"
+leer.mkdir()
+ohne = f"{leer}:/usr/local/bin:/usr/bin:/bin"
+for f in ("pruefe_ports", "host_ip", "freies_netz"):
+    r = lauf(f, PATH=ohne)
+    check(r.returncode != 0 and "iproute2" in r.stderr, f"{f}: ohne ss/ip klare Meldung")
+(leer / "apt-get").symlink_to(ATTRAPPEN / "apt-get")
+(leer / "curl").symlink_to(ATTRAPPEN / "curl")
+apt_log.write_text("")
+r = lauf("hilfsprogramme", PATH=ohne, APT_LOG=apt_log)
+check(r.returncode == 0 and "iproute2" in apt_log.read_text(), "hilfsprogramme: installiert iproute2, wenn ss/ip fehlen")
+
+# --- Aufruf ---------------------------------------------------------------------------------------------------
+r = lauf("main")
+check(r.returncode != 0 and "Unbekannte Funktion" in r.stderr, "--nur: nur freigegebene Funktionen")
+print("alle Prüfungen bestanden")

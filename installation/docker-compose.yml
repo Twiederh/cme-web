@@ -1,0 +1,244 @@
+# Stack der Installation (installation/install.sh): Telefonanlage ohne Cisco CME, Asterisk hinter Kamailio, verwaltet
+# in cme-web (Tab Anlage) und vom Dienste-Agent (agent.py) betreut. Liegt als <CME_ZIEL>/docker-compose.yml neben .env.
+# Gleicher Aufbau wie docker-compose.anlage.yml, aber: Projekt cme, Container cme-anlage-<dienst>, feste Image-Tags,
+# Module als Profile, kein CME_WEB_PASS (Anmeldung mit Einmal-Passwort), zusätzlich der Agent.
+#
+# Pflicht in .env (schreibt der Installer, ohne sie bricht `docker compose` ab):
+#   IMAGE_TAG      Commit-SHA der Version (nie latest)
+#   NETZ           erste drei Stellen des internen /24-Netzes, z. B. 172.31.0 (.10 asterisk, .11 web, .12 sprache, .13 agent)
+#   HOST_IP        LAN-Adresse des Docker-Hosts
+#   AMI_SECRET     Passwort für Asterisks AMI (cme-web <-> Asterisk), lang und zufällig
+#   AGENT_TOKEN    Bearer-Token zwischen cme-web und Agent
+# Mit Standardwert (optional):
+#   IMAGE_PREFIX (ghcr.io/twiederh), CME_ZIEL (/opt/cme-anlage), COMPOSE_PROFILES (Module: sprache, aufzeichnung,
+#   abschrift), WEB_PORT (8080), SIP_DOMAIN (anlage.local), CME_PUBLIC_URL, CME_SECRET_KEY, SMTP_HOST, SMTP_PORT,
+#   SMTP_USER, SMTP_PASSWORD, SMTP_FROM, APNS_TEAM_ID, WHISPER_URL (setzt B3 beim Einschalten von „abschrift“,
+#   http://whisper:9000), KAMAILIO_LOG_LEVEL, VM_WHISPER_MODEL (small).
+# Ports auf dem Host: TCP WEB_PORT, UDP 5074 (Anmeldungen der Apps), TCP/UDP 5062 (Geräte), UDP 5064, 5066, 5068,
+# 5080, 40000-40399. Der Agent hat keinen Port auf dem Host (nur ${NETZ}.13:9095 im internen Netz).
+name: cme
+
+services:
+  web:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-web:${IMAGE_TAG:?IMAGE_TAG = Commit-SHA der Version}
+    container_name: cme-anlage-web
+    restart: unless-stopped
+    ports:
+      - "${HOST_IP:?HOST_IP = LAN-Adresse des Docker-Hosts}:${WEB_PORT:-8080}:8080"
+      - "${HOST_IP}:5074:5074/udp"      # Kamailio meldet hier die Anmeldungen der Apps
+    environment:
+      ANLAGE: asterisk
+      # kein CME_WEB_PASS: ohne Passwort gilt im Betrieb ohne CME die Anmeldung mit Einmal-Passwort
+      CME_PUBLIC_URL: ${CME_PUBLIC_URL:-}
+      CME_SECRET_KEY: ${CME_SECRET_KEY:-}
+      VM_HOST_IP: ${HOST_IP}
+      VM_AMI_HOST: ${NETZ:?NETZ = Netz der Anlage, z. B. 172.31.0}.10
+      VM_AMI_SECRET: ${AMI_SECRET:?AMI_SECRET setzen}
+      PHONEAPP_DATA_DIR: /data/push
+      VM_SPOOL_DIR: /data/voicemail
+      VM_SMTP_HOST: ${SMTP_HOST:-}         # Mailserver: Sprachnachrichten und QR-Code per E-Mail
+      VM_SMTP_PORT: ${SMTP_PORT:-587}
+      VM_SMTP_USER: ${SMTP_USER:-}
+      VM_SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      VM_SMTP_FROM: ${SMTP_FROM:-}
+      SIP_DOMAIN: ${SIP_DOMAIN:-anlage.local}
+      APNS_TEAM_ID: ${APNS_TEAM_ID:-}
+      # Spracherkennung der Ansagemenüs: feste Adresse, kein Warten auf DNS. Ist der Dienst aus, antwortet unter
+      # der Adresse niemand: Verbindungen warten bis zu ihrem Zeitlimit (cme-web 1 s, Asterisk 2 s, danach Tasten)
+      SPRACHE_HOST: ${NETZ}.12
+      VM_REC_DIR: /data/recordings          # fertige Aufnahmen (Recorder)
+      AUFNAHME_EINGANG: /data/aufnahme      # Eingang des Recorders: hier legt cme-web <id>.info.json ab
+      AGENT_URL: http://${NETZ}.13:9095     # Dienste-Agent (Status, Protokoll, Neustart, Module, Update, Sicherung)
+      AGENT_TOKEN: ${AGENT_TOKEN:?AGENT_TOKEN setzen}
+      TZ: Europe/Berlin
+    volumes:
+      - config:/data/asterisk
+      - softphone:/data/push
+      - spool:/data/voicemail
+      - aufnahmen:/data/aufnahme
+      - recordings:/data/recordings
+    networks:
+      anlage:
+        ipv4_address: ${NETZ}.11
+    depends_on:
+      - asterisk
+
+  asterisk:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-voicemail:${IMAGE_TAG:?IMAGE_TAG = Commit-SHA der Version}
+    container_name: cme-anlage-asterisk
+    cpu_shares: 4096
+    restart: unless-stopped
+    ulimits:
+      nofile: {soft: 65536, hard: 65536}
+    environment:
+      ANLAGE: asterisk
+      HOST_IP: ${HOST_IP}
+      AMI_SECRET: ${AMI_SECRET}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      WHISPER_URL: ${WHISPER_URL:-}        # Abschrift in der E-Mail, z. B. http://whisper:9000; leer = ohne
+      SPRACHE_URL: ws://${NETZ}.12:9091    # Spracherkennung der Ansagemenüs (Dienst sprache)
+      TZ: Europe/Berlin
+    ports:
+      # mit Adresse davor: nur im LAN, nicht auf öffentlichen IPv6-Adressen des Hosts
+      - "${HOST_IP}:5080:5080/udp"
+      - "${HOST_IP}:40200-40399:40200-40399/udp"
+    volumes:
+      - config:/etc/asterisk/cme
+      - spool:/var/spool/asterisk/voicemail
+      - asterisk:/var/lib/asterisk          # AstDB: heute verbrauchte Minuten der Leitungen
+      - aufnahmen:/var/spool/asterisk/aufnahme   # MixMonitor und Konferenzen schreiben hier, der Recorder liest
+    networks:
+      anlage:
+        ipv4_address: ${NETZ}.10
+
+  # Modul „sprache“: Spracherkennung der Ansagemenüs (sprache_dienst.py, Vosk, Modell im Image), nur im internen Netz.
+  # Keine Aufnahme, im Protokoll nur Menü, Wort, Bewertung.
+  sprache:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-web:${IMAGE_TAG:?IMAGE_TAG = Commit-SHA der Version}
+    container_name: cme-anlage-sprache
+    profiles: [sprache]
+    command: ["python3", "sprache_dienst.py"]
+    healthcheck:
+      disable: true                        # der HEALTHCHECK des Images prüft cme-web (Port 8080)
+    cpu_shares: 128                        # Asterisk behält Vorrang
+    cpus: "1.0"
+    restart: unless-stopped
+    environment:
+      TZ: Europe/Berlin
+    networks:
+      anlage:
+        ipv4_address: ${NETZ}.12
+
+  # Modul „aufzeichnung“: wertet die Dateien von Asterisk aus (MP3 links intern / rechts extern, JSON, Abschrift, Mail).
+  # Ohne HOST_IP kein SIPREC, nur der Eingang. Asterisk, cme-web und der Recorder laufen alle mit uid 10001.
+  recorder:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-recorder:${IMAGE_TAG:?IMAGE_TAG = Commit-SHA der Version}
+    container_name: cme-anlage-recorder
+    profiles: [aufzeichnung]
+    cpu_shares: 4096                       # wie im CME-Stack
+    restart: unless-stopped
+    environment:
+      EINGANG: /eingang
+      REC_DIR: /recordings
+      REC_CONFIG: /config/cme-recording.json
+      WHISPER_URL: ${WHISPER_URL:-}        # Abschrift, z. B. http://whisper:9000; leer = ohne
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      TZ: Europe/Berlin
+    volumes:
+      - aufnahmen:/eingang
+      - recordings:/recordings
+      - config:/config:ro
+    networks:
+      - anlage
+
+  # Modul „abschrift“: Spracherkennung für Abschriften (nur im internen Netz, erreichbar als http://whisper:9000).
+  # Nicht eilig: niedrige Priorität und höchstens 2 der Kerne, damit Asterisk beim Transkribieren nicht stockt.
+  whisper:
+    image: onerahmet/openai-whisper-asr-webservice:v1.9.1
+    container_name: cme-anlage-whisper
+    profiles: [abschrift]
+    cpu_shares: 128
+    cpus: "2.0"
+    restart: unless-stopped
+    environment:
+      ASR_ENGINE: faster_whisper
+      ASR_MODEL: ${VM_WHISPER_MODEL:-small}
+    volumes:
+      - whisper-cache:/root/.cache
+    networks:
+      - anlage
+
+  kamailio:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-kamailio:${IMAGE_TAG:?IMAGE_TAG = Commit-SHA der Version}
+    container_name: cme-anlage-kamailio
+    cpu_shares: 2048
+    network_mode: host
+    cap_add: [NET_ADMIN, NET_RAW]
+    restart: unless-stopped
+    environment:
+      ANLAGE: asterisk
+      HOST_IP: ${HOST_IP}
+      CME_IP: ${NETZ}.10
+      SIP_DOMAIN: ${SIP_DOMAIN:-anlage.local}
+      KAMAILIO_LOG_LEVEL: ${KAMAILIO_LOG_LEVEL:-2}
+      TZ: Europe/Berlin
+    volumes:
+      - kamailio:/data/kamailio
+      - softphone:/data/push:ro
+    depends_on:
+      - rtpengine
+
+  rtpengine:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-rtpengine:${IMAGE_TAG:?IMAGE_TAG = Commit-SHA der Version}
+    container_name: cme-anlage-rtpengine
+    cpu_shares: 4096
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      HOST_IP: ${HOST_IP}
+      TZ: Europe/Berlin
+
+  relay:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-push-relay:${IMAGE_TAG:?IMAGE_TAG = Commit-SHA der Version}
+    container_name: cme-anlage-relay
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      RELAY_HTTP_HOST: 127.0.0.1
+      RELAY_DATA_DIR: /data
+      TZ: Europe/Berlin
+    volumes:
+      - softphone:/data
+
+  # Dienste-Agent (agent.py): einziger Dienst mit Zugriff auf Docker. Läuft als root (docker.sock, .env mit 0600).
+  # Das Installationsverzeichnis liegt unter demselben Pfad im Container wie auf dem Host, damit `docker compose`
+  # im Agent dieselben Pfade benutzt wie der Host (Dateien, Volumes). Kein Port auf dem Host.
+  agent:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-web:${IMAGE_TAG:?IMAGE_TAG = Commit-SHA der Version}
+    container_name: cme-anlage-agent
+    command: ["python3", "agent.py"]
+    user: "0"
+    healthcheck:
+      disable: true                        # der HEALTHCHECK des Images prüft cme-web (Port 8080)
+    restart: unless-stopped
+    environment:
+      CME_ZIEL: ${CME_ZIEL:-/opt/cme-anlage}
+      AGENT_TOKEN: ${AGENT_TOKEN:?AGENT_TOKEN setzen}
+      NETZ: ${NETZ}
+      TZ: Europe/Berlin
+      # Nur für den Ende-zu-Ende-Test (tests/installation), im Betrieb leer: Versionsliste aus einem Ordner unter
+      # CME_ZIEL statt GitHub, Registry über http, kürzere Wartezeit auf cme-web nach einem Update.
+      CME_QUELLE: ${CME_QUELLE:-}
+      AGENT_REGISTRY_HTTP: ${AGENT_REGISTRY_HTTP:-}
+      AGENT_GESUND_WARTEN: ${AGENT_GESUND_WARTEN:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${CME_ZIEL:-/opt/cme-anlage}:${CME_ZIEL:-/opt/cme-anlage}
+    networks:
+      anlage:
+        ipv4_address: ${NETZ}.13
+
+networks:
+  anlage:
+    ipam:
+      config:
+        - subnet: ${NETZ}.0/24
+          ip_range: ${NETZ}.128/25   # freie Adressen nur oben, die festen (.10 bis .13) bleiben frei
+
+volumes:
+  config:
+  asterisk:
+  spool:
+  softphone:
+  kamailio:
+  aufnahmen:
+  recordings:
+  whisper-cache:

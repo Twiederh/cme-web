@@ -893,6 +893,13 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     def anlage_js():
         return send_file(BASE / "static" / "anlage.js", mimetype="text/javascript", max_age=0)
 
+    import dienste
+    dienste.aus_umgebung(app)           # Karte „Dienste und Updates“ nur mit AGENT_URL (installation/)
+
+    @app.get("/static/dienste.js")
+    def anlage_dienste_js():            # ohne AGENT_URL gibt es die API nicht, die Datei meldet das und bleibt still
+        return send_file(BASE / "static" / "dienste.js", mimetype="text/javascript", max_age=0)
+
     @app.get("/static/menue.js")
     def anlage_menue_js():      # Editor der Ansagemenüs; mit CME liefert ihn vmapps aus
         return send_file(BASE / "static" / "menue.js", mimetype="text/javascript", max_age=0)
