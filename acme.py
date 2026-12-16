@@ -255,9 +255,14 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
     def heilen() -> None:
         """Haken erneut, wenn ein Zertifikat da ist (Start von cme-web, Schleife der Verlängerung): holt nach, was ein
         Abbruch oder ein Fehler beim Ausstellen liegen ließ"""
-        s = settings()
-        if nach_ausstellung and s.get("domains") and current():
-            state.update(haken=nachlauf(list(s["domains"])))
+        if not nach_ausstellung or state.get("running"):      # läuft gerade eine Ausstellung, macht sie die Haken selbst
+            return
+        try:
+            s = settings()
+            if s.get("domains") and current():
+                state.update(haken=nachlauf(list(s["domains"])))
+        except Exception as e:      # Start und Verlängerungsschleife dürfen daran nie sterben
+            print(f"Zertifikat: Nacharbeiten gescheitert: {e}", flush=True)
 
     def run(renew: bool) -> None:
         s = settings()
@@ -368,11 +373,14 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
         while True:
             time.sleep(6 * 3600)
             heilen()
-            s = settings()
-            c = current()
-            if s.get("auto", True) and s.get("email") and s.get("domains") and c and c["days"] < RENEW_DAYS \
-                    and (acme_dir / "certificates").exists():
-                start(True, "verlängern")
+            try:
+                s = settings()
+                c = current()
+                if s.get("auto", True) and s.get("email") and s.get("domains") and c and c["days"] < RENEW_DAYS \
+                        and (acme_dir / "certificates").exists():
+                    start(True, "verlängern")
+            except Exception as e:      # die Schleife läuft weiter, nächster Versuch in 6 h
+                print(f"Zertifikat: Prüfung auf Verlängerung gescheitert: {e}", flush=True)
 
     def beim_start() -> None:
         time.sleep(float(os.environ.get("ACME_START_VERZOEGERUNG", "20")))     # Haken werden nach register() gesetzt
