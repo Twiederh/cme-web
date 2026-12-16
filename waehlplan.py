@@ -217,13 +217,17 @@ def extensions(d: Daten) -> str:
     out += ["exten => _X!,1,Hangup(21)"]
 
     orte, nummern = {s["id"]: s for s in d.standorte}, {r["e164"]: r for r in d.rufnummern}
+    da = {l["id"] for l in d.leitungen if erzeugt(d, l)}
     out += ["", "; Rechte eines Anschlusses nach draußen", "[abgehend]"]
     for a in d.anschluesse:
         ort = orte[a["standort"]]
         eigene = nummern[a["abgehend"]]["leitung"] if a["abgehend"] else None
+        if eigene not in da:       # Leitung ohne PJSIP-Abschnitte (Standort mit Proxy): nicht wählbar
+            eigene = None
         # Notruf: Notrufleitung des Standorts, eigene Leitung, Leitungen am Standort, alle übrigen
         reihe = [ort["notruf_leitung"], eigene, *(l["id"] for l in d.leitungen if l["standort"] == ort["id"]),
                  *(l["id"] for l in d.leitungen)]
+        reihe = [i for i in reihe if i is None or i in da]
         out += [f"exten => {a['nummer']},1,Set(VORWAHL={ort['vorwahl']})",
                 f" same => n,Set(NOTRUF={''.join(f'{i}-' for i in dict.fromkeys(reihe) if i is not None)})"]
         if eigene is not None:
@@ -268,6 +272,17 @@ def extensions(d: Daten) -> str:
     return "\n".join(out) + "\n"
 
 
+def am_proxy(d: Daten, l: dict) -> bool:
+    """Leitung an einem Standort mit Proxy (standort.proxy=1): sie läuft über Kamailio und den Proxy am Standort"""
+    return any(s["id"] == l.get("standort") and s.get("proxy") for s in d.standorte)
+
+
+def erzeugt(d: Daten, l: dict) -> bool:
+    """Gibt es für die Leitung PJSIP-Abschnitte? Nicht am Standort mit Proxy, wenn sie TLS nutzt oder sich nicht anmeldet:
+    Ohne Anmeldung gibt es keinen line-Parameter, an dem Asterisk eingehende Anrufe zuordnet."""
+    return not (am_proxy(d, l) and (l["transport"] == "tls" or not l["anmelden"]))
+
+
 def _abschnitt(name: str, **werte) -> str:
     # Leerzeichen nach dem =, sonst läse Asterisk ein > am Anfang als Teil von =>. Ein ; begänne einen Kommentar.
     return f"[{name}]\n" + "".join(f"{k} = {str(v).replace(';', chr(92) + ';')}\n" for k, v in werte.items() if v is not None)
@@ -284,14 +299,18 @@ def pjsip(d: Daten, host_ip: str) -> str:
             external_media_address=host_ip, external_signaling_address=host_ip,
             **({"method": "tlsv1_2", "verify_server": "yes", "ca_list_path": "/etc/ssl/certs"} if t == "tls" else {})))
     for l in d.leitungen:
+        if not erzeugt(d, l):
+            continue
         n, transport = f"leitung-{l['id']}", f"transport-{l['transport']}"
+        # Am Standort mit Proxy geht alles über Kamailio (Port 5064, wie die Geräte); cme-st/cme-ln sagen ihm, wohin
+        proxy = f"sip:{host_ip}:5064;lr;cme-st={l['standort']};cme-ln={l['id']}" if am_proxy(d, l) else None
         auth = n if l["kennwort"] and l["benutzer"] else None
         konto = quote(l["benutzer"], safe="")
         param = "" if l["transport"] == "udp" else f";transport={l['transport']}"
         server = f"sip:{l['host']}:{l['port']}{param}"
         out.append(f"; {text(l['name'])}\n" + _abschnitt(
             n, type="endpoint", transport=transport, context=f"von-{n}", disallow="all", allow="g722,alaw,ulaw", aors=n,
-            outbound_auth=auth, from_domain=l["host"],
+            outbound_auth=auth, from_domain=l["host"], outbound_proxy=proxy,
             from_user=konto if konto and l["absender"] != "from" else None,
             send_pai="yes" if l["absender"] == "pai" else None,
             trust_id_inbound="yes", send_connected_line="no", allow_transfer="no", allow_overlap="no",
@@ -299,14 +318,15 @@ def pjsip(d: Daten, host_ip: str) -> str:
             direct_media="no", rtp_symmetric="yes", force_rport="yes", rewrite_contact="yes", dtmf_mode="rfc4733", language="de"))
         # Nachfragen (OPTIONS) nur ohne Anmeldung: Manche Provider antworten nicht, die Leitung gälte dann als tot
         out.append(_abschnitt(n, type="aor", contact=server, qualify_frequency=None if l["anmelden"] else 60))
-        out.append(_abschnitt(n, type="identify", endpoint=n, match=l["host"]))
+        if not proxy:     # am Proxy kommt alles von Kamailio und wird am line-Parameter erkannt, nicht an der Adresse
+            out.append(_abschnitt(n, type="identify", endpoint=n, match=l["host"]))
         if auth:
             out.append(_abschnitt(n, type="auth", auth_type="userpass", username=l["benutzer"], password=l["kennwort"]))
         if l["anmelden"]:
             # Asterisk gäbe sonst nach 10 Versuchen für immer auf, nach einer Ablehnung sofort. Mit fatal_retry_interval
             # versucht es auch nach 401 weiter, auth_rejection_permanent macht daraus die lange Pause (zustand()).
             out.append(_abschnitt(
-                n, type="registration", transport=transport, outbound_auth=auth, server_uri=server,
+                n, type="registration", transport=transport, outbound_auth=auth, server_uri=server, outbound_proxy=proxy,
                 client_uri=f"sip:{konto}@{l['host']}", contact_user=konto, line="yes", endpoint=n, expiration=120,
                 max_random_initial_delay=1,       # sonst wartet Asterisk nach Start und Änderung bis zu 10 s
                 retry_interval=WIEDERHOLEN, forbidden_retry_interval=300, fatal_retry_interval=300, max_retries=1000000,

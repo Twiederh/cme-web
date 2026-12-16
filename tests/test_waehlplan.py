@@ -186,6 +186,38 @@ check(mit(leitung(1, benutzer="a@b;c"))[("leitung-1", "registration")]["client_u
 gut = len(pjsip(Daten([], [], [], [], [leitung(1)]), "192.168.1.110").splitlines())
 check(len(pjsip(Daten([], [], [], [], [leitung(1, name="A\n[neu]")]), "192.168.1.110").splitlines()) == gut, "Name schleust keine Zeile ein")
 
+# --- Leitungen an einem Standort mit Proxy ---
+ORTE = [{"id": 1, "name": "Zentrale", "vorwahl": "6187", "notruf_leitung": None, "proxy": 0},
+        {"id": 2, "name": "Lager", "vorwahl": "", "notruf_leitung": 4, "proxy": 1}]
+HOST = "172.30.78.20"
+pr = [leitung(1), leitung(2, standort=2, art="fritzbox", transport="tcp", gerufen="fest", absender="konto"),
+      leitung(3, standort=2, transport="tls", port=5061), leitung(4, standort=2, anmelden=0, benutzer="", kennwort=None)]
+roh = pjsip(Daten(ORTE, [], [], [], list(pr)), HOST)
+x = abschnitte(roh)
+erwartet = f"sip:{HOST}:5064;lr;cme-st=2;cme-ln=2"
+check(f"outbound_proxy = sip:{HOST}:5064\\;lr\\;cme-st=2\\;cme-ln=2\n" in roh, "Proxy-Adresse mit \\; maskiert")
+check(x[("leitung-2", "endpoint")]["outbound_proxy"] == x[("leitung-2", "registration")]["outbound_proxy"] == erwartet,
+      "Endpunkt und Anmeldung der Leitung am Proxy gehen über Kamailio")
+check(("leitung-2", "identify") not in x, "am Proxy keine Erkennung an der Adresse")
+check(x[("leitung-2", "registration")]["line"] == "yes", "am Proxy Zuordnung über line")
+check(not any(n in ("leitung-3", "leitung-4") for n, _ in x), "TLS und ohne Anmeldung am Proxy: nicht erzeugt")
+check("outbound_proxy" not in x[("leitung-1", "endpoint")] and ("leitung-1", "identify") in x, "Standort ohne Proxy: unverändert")
+ohne = [{**o, "proxy": 0} for o in ORTE]
+nur_eine = [leitung(1), leitung(2, standort=2)]
+check(pjsip(Daten(ohne, [], [], [], nur_eine), HOST) == pjsip(Daten([], [], [], [], nur_eine), HOST),
+      "Standorte ohne Proxy: Ausgabe wie vorher")
+check(pjsip(Daten([{k: v for k, v in o.items() if k != "proxy"} for o in ORTE], [], [], [], nur_eine), HOST)
+      == pjsip(Daten(ohne, [], [], [], nur_eine), HOST), "ohne Spalte proxy wie proxy=0")
+# Wählplan: nicht erzeugte Leitungen sind weder Notruf- noch Amtsweg
+dd = Daten(ORTE, [{"nummer": "21", "name": "T", "standort": 2, "abgehend": "+4961873333"},
+                  {"nummer": "22", "name": "U", "standort": 2, "abgehend": None}], [],
+           [{"e164": "+4961873333", "leitung": 3, "ziel": "21"}], list(pr))
+for l in dd.leitungen:
+    l.update(format="e164", ausland=0, minuten=120, gleichzeitig=2)
+ab = kontexte(extensions(dd))["abgehend"]
+check("Set(NOTRUF=2-1-)" in " ".join(ab), "Notruf am Standort mit Proxy: nur erzeugte Leitungen (2 am Standort, dann 1)")
+check(not any("ABGEHEND" in z or "_LEITUNG" in z for z in ab), "abgehende Nummer auf nicht erzeugter Leitung: kein Weg nach draußen")
+
 # --- Ansagemenüs ---
 def vorher_daten():
     """Daten, mit denen tests/daten/waehlplan-vorher.conf vor dem Einbau der Menüs erzeugt wurde"""

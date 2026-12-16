@@ -670,6 +670,8 @@ check(len(h) == 1 and h[0][0] == "bad" and "110 und 112" in h[0][1], f"ohne Leit
 meldet(hinweise(leitung={"transport": "udp"}), "info", "unverschlüsselt")
 meldet(hinweise("", leitung={"kennwort_lesbar": False}), "bad", "Kennwort neu eingeben")
 check(not any("unbekannt" in t for _, t in hinweise("", leitung={"kennwort_lesbar": False})), "Ursache statt „unbekannt“")
+meldet(hinweise(ort={"proxy": 1}), "bad", "Amt: am Standort mit Proxy nur mit Anmeldung über UDP/TCP")      # transport tls
+check({st for st, _ in hinweise(ort={"proxy": 1}, leitung={"transport": "udp", "anmelden": 1})} == {"info"}, "Proxy-Standort, UDP mit Anmeldung: nur der Hinweis „unverschlüsselt“")
 meldet(hinweise(leitung={"ausland": 1}), "info", "Ausland")
 meldet(hinweise(verbraucht=7200), "warn", "Minuten")
 check(hinweise(verbraucht=7199) == [], "Minuten noch nicht verbraucht")

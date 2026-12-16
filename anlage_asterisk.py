@@ -149,6 +149,9 @@ def hinweise(d: waehlplan.Daten, zustand: dict, verbraucht: dict) -> list[dict]:
                           "morgen wieder, Notrufe weiterhin.")
         if l["gerufen"] == "fest" and not any(r["leitung"] == i for r in d.rufnummern):
             melde("warn", f"Leitung {name}: noch keine Rufnummer angelegt, Anrufe von draußen kommen nicht an.")
+        if not waehlplan.erzeugt(d, l):
+            melde("bad", f"Leitung {name}: am Standort mit Proxy nur mit Anmeldung über UDP/TCP.")
+            continue
         if l["transport"] != "tls":
             melde("info", f"Leitung {name}: unverschlüsselt ({l['transport'].upper()}).")
         if l["ausland"]:
