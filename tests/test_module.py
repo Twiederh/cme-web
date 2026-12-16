@@ -1,6 +1,6 @@
 """Module ein/aus (modul.py): ohne Container im DB-Dokument module, mit Container über den Dienste-Agenten (Attrappe).
 Start: tests/run.sh test_module"""
-import json, os, sqlite3, sys, tempfile, threading
+import json, os, sqlite3, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 d = tempfile.mkdtemp()
@@ -25,7 +25,7 @@ def check(cond, msg):
 
 TOKEN = "t0ken-fuer-den-test"
 gesehen = []                                      # (Methode, Pfad, Körper)
-agent = {"module": ["aufzeichnung"], "put": 200}  # Stand der Attrappe
+agent = {"module": ["aufzeichnung"], "put": 200}  # Stand der Attrappe; put: Status oder "langsam"
 
 
 class Attrappe(BaseHTTPRequestHandler):
@@ -38,7 +38,10 @@ class Attrappe(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(roh)))
         self.end_headers()
-        self.wfile.write(roh)
+        try:
+            self.wfile.write(roh)
+        except BrokenPipeError:     # Zeitablauf: cme-web wartet nicht mehr
+            pass
 
     def behandeln(self, methode):
         laenge = int(self.headers.get("Content-Length") or 0)
@@ -53,6 +56,8 @@ class Attrappe(BaseHTTPRequestHandler):
                 return self.antwort(409, {"fehler": "Ein Auftrag läuft gerade, bitte später noch einmal."})
             if agent["put"] == 503:
                 return self.antwort(503, {"fehler": "Docker antwortet nicht"})
+            if agent["put"] == "langsam":
+                time.sleep(2)           # länger als modul.ZEITLIMIT_AGENT im Test, der Agent schaltet trotzdem
             agent["module"] = koerper["an"]
             return self.antwort(200, {"module": koerper["an"]})
         self.antwort(404, {"fehler": "Unbekannter Aufruf"})
@@ -120,7 +125,15 @@ check({k for k, m in modul.MODULE.items() if m["container"]} == {"sprache", "auf
 check(modul.MODULE["abschrift"]["bedarf"] == {"speicher_mb": 1500, "platz_mb": 3000, "ports": [], "hinweis": "2 Prozessorkerne"},
       "Bedarf der Abschrift")
 check(all(m["bedarf"]["ports"] == [] for m in modul.MODULE.values()), "keine Ports von außen")
-check(modul.aus(an.db) == set(), "Standard: alles an (ohne container_an)")
+class OhneStand:
+    def get(self, name, default):
+        return default
+check(modul.aus(OhneStand(), agent=False) == set(), "ohne Agent: alles an")
+check(modul.aus(OhneStand(), agent=True) == {"sprache", "aufzeichnung", "abschrift"},
+      "mit Agent, noch ohne gemerkten Stand: Container-Module aus (B1-Standard)")
+app.config["MODULE_ABGLEICH"].join(5)
+check(dokument()["container_an"] == ["aufzeichnung"] and modul.aus(an.db) == {"sprache", "abschrift"},
+      "Start: Stand des Agenten im Hintergrund übernommen")
 
 # --- Grunddaten ---
 ok("anschluss", "21", neu=True, name="Thomas", standort=1)
@@ -136,7 +149,7 @@ j = c.get("/api/module").get_json()
 an_ = {m["id"]: m["an"] for m in j["module"]}
 check(j["agent"] is True and an_ == {**{k: True for k in modul.MODULE}, "sprache": False, "abschrift": False},
       f"GET: interne an, Container-Module wie der Agent meldet {an_}")
-check(isinstance(j["frei"], int) and j["frei"] == 7, f"frei in MB aus dem Agenten {j['frei']}")
+check(isinstance(j["frei"], int) and not isinstance(j["frei"], bool) and j["frei"] == 7, f"frei in MB aus dem Agenten {j['frei']}")
 check(j["speicher_frei"] is None or isinstance(j["speicher_frei"], int), "speicher_frei: Zahl oder None")
 check(dokument()["container_an"] == ["aufzeichnung"], "GET merkt sich die Container-Module aus /status")
 check(modul.aus(an.db) == {"sprache", "abschrift"}, "aus: Container-Module laut Zwischenspeicher")
@@ -174,10 +187,11 @@ ok("rufnummer", "+4961874444", leitung=1, ziel="21")
 vorher_ext = ext.read_bytes()
 s, j = schalten("ansagemenue", False)
 check(s == 200 and b"[ivr-" not in ext.read_bytes() and b"Goto(ivr-" not in ext.read_bytes(), "Ansagemenü aus: keine Menüs im Wählplan")
-check(sqlite3.connect(d + "/cfg/cme-web.db").execute("SELECT count(*) FROM menue").fetchone()[0] == 1, "Menü bleibt in der Tabelle")
-n = sqlite3.connect(d + "/cfg/cme-web.db").execute("SELECT count(*) FROM menue").fetchone()[0]
+def menue_zahl():
+    return sqlite3.connect(d + "/cfg/cme-web.db").execute("SELECT count(*) FROM menue").fetchone()[0]
+check(menue_zahl() == 1, "Menü bleibt in der Tabelle")
 s, j = put("menue", "neu", name="Zweites", number="201", tts=TTS, keys={})
-check(s == 400 and j["error"] == "Das Modul Ansagemenü ist ausgeschaltet." and n == 1, f"neues Menü abgelehnt {j}")
+check(s == 400 and j["error"] == "Das Modul Ansagemenü ist ausgeschaltet." and menue_zahl() == 1, f"neues Menü abgelehnt {j}")
 s, j = put("rufnummer", "+4961874444", leitung=1, ziel="200")
 check(s == 400 and "Ansagemenü ist ausgeschaltet" in j["error"], f"Rufnummer auf Menü abgelehnt {j}")
 s, j = schalten("ansagemenue", True)
@@ -194,6 +208,7 @@ ok("menue", str(mid), name="Hauptmenü", number="200", tts=TTS,
 s, j = schalten("konferenzen", False)
 check(s == 400 and j["error"] == "Wird noch benutzt: Menü Hauptmenü.", f"Konferenzräume benutzt {j}")
 ok("menue", str(mid), name="Hauptmenü", number="200", tts=TTS, keys={"1": {"action": "dial", "target": "22"}})
+vorher_ext, cb = ext.read_bytes(), (cfg / "confbridge_anlage.conf").read_bytes()
 s, j = schalten("konferenzen", False)
 check(s == 200 and b"[conf-" not in ext.read_bytes() and b"exten => 300," not in ext.read_bytes(), "Konferenzräume aus")
 s, j = put("konferenz", str(rid), name="Besprechung", number="300", pin="1234")
@@ -202,7 +217,8 @@ s, j = put("menue", str(mid), name="Hauptmenü", number="200", tts=TTS, keys={"3
 check(s == 400 and j["error"] == "Das Modul Konferenzräume ist ausgeschaltet.", f"Menü-Taste auf Raum abgelehnt {j}")
 s, j = put("rufnummer", "+4961874444", leitung=1, ziel="300")
 check(s == 400 and j["error"] == "Das Modul Konferenzräume ist ausgeschaltet.", f"Rufnummer auf Raum abgelehnt {j}")
-check(schalten("konferenzen", True)[0] == 200, "Konferenzräume wieder an")
+check(schalten("konferenzen", True)[0] == 200 and ext.read_bytes() == vorher_ext
+      and (cfg / "confbridge_anlage.conf").read_bytes() == cb, "Konferenzräume wieder an: Dateien byteweise wie vorher")
 
 # --- Telefonbuch: kein Einfluss auf den Wählplan ---
 vorher_ext = ext.read_bytes()
@@ -235,6 +251,40 @@ s, j = schalten("sprache", True)
 check(s == 200 and gesehen[-1][2] == {"an": ["aufzeichnung", "abschrift", "sprache"]}, f"Erfolg: alte Liste plus Modul {gesehen}")
 check(b"SpeechCreate" in ext.read_bytes() and dokument()["container_an"] == ["aufzeichnung", "abschrift", "sprache"],
       "Spracherkennung wieder an")
+
+# Zeitablauf: der Agent arbeitet noch (Image-Pull) -> eigene Meldung, Stand unverändert
+agent["put"], modul.ZEITLIMIT_AGENT = "langsam", 1
+doc, vorher_ext = dokument(), ext.read_bytes()
+s, j = schalten("sprache", False)
+check(s == 504 and j["error"] == modul.ARBEITET_NOCH, f"Zeitablauf: 504 mit eigener Meldung {j}")
+check(dokument() == doc and ext.read_bytes() == vorher_ext, "Zeitablauf: container_an und Wählplan unverändert")
+time.sleep(1.5)                     # die Attrappe schaltet nach 2 s
+agent["put"], modul.ZEITLIMIT_AGENT = 200, 600
+c.get("/api/module")
+check(dokument()["container_an"] == ["aufzeichnung", "abschrift"] and b"SpeechCreate" not in ext.read_bytes(),
+      "nächstes Laden übernimmt den Stand des Agenten")
+
+# Karte „Dienste und Updates“ schaltet am Modul-Tab vorbei: Stand und Wählplan danach abgeglichen
+r = c.put("/api/dienste/module", json={"an": ["aufzeichnung", "abschrift", "sprache"]})
+check(r.status_code == 200 and dokument()["container_an"] == ["aufzeichnung", "abschrift", "sprache"]
+      and b"SpeechCreate" in ext.read_bytes(), f"PUT /api/dienste/module: Stand und Wählplan abgeglichen {r.get_json()}")
+
+# Stand fehlt (mit Agent): Container-Module zählen als aus
+an.db.put("module", {k: v for k, v in dokument().items() if k != "container_an"})
+an.schreiben()
+check(b"SpeechCreate" not in ext.read_bytes(), "ohne gemerkten Stand: Spracherkennung gefiltert")
+c.get("/api/module")
+check(b"SpeechCreate" in ext.read_bytes(), "GET holt den Stand, Spracherkennung wieder im Wählplan")
+
+# Aufzeichnung (Container): aus und wieder an, Wählplan byteweise gleich
+an.db.put("cme-recording", {"enabled": True, "mode": "always", "notice": False, "leitungen": [1]})
+an.schreiben()
+vorher_ext = ext.read_bytes()
+check(b"exten => 1,1,Return(always)" in vorher_ext, "Aufzeichnung der Leitung im Wählplan")
+s, j = schalten("aufzeichnung", False)
+check(s == 200 and b"Return(always)" not in ext.read_bytes() and b"; Aufzeichnung aus" in ext.read_bytes(), "Aufzeichnung aus")
+s, j = schalten("aufzeichnung", True)
+check(s == 200 and ext.read_bytes() == vorher_ext, "Aufzeichnung wieder an: Wählplan byteweise wie vorher")
 
 # ohne Dienste-Agent (Testanlage)
 leer = Flask("ohne")

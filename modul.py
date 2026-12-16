@@ -4,13 +4,16 @@ modul.py - Module der Anlage ein- und ausschalten (Betrieb ohne CME)
 Module ohne Container (voicemail, ansagemenue, konferenzen, telefonbuch) stehen im DB-Dokument module als {"aus": [...]},
 Standard an. „Aus“ filtert die Daten vor dem Wählplan (fuer_waehlplan), die Daten selbst bleiben. Module mit Container
 (sprache, aufzeichnung, abschrift = agent.MODULE) schaltet der Dienste-Agent; cme-web merkt sich seinen Stand in
-container_an. Ohne Agent (Testanlage) gelten sie als an und sind nicht schaltbar.
+container_an (beim Start, bei jedem GET /api/module und nach jedem Schalten). Fehlt der Stand noch, gelten sie wie in B1
+als aus. Ohne Agent (Testanlage) gelten sie als an und sind nicht schaltbar.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import os
 import shutil
+import threading
 from pathlib import Path
 
 from flask import abort, jsonify, request
@@ -50,14 +53,22 @@ def _dokument(db) -> dict:
     return doc if isinstance(doc, dict) else {}
 
 
-def aus(db) -> set[str]:
+def mit_agent() -> bool:
+    """Installation mit Dienste-Agent (AGENT_URL gesetzt)"""
+    return bool(os.environ.get("AGENT_URL", "").strip())
+
+
+def aus(db, agent: bool | None = None) -> set[str]:
     """Ausgeschaltete Module: aus dem Dokument, dazu Container-Module, die laut zuletzt gesehenem Stand des Agenten
-    (container_an) nicht laufen. Fehlt der Stand (ohne Agent), gelten alle Container-Module als an."""
+    (container_an) nicht laufen. Ohne Agent (agent=False) gelten alle Container-Module als an; mit Agent, aber noch ohne
+    gemerkten Stand, als aus (Standard der Installation). agent=None: nach AGENT_URL."""
+    if agent is None:
+        agent = mit_agent()
     doc = _dokument(db)
     weg = {m for m in doc.get("aus") or [] if m in INTERN}
     an = doc.get("container_an")
-    if isinstance(an, list):
-        weg |= {m for m in CONTAINER if m not in an}
+    if agent:
+        weg |= {m for m in CONTAINER if not isinstance(an, list) or m not in an}
     return weg
 
 
@@ -134,8 +145,13 @@ def _speicher_frei() -> int | None:
     return None
 
 
-def register(app, an, client) -> None:
-    """GET /api/module, PUT /api/module/<id>. an: AsteriskAnlage, client: dienste.Client oder None (ohne Agent)."""
+ARBEITET_NOCH = "Der Dienste-Agent arbeitet noch; der Stand wird beim nächsten Laden übernommen."
+
+
+def register(app, an, client):
+    """GET /api/module, PUT /api/module/<id>. an: AsteriskAnlage, client: dienste.Client oder None (ohne Agent).
+    Mit Agent: holt seinen Stand einmal im Hintergrund (Thread in app.config["MODULE_ABGLEICH"]). Ergebnis: Funktion
+    abgleichen() (Stand vom Agenten holen, merken, bei Änderung Wählplan schreiben) oder None ohne Agent."""
     from dienste import AgentFehler
 
     def container_merken(liste: list[str]) -> bool:
@@ -153,6 +169,19 @@ def register(app, an, client) -> None:
     def nur_container(liste) -> list[str]:
         return [m for m in dict.fromkeys(liste) if m in CONTAINER]
 
+    def uebernehmen(status) -> None:
+        """Stand aus /status merken, bei Änderung den Wählplan schreiben"""
+        if isinstance(status, dict) and isinstance(status.get("module"), list):
+            if container_merken(nur_container(status["module"])):
+                an.schreiben()
+
+    def abgleichen() -> None:
+        """Stand vom Agenten holen; Fehler nur ins Protokoll (das nächste Laden versucht es wieder)"""
+        try:
+            uebernehmen(client.aufruf("GET", "/status"))
+        except AgentFehler as e:
+            print(f"Module: Stand des Dienste-Agenten nicht abgeglichen ({e.text})", flush=True)
+
     @app.get("/api/module")
     def module_get():
         status, fehler = None, ""
@@ -161,16 +190,14 @@ def register(app, an, client) -> None:
                 status = client.aufruf("GET", "/status")
             except AgentFehler as e:
                 fehler = e.text
-        if status is not None and isinstance(status.get("module"), list):
-            if container_merken(nur_container(status["module"])):
-                an.schreiben()
-        frei = status.get("frei") if status else None
-        if not isinstance(frei, int):
+        uebernehmen(status)
+        frei = status.get("frei") if isinstance(status, dict) else None
+        if not isinstance(frei, int) or isinstance(frei, bool):
             try:
                 frei = shutil.disk_usage(an.dir).free
             except OSError:
                 frei = None
-        d, weg = an.daten(), aus(an.db)
+        d, weg = an.daten(), aus(an.db, client is not None)
         aus_liste = [{"id": k, "name": m["name"], "container": m["container"], "an": k not in weg, "bedarf": m["bedarf"],
                       "nutzer": nutzer(k, d)} for k, m in MODULE.items()]
         antwort = {"ok": True, "module": aus_liste, "agent": client is not None,
@@ -203,7 +230,16 @@ def register(app, an, client) -> None:
             liste = [m for m in vorher if m != kennung] + ([kennung] if ein else [])
             client.aufruf("PUT", "/module", {"an": liste}, zeitlimit=ZEITLIMIT_AGENT)
         except AgentFehler as e:
+            if e.zeitablauf:        # Auftrag kam an, dauert aber länger als das Zeitlimit (Image-Pull)
+                return jsonify(ok=False, error=ARBEITET_NOCH), 504
             return jsonify(ok=False, error=e.text), e.status
         container_merken(nur_container(liste))
         an.schreiben()
         return jsonify(ok=True, warnung=an.meldung)
+
+    if client is None:
+        return None
+    t = threading.Thread(target=abgleichen, daemon=True, name="module")
+    app.config["MODULE_ABGLEICH"] = t
+    t.start()
+    return abgleichen

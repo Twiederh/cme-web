@@ -20,9 +20,10 @@ NICHT_ERREICHBAR = "Dienste-Agent nicht erreichbar"
 
 
 class AgentFehler(Exception):
-    def __init__(self, status: int, text: str):
+    def __init__(self, status: int, text: str, zeitablauf: bool = False):
         super().__init__(text)
         self.status, self.text = status, text
+        self.zeitablauf = zeitablauf    # Anfrage ging hinaus, die Antwort kam nicht rechtzeitig (der Agent arbeitet evtl. noch)
 
 
 class Client:
@@ -46,11 +47,15 @@ class Client:
             if e.code == 401:
                 raise AgentFehler(502, "Der Dienste-Agent lehnt das Token ab (AGENT_TOKEN prüfen).")
             raise AgentFehler(e.code, text or f"Dienste-Agent: HTTP {e.code}")
-        except (urllib.error.URLError, OSError, ValueError):   # auch Zeitüberschreitung und kaputte Antwort
+        except TimeoutError:
+            # Verbunden und gesendet, Antwort zu spät (urlopen verpackt nur Fehler beim Verbinden und Senden in URLError)
+            raise AgentFehler(503, NICHT_ERREICHBAR, zeitablauf=True)
+        except (urllib.error.URLError, OSError, ValueError):   # auch Zeitüberschreitung beim Verbinden und kaputte Antwort
             raise AgentFehler(503, NICHT_ERREICHBAR)
 
 
-def register(app, url: str, token: str) -> None:
+def register(app, url: str, token: str, nach_module=None) -> None:
+    """nach_module: wird nach erfolgreichem PUT /api/dienste/module gerufen (modul.py gleicht seinen Stand ab)"""
     ag = Client(url, token)
 
     def antwort(fn):
@@ -125,13 +130,21 @@ def register(app, url: str, token: str) -> None:
         an = (request.get_json(silent=True) or {}).get("an")
         if not isinstance(an, list) or not all(isinstance(m, str) and m in agent.MODULE for m in an):
             return jsonify(ok=False, error="Unbekanntes Modul"), 400
-        return antwort(lambda: ag.aufruf("PUT", "/module", {"an": an}))
+        def arbeit():
+            aus = ag.aufruf("PUT", "/module", {"an": an})
+            if nach_module:
+                try:
+                    nach_module()
+                except Exception as e:  # noqa: BLE001 – die Module sind geschaltet, nur der Abgleich fehlt
+                    print(f"Dienste: Abgleich der Module gescheitert ({type(e).__name__}: {e})", flush=True)
+            return aus
+        return antwort(arbeit)
 
 
-def aus_umgebung(app) -> bool:
+def aus_umgebung(app, nach_module=None) -> bool:
     """Registriert die Routen, wenn AGENT_URL gesetzt ist"""
     url = os.environ.get("AGENT_URL", "").strip()
     if not url:
         return False
-    register(app, url, os.environ.get("AGENT_TOKEN", ""))
+    register(app, url, os.environ.get("AGENT_TOKEN", ""), nach_module)
     return True

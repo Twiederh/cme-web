@@ -931,9 +931,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         return send_file(BASE / "static" / "anlage.js", mimetype="text/javascript", max_age=0)
 
     import dienste
-    dienste.aus_umgebung(app)           # Karte „Dienste und Updates“ nur mit AGENT_URL (installation/)
     agent_url = os.environ.get("AGENT_URL", "").strip()
-    modul.register(app, an, dienste.Client(agent_url, os.environ.get("AGENT_TOKEN", "")) if agent_url else None)
+    abgleichen = modul.register(app, an, dienste.Client(agent_url, os.environ.get("AGENT_TOKEN", "")) if agent_url else None)
+    dienste.aus_umgebung(app, abgleichen)   # Karte „Dienste und Updates“ nur mit AGENT_URL (installation/)
 
     @app.get("/static/dienste.js")
     def anlage_dienste_js():            # ohne AGENT_URL gibt es die API nicht, die Datei meldet das und bleibt still
