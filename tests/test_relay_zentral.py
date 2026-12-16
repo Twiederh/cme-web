@@ -37,8 +37,11 @@ class Attrappe:
     def __init__(self):
         self.anfragen = []
         self.antworten = []          # Liste (status, text); leer = 200
+        self.verzoegerung = 0.0
 
     async def handler(self, request):
+        if self.verzoegerung:
+            await asyncio.sleep(self.verzoegerung)
         self.anfragen.append({"pfad": request.path, "kopf": {k.lower(): v for k, v in request.headers.items()}, "json": await request.json()})
         if self.antworten:
             status, text = self.antworten.pop(0)
@@ -456,6 +459,268 @@ async def test_erreichbar():
     assert zentrale.aufrufer_ip(Anfrage("::ffff:10.1.2.3", "203.0.113.5"), netze) == "203.0.113.5"
     assert zentrale.aufrufer_ip(Anfrage("10.1.2.3", "::ffff:127.0.0.1"), netze) == "10.1.2.3"
     assert zentrale.aufrufer_ip(Anfrage("198.51.100.7", "203.0.113.5"), netze) == "198.51.100.7"
+
+
+# ---------------------------------------------------------------------------
+# Weiterleitung im örtlichen Relay (Task 4): örtlicher Relay ohne APNs-Schlüssel -> Zentrale -> APNs-Attrappe
+# ---------------------------------------------------------------------------
+import base64, time as _zeit
+import pushenc, weiterleitung
+
+U_INST = "0a1b2c3d-0000-4000-8000-abcdef012345"
+U_UID = f'"<urn:uuid:{U_INST.upper()}>"'
+GKEY = bytes(range(32))
+
+
+class Oertlich:
+    """Örtlicher Relay in-process; zeigt auf die Zentrale der Umgebung u (oder eine andere URL)."""
+
+    def __init__(self, zentrale_url, schluessel=None, apns_url=None, eigener_apns=False, geraete=None):
+        self.daten = Path(tempfile.mkdtemp())
+        self.cfg = relay.Config(data_dir=str(self.daten), zentrale_url=zentrale_url, apns_url=apns_url or "")
+        if schluessel:
+            (self.daten / "zentrale").mkdir(parents=True, exist_ok=True)
+            (self.daten / "zentrale" / "zentrale.json").write_text(json.dumps({"schluessel": schluessel}))
+        if geraete:
+            (self.daten / "zentrale").mkdir(parents=True, exist_ok=True)
+            (self.daten / "zentrale" / "geraete.json").write_text(
+                json.dumps({k: base64.b64encode(v).decode() for k, v in geraete.items()}))
+        self.eigener_apns = eigener_apns
+
+    async def __aenter__(self):
+        self.hub = relay.LocalPushHub(self.cfg)
+        self.apns = relay.APNs(self.cfg)
+        if self.eigener_apns:
+            self.apns.keys.save(p8(), "ABCDE12345", "TEAM123456", "production")
+        self.weiter = weiterleitung.Zentrale(self.cfg.zentrale_url, self.daten / "zentrale")
+        self.runner = web.AppRunner(relay.build_app(self.cfg, self.hub, self.apns, weiter=self.weiter))
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await site.start()
+        self.url = "http://127.0.0.1:%d" % site._server.sockets[0].getsockname()[1]
+        self.c = httpx.AsyncClient(base_url=self.url, timeout=10)
+        return self
+
+    async def __aexit__(self, *a):
+        await self.c.aclose()
+        await self.apns.client.aclose()
+        await self.weiter.schliessen()
+        await self.runner.cleanup()
+
+    def kamailio(self, **extra):
+        """Parameter wie in kamailio.cfg.template (route PUSH, mit WITH_ASTERISK &enc=)."""
+        p = {"pn-prid": f"{TOK}:voip", "app-id": "ABCDE12345.de.wiederhol.cmephone.voip", "pn-provider": "apns",
+             "call-id": "92BB@192.168.11.4", "from-uri": "sip:0711999@example.de",
+             "from-name-hex": '"Jörg Müller"'.encode().hex(), "uid": U_UID, "video": "0", "enc": "1"}
+        p.update(extra)
+        return p
+
+    def auftrag(self, job, name="a"):
+        box = self.daten / "outbox"
+        box.mkdir(exist_ok=True)
+        (box / f"{name}.json").write_text(json.dumps(job))
+
+    async def outbox_einmal(self):
+        t = asyncio.create_task(relay.outbox_loop(self.cfg, self.apns, every=0.01, weiter=self.weiter))
+        for _ in range(500):
+            await asyncio.sleep(0.01)
+            if not list((self.daten / "outbox").glob("*.json")):
+                break
+        await asyncio.sleep(0.3)
+        t.cancel()
+
+
+async def test_kette_voip():
+    async with Umgebung() as u:
+        id_, s = u.neu("Haus")
+        async with Oertlich(u.url, s, geraete={U_INST: GKEY}) as o:
+            r = await o.c.get("/push", params=o.kamailio())
+            assert r.status_code == 200 and r.json() == {"delivered": "zentrale"}, r.text
+            a = u.attrappe.anfragen[-1]
+            assert a["kopf"]["apns-push-type"] == "voip", a
+            roh = json.dumps(a["json"], ensure_ascii=False)
+            assert "Jörg" not in roh and "0711999" not in roh, roh
+            assert a["json"]["display-name"] == "" and a["json"]["from-uri"] == "", a
+            assert a["json"]["aps"]["uuid"] == f"<urn:uuid:{U_INST.upper()}>", a
+            assert pushenc.entschluesseln(GKEY, "92BB@192.168.11.4", a["json"]["enc"]) == {
+                "display-name": "Jörg Müller", "from-uri": "sip:0711999@example.de"}
+            assert o.weiter.tokens_von(U_INST) == [TOK], o.weiter.tokens_von(U_INST)
+            assert "voip" in o.weiter.letztes and "200" in o.weiter.letztes, o.weiter.letztes
+            # Abbruch-Push geht ebenso über die Zentrale
+            r = await o.c.get("/push", params={"cancel": "1", "pn-prid": f"{TOK}:voip", "call-id": "92BB@192.168.11.4",
+                                                "uid": U_UID})
+            assert r.status_code == 200 and u.attrappe.anfragen[-1]["json"]["cancel"] is True, r.text
+            # status.json
+            st = relay.status_dict(o.cfg, o.hub, o.apns, o.weiter)
+            assert st["zentrale"]["aktiv"] is True and st["zentrale"]["url"] == u.url, st
+            assert st["zentrale"]["letztes"] == o.weiter.letztes and st["apns"]["configured"] is False, st
+            # Zentrale lehnt ab (fremde Installation besitzt das Token): 502 mit Status
+            _, s2 = u.neu("Fremd")
+            (o.daten / "zentrale" / "zentrale.json").write_text(json.dumps({"schluessel": s2}))
+            r = await o.c.get("/push", params=o.kamailio(**{"call-id": "c2"}))
+            assert r.status_code == 502 and r.json()["error"] == "zentrale" and r.json()["status"] == 403, r.text
+    # ohne Zentrale: status.json zeigt aktiv = false
+    o = Oertlich("")
+    st = relay.status_dict(o.cfg, relay.LocalPushHub(o.cfg), relay.APNs(o.cfg))
+    assert st["zentrale"] == {"aktiv": False, "url": "", "letztes": ""}, st
+
+
+async def test_kette_alert():
+    async with Umgebung() as u:
+        _, s = u.neu()
+        async with Oertlich(u.url, s) as o:
+            pl = {"aps": {"alert": {"title": "Gehalten"}, "category": "HELD_CALL"}}
+            o.auftrag({"time": _zeit.time(), "token": TOK, "env": "prod", "payload": pl, "collapse": "held-1",
+                       "type": "alert"})
+            await o.outbox_einmal()
+            a = u.attrappe.anfragen[-1]
+            assert a["kopf"]["apns-push-type"] == "alert" and a["kopf"]["apns-collapse-id"] == "held-1", a
+            assert a["json"] == pl, a
+            o.auftrag({"time": _zeit.time(), "token": TOK, "env": "sandbox", "payload": {"aps": {"content-available": 1}},
+                       "collapse": "", "type": "background"})
+            await o.outbox_einmal()
+            a = u.attrappe.anfragen[-1]
+            assert a["kopf"]["apns-push-type"] == "background", a
+            # FCM wird nie weitergeleitet
+            n = len(u.attrappe.anfragen)
+            o.auftrag({"time": _zeit.time(), "provider": "fcm", "token": "f" * 40, "data": {"type": "held"}})
+            await o.outbox_einmal()
+            assert len(u.attrappe.anfragen) == n
+            r = await o.c.get("/push", params={"pn-provider": "fcm", "pn-prid": "f" * 40, "call-id": "x"})
+            assert r.status_code == 503 and len(u.attrappe.anfragen) == n, r.text
+
+
+async def test_ohne_schluesseldatei():
+    async with Umgebung() as u:
+        async with Oertlich(u.url) as o:                 # URL gesetzt, aber keine zentrale.json
+            assert o.weiter.aktiv is False
+            r = await o.c.get("/push", params=o.kamailio())
+            assert r.status_code == 503 and r.json() == {"error": "apns not configured"}, r.text
+            o.auftrag({"time": _zeit.time(), "token": TOK, "env": "prod", "payload": {"aps": {}}, "type": "alert"})
+            await o.outbox_einmal()
+            # zentrale.json ohne Schlüssel bzw. kaputt
+            (o.daten / "zentrale").mkdir(exist_ok=True)
+            (o.daten / "zentrale" / "zentrale.json").write_text("{kaputt")
+            assert o.weiter.aktiv is False
+            (o.daten / "zentrale" / "zentrale.json").write_text(json.dumps({"schluessel": ""}))
+            os.utime(o.daten / "zentrale" / "zentrale.json", ns=(1, 2))
+            assert o.weiter.aktiv is False
+            r = await o.c.get("/push", params=o.kamailio())
+            assert r.status_code == 503, r.text
+        assert u.attrappe.anfragen == []
+        # Schlüssel da, aber keine URL (CME-Stack ohne PUSH_ZENTRALE_URL): wie bisher
+        _, s = u.neu()
+        async with Oertlich("", s) as o:
+            assert o.weiter.aktiv is False
+            r = await o.c.get("/push", params=o.kamailio())
+            assert r.status_code == 503, r.text
+        assert u.attrappe.anfragen == []
+
+
+async def test_eigener_apns_geht_vor():
+    lokal = Attrappe()
+    await lokal.start()
+    try:
+        async with Umgebung() as u:
+            _, s = u.neu()
+            async with Oertlich(u.url, s, apns_url=lokal.url, eigener_apns=True, geraete={U_INST: GKEY}) as o:
+                r = await o.c.get("/push", params=o.kamailio())
+                assert r.status_code == 200 and r.json() == {"delivered": "apns"}, r.text
+                assert "enc" in lokal.anfragen[-1]["json"]           # auch ohne Zentrale verschlüsselt
+                o.auftrag({"time": _zeit.time(), "token": TOK, "env": "prod", "payload": {"aps": {}}, "type": "alert"})
+                await o.outbox_einmal()
+                assert len(lokal.anfragen) == 2 and lokal.anfragen[-1]["kopf"]["apns-push-type"] == "alert"
+            assert u.attrappe.anfragen == [], u.attrappe.anfragen
+    finally:
+        await lokal.runner.cleanup()
+
+
+async def test_weiterleitung_nach_abbruch_von_kamailio():
+    async with Umgebung() as u:
+        _, s = u.neu()
+        u.attrappe.verzoegerung = 2.5
+        async with Oertlich(u.url, s) as o:
+            t0 = _zeit.monotonic()
+            try:
+                await o.c.get("/push", params=o.kamailio(), timeout=2.0)   # wie Kamailio connection_timeout
+                raise AssertionError("Zeitlimit erwartet")
+            except httpx.TimeoutException:
+                pass
+            assert u.attrappe.anfragen == []
+            for _ in range(60):
+                await asyncio.sleep(0.1)
+                if u.attrappe.anfragen:
+                    break
+            assert len(u.attrappe.anfragen) == 1, "Push nach Abbruch nicht angekommen"
+            assert _zeit.monotonic() - t0 < 4.5
+            await asyncio.sleep(0.2)
+            assert "200" in o.weiter.letztes, o.weiter.letztes
+
+
+async def test_zentrale_weg():
+    import socket
+    zu = socket.socket()
+    zu.bind(("127.0.0.1", 0))
+    url = "http://127.0.0.1:%d" % zu.getsockname()[1]
+    zu.close()
+    async with Oertlich(url, "cpz1.00000000." + "A" * 43) as o:
+        t0 = _zeit.monotonic()
+        r = await o.c.get("/push", params=o.kamailio())
+        assert r.status_code == 502 and r.json()["error"] == "zentrale" and r.json()["status"] == 0, r.text
+        assert _zeit.monotonic() - t0 < 6
+        assert o.weiter.tokens_von(U_INST) == []
+    # Zentrale antwortet nicht (hängt): Zeitlimit 5 s
+    async def haengt(request):
+        await asyncio.sleep(30)
+        return web.Response()
+    app = web.Application()
+    app.router.add_post("/v1/push", haengt)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    url = "http://127.0.0.1:%d" % site._server.sockets[0].getsockname()[1]
+    try:
+        z = weiterleitung.Zentrale(url, Path(tempfile.mkdtemp()), zeitlimit=0.5)
+        (z.ordner).mkdir(parents=True, exist_ok=True)
+        (z.ordner / "zentrale.json").write_text(json.dumps({"schluessel": "cpz1.00000000." + "A" * 43}))
+        t0 = _zeit.monotonic()
+        status, text = await z.voip(TOK, {"call-id": "c"}, "prod", True)
+        assert status == 0 and text and _zeit.monotonic() - t0 < 2, (status, text)
+        await z.schliessen()
+    finally:
+        await runner.cleanup()
+
+
+async def test_abmelden_auftrag():
+    async with Umgebung() as u:
+        _, a = u.neu("Alt")
+        _, b = u.neu("Neu")
+        async with Oertlich(u.url, a) as o:
+            r = await o.c.get("/push", params=o.kamailio())
+            assert r.json() == {"delivered": "zentrale"}, r.text
+            # Mitteilungs-Token (aus cme-web) ebenfalls im Besitz der alten Installation
+            o.auftrag({"time": _zeit.time(), "token": TOK2, "env": "prod", "payload": {"aps": {}}, "type": "alert"})
+            await o.outbox_einmal()
+            assert (await u.push(b)).status_code == 403
+            assert (await u.push(b, token=TOK2, art="alert", payload={"aps": {}})).status_code == 403
+            # Gerät in cme-web gelöscht: Auftrag abmelden (auch ohne "time" bzw. mit altem "time")
+            o.auftrag({"time": _zeit.time() - 3600, "art": "abmelden", "instanz": U_INST, "tokens": [TOK2]})
+            await o.outbox_einmal()
+            assert o.weiter.tokens_von(U_INST) == []
+        assert (await u.push(b)).status_code == 200
+        assert (await u.push(b, token=TOK2, art="alert", payload={"aps": {}})).status_code == 200
+    # merken: je Instanz höchstens 4 Tokens, neueste zuletzt, Datei 0600
+    z = weiterleitung.Zentrale("http://x", Path(tempfile.mkdtemp()) / "zentrale")
+    for i in range(6):
+        z.merken(U_INST, "%064x" % i)
+    z.merken(U_INST, "%064x" % 3)
+    assert z.tokens_von(U_INST) == ["%064x" % i for i in (2, 4, 5, 3)], z.tokens_von(U_INST)
+    assert z.tokens_von("") == [] and z.tokens_von("fremd") == []
+    z.merken("", TOK)                                    # ohne Instanz: nichts
+    assert set(json.loads((z.ordner / "gesendet.json").read_text())) == {U_INST}
+    assert oct((z.ordner / "gesendet.json").stat().st_mode & 0o777) == "0o600"
+    await z.schliessen()
 
 
 async def alle():

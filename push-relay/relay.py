@@ -21,6 +21,8 @@ Verwaltet wird der Relay in cme-web (Tab "Softphone"). Beide teilen sich das Vol
   apns/AuthKey.p8, apns/apns.json   APNs-Schlüssel (schreibt cme-web, liest der Relay bei jeder Änderung neu)
   localpush-secret                  Secret für den Local-Push-Kanal (schreibt cme-web; sonst RELAY_LOCALPUSH_SECRET)
   status.json                       Lebenszeichen, verbundene Geräte, letzter APNs-Versand (schreibt der Relay)
+  zentrale/                         Weiterleitung an den zentralen Push-Dienst ohne eigenen APNs-Schlüssel
+                                    (weiterleitung.py; zentrale.json und geraete.json schreibt cme-web)
 
 Konfiguration über Umgebungsvariablen (siehe docker-compose.yml).
 """
@@ -45,6 +47,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 import pushenc
+import weiterleitung
 import zentrale
 
 log = logging.getLogger("relay")
@@ -521,8 +524,10 @@ class APNs:
 # ---------------------------------------------------------------------------
 
 
-async def outbox_loop(cfg: Config, apns: APNs, every: float = 1.0, fcm: "FCMSender | None" = None) -> None:
+async def outbox_loop(cfg: Config, apns: APNs, every: float = 1.0, fcm: "FCMSender | None" = None,
+                      weiter: "weiterleitung.Zentrale | None" = None) -> None:
     box = Path(cfg.data_dir) / "outbox"
+    weiter = weiter or weiterleitung.Zentrale(cfg.zentrale_url, Path(cfg.data_dir) / "zentrale")
     while True:
         await asyncio.sleep(every)
         try:
@@ -538,6 +543,10 @@ async def outbox_loop(cfg: Config, apns: APNs, every: float = 1.0, fcm: "FCMSend
                 f.unlink()
             except OSError:
                 pass
+            if isinstance(job, dict) and job.get("art") == "abmelden":
+                # Gerät in cme-web gelöscht: Tokens bei der Zentrale freigeben (eilt nicht, gilt auch verspätet)
+                await abmelden_auftrag(weiter, job)
+                continue
             if not job or time.time() - float(job.get("time", 0)) > 60:
                 continue
             if job.get("provider") == "fcm":
@@ -553,11 +562,16 @@ async def outbox_loop(cfg: Config, apns: APNs, every: float = 1.0, fcm: "FCMSend
                 except Exception as e:  # noqa: BLE001
                     log.warning("Mitteilung per FCM an %s… fehlgeschlagen: %s", tok[:10], e)
                 continue
-            if not apns.configured:
-                continue
             token = str(job.get("token", ""))
             alert = job.get("type") != "background"
             sandbox = job.get("env") == "sandbox"
+            if not apns.configured:
+                if weiter.aktiv:
+                    status, _ = await weiter.app(token, job.get("payload", {}), "sandbox" if sandbox else "prod",
+                                                 alert, job.get("collapse", ""))
+                    log.info("Mitteilung (%s) über die Zentrale an %s… -> %s", "alert" if alert else "still",
+                             token[:10], status)
+                continue
             try:
                 status, text = await apns.send_app(token, job.get("payload", {}), sandbox, alert, job.get("collapse", ""))
                 if status == 400 and "BadDeviceToken" in text:
@@ -570,14 +584,33 @@ async def outbox_loop(cfg: Config, apns: APNs, every: float = 1.0, fcm: "FCMSend
                 log.warning("Mitteilung an %s… fehlgeschlagen: %s", token[:10], e)
 
 
+async def abmelden_auftrag(weiter: "weiterleitung.Zentrale", job: dict) -> None:
+    """{"art": "abmelden", "instanz", "tokens"}: zugestellte VoIP-Tokens der Instanz und die übergebenen Tokens
+    (Mitteilungen) bei der Zentrale abmelden. Ohne Zentrale nichts zu tun."""
+    instanz = pushenc.instanz_id(str(job.get("instanz", ""))) or str(job.get("instanz", ""))
+    if not weiter.aktiv:
+        weiter.vergessen(instanz)
+        return
+    tokens = weiter.tokens_von(instanz)
+    for t in job.get("tokens") or []:
+        if isinstance(t, str) and (t := t.strip().lower()) and t not in tokens:
+            tokens.append(t)
+    for t in tokens:
+        await weiter.abmelden(t)
+    weiter.vergessen(instanz)
+
+
 # ---------------------------------------------------------------------------
 # HTTP (Flexisip external-push-uri)
 # ---------------------------------------------------------------------------
 
 
-def build_app(cfg: Config, hub: LocalPushHub, apns: APNs, fcm: "FCMSender | None" = None) -> web.Application:
+def build_app(cfg: Config, hub: LocalPushHub, apns: APNs, fcm: "FCMSender | None" = None,
+              weiter: "weiterleitung.Zentrale | None" = None) -> web.Application:
     app = web.Application()
     fcm = fcm or FCMSender(cfg)
+    weiter = weiter or weiterleitung.Zentrale(cfg.zentrale_url, Path(cfg.data_dir) / "zentrale")
+    laufend: set[asyncio.Task] = set()     # Weiterleitungen, die ein Abbruch des Aufrufers nicht stoppen darf
     geraete = pushenc.GeraeteSchluessel(Path(cfg.data_dir) / "zentrale" / "geraete.json")
 
     async def push(request: web.Request) -> web.Response:
@@ -631,17 +664,20 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs, fcm: "FCMSender | None
                            "enc": pushenc.verschluesseln(gkey, call["call-id"], {
                                "display-name": call["display-name"], "from-uri": call["from-uri"]})}
 
-        # 2) APNs
-        if not apns.configured:
-            log.error("APNs nicht konfiguriert – Anruf %s nicht zustellbar", call["call-id"][:12])
-            return web.json_response({"error": "apns not configured"}, status=503)
-
         env = apns.env
         if env == "auto":
             hint = (q.get("type", "") + q.get("app-id", "") + q.get("pn-provider", "")).lower()
             sandbox = ".dev" in hint or "dev" == q.get("env", "")
         else:
             sandbox = env == "sandbox"
+
+        # 2) APNs; ohne eigenen Schlüssel über den zentralen Push-Dienst
+        if not apns.configured:
+            if weiter.aktiv:
+                return await an_zentrale(token, call_aussen, sandbox, env == "auto")
+            log.error("APNs nicht konfiguriert – Anruf %s nicht zustellbar", call["call-id"][:12])
+            return web.json_response({"error": "apns not configured"}, status=503)
+
         status, text = await apns.send_voip(token, call_aussen, sandbox)
         log.info("APNs (%s) -> %s %s", "sandbox" if sandbox else "prod", status, text[:200])
         if status == 400 and "BadDeviceToken" in text and env == "auto":
@@ -654,6 +690,24 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs, fcm: "FCMSender | None
         if status == 200:
             return web.json_response({"delivered": "apns"})
         return web.json_response({"error": "apns", "status": status, "body": text}, status=502)
+
+    async def an_zentrale(token: str, call: dict, sandbox: bool, wechseln: bool) -> web.Response:
+        async def senden() -> tuple[int, str]:
+            status, text = await weiter.voip(token, call, "sandbox" if sandbox else "prod", wechseln)
+            if status == 200 and not call.get("cancel"):
+                weiter.merken(pushenc.instanz_id(call.get("uuid", "")), token)
+            hub.last_push["via"] = f"zentrale {status}"
+            return status, text
+
+        # Kamailio wartet nur 2 s; bricht es ab, läuft die Weiterleitung trotzdem zu Ende (bis 5 s)
+        auftrag = asyncio.ensure_future(senden())
+        laufend.add(auftrag)
+        auftrag.add_done_callback(laufend.discard)
+        status, text = await asyncio.shield(auftrag)
+        log.info("Zentrale (%s) -> %s %s", "sandbox" if sandbox else "prod", status, text[:200])
+        if status == 200:
+            return web.json_response({"delivered": "zentrale"})
+        return web.json_response({"error": "zentrale", "status": status, "body": text[:300]}, status=502)
 
     async def fcm_push(q: dict) -> web.Response:
         """Android: Datennachricht an das Gerät (pn-prid = FCM-Token, app-id = Firebase-Projekt)."""
@@ -706,7 +760,7 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs, fcm: "FCMSender | None
 # ---------------------------------------------------------------------------
 
 
-def status_dict(cfg: Config, hub: LocalPushHub, apns: APNs) -> dict:
+def status_dict(cfg: Config, hub: LocalPushHub, apns: APNs, weiter: "weiterleitung.Zentrale | None" = None) -> dict:
     cur = None
     try:
         cur = apns.keys.current()
@@ -722,16 +776,19 @@ def status_dict(cfg: Config, hub: LocalPushHub, apns: APNs) -> dict:
                       "devices": [{"token": d.token[:10] + "…", "peer": d.peer, "since": int(d.since),
                                    "last_seen": int(d.last_seen)} for d in hub.devices.values()]},
         "last_push": hub.last_push,
+        "zentrale": {"aktiv": bool(weiter and weiter.aktiv), "url": weiter.url if weiter else "",
+                     "letztes": weiter.letztes if weiter else ""},
     }
 
 
-async def write_status(cfg: Config, hub: LocalPushHub, apns: APNs, every: float = 5.0) -> None:
+async def write_status(cfg: Config, hub: LocalPushHub, apns: APNs, every: float = 5.0,
+                       weiter: "weiterleitung.Zentrale | None" = None) -> None:
     path = Path(cfg.data_dir) / "status.json"
     while True:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(status_dict(cfg, hub, apns)))
+            tmp.write_text(json.dumps(status_dict(cfg, hub, apns, weiter)))
             tmp.replace(path)
         except OSError as e:
             log.warning("status.json nicht schreibbar: %s", e)
@@ -753,17 +810,21 @@ async def main():
 
     if not cfg.secret():
         log.warning("Kein Local-Push-Secret – jeder im Netz kann sich als Gerät anmelden! (cme-web, Tab Softphone)")
+    weiter = weiterleitung.Zentrale(cfg.zentrale_url, Path(cfg.data_dir) / "zentrale")
     if not apns.configured:
-        log.warning("APNs nicht konfiguriert – Schlüssel in cme-web (Tab Softphone) hochladen. Bis dahin nur Local Push.")
+        if weiter.aktiv:
+            log.info("Kein eigener APNs-Schlüssel – Pushes gehen über den zentralen Push-Dienst %s", weiter.url)
+        else:
+            log.warning("APNs nicht konfiguriert – Schlüssel in cme-web (Tab Softphone) hochladen. Bis dahin nur Local Push.")
 
     lp_server = await asyncio.start_server(hub.handle, cfg.lp_host, cfg.lp_port)
     fcm = FCMSender(cfg)
-    runner = web.AppRunner(build_app(cfg, hub, apns, fcm))
+    runner = web.AppRunner(build_app(cfg, hub, apns, fcm, weiter))
     await runner.setup()
     await web.TCPSite(runner, cfg.http_host, cfg.http_port).start()
     log.info("HTTP %s:%s, Local Push %s:%s", cfg.http_host, cfg.http_port, cfg.lp_host, cfg.lp_port)
-    asyncio.create_task(write_status(cfg, hub, apns))
-    asyncio.create_task(outbox_loop(cfg, apns, fcm=fcm))
+    asyncio.create_task(write_status(cfg, hub, apns, weiter=weiter))
+    asyncio.create_task(outbox_loop(cfg, apns, fcm=fcm, weiter=weiter))
     async with lp_server:
         await lp_server.serve_forever()
 
