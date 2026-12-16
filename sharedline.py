@@ -42,6 +42,7 @@ EXPIRES = 600
 # Anmeldungen der Apps (iPhone/iPad) bei Flexisip: im Hintergrund erneuert iOS sie nicht – sie müssen bis zum
 # nächsten Öffnen der App gelten, sonst antwortet Flexisip auf Anrufe mit 404 und es gibt keinen Push.
 APP_MAX_EXPIRES = 7 * 24 * 3600
+GESPRAECH_MAX = 8 * 3600     # Gespräche an Adressen ohne gemeldetes Ende werden danach vergessen
 CHECK_EVERY = 60          # so oft wird die Router-Konfiguration verglichen
 MISSING_ROUNDS = 2        # erst abonnieren, wenn das Gerät so oft hintereinander als Teilnehmer fehlt
 # Diese Geräte abonnieren selbst (Cisco-Telefone; Jabber/CME Phone haben Gerätenamen CSF…)
@@ -194,6 +195,9 @@ class Agent:
         self.on_held = None
         self.on_held_end = None
         self.on_app_reg = None      # (gerät, angemeldet): App bei Kamailio an- oder abgemeldet
+        # Gespräche der Apps an Adressen (Kamailio meldet Beginn und Ende): Call-ID -> (Nummer, Beginn)
+        self.gespraeche: dict[str, tuple[str, float]] = {}
+        self.on_gespraech = None    # (nummer, call_id, "spricht" | None)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("0.0.0.0", port))
         threading.Thread(target=self._recv_loop, daemon=True, name="sharedline-recv").start()
@@ -232,6 +236,14 @@ class Agent:
                 self._reply_ok(msg, addr)
                 if addr[0] in (self.host, "127.0.0.1") or addr[0].startswith("172."):
                     self._app_registered(msg)
+            elif msg.startswith("NOTIFY") and _header(msg, "Event").lower() == "x-cme-gespraech":
+                # Kamailio meldet Beginn/Ende eines Gesprächs einer App an eine Adresse (läuft an Asterisk/CME vorbei)
+                self._reply_ok(msg, addr)
+                if addr[0] in (self.host, "127.0.0.1") or addr[0].startswith("172."):
+                    try:
+                        self._gespraech(msg)
+                    except Exception as e:  # noqa: BLE001
+                        print(f"sharedline: Gespräch melden: {type(e).__name__}", flush=True)
             elif msg.strip():
                 # NOTIFY (Event: dialog, service-control), REFER, OPTIONS u. a. bestätigen – ohne die Bestätigung
                 # des ersten NOTIFY nimmt CME das Gerät nicht in die Shared Line auf
@@ -351,6 +363,30 @@ class Agent:
                                           "ua": _header(msg, "X-CME-UA")[:60]}
         if self.on_app_reg:
             self.on_app_reg(name, expires > 0)
+
+    def _gespraech(self, msg: str) -> None:
+        """Beginn oder Ende eines Gesprächs einer App an eine Adresse (X-CME-Number/-Call/-Zustand)."""
+        number = _header(msg, "X-CME-Number").strip()
+        call_id = _header(msg, "X-CME-Call").strip()
+        zustand = _header(msg, "X-CME-Zustand").strip().lower()
+        if not number or not call_id or zustand not in ("beginn", "ende"):
+            return
+        self.gespraeche_abraeumen()
+        if zustand == "beginn":
+            self.gespraeche[call_id] = (number, time.time())
+        else:
+            # Ende meldet die Nummer des Beginns, falls bekannt (sonst die gemeldete)
+            number = (self.gespraeche.pop(call_id, None) or (number, 0.0))[0]
+        if self.on_gespraech:
+            self.on_gespraech(number, call_id, "spricht" if zustand == "beginn" else None)
+
+    def gespraeche_abraeumen(self) -> None:
+        """Gespräche ohne Ende (Kamailio neu gestartet, BYE verloren) nach 8 h vergessen."""
+        grenze = time.time() - GESPRAECH_MAX
+        for cid in [c for c, (_n, t) in list(self.gespraeche.items()) if t < grenze]:
+            nummer = self.gespraeche.pop(cid)[0]
+            if self.on_gespraech:
+                self.on_gespraech(nummer, cid, None)
 
     def app_status(self) -> list[dict]:
         """Anmeldungen der Mobilgeräte bei Flexisip: angemeldet (gültig), abgelaufen oder abgemeldet."""
@@ -559,6 +595,12 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     def mobile_cfg() -> dict:
         return app.config.get("PHONEAPP_MOBILE") or {}
 
+    def gespraech_melden(nummer: str, call_id: str, zustand) -> None:
+        """Gespräch einer App an eine Adresse -> Besetztanzeige (Quelle kamailio, nur Ergänzung)."""
+        pz = app.config.get("PRAESENZ")
+        if pz:
+            pz.gespraech("kamailio", nummer, call_id, zustand)
+
     def credentials(name: str) -> dict:
         """Mobilgerät (z.B. MOBIphone) -> {number, password}"""
         mc = mobile_cfg()
@@ -616,9 +658,12 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                         a.on_held = lambda number, d, holder: notify("held", number, d, holder)
                         a.on_held_end = lambda number, call_id: notify("held_end", number, {"call_id": call_id}, "")
                     a.on_app_reg = mobile_cfg().get("app_registered")
+                    a.on_gespraech = gespraech_melden
                     info["agent"] = a
                 check()
                 a = info["agent"]
+                if a:
+                    a.gespraeche_abraeumen()
                 if a and a.app_devices != info.get("apps_saved"):
                     info["apps_saved"] = json.loads(json.dumps(a.app_devices))
                     db.put("cme-sharedline-apps", info["apps_saved"])

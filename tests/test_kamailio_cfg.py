@@ -174,6 +174,39 @@ for gesetzt in ({"WITH_EXT"}, {"WITH_ASTERISK", "WITH_EXT"}, set(), {"WITH_ASTER
                    "$(var(to){s.select,1,@})")
         assert cte.index("$var(to) = $sht(xn=>$var(tk));") < a[0]
 
+# --- Besetztanzeige: Gespräche der Apps an Adressen melden (nur mit WITH_EXT, alle Betriebsarten) ---
+for gesetzt in ({"WITH_EXT"}, {"WITH_ASTERISK", "WITH_EXT"}):
+    zeilen = auswerten(NEU, gesetzt)
+    r = routen(zeilen)
+    gm = r["route[GESPRAECH_MELDEN]"]
+    text = "\n".join(gm)
+    assert '$uac_req(method) = "NOTIFY";' in gm and "uac_req_send();" in gm
+    assert '$uac_req(ruri) = "sip:cme-web@${HOST_IP}:${SHARED_LINE_PORT}";' in gm
+    hdrs = " ".join(gm[[i for i, z in enumerate(gm) if z.startswith("$uac_req(hdrs)")][0]:])
+    for h in ("Event: x-cme-gespraech", "X-CME-Number: ", "X-CME-Call: ", "X-CME-Zustand: "):
+        assert h in hdrs, h
+    assert hdrs.count("\\r\\n") == 4, "genau vier Kopfzeilen"
+    # Beginn: nur beim 200 OK auf das INVITE, einmal je Call-ID
+    rep = r["onreply_route[MANAGE]"]
+    i = rep.index('if ($rs == 200 && $rm == "INVITE" && $sht(xnr=>$ci) != $null && $sht(xnr=>b$ci) == $null) {')
+    assert rep[i + 1:i + 5] == ['$sht(xnr=>b$ci) = 1;', '$var(gnr) = $sht(xnr=>$ci);', '$var(gzu) = "beginn";',
+                                "route(GESPRAECH_MELDEN);"]
+    # Ende: beim BYE, nur nach gemeldetem Beginn, danach beide Einträge weg
+    dlg = r["route[WITHINDLG]"]
+    j = dlg.index('if ($sht(xnr=>b$ci) != $null) {')
+    assert dlg[j + 1:j + 4] == ['$var(gnr) = $sht(xnr=>$ci);', '$var(gzu) = "ende";', "route(GESPRAECH_MELDEN);"]
+    assert dlg.index('sht_rm("xnr", "$ci");') > j and dlg.index('sht_rm("xnr", "b$ci");') > j
+    assert dlg.index('if (is_method("BYE")) {') < j
+    # Nummer der App wird nur bei Anrufen nach draußen gemerkt (nicht beim Rückruf eines Tischtelefons)
+    assert "$sht(xnr=>$ci) = $fU;" in r["route[TO_EXT_OUT]"] and "$sht(xnr=>$ci) = $fU;" not in "\n".join(
+        r.get("route[CME_TO_EXT]", []))
+    assert text.count("route(") == 0
+# ohne WITH_EXT nichts davon
+for gesetzt in (set(), {"WITH_ASTERISK"}):
+    zeilen = auswerten(NEU, gesetzt)
+    assert "route[GESPRAECH_MELDEN]" not in routen(zeilen)
+    assert not any("GESPRAECH_MELDEN" in z or "xnr" in z for z in zeilen)
+
 # entrypoint.sh schaltet um
 sh = (ROOT / "kamailio/entrypoint.sh").read_text()
 assert "#!define WITH_ASTERISK" in sh

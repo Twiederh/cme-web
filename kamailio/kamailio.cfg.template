@@ -183,6 +183,8 @@ modparam("htable", "htable", "ext=>size=8;autoexpire=43200;")
 modparam("htable", "htable", "xn=>size=10;dbtable=ext_callback;")
 # Anrufe der Apps nach draußen (URI): Call-ID -> Adresse der App (Folgeanfragen: von der App oder von draußen?)
 modparam("htable", "htable", "xo=>size=8;autoexpire=43200;")
+# Gespräche der Apps an Adressen (Besetztanzeige): Call-ID -> Nummer der App ($ci) bzw. 1 nach gemeldetem Beginn (b$ci)
+modparam("htable", "htable", "xnr=>size=8;autoexpire=43200;")
 #!endif
 
 ####### Routing ##########
@@ -370,6 +372,13 @@ route[WITHINDLG] {
 			sht_rm("ext", "$ci");
 			sht_rm("xo", "$ci");
 			sht_rm("xo", "l$ci");
+			if ($sht(xnr=>b$ci) != $null) {
+				$var(gnr) = $sht(xnr=>$ci);
+				$var(gzu) = "ende";
+				route(GESPRAECH_MELDEN);
+			}
+			sht_rm("xnr", "$ci");
+			sht_rm("xnr", "b$ci");
 #!endif
 		} else if (is_method("ACK") && has_body("application/sdp")) {
 			route(FIX_PT);
@@ -749,6 +758,13 @@ failure_route[TO_APP] {
 onreply_route[MANAGE] {
 	route(AST_CONTACT);
 #!ifdef WITH_EXT
+	# Anruf einer App an eine Adresse angenommen: Beginn melden (einmal je Call-ID, CANCEL/abgelehnt melden nichts)
+	if ($rs == 200 && $rm == "INVITE" && $sht(xnr=>$ci) != $null && $sht(xnr=>b$ci) == $null) {
+		$sht(xnr=>b$ci) = 1;
+		$var(gnr) = $sht(xnr=>$ci);
+		$var(gzu) = "beginn";
+		route(GESPRAECH_MELDEN);
+	}
 	if ($si == "${CME_IP}" && $sht(ext=>$ci) == 3) {
 		remove_hf("P-Asserted-Identity");
 		remove_hf("Remote-Party-ID");
@@ -1037,6 +1053,18 @@ route[AST_CONTACT] {
 }
 
 #!ifdef WITH_EXT
+# Besetztanzeige: cme-web erfährt Beginn und Ende eines Gesprächs einer App an eine Adresse (läuft an Asterisk
+# und der CME vorbei). $var(gnr) = Nummer der App, $var(gzu) = beginn | ende.
+route[GESPRAECH_MELDEN] {
+	$uac_req(method) = "NOTIFY";
+	$uac_req(ruri) = "sip:cme-web@${HOST_IP}:${SHARED_LINE_PORT}";
+	$uac_req(furi) = "sip:kamailio@${HOST_IP}";
+	$uac_req(turi) = "sip:cme-web@${HOST_IP}";
+	$uac_req(hdrs) = "Event: x-cme-gespraech\r\nX-CME-Number: " + $var(gnr) + "\r\nX-CME-Call: " + $ci
+		+ "\r\nX-CME-Zustand: " + $var(gzu) + "\r\n";
+	uac_req_send();
+}
+
 # Gegenüber draußen keine interne Adresse der CME zeigen (Remote-Party-ID/P-Asserted-Identity mit 192.168.11.4 ist
 # nicht rückrufbar): stattdessen die gewählte Adresse (To der Antwort bzw. From der Anfrage im Gespräch).
 # App wählt name@example.com: über TLS nach draußen (DNS: _sips._tcp der Domain). Absender wie die E-Mail-Adresse
@@ -1078,6 +1106,7 @@ route[TO_EXT_OUT] {
 	route(EXT_OUT_ID);
 	$sht(ext=>$ci) = 3;
 	$sht(xo=>$ci) = $si;
+	$sht(xnr=>$ci) = $fU;     # Besetztanzeige: Beginn meldet onreply_route[MANAGE] beim 200 OK
 	$ru = "sip:" + $rU + "@" + $(rd{s.tolower}) + ";transport=tls";
 	$du = $null;
 	if ($var(pubsrc)) {
