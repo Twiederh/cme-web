@@ -33,6 +33,7 @@ from pathlib import Path
 from flask import Response, jsonify, request, send_file
 
 import auth
+import domains
 from db import open_db
 
 BASE = Path(__file__).resolve().parent
@@ -373,6 +374,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         doms = sip_domains()
         dom = doms[0] if doms else ""
         lines = ["version:1"] + [f"@d {d}" for d in doms[1:]]
+        # Domain-Regel (Tab Softphone): @m <modus>, @x <eintrag>; bei Modus "alle" oder ohne Dokument nichts
+        lines += domains.zeilen(db.get("domains", {"modus": "alle", "liste": []}))
         seen: set[str] = set()
         if dom:
             ud = db.get("cme-users", {})

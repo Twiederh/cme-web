@@ -56,7 +56,25 @@ def test_grenzen():
     check(D.pruefen_regel({"liste": ["a.de"]})["modus"] == "alle", "Standardmodus alle")
 
 
+def test_htable():
+    import importlib.util, tempfile
+    from pathlib import Path
+    sp = importlib.util.spec_from_file_location("p2h", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "kamailio", "passwd2htable.py"))
+    p2h = importlib.util.module_from_spec(sp); sp.loader.exec_module(p2h)
+    d = Path(tempfile.mkdtemp())
+    (d / "al").write_text("version:1\n@m nur\n@x *.example.com\n@x fremd.test\n@x 1.2.3.4\n@m quatsch\n")
+    check(p2h.aliases(d / "al", d) == 0, "aliases ok")
+    tab = (d / "sip_alias").read_text()
+    check("@m:0:0:nur:0\n" in tab, f"@m nur {tab}")
+    check("@x=*.example.com:0:0:1:0\n" in tab and "@x=fremd.test:0:0:1:0\n" in tab, "@x-Einträge")
+    check("1.2.3.4" not in tab and "quatsch" not in tab, "IP und ungültiger Modus fehlen")
+    (d / "al2").write_text("version:1\n@m ausser\n")
+    p2h.aliases(d / "al2", d)
+    check("@m:0:0:ausser:0\n" in (d / "sip_alias").read_text(), "@m ausser")
+
+
 test_normalisieren()
+test_htable()
 test_regel()
 test_grenzen()
 print("ok")
