@@ -232,9 +232,9 @@ curl -fsSL https://raw.githubusercontent.com/Twiederh/cme-web/main/installation/
 3. **Nummern und Benutzer:** Anschlüsse, Rufnummern, Benutzer.
 4. **Module:** ein oder aus, siehe unten.
 5. **Push:** noch ohne Funktion (kommt mit B4).
-6. **Testanruf:** Der Assistent legt ein Gerät samt Zugang an (bei einer App als QR-Code). Nach der Anmeldung (bis zu 20 Sekunden) `*43` wählen: Man hört sich selbst, der Assistent erkennt den Anruf und schließt ab. `*43` gibt es auch später als Echotest an jedem Gerät mit Anschluss.
+6. **Testanruf:** Der Assistent legt ein Gerät samt Zugang an (bei einer App als QR-Code). Ist das Telefon schon eingerichtet, genügt `*43`; „Neues Kennwort erzeugen“ macht einen neuen Zugang. Nach der Anmeldung (bis zu 20 Sekunden) `*43` wählen: Man hört sich selbst, der Assistent erkennt den Anruf und schließt ab. `*43` gibt es auch später als Echotest an jedem Gerät mit Anschluss.
 
-Der Tab **Module** schaltet Voicemail, Ansagemenü, Konferenzen und Telefonbuch (Daten bleiben beim Ausschalten, Karten verschwinden; was noch benutzt wird, lässt sich nicht ausschalten) sowie Spracherkennung, Aufzeichnung und Abschrift (eigene Container, über den Agent, mit Angabe von RAM und Platz). Der Tab **Einrichtung** zeigt den Stand aller Schritte (Zertifikat, DNS, Ports, Leitung, Notruf, Push, Mail, Agent, Platz).
+Der Tab **Module** schaltet Voicemail, Ansagemenü, Konferenzen und Telefonbuch (Daten bleiben beim Ausschalten, Karten verschwinden; was noch benutzt wird, lässt sich nicht ausschalten) sowie Spracherkennung, Aufzeichnung und Abschrift (eigene Container, über den Agent, mit Angabe von RAM und Platz). Der Tab **Einrichtung** zeigt den Stand aller Schritte (Zertifikat, DNS, Ports, Leitung, Notruf, Push, Mail, Agent, Platz). Die Zeile Ports ist bis B4 nur ein Platzhalter.
 
 **Die Verwaltung gehört nicht ins offene Internet.** Port 8080 in der Firewall des Anbieters gesperrt lassen. Auf einem Server mit öffentlicher Adresse (VPS) per SSH-Tunnel arbeiten: `ssh -L 8080:<HOST_IP>:8080 <benutzer>@<server>`, dann im Browser `http://localhost:8080`. Die Anfragen kommen dann von `HOST_IP` und zählen als Verwaltungsnetz. Das Skript nennt den Befehl bei einer öffentlichen Adresse.
 
