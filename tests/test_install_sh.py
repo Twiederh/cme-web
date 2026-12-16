@@ -413,9 +413,23 @@ for art, mehr, text in (("Snap", {"SNAP_DOCKER": 1}, "Docker aus Snap"),
                         ("podman-docker", {"DPKG_DA": "podman-docker"}, "podman-docker")):
     apt_log.write_text("")
     r = lauf("docker_installieren", **fremd, **mehr)
-    check(r.returncode != 0 and text in r.stderr and "entfernen" in r.stderr and "docker-compose-plugin" in r.stderr,
+    check(r.returncode != 0 and text in r.stderr and "entfernen" in r.stderr and "download.docker.com" in r.stderr,
           f"docker_installieren: {art} erkannt, Abbruch mit Anleitung ({r.stderr.strip()[:200]})")
+    check(art != "docker.io" or "docker-compose-plugin" in r.stderr, f"docker_installieren: {art}: Weg mit Compose-Plugin")
     check(apt_log.read_text() == "", f"docker_installieren: bei {art} nichts installiert")
+# Snap und podman-docker bringen ein funktionierendes 'docker compose' mit: trotzdem Abbruch
+ohne_compose_fehler = {k: v for k, v in fremd.items() if k != "DOCKER_OHNE_COMPOSE"}
+for art, mehr in (("Snap", {"SNAP_DOCKER": 1}), ("podman-docker", {"DPKG_DA": "podman-docker"})):
+    apt_log.write_text("")
+    r = lauf("docker_installieren", **ohne_compose_fehler, **mehr)
+    check(r.returncode != 0 and "entfernen" in r.stderr and apt_log.read_text() == "",
+          f"docker_installieren: {art} mit funktionierendem Compose → Abbruch, kein apt")
+r = lauf("docker_installieren", **ohne_compose_fehler, DPKG_DA="docker.io")
+check(r.returncode == 0 and "vorhanden" in r.stderr, "docker_installieren: docker.io mit Compose v2 ist in Ordnung")
+r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage, SNAP_DOCKER=1, APT_LOG=apt_log)
+aus = r.stdout + r.stderr
+check(r.returncode != 0 and "Docker aus Snap" in aus and "Ports frei" not in aus,
+      "Hauptablauf: fremdes Docker vor Hilfsprogrammen und Portprüfung erkannt")
 apt_log.write_text("")
 gpg_log.write_text("")
 r = lauf("docker_installieren", **fremd, DPKG_DA="docker.io-doc")

@@ -156,11 +156,11 @@ docker_bereit() {
 }
 
 docker_installieren() {
+    fremdes_docker
     if docker_bereit; then
         meldung "Docker mit Compose ist vorhanden."
         return 0
     fi
-    fremdes_docker
     meldung "Docker wird aus dem offiziellen Repository installiert …"
     local id codename arch fpr gpgdir
     id=$(os_wert ID)
@@ -191,25 +191,34 @@ docker_installieren() {
     docker_bereit || fehler "Docker ist installiert, aber 'docker compose' funktioniert nicht."
 }
 
-# Docker aus anderer Quelle (Snap, Distributionspaket, Podman): nie darüber installieren
+# Docker aus anderer Quelle: Snap und podman-docker nie (auch mit funktionierendem 'docker compose'),
+# docker.io aus der Distribution nur, wenn Compose v2 fehlt. Nie darüber installieren.
 fremdes_docker() {
     local gefunden=""
     if command -v snap >/dev/null 2>&1 && snap list docker >/dev/null 2>&1; then
         gefunden="Docker aus Snap (snap list docker)"
     fi
-    local paket
-    for paket in docker.io podman-docker; do
-        if dpkg -s "$paket" 2>/dev/null | grep -q '^Status: install ok installed'; then
-            gefunden="${gefunden:+$gefunden, }Paket $paket"
-        fi
-    done
-    [ -z "$gefunden" ] && return 0
-    meldung "Gefunden: $gefunden – ohne Compose v2 ('docker compose' fehlt)."
-    meldung "Diese Installation ersetzt das Skript nicht selbst. Bitte entweder"
-    meldung "  - die vorhandene Installation entfernen (snap remove docker bzw. apt-get remove docker.io podman-docker)"
-    meldung "    und install.sh erneut starten (es installiert Docker dann aus download.docker.com), oder"
-    meldung "  - docker-compose-plugin aus dem offiziellen Docker-Repository einrichten, so dass 'docker compose' geht."
-    fehler "Fremde Docker-Installation: $gefunden. Bitte entfernen oder docker-compose-plugin einrichten."
+    if paket_installiert podman-docker; then
+        gefunden="${gefunden:+$gefunden, }Paket podman-docker"
+    fi
+    if [ -n "$gefunden" ]; then
+        meldung "Gefunden: $gefunden. Damit läuft die Anlage nicht zuverlässig (Pfade, Rechte, Compose)."
+        meldung "Bitte entfernen (snap remove docker bzw. apt-get remove podman-docker) und install.sh erneut"
+        meldung "starten; es installiert Docker dann aus download.docker.com."
+        fehler "Fremde Docker-Installation: $gefunden. Bitte entfernen."
+    fi
+    if paket_installiert docker.io && ! docker_bereit; then
+        meldung "Gefunden: Paket docker.io ohne Compose v2 ('docker compose' fehlt). Bitte entweder"
+        meldung "  - docker.io entfernen (apt-get remove docker.io) und install.sh erneut starten (es installiert"
+        meldung "    Docker dann aus download.docker.com), oder"
+        meldung "  - docker-compose-plugin aus dem offiziellen Docker-Repository einrichten, so dass 'docker compose' geht."
+        fehler "Fremde Docker-Installation: Paket docker.io ohne Compose v2. Bitte entfernen oder docker-compose-plugin einrichten."
+    fi
+    return 0
+}
+
+paket_installiert() {
+    dpkg -s "$1" 2>/dev/null | grep -q '^Status: install ok installed'
 }
 
 hilfsprogramme() {
@@ -543,6 +552,7 @@ main() {
     else
         pruefe_ressourcen
     fi
+    fremdes_docker              # vor apt-get: bei fremdem Docker nichts installieren
     hilfsprogramme
     pruefe_ports
     docker_installieren
