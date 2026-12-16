@@ -17,7 +17,9 @@ Danach optional: Abschrift (Whisper, je Kanal getrennt -> Dialog), Mail mit Anha
 automatisches Loeschen nach N Tagen. Einstellungen liest der Dienst bei jedem Gespraech aus
 REC_CONFIG (schreibt cme-web).
 
-Umgebung: HOST_IP (Adresse fuer SDP), CME_IP (nur von dort Anrufe annehmen), SIP_PORT (5070),
+Betrieb ohne CME: Asterisk legt fertige Dateien in EINGANG, siehe README.
+
+Umgebung: EINGANG, HOST_IP (Adresse fuer SDP), CME_IP (nur von dort Anrufe annehmen), SIP_PORT (5070),
 RTP_START/RTP_END (10100-10139), REC_DIR, REC_CONFIG, WHISPER_URL, SMTP_*.
 """
 
@@ -40,6 +42,7 @@ import time
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
+from array import array
 from collections import deque
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate
@@ -56,6 +59,11 @@ REC_DIR = Path(os.environ.get("REC_DIR", "/recordings"))
 REC_CONFIG = Path(os.environ.get("REC_CONFIG", "/config/cme-recording.json"))
 IDLE_SECS = int(os.environ.get("REC_IDLE_SECS", "1800"))      # ohne RTP: Gespraech beenden
 MAX_SECS = int(os.environ.get("REC_MAX_SECS", str(6 * 3600)))
+EINGANG = Path(os.environ.get("EINGANG", "/eingang"))              # fertige Dateien aus Asterisk
+EINGANG_RATE = 16000                                            # sln16
+INFO_WARTEN = 5                                                 # Sekunden auf info.json nach .fertig
+RE_ID = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
+RE_ID_ANFANG = re.compile(r"^([0-9]{8}-[0-9]{6}-[0-9a-f]{6})[.-]")
 MAIL_MAX = 18 * 1024 * 1024                                     # groessere Anhaenge weglassen
 
 # RTP-Payload -> Codec (ffmpeg-Format, Bytes -> Samples bei 8 bzw. 16 kHz)
@@ -820,16 +828,6 @@ def process(call: Call) -> None:
         if duration < float(s.get("min_secs") or 0):
             log(f"{call.id}: nur {duration:.1f} s, verworfen")
             return
-        REC_DIR.mkdir(parents=True, exist_ok=True)
-        mp3 = REC_DIR / f"{call.id}.mp3"
-        inputs = []
-        for p in pcms:
-            inputs += ["-f", "s16le", "-ar", str(rate), "-ac", "1", "-i", str(p)]
-        if len(pcms) == 2:
-            ffmpeg([*inputs, "-filter_complex", "[0:a][1:a]amerge=inputs=2[a]", "-map", "[a]",
-                    "-c:a", "libmp3lame", "-b:a", "64k", str(mp3)])
-        else:
-            ffmpeg([*inputs, "-c:a", "libmp3lame", "-b:a", "32k", str(mp3)])
 
         def label(i: int) -> str:
             p = info["owner"].get(streams[i].index) if i < len(streams) else None
@@ -843,58 +841,256 @@ def process(call: Call) -> None:
                 "external": info["external"]["number"] if info["external"] else "",
                 "parties": [{"number": p["number"], "name": p["name"]} for p in info["parts"]],
                 "channels": [label(i) for i in range(len(streams))],
-                "codec": call.codec, "file": mp3.name, "size": mp3.stat().st_size,
+                "codec": call.codec, "file": f"{call.id}.mp3", "size": 0,
                 "partial": len(call.events) > 1 or not call.events[0][1],
                 "events": [[max(0.0, round(t - t0, 1)), on] for t, on in call.events],
                 "transcript": "", "transcript_status": "off", "mailed": "", "mail_error": ""}
-        meta_path = REC_DIR / f"{call.id}.json"
-
-        def save() -> None:
-            tmp = meta_path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=1))
-            tmp.replace(meta_path)
-        if s.get("transcript"):
-            meta["transcript_status"] = "pending"
-        save()
-        log(f"{call.id}: {fmt_pos(duration)} min gespeichert ({meta['internal'] or '?'} / {meta['external'] or '?'})")
-
-        if s.get("transcript"):
-            try:
-                t0, rows = time.time(), []
-                for i, p in enumerate(pcms):
-                    wav = call.tmp / f"ch{i}.wav"
-                    ffmpeg(["-f", "s16le", "-ar", str(rate), "-ac", "1", "-i", str(p), "-ar", "16000", str(wav)])
-                    rows += [(x["start"], i, x["text"]) for x in transcribe(wav)]
-                rows.sort()
-                out, last = [], None
-                for start, i, text in rows:
-                    if out and last == i:
-                        out[-1] += " " + text
-                    else:
-                        out.append(f"[{fmt_pos(start)}] {meta['channels'][i]}: {text}")
-                    last = i
-                meta["transcript"], meta["transcript_status"] = "\n".join(out), "ok"
-                log(f"{call.id}: Abschrift in {time.time() - t0:.0f} s")
-            except Exception as e:
-                meta["transcript_status"] = "failed"
-                log(f"{call.id}: Abschrift fehlgeschlagen: {type(e).__name__}: {e}")
-            save()
-
-        if s.get("mail"):
-            to = recipient(s, meta)
-            if to:
-                try:
-                    send_mail(to, meta, mp3)
-                    meta["mailed"] = to
-                    log(f"{call.id}: Mail an {to}")
-                except Exception as e:
-                    meta["mail_error"] = f"{type(e).__name__}: {e}"[:300]
-                    log(f"{call.id}: Mail an {to} fehlgeschlagen: {meta['mail_error']}")
-                save()
+        auswerten(call.id, pcms, rate, meta, s, call.tmp)
     except Exception as e:
         log(f"{call.id}: Auswertung fehlgeschlagen: {type(e).__name__}: {e}")
     finally:
         shutil.rmtree(call.tmp, ignore_errors=True)
+
+
+def auswerten(rid: str, pcms: list[Path], rate: int, meta: dict, s: dict, tmp: Path) -> None:
+    """Gemeinsamer Teil von SIPREC und Eingang: aus den PCM-Kanälen (s16le, mono, gleich lang;
+    links zuerst) MP3, JSON, Abschrift und Mail erzeugen. `meta` ist das fertige Ergebnis ohne
+    Größe, Abschrift und Mailstatus."""
+    REC_DIR.mkdir(parents=True, exist_ok=True)
+    mp3 = REC_DIR / f"{rid}.mp3"
+    inputs = []
+    for p in pcms:
+        inputs += ["-f", "s16le", "-ar", str(rate), "-ac", "1", "-i", str(p)]
+    if len(pcms) == 2:
+        ffmpeg([*inputs, "-filter_complex", "[0:a][1:a]amerge=inputs=2[a]", "-map", "[a]",
+                "-c:a", "libmp3lame", "-b:a", "64k", str(mp3)])
+    else:
+        ffmpeg([*inputs, "-c:a", "libmp3lame", "-b:a", "32k", str(mp3)])
+    meta["size"] = mp3.stat().st_size
+    duration = meta["duration"]
+    meta_path = REC_DIR / f"{rid}.json"
+
+    def save() -> None:
+        tmpf = meta_path.with_suffix(".json.tmp")
+        tmpf.write_text(json.dumps(meta, ensure_ascii=False, indent=1))
+        tmpf.replace(meta_path)
+    if s.get("transcript"):
+        meta["transcript_status"] = "pending"
+    save()
+    log(f"{rid}: {fmt_pos(duration)} min gespeichert ({meta['internal'] or '?'} / {meta['external'] or '?'})")
+
+    if s.get("transcript"):
+        try:
+            t0, rows = time.time(), []
+            for i, p in enumerate(pcms):
+                wav = tmp / f"ch{i}.wav"
+                ffmpeg(["-f", "s16le", "-ar", str(rate), "-ac", "1", "-i", str(p), "-ar", "16000", str(wav)])
+                rows += [(x["start"], i, x["text"]) for x in transcribe(wav)]
+            rows.sort()
+            out, last = [], None
+            for start, i, text in rows:
+                if out and last == i:
+                    out[-1] += " " + text
+                else:
+                    out.append(f"[{fmt_pos(start)}] {meta['channels'][i]}: {text}")
+                last = i
+            meta["transcript"], meta["transcript_status"] = "\n".join(out), "ok"
+            log(f"{rid}: Abschrift in {time.time() - t0:.0f} s")
+        except Exception as e:
+            meta["transcript_status"] = "failed"
+            log(f"{rid}: Abschrift fehlgeschlagen: {type(e).__name__}: {e}")
+        save()
+
+    if s.get("mail"):
+        to = recipient(s, meta)
+        if to:
+            try:
+                send_mail(to, meta, mp3)
+                meta["mailed"] = to
+                log(f"{rid}: Mail an {to}")
+            except Exception as e:
+                meta["mail_error"] = f"{type(e).__name__}: {e}"[:300]
+                log(f"{rid}: Mail an {to} fehlgeschlagen: {meta['mail_error']}")
+            save()
+
+
+# --------------------------------------------------------------------------
+# Eingang: fertige Dateien aus Asterisk (Betrieb ohne CME)
+# --------------------------------------------------------------------------
+
+def eingang_ids() -> set[str]:
+    """IDs mit .fertig im Eingang (nur gültige)"""
+    return {p.name[:-len(".fertig")] for p in EINGANG.glob("*.fertig")
+            if RE_ID.match(p.name[:-len(".fertig")])}
+
+
+def eingang_loeschen(rid: str) -> None:
+    for p in EINGANG.glob(rid + "*"):
+        if p.name[len(rid):len(rid) + 1] in (".", "-"):
+            p.unlink(missing_ok=True)
+
+
+def eingang_wiederaufnehmen() -> None:
+    """Beim Start: eine unterbrochene Auswertung (.arbeit) neu beginnen, falls es noch kein Ergebnis gibt"""
+    if not EINGANG.is_dir():
+        return
+    for p in EINGANG.glob("*.arbeit"):
+        rid = p.name[:-len(".arbeit")]
+        if not RE_ID.match(rid):
+            continue
+        if (REC_DIR / f"{rid}.json").exists():
+            eingang_loeschen(rid)
+        else:
+            p.rename(EINGANG / f"{rid}.fertig")
+
+
+def eingang_pcm(rid: str, fertig: dict, tmp: Path) -> tuple[list[Path], str]:
+    """Dateien eines Gesprächs -> (PCM-Kanäle links zuerst, Fehlertext). Links intern, rechts extern."""
+    def lesen(name: str) -> bytes | None:
+        p = EINGANG / name
+        if p.exists():
+            return p.read_bytes()
+        return None
+
+    def mono_wav(name: str) -> bytes | None:
+        p = EINGANG / name
+        if not p.exists():
+            return None
+        return ffmpeg(["-i", str(p), "-f", "s16le", "-ac", "1", "-ar", str(EINGANG_RATE), "pipe:1"])
+
+    kanaele: list[bytes] = []
+    if fertig["richtung"] == "conf":
+        mono = lesen(f"{rid}.sln16")
+        if mono is None:
+            mono = mono_wav(f"{rid}.wav")
+        if mono is None:
+            return [], "keine Sprachdatei"
+        kanaele = [mono]
+    else:
+        st = lesen(f"{rid}.sln16")
+        if st is not None:
+            a = array("h")
+            a.frombytes(st[:len(st) // 4 * 4])
+            extern, intern = a[0::2].tobytes(), a[1::2].tobytes()
+        else:
+            extern, intern = lesen(f"{rid}-r.sln16"), lesen(f"{rid}-t.sln16")
+            if extern is None and intern is None:
+                return [], "keine Sprachdatei"
+            extern, intern = extern or b"", intern or b""
+        kanaele = [intern, extern]
+    n = max(len(k) for k in kanaele) // 2 * 2
+    pcms = []
+    for i, k in enumerate(kanaele):
+        p = tmp / f"ch{i}.s16"
+        p.write_bytes(k.ljust(n, b"\0"))
+        pcms.append(p)
+    return pcms, ""
+
+
+def eingang_auswerten(rid: str, s: dict) -> None:
+    arbeit = EINGANG / f"{rid}.arbeit"
+    try:
+        (EINGANG / f"{rid}.fertig").rename(arbeit)         # Sperre: nur ein Durchlauf bekommt die Datei
+    except OSError:
+        return
+    tmp = REC_DIR / ".tmp" / rid
+    try:
+        if (REC_DIR / f"{rid}.json").exists():
+            log(f"{rid}: schon ausgewertet, Eingang verworfen")
+            return
+        try:
+            f = json.loads(arbeit.read_text())
+            f = f if isinstance(f, dict) else {}
+        except ValueError:
+            f = {}
+        info = {}
+        try:
+            info = json.loads((EINGANG / f"{rid}.info.json").read_text())
+            info = info if isinstance(info, dict) else {}
+        except (OSError, ValueError):
+            pass
+        richtung = f.get("richtung") if f.get("richtung") in ("in", "out", "conf") else ""
+        fertig = {"richtung": richtung, "intern": digits(str(f.get("intern") or ""))[:40],
+                  "extern": digits(str(f.get("extern") or ""))[:40]}
+        if info.get("direction") in ("in", "out", "conf"):
+            fertig["richtung"] = info["direction"]
+        tmp.mkdir(parents=True, exist_ok=True)
+        pcms, fehler = eingang_pcm(rid, fertig, tmp)
+        if not pcms:
+            log(f"{rid}: {fehler}, verworfen")
+            return
+        rate = EINGANG_RATE
+        duration = pcms[0].stat().st_size / 2 / rate
+        if duration < float(s.get("min_secs") or 0):
+            log(f"{rid}: nur {duration:.1f} s, verworfen")
+            return
+        conf = fertig["richtung"] == "conf"
+        internal = str(info.get("internal", fertig["intern"]) or "")
+        external = str(info.get("external", fertig["extern"]) or "")
+        parties = info.get("parties")
+        if not isinstance(parties, list):
+            parties = [{"number": n, "name": ""} for n in (internal, external) if n]
+        channels = info.get("channels")
+        if not isinstance(channels, list) or len(channels) != len(pcms):
+            channels = ["Konferenz"] if conf else ["Intern", "Extern"]
+        events = info.get("events")
+        if not isinstance(events, list) or not events:
+            events = [[0.0, True]]
+        start = info.get("start")
+        if not isinstance(start, (int, float)):
+            start = arbeit.stat().st_mtime - duration
+        meta = {"id": rid, "start": round(start, 1), "duration": round(duration, 1),
+                "direction": fertig["richtung"], "internal": internal, "external": external,
+                "parties": parties, "channels": [str(c) for c in channels],
+                "codec": "SLIN16", "file": f"{rid}.mp3", "size": 0,
+                "partial": len(events) > 1 or not events[0][1],
+                "events": events,
+                "transcript": "", "transcript_status": "off", "mailed": "", "mail_error": ""}
+        auswerten(rid, pcms, rate, meta, s, tmp)
+    except Exception as e:
+        log(f"{rid}: Auswertung fehlgeschlagen: {type(e).__name__}: {e}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        eingang_loeschen(rid)
+
+
+def eingang_einmal(warten: float | None = None) -> None:
+    """Ein Durchlauf über den Eingang: fertige Gespräche auswerten, alte Reste ohne .fertig löschen.
+    `.fertig` kommt zuletzt; cme-web legt `info.json` kurz davor oder danach ab, darauf wartet ein
+    frisches `.fertig` bis zu `warten` Sekunden (Standard INFO_WARTEN)."""
+    if not EINGANG.is_dir():
+        return
+    warten = INFO_WARTEN if warten is None else warten
+    s = settings()
+    jetzt = time.time()
+    fertige = eingang_ids()
+    for rid in sorted(fertige):
+        p = EINGANG / f"{rid}.fertig"
+        try:
+            if not (EINGANG / f"{rid}.info.json").exists() and jetzt - p.stat().st_mtime < warten:
+                continue
+        except OSError:
+            continue
+        eingang_auswerten(rid, s)
+    laufend = {x.name[:-len(".arbeit")] for x in EINGANG.glob("*.arbeit")}
+    for p in EINGANG.iterdir():
+        m = RE_ID_ANFANG.match(p.name)
+        if m and m.group(1) in laufend:
+            continue
+        try:
+            if p.is_file() and jetzt - p.stat().st_mtime > 86400:
+                p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def eingang() -> None:
+    while True:
+        try:
+            eingang_einmal()
+        except Exception as e:
+            log(f"Eingang: {type(e).__name__}: {e}")
+        time.sleep(2)
 
 
 def worker() -> None:
@@ -912,7 +1108,7 @@ def housekeeping() -> None:
                 active = [{"id": c.id, "start": c.start, "streams": len(c.streams), "recording": c.recording,
                            "mode": c.mode, "numbers": c.numbers(), "events": c.events} for c in CALLS.values()]
             st = {"time": time.time(), "version": VERSION, "host_ip": HOST_IP, "sip_port": SIP_PORT,
-                  "rtp": f"{RTP_START}-{RTP_END}", "active": active, "queue": JOBS.qsize(), "log": list(LOG)[-25:]}
+                  "rtp": f"{RTP_START}-{RTP_END}", "eingang": EINGANG.is_dir(), "active": active, "queue": JOBS.qsize(), "log": list(LOG)[-25:]}
             tmp = REC_DIR / ".status.json.tmp"
             tmp.write_text(json.dumps(st, ensure_ascii=False))
             tmp.replace(REC_DIR / ".status.json")
@@ -944,18 +1140,20 @@ def housekeeping() -> None:
 
 
 def main() -> None:
-    if not HOST_IP:
-        print("HOST_IP (VM_HOST_IP) fehlt - Aufzeichnung nicht eingerichtet", flush=True)
-        while True:
-            time.sleep(3600)
     if not shutil.which("ffmpeg"):
         sys.exit("ffmpeg fehlt")
     # Reste eines Absturzes verwerfen
     shutil.rmtree(REC_DIR / ".tmp", ignore_errors=True)
-    for fn in (udp_server, tcp_server, watchdog, worker, housekeeping, control):
+    eingang_wiederaufnehmen()
+    funktionen = [housekeeping, eingang]
+    if HOST_IP:
+        funktionen += [udp_server, tcp_server, watchdog, worker, control]
+        log(f"cme-recorder {VERSION}: SIP {HOST_IP}:{SIP_PORT} (UDP/TCP), RTP {RTP_START}-{RTP_END}, "
+            f"nur von {', '.join(sorted(CME_IPS)) or 'allen'}")
+    else:
+        log(f"cme-recorder {VERSION}: HOST_IP (VM_HOST_IP) fehlt - kein SIPREC, nur Eingang {EINGANG}")
+    for fn in funktionen:
         threading.Thread(target=fn, daemon=True, name=fn.__name__).start()
-    log(f"cme-recorder {VERSION}: SIP {HOST_IP}:{SIP_PORT} (UDP/TCP), RTP {RTP_START}-{RTP_END}, "
-        f"nur von {', '.join(sorted(CME_IPS)) or 'allen'}")
     while True:
         time.sleep(3600)
 
