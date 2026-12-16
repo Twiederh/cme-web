@@ -41,6 +41,8 @@ class Welt:
         self.log = []
         self.gesund_ok = gesund
         self.pull_rc = pull_rc
+        self.bild_fehlt = False        # docker image inspect: nicht da
+        self.bild_pull_rc = 0          # docker pull <bild>
         self.fehlende = set()          # (bild, sha), die es nicht gibt
         self.tag_beim_pull = None
         self.tag_bei_sicherung = []
@@ -66,6 +68,10 @@ class Welt:
                 t.add(self.ziel / ".env", arcname="./.env")
                 t.add(self.ziel / "docker-compose.yml", arcname="./docker-compose.yml")
             return 0, ""
+        if args[:2] == ["image", "inspect"]:
+            return (1, "No such image") if self.bild_fehlt else (0, "[]")
+        if args[:1] == ["pull"]:
+            return self.bild_pull_rc, "pull: nicht gefunden" if self.bild_pull_rc else ""
         if "pull" in args:
             self.tag_beim_pull = self.env()["IMAGE_TAG"]
             v = self.ziel / "agent" / "vorige.json"
@@ -335,6 +341,8 @@ s, r = w.anfrage("POST", "/zurueck")
 a = w.warten(r["auftrag"])
 check(a["zustand"] == "fertig", f"Zurück fertig ({a['meldung']})")
 neu_aufrufe = w.docker_aufrufe()[n:]
+check(neu_aufrufe[0] == ["image", "inspect", f"ghcr.io/twiederh/cme-web:{ALT}"], "Zurück: zuerst Image der Zielversion geprüft")
+neu_aufrufe = neu_aufrufe[1:]
 check(neu_aufrufe[0] == compose(w, "stop", "web", "asterisk", "kamailio", "rtpengine", "relay"), "Zurück: erst anhalten")
 check(neu_aufrufe[1][:2] == ["run", "--rm"] and neu_aufrufe[1][-5:-1] == ["sh", "-c", agent.EINSPIELEN_SH, "sh"]
       and "cme_config:/q/config" in neu_aufrufe[1], "Zurück: Sicherung eingespielt")
@@ -347,6 +355,63 @@ check(neu_aufrufe[2] == compose(w, "up", "-d", "web", "asterisk", "kamailio", "r
       "Zurück: Start und Agent auf alter Version")
 s, _ = w.anfrage("POST", "/zurueck")
 check(s == 409, "zweites Zurück: 409")
+
+# --- Zurück: Image der Zielversion vor dem Anhalten sicherstellen ---
+def nach_update(**felder):
+    w = Welt()
+    s, r = w.anfrage("POST", "/update", {"version": NEU})
+    check(w.warten(r["auftrag"])["zustand"] == "fertig", "Update vor dem Zurück")
+    for k, v in felder.items():
+        setattr(w, k, v)
+    return w, len(w.docker_aufrufe())
+
+w, n = nach_update(bild_fehlt=True, bild_pull_rc=1)
+s, r = w.anfrage("POST", "/zurueck")
+a = w.warten(r["auftrag"])
+neu_aufrufe = w.docker_aufrufe()[n:]
+check(a["zustand"] == "fehler" and f"Image der Version {ALT[:7]} nicht verfügbar, nichts angehalten" in a["meldung"],
+      f"Zurück ohne Image: Fehler gemeldet ({a['meldung']})")
+check(["pull", f"ghcr.io/twiederh/cme-web:{ALT}"] in neu_aufrufe, "Zurück ohne Image: pull versucht")
+check(not any("stop" in x for x in neu_aufrufe) and not any(agent.EINSPIELEN_SH in x for x in neu_aufrufe),
+      "Zurück ohne Image: nichts angehalten, nichts eingespielt")
+check(w.env()["IMAGE_TAG"] == NEU, "Zurück ohne Image: Version bleibt")
+
+w, n = nach_update(bild_fehlt=True)
+s, r = w.anfrage("POST", "/zurueck")
+a = w.warten(r["auftrag"])
+neu_aufrufe = w.docker_aufrufe()[n:]
+i_pull = neu_aufrufe.index(["pull", f"ghcr.io/twiederh/cme-web:{ALT}"])
+i_stop = next(i for i, x in enumerate(neu_aufrufe) if "stop" in x)
+check(a["zustand"] == "fertig" and i_pull < i_stop, "Zurück: fehlendes Image erst geladen, dann angehalten")
+
+w, n = nach_update()
+s, r = w.anfrage("POST", "/zurueck")
+w.warten(r["auftrag"])
+neu_aufrufe = w.docker_aufrufe()[n:]
+check(neu_aufrufe[0] == ["image", "inspect", f"ghcr.io/twiederh/cme-web:{ALT}"]
+      and not any(x[:1] == ["pull"] for x in neu_aufrufe), "Zurück: vorhandenes Image nicht neu geladen")
+
+
+def zurueck_mit_env(env_bytes):
+    w = Welt()
+    name = "20261216-120000-aaaaaaa.tar.gz"
+    with tarfile.open(w.ziel / "sicherungen" / name, "w:gz") as t:
+        for n_, daten in ((".env", env_bytes), ("docker-compose.yml", COMPOSE_ALT)):
+            info = tarfile.TarInfo("./" + n_)
+            info.size = len(daten)
+            t.addfile(info, io.BytesIO(daten))
+    (w.ziel / "agent" / "vorige.json").write_text(json.dumps(
+        {"tag": ALT, "sicherung": name, "version": NEU, "unterbrochen": False}))
+    s, r = w.anfrage("POST", "/zurueck")
+    a = w.warten(r["auftrag"])
+    return a, w.docker_aufrufe()
+
+a, aufrufe = zurueck_mit_env(ENV.replace(f"IMAGE_TAG={ALT}", "IMAGE_TAG=latest").encode())
+check(a["zustand"] == "fehler" and "IMAGE_TAG" in a["meldung"] and "kein Commit-SHA" in a["meldung"]
+      and not any("stop" in x for x in aufrufe), f"Sicherung mit IMAGE_TAG latest: abgelehnt ({a['meldung']})")
+a, aufrufe = zurueck_mit_env(b"IMAGE_TAG=\xff\xfe\n")
+check(a["zustand"] == "fehler" and ".env nicht lesbar" in a["meldung"] and not any("stop" in x for x in aufrufe),
+      f"Sicherung mit unlesbarer .env: eigene Meldung ({a['meldung']})")
 
 # --- Update scheitert am Healthcheck → automatisch zurück ---
 w = Welt(gesund=False)

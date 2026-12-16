@@ -535,10 +535,21 @@ class Agent:
         env = env_lesen(self.env_datei)
         # Einspielen mit dem cme-web-Image der Version aus der Sicherung (wohin es zurückgeht, schon geladen), nicht
         # mit dem laufenden: Nach einem gescheiterten Update wäre das das kaputte Image.
+        # Vor dem Anhalten sicherstellen, dass es da ist: Scheitert es, läuft die Anlage unverändert weiter.
         try:
-            bild = self._bild(env_text(dateien[".env"].decode()))
-        except (UnicodeDecodeError, Fehler):
-            raise Fehler(f"Sicherung {name}: IMAGE_TAG fehlt in .env")
+            ziel_env = env_text(dateien[".env"].decode("utf-8"))
+        except UnicodeDecodeError:
+            raise Fehler(f"Sicherung {name}: .env nicht lesbar, nichts angehalten")
+        tag = ziel_env.get("IMAGE_TAG", "")
+        if not SHA.fullmatch(tag):
+            raise Fehler(f"Sicherung {name}: IMAGE_TAG in .env ist kein Commit-SHA ({tag[:40]!r}), nichts angehalten")
+        bild = self._bild(ziel_env)
+        rc, _ = self.docker(["image", "inspect", bild])
+        if rc != 0:
+            self._schritt(aid, f"Image der Version {tag[:7]} laden")
+            rc, out = self.docker(["pull", bild])
+            if rc != 0:
+                raise Fehler(f"Image der Version {tag[:7]} nicht verfügbar, nichts angehalten: {_ende(out)}")
         self._schritt(aid, "Dienste anhalten")
         self._muss(self.compose("stop", *self._dienste_ohne_agent(env)), "Anhalten der Dienste")
         self._schritt(aid, f"Sicherung {name} einspielen")
