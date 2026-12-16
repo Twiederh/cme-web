@@ -852,6 +852,31 @@ def aufnahme_registrieren(app, an: AsteriskAnlage, demo: bool, cfgdir: Path, ver
         "raeume_aufzeichnen": lambda: any(r.get("aufzeichnen") for r in an.daten().konferenzen)})
 
 
+def gateway_namen_setzen(cfgdir: Path, domains: list[str], client=None) -> bool:
+    """Nach einem Zertifikat: SIP_GW_NAME und SIP_PUBLIC_DOMAIN = erster Name, über den Agent (er legt Kamailio neu an,
+    dann startet es mit WITH_EXT). Nur wenn sich der Name ändert, sonst würde jede Verlängerung Gespräche abbrechen
+    (ein erneuertes Zertifikat übernimmt Kamailio selbst). True, wenn der Agent gerufen wurde."""
+    if not domains:
+        return False
+    name = domains[0]
+    if name.startswith("*."):               # Platzhalter taugt nicht als Name des Gateways
+        return False
+    datenbank = open_db(cfgdir)
+    if client is None:
+        url = os.environ.get("AGENT_URL", "").strip()
+        if not url:
+            return False
+        import dienste
+        client = dienste.Client(url, os.environ.get("AGENT_TOKEN", ""))
+    einst = datenbank.get("cme-acme", {})
+    if name == einst.get("gw_gesetzt", "") or (
+            name == os.environ.get("SIP_GW_NAME") and name == os.environ.get("SIP_PUBLIC_DOMAIN")):
+        return False
+    client.aufruf("PUT", "/umgebung", {"SIP_GW_NAME": name, "SIP_PUBLIC_DOMAIN": name}, zeitlimit=180)
+    datenbank.put("cme-acme", {**datenbank.get("cme-acme", {}), "gw_gesetzt": name})
+    return True
+
+
 def register(app, router, demo: bool, cfgdir: Path) -> None:
     """Ersetzt im Betrieb ohne CME den größten Teil von cme_web.create_app"""
     import acme
@@ -872,6 +897,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     phoneapp.register(app, router, demo, cfgdir)
     acme.register(app, demo, cfgdir, Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push")))
     traefik_dyn.aktualisieren(cfgdir)    # Installation: Router und Zertifikat für Traefik (sonst nichts)
+    acme.nach_ausstellung[:] = [lambda _domains: traefik_dyn.aktualisieren(cfgdir),
+                                lambda domains: gateway_namen_setzen(cfgdir, domains)]
     mobil, postfaecher = app.config["PHONEAPP_MOBILE"], app.config["VOICEMAIL"]
     app_gemeldet = mobil["app_registered"]
 

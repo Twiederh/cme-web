@@ -13,10 +13,12 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
 from pathlib import Path
+from typing import Callable
 
 from flask import jsonify, request, send_file
 
@@ -43,11 +45,19 @@ PROVIDERS = {
     "gandiv5": ("Gandi", ["GANDIV5_PERSONAL_ACCESS_TOKEN"]),
     "desec": ("deSEC", ["DESEC_TOKEN"]),
     "duckdns": ("Duck DNS", ["DUCKDNS_TOKEN"]),
+    "ipv64": ("IPv64", ["IPV64_API_KEY"]),
     "digitalocean": ("DigitalOcean", ["DO_AUTH_TOKEN"]),
     "route53": ("Amazon Route 53", ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"]),
     "godaddy": ("GoDaddy", ["GODADDY_API_KEY", "GODADDY_API_SECRET"]),
     "porkbun": ("Porkbun", ["PORKBUN_API_KEY", "PORKBUN_SECRET_API_KEY"]),
 }
+
+METHODEN = ("dns", "http")
+HTTP_PORT = ":8089"       # Traefik leitet /.well-known/acme-challenge/ (Port 80) an diesen Port von cme-web
+
+# Haken nach erfolgreicher Ausstellung oder Verlängerung, je mit der Liste der Domains. Registriert anlage_asterisk
+# (Installation); ein Fehler in einem Haken wird protokolliert und stört weder die Ausstellung noch die anderen.
+nach_ausstellung: list[Callable[[list[str]], None]] = []
 
 RE_PROVIDER = re.compile(r"^[a-z0-9]{2,30}$")
 RE_KEY = re.compile(r"^[A-Z][A-Z0-9_]{1,60}$")
@@ -103,21 +113,59 @@ def check_wait(v) -> int:
 
 
 def lego_args(path: str, email: str, provider: str, domains: list[str], resolver: str, staging: bool,
-              renew: bool, wait: int = WAIT) -> list[str]:
-    if not domains or not RE_PROVIDER.match(provider) or not RE_EMAIL.match(email):
-        raise AcmeError("Domains, DNS-Anbieter und E-Mail-Adresse für das Konto bei Let's Encrypt angeben.")
-    a = [LEGO, "--accept-tos", "--email", email, "--path", path, "--dns", provider, "--key-type", "ec256"]
-    if resolver:
-        if not RE_RESOLVER.match(resolver):
-            raise AcmeError("DNS-Server für die Prüfung: IP oder IP:Port.")
-        a += ["--dns.resolvers", resolver]
-    if wait:        # ersetzt legos eigene Prüfung, ob der Eintrag schon da ist
-        a += ["--dns.propagation-wait", f"{wait}s"]
+              renew: bool, wait: int = WAIT, methode: str = "dns") -> list[str]:
+    if methode not in METHODEN:
+        raise AcmeError("Prüfung: HTTP (Port 80) oder DNS-Anbieter.")
+    if not domains or (methode == "dns" and not RE_PROVIDER.match(provider)) or not RE_EMAIL.match(email):
+        raise AcmeError("Domains, DNS-Anbieter und E-Mail-Adresse für das Konto bei Let's Encrypt angeben." if methode == "dns"
+                        else "Domains und E-Mail-Adresse für das Konto bei Let's Encrypt angeben.")
+    if methode == "http":
+        if any(d.startswith("*.") for d in domains):
+            raise AcmeError("Platzhalter-Namen (*.) gehen nur mit der Prüfung über einen DNS-Anbieter.")
+        a = [LEGO, "--accept-tos", "--email", email, "--path", path, "--http", "--http.port", HTTP_PORT,
+             "--key-type", "ec256"]
+    else:
+        a = [LEGO, "--accept-tos", "--email", email, "--path", path, "--dns", provider, "--key-type", "ec256"]
+        if resolver:
+            if not RE_RESOLVER.match(resolver):
+                raise AcmeError("DNS-Server für die Prüfung: IP oder IP:Port.")
+            a += ["--dns.resolvers", resolver]
+        if wait:        # ersetzt legos eigene Prüfung, ob der Eintrag schon da ist
+            a += ["--dns.propagation-wait", f"{wait}s"]
     if staging:
         a += ["--server", "https://acme-staging-v02.api.letsencrypt.org/directory"]
     for d in domains:
         a += ["--domains", d]
     return a + (["renew", "--days", str(RENEW_DAYS), "--no-random-sleep"] if renew else ["run"])
+
+
+def aufloesen(domain: str, zeitlimit: float = 4.0) -> list[str]:
+    """IPv4-Adressen von domain; leer bei Fehler oder Zeitüberschreitung (getaddrinfo kennt kein Zeitlimit)"""
+    erg: list[str] = []
+
+    def arbeit():
+        try:
+            erg.extend(sorted({i[4][0] for i in socket.getaddrinfo(domain, None, socket.AF_INET)}))
+        except OSError:
+            pass
+    t = threading.Thread(target=arbeit, daemon=True)
+    t.start()
+    t.join(zeitlimit)
+    return list(erg)
+
+
+def a_warnung(domains: list[str], host_ip: str) -> str:
+    """Hinweis, wenn ein Name nicht auf host_ip zeigt (kein Fehler: hinter einem Router steht dort die öffentliche IP)"""
+    if not host_ip:
+        return ""
+    schlecht = []
+    for d in domains:
+        if aufloesen(d) != [host_ip]:
+            schlecht.append(d)
+    if not schlecht:
+        return ""
+    return (f"{', '.join(schlecht)} zeigt nicht auf {host_ip} (oder ist nicht auflösbar). Let's Encrypt muss die Anlage "
+            "über Port 80 erreichen: Name und Weiterleitung am Router prüfen, sonst scheitert die Ausstellung.")
 
 
 def cert_info(pem: bytes) -> dict:
@@ -153,7 +201,7 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
 
     def settings() -> dict:
         s = {"domains": default_domains(), "provider": "allinkl", "env": {}, "email": "", "resolver": "1.1.1.1:53",
-             "staging": False, "auto": True, "wait": WAIT}
+             "staging": False, "auto": True, "wait": WAIT, "methode": "dns"}
         s.update(db.get("cme-acme", {}))
         return s
 
@@ -181,12 +229,13 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
         try:
             if not shutil.which(LEGO) and not Path(LEGO).exists():
                 raise AcmeError("lego fehlt im Image.")
+            methode = s.get("methode", "dns")
             args = lego_args(str(acme_dir), s["email"], s["provider"], s["domains"], s.get("resolver", ""),
-                             bool(s.get("staging")), renew, s["wait"])
+                             bool(s.get("staging")), renew, s["wait"], methode)
             have = (acme_dir / "certificates" / f"{lego_file(s['domains'][0])}.crt").exists()
             if renew and not have:
                 args = lego_args(str(acme_dir), s["email"], s["provider"], s["domains"], s.get("resolver", ""),
-                                 bool(s.get("staging")), False, s["wait"])
+                                 bool(s.get("staging")), False, s["wait"], methode)
             acme_dir.mkdir(parents=True, exist_ok=True)
             env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "TZ", "SSL_CERT_FILE")}
             env.update(s.get("env", {}))
@@ -201,6 +250,11 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
             install(s["domains"][0])
             state.update(ok=True, log=log)
             print(f"Zertifikat: {'verlängert' if renew else 'ausgestellt'} für {', '.join(s['domains'])}", flush=True)
+            for haken in list(nach_ausstellung):
+                try:
+                    haken(list(s["domains"]))
+                except Exception as e:  # noqa: BLE001 – ein Haken darf weder die Ausstellung noch die anderen stören
+                    print(f"Zertifikat: Nachbearbeitung fehlgeschlagen ({e})", flush=True)
         except (AcmeError, OSError, subprocess.TimeoutExpired) as e:
             state.update(ok=False, log=str(e))
             print(f"Zertifikat: {e}", flush=True)
@@ -230,6 +284,7 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
                        settings={"domains": s["domains"], "provider": s["provider"], "email": s["email"],
                                  "resolver": s.get("resolver", ""), "staging": bool(s.get("staging")),
                                  "auto": bool(s.get("auto", True)), "wait": s["wait"],
+                                 "methode": s.get("methode", "dns"),
                                  "env": "\n".join(f"{k}={MASK if v else ''}" for k, v in s.get("env", {}).items())},
                        suggest=sorted({*default_domains(), os.environ.get("SIP_PUBLIC_DOMAIN", "").strip().lower()} - {""}),
                        cert=current(), state=state, lego=bool(shutil.which(LEGO) or Path(LEGO).exists()),
@@ -238,8 +293,11 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
     @app.post("/api/acme")
     def acme_save():
         d = request.get_json(force=True) or {}
+        methode = str(d.get("methode", "dns")).strip().lower()
+        if methode not in METHODEN:
+            raise AcmeError("Prüfung: HTTP (Port 80) oder DNS-Anbieter.")
         provider = str(d.get("provider", "")).strip().lower()
-        if not RE_PROVIDER.match(provider):
+        if methode == "dns" and not RE_PROVIDER.match(provider):
             raise AcmeError("DNS-Anbieter: Name wie in der lego-Doku (z. B. allinkl, cloudflare).")
         email = str(d.get("email", "")).strip()
         if email and not RE_EMAIL.match(email):
@@ -249,17 +307,26 @@ def register(app, demo: bool, cfgdir: Path, data: Path) -> None:
             raise AcmeError("DNS-Server für die Prüfung: IP oder IP:Port.")
         with lock:
             s = settings()
-            s.update(domains=check_domains(d.get("domains", "")), provider=provider, email=email, resolver=resolver,
-                     staging=bool(d.get("staging")), auto=bool(d.get("auto", True)),
-                     wait=check_wait(d.get("wait", s["wait"])),
-                     env=merge_env(parse_env(d.get("env", "")), s.get("env", {})))
+            neu = dict(domains=check_domains(d.get("domains", "")), email=email, resolver=resolver,
+                       staging=bool(d.get("staging")), auto=bool(d.get("auto", True)),
+                       wait=check_wait(d.get("wait", s["wait"])))
+            if methode == "dns":
+                s.update(neu, methode=methode, provider=provider,
+                         env=merge_env(parse_env(d.get("env", "")), s.get("env", {})))
+            else:       # HTTP: Anbieter und Zugangsdaten bleiben für einen späteren Wechsel zurück
+                if any(x.startswith("*.") for x in neu["domains"]):
+                    raise AcmeError("Platzhalter-Namen (*.) gehen nur mit der Prüfung über einen DNS-Anbieter.")
+                s.update(neu, methode=methode)
             save(s)
-        return jsonify(ok=True)
+            warnung = a_warnung(s["domains"], os.environ.get("HOST_IP") or os.environ.get("VM_HOST_IP", "")) \
+                if methode == "http" else ""
+        return jsonify(ok=True, warnung=warnung) if warnung else jsonify(ok=True)
 
     @app.post("/api/acme/issue")
     def acme_issue():
         s = settings()
-        lego_args(str(acme_dir), s["email"], s["provider"], s["domains"], s.get("resolver", ""), False, False)
+        lego_args(str(acme_dir), s["email"], s["provider"], s["domains"], s.get("resolver", ""), False, False,
+                  methode=s.get("methode", "dns"))
         if not start(False, "ausstellen"):
             raise AcmeError("Läuft schon.")
         return jsonify(ok=True)

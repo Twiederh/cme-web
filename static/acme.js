@@ -45,6 +45,12 @@
       <form id="f-ac">
         <div><label>Namen im Zertifikat (kommagetrennt, Platzhalter wie *.example.de erlaubt)</label>
           <input name="domains" class="mono" value="${esc(s.domains.join(", "))}" placeholder="${esc(A.suggest.join(", "))}"></div>
+        <div><label>Prüfung</label><select name="methode">
+          <option value="http" ${s.methode === "http" ? "selected" : ""}>HTTP (Port 80)</option>
+          <option value="dns" ${s.methode === "http" ? "" : "selected"}>DNS-Anbieter</option></select>
+          <div class="hint">HTTP: Let's Encrypt ruft die Anlage über Port 80 ab; der Name muss auf diese Anlage zeigen und Port 80
+            muss von außen ankommen. Keine Platzhalter-Namen, keine Zugangsdaten. DNS-Anbieter: kein offener Port nötig.</div></div>
+        <div id="ac-dns">
         <div class="row">
           <div><label>DNS-Anbieter</label><select name="provider">
             ${Object.entries(A.providers).map(([k, p]) => `<option value="${esc(k)}" ${k === s.provider ? "selected" : ""}>${esc(p.name)}</option>`).join("")}
@@ -65,6 +71,7 @@
             <div class="hint">Je Name. So lange hat der Eintrag Zeit, bei allen DNS-Servern anzukommen. Meldet Let's Encrypt
               „No TXT record found“ oder „Incorrect TXT record“, den Wert erhöhen. 0: lego prüft selbst.</div></div>
         </div>
+        </div>
         <label class="check"><input type="checkbox" name="staging" ${s.staging ? "checked" : ""}> Testumgebung von Let's Encrypt (Zertifikat ist nicht vertrauenswürdig, zum Ausprobieren)</label>
         <label class="check"><input type="checkbox" name="auto" ${s.auto ? "checked" : ""}> automatisch verlängern</label>
         <div class="actions"><button class="primary" type="submit">Speichern</button>
@@ -79,18 +86,24 @@
       $("#ac-other").style.display = f.provider.value ? "none" : "";
       if (f.provider.value && !/=\S/.test(f.env.value)) f.env.value = template(f.provider.value);
     };
-    const body = () => ({ domains: f.domains.value, provider: f.provider.value || f.other.value.trim().toLowerCase(),
+    const dnsFelder = () => { $("#ac-dns").style.display = f.methode.value === "http" ? "none" : ""; };
+    f.methode.onchange = dnsFelder;
+    dnsFelder();
+    const body = () => ({ methode: f.methode.value, domains: f.domains.value, provider: f.provider.value || f.other.value.trim().toLowerCase(),
       env: f.env.value, email: f.email.value.trim(), resolver: f.resolver.value.trim(), wait: f.wait.value, staging: f.staging.checked, auto: f.auto.checked });
     f.onsubmit = async (e) => {
       e.preventDefault();
       const r = await post("/api/acme", body());
-      showMsg($("#m-ac"), r.ok, r.ok ? "Gespeichert." : r.error);
+      showMsg($("#m-ac"), r.ok, r.ok ? "Gespeichert." + (r.warnung ? " Achtung: " + r.warnung : "") : r.error);
       if (r.ok) setTimeout(load, 800);
     };
     $("#ac-issue").onclick = async () => {
       let r = await post("/api/acme", body());
+      const warn = r.ok && r.warnung ? ` Achtung: ${r.warnung}` : "";
       if (r.ok) r = await post("/api/acme/issue", {});
-      showMsg($("#m-ac"), r.ok, r.ok ? `Läuft – dauert etwa ${Math.ceil((+f.wait.value * f.domains.value.split(/[,;\s]+/).filter(Boolean).length + 60) / 60)} Minuten (der DNS-Eintrag muss sich verbreiten).` : r.error);
+      const dauer = f.methode.value === "http" ? "etwa eine Minute"
+        : `etwa ${Math.ceil((+f.wait.value * f.domains.value.split(/[,;\s]+/).filter(Boolean).length + 60) / 60)} Minuten (der DNS-Eintrag muss sich verbreiten)`;
+      showMsg($("#m-ac"), r.ok, r.ok ? `Läuft – dauert ${dauer}.${warn}` : r.error);
       if (r.ok) setTimeout(load, 1500);
     };
   }
