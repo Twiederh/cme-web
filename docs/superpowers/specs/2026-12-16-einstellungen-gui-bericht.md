@@ -90,4 +90,11 @@ Nur in `.env` bleiben Geheimnisse und Interna (`AGENT_TOKEN`, `CME_SECRET_KEY`, 
 - `WHISPER_MODELLE` ist eine feste Liste; andere Modelle von faster-whisper sind nicht wählbar.
 
 ## Stand der Prüfung
-(siehe unten, nach den Läufen ergänzt)
+- `tests/run.sh`: alle 49 Dateien ok (vor dem Cookie-Fix; danach `test_auth_einmal`, `test_auth_totp`, `test_traefik_dyn`, `test_umgebung` erneut ok).
+- `tests/installation/los.sh`: I1–I14 grün (643 s). Der erste Lauf scheiterte an I9 (der Test erwartete 200 statt Auftrag), der zweite an I14 und fand dabei einen echten Fehler (unten).
+- Im Browser gegen den „leeren Server“ geprüft, über eine Weiterleitung aus dem Verwaltungsnetz:
+  - Karten „Server und Netz“ (Speichern von `CME_PUBLIC_URL`, Auftrag mit Schritten, „Gespeichert.“) und „E-Mail-Versand“ (Rückfrage „asterisk … Gespräche brechen ab“, Auftrag, Testmail mit verständlichem Fehler bei unbekanntem Server).
+  - Feld Verwaltungsnetze in „Anmeldung und Zugriff“, Modell der Abschrift im Tab Module, Adresse in der Push-Karte.
+- **Gefundener Fehler (behoben):** Mit einer https-`CME_PUBLIC_URL` setzte cme-web das Sitzungs-Cookie immer `Secure`; der Browser verwarf es über `http://HOST_IP:WEB_PORT`, die Anmeldung im LAN ging nicht mehr (Anmeldung 200, danach 401). Bisher fiel das nicht auf, weil `CME_PUBLIC_URL` in der Installation nur von Hand gesetzt wurde. In der Installation (Einmal-/Eigen-Modus) richtet sich `Secure` jetzt nur nach der Anfrage (`_sitzung_https`); mit CME unverändert (`tests/test_auth_einmal.py`).
+- Nach der Sichtprüfung geändert: Während eines Auftrags zeigen die Felder die gespeicherten Werte (vorher sprangen sie auf die alten zurück; im Browser mit eingespielter `umgebung.js` gesehen) und Abstand vor dem Adressfeld der Push-Karte (nicht im Browser gesehen).
+- Nicht geprüft: echter Server, echter Mailversand, Änderung von `HOST_IP` und `SIP_DOMAIN` Ende zu Ende (nur Unit-Tests), Rückfrage-Dialoge mit echtem `confirm` (im Test abgefangen).
