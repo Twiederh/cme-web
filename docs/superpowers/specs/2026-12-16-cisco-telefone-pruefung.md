@@ -105,6 +105,13 @@ Das 8845 abonniert je Leitung `Event: dialog`. Der Prüfstand (`/dialog/<zustand
   wie die Apps beim Übernehmen.
 - **„Aufschalten“** schickt `INVITE sip:<anrufer>@…` mit `Join: <call-id>;from-tag=<remote-tag>;to-tag=<local-tag>`
   (RFC 3911) und `Call-Info: <urn:x-cisco-remotecc:cbarge>`. Asterisk (pjsip) kennt `Join` nicht.
+- **„Umleiten“** (bei gehaltenem Gespräch eines anderen Geräts) ist keine Rufumleitung, sondern iDivert: das Gespräch
+  sofort zur Voicemail. Das 8845 schickt `REFER` außerhalb eines Dialogs mit `Refer-To: cid:…`,
+  `Content-Type: application/x-cisco-remotecc-request+xml`, darin `<softkeyevent>IDivert</softkeyevent>` und die
+  `dialogid` aus der Meldung (aus Sicht des Telefons: `localtag` = remote-tag, `remotetag` = local-tag). Danach wartet es
+  auf die Anlage; die gewählten Ziffern danach (22) waren ein neuer Anruf. Die Anlage müsste den REFER annehmen und das
+  Gespräch per AMI zum Postfach schicken, oder die Softkey-Datei lässt die Taste weg.
+- „Anruf“ ist der normale Softkey für einen neuen Anruf auf der Leitung.
 - Neustart des Telefons aus der Anlage: `kamcmd tm.t_uac_start NOTIFY <Contact> . . "<From/To/Event: service-control …>" "<action=restart…>"`
   über die bestehende Verbindung von Kamailio geht (16.12.). Direkt geht es nicht, das 8845 öffnet keinen eigenen TCP-Port.
 
@@ -113,7 +120,7 @@ Anmeldemeldungen an Port 5074). cme-web kennt über AMI (`halten.py`) jedes Gesp
 gehalten, mit Call-ID und Tags des Zweigs Asterisk ↔ Gerät, und schickt die NOTIFYs im Format oben über Kamailio
 (Record-Route des Abos). „Forts.“ ergibt dann ein INVITE mit Replaces auf den Zweig des haltenden Geräts. Das nimmt
 Asterisk schon heute an (Übernehmen App ↔ App). Zu prüfen: Kamailio lässt das INVITE an `<anrufer>` mit Replaces nicht
-nach draußen laufen (heute: Replaces nur auf Gespräche derselben Nummer), Aufschalten weglassen oder per ConfBridge.
+nach draußen laufen (heute: Replaces nur auf Gespräche derselben Nummer), Aufschalten weglassen oder per ConfBridge, iDivert per AMI oder weglassen.
 
 ## Offen
 1. Mehrere Leitungen: ein Anmeldename für mehrere Nummern in Kamailio (und cme-web: Gerät mit Leitungen).
