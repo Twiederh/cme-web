@@ -196,8 +196,21 @@ class AsteriskAnlage:
         namen = waehlplan.namen(d)
         raeume = [{**json.loads(z["inhalt"]), "id": z["id"], "name": z["name"], "number": z["nummer"]}
                   for z in alle("SELECT * FROM konferenz ORDER BY id")]
-        return dataclasses.replace(d, konferenzen=raeume,
+        return dataclasses.replace(d, konferenzen=raeume, aufnahme=self.aufnahme_daten(),
                                    menues=[self._menue_zeile(m, namen) for m in alle("SELECT * FROM menue ORDER BY id")])
+
+    def aufnahme_daten(self) -> dict:
+        """Einstellungen der Aufzeichnung für den Wählplan (Dokument cme-recording, ohne CME standardmäßig aus)"""
+        s = self.db.get("cme-recording", {})
+        s = s if isinstance(s, dict) else {}
+        ids = []
+        for x in s.get("leitungen") or []:
+            try:
+                ids.append(int(x))
+            except (TypeError, ValueError):
+                pass
+        return {"enabled": bool(s.get("enabled", False)), "mode": "demand" if s.get("mode") == "demand" else "always",
+                "notice": bool(s.get("notice", True)), "leitungen": ids, "ansage": (self.sounds / "rec-notice.wav").exists()}
 
     def ansage_datei(self, mid: int) -> Path:
         """Mit CME heißen die Ansagen im selben Ordner ivr-<id>.wav (vmapps), deshalb ein eigener Name"""
@@ -536,6 +549,8 @@ class AsteriskAnlage:
             inhalt = konferenz.einstellungen(b, {"default"})
         except konferenz.KonferenzFehler as e:
             raise AnlageError(str(e)) from None
+        # nur ohne CME, dort gibt es das Feld nicht; fehlt es in der Eingabe, bleibt der Wert
+        inhalt["aufzeichnen"] = bool(b["aufzeichnen"] if "aufzeichnen" in b else alt and alt.get("aufzeichnen"))
         werte = {"nummer": nummer, "name": name, "inhalt": json.dumps(inhalt)}
         if not alt:
             return {"id": c.execute("INSERT INTO konferenz (nummer, name, inhalt) VALUES (:nummer, :name, :inhalt)", werte).lastrowid}
@@ -552,7 +567,7 @@ class AsteriskAnlage:
         """Räume für die Oberfläche, dazu aktiv = Teilnehmer jetzt"""
         aktiv = self.konferenz_aktiv()
         return [{k: r[k] for k in ("id", "name", "number", "pin", "mpin", "max", "music", "announce")}
-                | {"aktiv": aktiv.get(f"cme-{r['id']}", 0)} for r in d.konferenzen]
+                | {"aufzeichnen": bool(r.get("aufzeichnen")), "aktiv": aktiv.get(f"cme-{r['id']}", 0)} for r in d.konferenzen]
 
     def konferenz_aktiv(self) -> dict[str, int]:
         """Teilnehmer je Raum (cme-<id>); ohne AMI oder bei Fehler leer"""
@@ -743,6 +758,8 @@ class AsteriskAnlage:
                 raise AnlageError("Wird noch benutzt: " + ", ".join(stoert) + ".")
             if art not in ("anschluss", "gruppe"):
                 c.execute(sql, (wert,))
+                if art == "leitung":
+                    self._aus_aufzeichnung(wert)
                 if art == "menue":
                     self.ansage_datei(wert).unlink(missing_ok=True)
                     for name in self.satz_dateien(wert):
@@ -760,6 +777,13 @@ class AsteriskAnlage:
                 if c.in_transaction:
                     c.execute("ROLLBACK")
                 raise
+
+    def _aus_aufzeichnung(self, leitung: int) -> None:
+        """Eine gelöschte Leitung verschwindet aus den aufgezeichneten, sonst wäre eine spätere mit derselben ID gleich dabei"""
+        s = self.db.get("cme-recording", {})
+        if isinstance(s, dict) and leitung in [x for x in s.get("leitungen") or [] if isinstance(x, int)]:
+            s["leitungen"] = [x for x in s["leitungen"] if x != leitung]
+            self.db.put("cme-recording", s)
 
     def postfach_leeren(self, nummer: str) -> str:
         """Nachrichten und Ansagen eines gelöschten Postfachs entfernen, sonst bekäme sie der Nächste mit dieser Nummer.

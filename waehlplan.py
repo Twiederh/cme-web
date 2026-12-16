@@ -8,7 +8,7 @@ Die festen Kontexte (anrufer, zum-geraet, holen, raus, notruf, herein, aufsprech
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import quote
 
 import konferenz
@@ -30,7 +30,9 @@ class Daten:
     postfaecher: list | tuple = ()
     menues: list | tuple = ()       # Ansagemenüs wie mit CME (menue.py), dazu "ansage": WAV vorhanden,
                                     # "satz_dateien": vorhandene Sätze der Spracherkennung (Dateinamen ohne Endung)
-    konferenzen: list | tuple = ()  # Konferenzräume im Format der CME (konferenz.py): id, name, number, pin, mpin, max, music, announce
+    konferenzen: list | tuple = ()  # Konferenzräume im Format der CME (konferenz.py): id, name, number, pin, mpin, max, music, announce,
+                                    # dazu ohne CME aufzeichnen (bool)
+    aufnahme: dict = field(default_factory=dict)    # Aufzeichnung: enabled, mode, notice, leitungen (IDs), ansage (WAV vorhanden)
 
 
 def namen(d: Daten) -> dict[str, str]:
@@ -39,6 +41,9 @@ def namen(d: Daten) -> dict[str, str]:
 
 
 AUFLEGEN = ["Playback(vm-goodbye)", "Hangup()"]
+HINWEIS = "/etc/asterisk/cme/sounds/rec-notice"    # Ansage "Das Gespräch wird aufgezeichnet" (cme-web schreibt rec-notice.wav)
+AUFNAHME_DATEI = "/var/spool/asterisk/aufnahme"    # Eingang des Recorders, so sieht Asterisk ihn (aufnahme.EINGANG_ASTERISK)
+FERTIG = "/usr/local/bin/aufnahme-fertig"          # asterisk/aufnahme-fertig
 
 
 def text(name: str) -> str:
@@ -98,9 +103,45 @@ def aktion_anlage(a: dict, d: Daten) -> list[str]:
     return list(AUFLEGEN)
 
 
+def aufnahme_modus(d: Daten) -> str:
+    """"" (aus), "always" oder "demand" """
+    a = d.aufnahme
+    if not a.get("enabled"):
+        return ""
+    return "demand" if a.get("mode") == "demand" else "always"
+
+
+def hinweis_an(d: Daten) -> bool:
+    """Ansage "wird aufgezeichnet" vor dem Gespräch: eingeschaltet und die WAV ist da"""
+    return bool(aufnahme_modus(d) and d.aufnahme.get("notice") and d.aufnahme.get("ansage"))
+
+
+def raum_aufzeichnen(d: Daten, r: dict) -> bool:
+    """Wird dieser Raum aufgezeichnet? Nur im Modus always: im Modus demand schaltet cme-web Gespräche zu, Räume gehören nicht dazu."""
+    return bool(r.get("aufzeichnen") and aufnahme_modus(d) == "always")
+
+
 def confbridge(d: Daten) -> str:
     """confbridge_anlage.conf: Profile aller Räume. Wartemusik ohne CME nur die Klasse default."""
-    return KOPF + "".join("\n" + konferenz.profile({**r, "name": text(r["name"])}, lambda m: m) for r in d.konferenzen)
+    return KOPF + "".join(
+        "\n" + konferenz.profile({**r, "name": text(r["name"])}, lambda m: m,
+                                 aufnahme=(AUFNAHME_DATEI, FERTIG) if raum_aufzeichnen(d, r) else None)
+        for r in d.konferenzen)
+
+
+def aufnahme_kontext(d: Daten) -> list[str]:
+    """[aufnahme]: je aufgezeichneter Leitung eine Zeile mit dem Modus, dazu hinweis, wenn die Ansage gespielt wird.
+    Der feste Kontext aufzeichnen (extensions.conf) liest das. Ohne Aufzeichnung steht hier nur ein Kommentar."""
+    out = ["", "; Aufzeichnung: Leitungen, die aufgezeichnet werden (Modus), und ob die Ansage gespielt wird", "[aufnahme]"]
+    modus = aufnahme_modus(d)
+    if not modus:
+        return out + ["; Aufzeichnung aus"]
+    vorhanden = {l["id"] for l in d.leitungen}
+    ids = [i for i in dict.fromkeys(int(x) for x in d.aufnahme.get("leitungen") or []) if i in vorhanden]
+    out += [f"exten => {i},1,Return({modus})" for i in sorted(ids)]
+    if hinweis_an(d):
+        out.append("exten => hinweis,1,Return(1)")
+    return out
 
 
 def extensions(d: Daten) -> str:
@@ -171,7 +212,7 @@ def extensions(d: Daten) -> str:
         lambda m: f"/etc/asterisk/cme/sounds/menue-{m['id']}" if m.get("ansage") else "beep",
         vorspann=["Set(CHANNEL(language)=de)"], namen=namen(d), satz=satz)
     for r in d.konferenzen:
-        out += konferenz.kontext({**r, "name": text(r["name"])})
+        out += konferenz.kontext({**r, "name": text(r["name"])}, hinweis=HINWEIS if raum_aufzeichnen(d, r) and hinweis_an(d) else None)
     for l in d.leitungen:
         out += ["", f"[von-leitung-{l['id']}]"]
         if l["gerufen"] == "to":            # "Name" <sip:+49…@host>
@@ -182,6 +223,7 @@ def extensions(d: Daten) -> str:
             gerufen = ["GERUFEN=${EXTEN}"]
         out += [f"exten => _[+*0-9a-zA-Z]!,1,Set(LEITUNG={l['id']})", f" same => n,Set(VORWAHL={orte[l['standort']]['vorwahl']})",
                 *(f" same => n,Set({g})" for g in gerufen), " same => n,Goto(herein,s,1)"]
+    out += aufnahme_kontext(d)
     return "\n".join(out) + "\n"
 
 

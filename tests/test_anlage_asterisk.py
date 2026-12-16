@@ -728,6 +728,20 @@ nein("konferenz", "neu", "Name", name="", number="301")
 nein("konferenz", str(rid + 5), "gibt es nicht", name="x", number="301")
 ok("konferenz", str(rid), name="Besprechung", number="300", pin="1234", mpin="0987", max=10, music="default")
 check(len(raeume()) == 1, "eigene Nummer beim Ändern erlaubt")
+check(raeume()[rid]["aufzeichnen"] is False and "record_" not in cb.read_text(), "Raum standardmäßig ohne Aufzeichnung")
+ok("konferenz", str(rid), name="Besprechung", number="300", pin="1234", mpin="0987", max=10, music="default", aufzeichnen=True)
+check(raeume()[rid]["aufzeichnen"] is True, "aufzeichnen gespeichert und gelesen")
+check("record_" not in cb.read_text(), "Aufzeichnung der Anlage aus: Raum zeichnet nicht auf")
+an.db.put("cme-recording", {"enabled": True, "mode": "always", "notice": True, "leitungen": []})
+an.schreiben()
+check("record_file=/var/spool/asterisk/aufnahme/konf-%d.wav" % rid in cb.read_text(), "Aufzeichnung an: Profil mit record_file")
+check("Playback(/etc/asterisk/cme/sounds/rec-notice)" not in ext.read_text(), "ohne Ansage-WAV keine Ansage im Raum")
+ok("konferenz", str(rid), name="Besprechung", number="300", pin="1234", mpin="0987", max=10, music="default")
+check(raeume()[rid]["aufzeichnen"] is True, "ohne Angabe bleibt aufzeichnen")
+ok("konferenz", str(rid), name="Besprechung", number="300", pin="1234", mpin="0987", max=10, music="default", aufzeichnen=False)
+check(raeume()[rid]["aufzeichnen"] is False and "record_" not in cb.read_text(), "aufzeichnen wieder aus")
+an.db.put("cme-recording", {})
+an.schreiben()
 ok("rufnummer", "+4961875555", neu=True, leitung=1, ziel="300")
 check("exten => +4961875555,1,Goto(conf-%d,s,1)" % rid in ext.read_text(), "Rufnummer → Raum")
 nein("konferenz", str(rid), "Wird noch benutzt: Rufnummer +4961875555", name="Besprechung", number="301")
@@ -753,8 +767,20 @@ check(c.delete(f"/api/anlage/konferenz/{rid}").status_code == 400, "zweimal lös
 
 # --- wegräumen ---
 ok("anschluss", "21", name="Thomas", standort=1)
+an.db.put("cme-recording", {"enabled": True, "mode": "always", "leitungen": [1, 2, 3]})
+an.schreiben()
+check([z for z in ext.read_text().split("[aufnahme]\n")[1].splitlines() if z.startswith("exten")]
+      == ["exten => 1,1,Return(always)", "exten => 2,1,Return(always)", "exten => 3,1,Return(always)"],
+      "[aufnahme] nennt die gewählten Leitungen")
 for x in ("rufnummer/+4961871111", "rufnummer/+4961872222", "rufnummer/+4961873333", "leitung/1", "leitung/2", "leitung/3"):
     check(c.delete("/api/anlage/" + x).get_json()["ok"], f"{x} gelöscht")
+    if x.startswith("leitung/"):
+        check(int(x[8:]) not in an.db.get("cme-recording", {})["leitungen"], f"{x} nicht mehr in der Aufzeichnung")
+check(an.db.get("cme-recording", {})["leitungen"] == [] and an.db.get("cme-recording", {})["enabled"] is True,
+      "Einstellungen sonst unverändert, keine Leitung mehr aufgezeichnet")
+an.schreiben()
+check([z for z in ext.read_text().split("[aufnahme]\n")[1].splitlines() if z.startswith("exten")] == [], "[aufnahme] ohne Zeilen")
+an.db.put("cme-recording", {})
 check("leitung-" not in pj.read_text(), "keine Leitung mehr in der Datei")
 
 # --- übrige Teile ohne CME ---

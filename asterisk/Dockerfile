@@ -38,8 +38,8 @@ COPY etc/ /opt/cme-asterisk/
 # Betrieb ohne CME (ANLAGE=asterisk): ersetzt gleichnamige Dateien aus etc/
 COPY etc-anlage/ /opt/cme-anlage/
 COPY entrypoint.sh /entrypoint.sh
-COPY vm-mail.py fax-mail.py /usr/local/bin/
-RUN chmod 755 /usr/local/bin/vm-mail.py /usr/local/bin/fax-mail.py
+COPY vm-mail.py fax-mail.py aufnahme-fertig /usr/local/bin/
+RUN chmod 755 /usr/local/bin/vm-mail.py /usr/local/bin/fax-mail.py /usr/local/bin/aufnahme-fertig
 
 EXPOSE 5060/udp 10000-10049/udp
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s CMD asterisk -rx "core show uptime" >/dev/null || exit 1
