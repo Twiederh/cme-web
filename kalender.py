@@ -151,9 +151,8 @@ def _pruefe_status(r):
         raise KalenderFehler("Fehler %s" % code)
 
 
-def _lesen(r):
+def _lesen(r, ende):
     """Body mit Gesamtfrist und Größengrenze lesen (stream), Antwort danach schließen."""
-    ende = _uhr() + ABRUF_ZEITLIMIT
     try:
         if not hasattr(r, "iter_content"):
             teile = [r.content or b""]
@@ -207,22 +206,97 @@ def _caldav_zusammen(xml_bytes):
             + "".join(teile) + "END:VCALENDAR\r\n").replace("\n", "\r\n").replace("\r\r\n", "\r\n").encode()
 
 
+class _Waechter:
+    """Bricht den Abruf nach der Gesamtfrist von außen ab: schließt alle Sockets der Sitzung,
+    das blockierende Lesen kehrt dann mit Fehler zurück."""
+
+    def __init__(self, frist):
+        import threading
+        self.abgelaufen = threading.Event()
+        self.socks = []
+        self._timer = threading.Timer(frist, self._abbruch)
+        self._timer.daemon = True
+
+    def start(self):
+        self._timer.start()
+
+    def stop(self):
+        self._timer.cancel()
+
+    def _abbruch(self):
+        import socket
+        self.abgelaufen.set()
+        for s in list(self.socks):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+def _sitzung(waechter):
+    """Eigene requests-Sitzung, deren Verbindungen der Wächter kennt."""
+    import requests
+    from requests.adapters import HTTPAdapter
+    from urllib3.connection import HTTPConnection, HTTPSConnection
+    from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+
+    def merke(basis):
+        class C(basis):
+            def _new_conn(self):
+                sock = super()._new_conn()
+                waechter.socks.append(sock)
+                if waechter.abgelaufen.is_set():
+                    waechter._abbruch()
+                return sock
+        return C
+
+    class PH(HTTPConnectionPool):
+        ConnectionCls = merke(HTTPConnection)
+
+    class PS(HTTPSConnectionPool):
+        ConnectionCls = merke(HTTPSConnection)
+
+    class Adapter(HTTPAdapter):
+        def init_poolmanager(self, *a, **kw):
+            super().init_poolmanager(*a, **kw)
+            self.poolmanager.pool_classes_by_scheme = {"http": PH, "https": PS}
+
+    sess = requests.Session()
+    sess.mount("http://", Adapter())
+    sess.mount("https://", Adapter())
+    return sess
+
+
 def holen(quelle, klartext_url, kennwort, von, bis, http=None):
     """Ruft den Kalender ab und gibt ICS-Bytes zurück. Fehler: KalenderFehler mit kurzem Text
-    (ohne URL, Benutzer oder Kennwort)."""
+    (ohne URL, Benutzer oder Kennwort). Ohne `http` gilt die Gesamtfrist ABRUF_ZEITLIMIT ab
+    dem Verbindungsaufbau, auch bei tröpfelnden Headern oder Daten (Wächter schließt die Sockets)."""
     import requests
-    http = http or requests
+    frist = ABRUF_ZEITLIMIT
+    ende = _uhr() + frist
+    wd = sess = None
+    if http is None:
+        wd = _Waechter(frist)
+        sess = http = _sitzung(wd)
+        wd.start()
     auth = (quelle.get("benutzer") or "", kennwort or "") if quelle.get("benutzer") else None
+
+    def zu_spaet():
+        if wd is not None and wd.abgelaufen.is_set():
+            raise KalenderFehler("Zeitüberschreitung")
     try:
         if quelle.get("art") == "caldav":
             r = http.request("REPORT", klartext_url, data=(_REPORT % (_utc(von), _utc(bis))).encode(),
                              headers={"Depth": "1", "Content-Type": "application/xml; charset=utf-8"},
-                             auth=auth, timeout=ABRUF_ZEITLIMIT, stream=True)
+                             auth=auth, timeout=frist, stream=True)
             _pruefe_status(r)
-            return _caldav_zusammen(_lesen(r))
-        r = http.get(klartext_url, auth=auth, timeout=ABRUF_ZEITLIMIT, stream=True)
+            inhalt = _lesen(r, ende)
+            zu_spaet()
+            return _caldav_zusammen(inhalt)
+        r = http.get(klartext_url, auth=auth, timeout=frist, stream=True)
         _pruefe_status(r)
-        inhalt = _lesen(r)
+        inhalt = _lesen(r, ende)
+        zu_spaet()
         if b"BEGIN:VCALENDAR" not in inhalt:
             raise KalenderFehler("Kein Kalender")
         return inhalt
@@ -230,5 +304,12 @@ def holen(quelle, klartext_url, kennwort, von, bis, http=None):
         raise
     except requests.Timeout:
         raise KalenderFehler("Zeitüberschreitung") from None
-    except requests.RequestException:
+    except (requests.RequestException, OSError):
+        if wd is not None and wd.abgelaufen.is_set():
+            raise KalenderFehler("Zeitüberschreitung") from None
         raise KalenderFehler("Nicht erreichbar") from None
+    finally:
+        if wd is not None:
+            wd.stop()
+        if sess is not None:
+            sess.close()

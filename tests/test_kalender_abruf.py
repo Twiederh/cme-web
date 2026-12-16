@@ -200,6 +200,88 @@ def test_gesamtfrist_und_groesse():
         K._uhr = time.monotonic
 
 
+def _server(verhalten):
+    """Lokaler Socket-Server auf 127.0.0.1; verhalten(conn) läuft je Verbindung. Gibt (port, stop) zurück."""
+    import socket
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+    ende = threading.Event()
+
+    def lauf():
+        srv.settimeout(0.2)
+        while not ende.is_set():
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                continue
+
+            def bedienen(c=c):
+                try:
+                    c.recv(65536)
+                    verhalten(c, ende)
+                except OSError:
+                    pass
+                finally:
+                    c.close()
+            threading.Thread(target=bedienen, daemon=True).start()
+    threading.Thread(target=lauf, daemon=True).start()
+
+    def stop():
+        ende.set()
+        srv.close()
+    return srv.getsockname()[1], stop
+
+
+def test_echter_server_gesamtfrist():
+    def tropf_body(c, ende):
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/calendar\r\n\r\n")
+        while not ende.is_set():
+            c.sendall(b"B")
+            time.sleep(0.3)
+
+    def tropf_header(c, ende):
+        while not ende.is_set():
+            c.sendall(b"H")
+            time.sleep(0.3)
+
+    alt = K.ABRUF_ZEITLIMIT
+    K.ABRUF_ZEITLIMIT = 1
+    base = threading.active_count()
+    try:
+        for name, v in (("Body", tropf_body), ("Header", tropf_header)):
+            port, stop = _server(v)
+            try:
+                t = time.time()
+                try:
+                    K.holen({"art": "ics"}, "http://127.0.0.1:%d/x.ics" % port, "", 0, 1)
+                    check(False, "Fehler erwartet")
+                except K.KalenderFehler as e:
+                    dauer = time.time() - t
+                    check(str(e) == "Zeitüberschreitung", "tröpfelnde %s: Zeitüberschreitung" % name)
+                    check(dauer < 2.0, "tröpfelnde %s: nach %.1f s zurück (Frist 1 s)" % (name, dauer))
+            finally:
+                stop()
+        time.sleep(0.5)
+        check(threading.active_count() <= base + 1, "kein Thread bleibt hängen")
+    finally:
+        K.ABRUF_ZEITLIMIT = alt
+
+
+def test_echter_server_ok():
+    ics_b = ics((T0 - 600, T0 + 600))
+
+    def gut(c, ende):
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(ics_b) + ics_b)
+    port, stop = _server(gut)
+    try:
+        r = K.holen({"art": "ics"}, "http://127.0.0.1:%d/x.ics" % port, "", 0, 1)
+        check(r == ics_b, "normaler Abruf gegen echten Server")
+    finally:
+        stop()
+
+
 def test_langsam_blockiert_nicht():
     p, _ = neu(Fake(Antwort(200, ics((T0 - 600, T0 + 1800)))))
     p.kalender_quelle_neu("22", "ics", URL, "", "")
