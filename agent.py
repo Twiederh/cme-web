@@ -342,6 +342,7 @@ class Agent:
         self._versionen = (0.0, None)
         self._auffrischen = None               # Thread, der die Versionsliste für /status holt
         self._auffrischen_sperre = threading.Lock()
+        self._auffrischen_fehler = -1e9          # Zeitpunkt des letzten Fehlschlags (monotonic)
         self._anlegen = threading.Lock()       # Prüfen und Anlegen von Update/Zurück in einem Schritt
         self._eingegriffen = False             # Update hat Compose-Datei oder .env schon geändert
         self.aktiv = None                      # ID des laufenden Auftrags
@@ -690,6 +691,8 @@ class Agent:
             grund = f"cme-web meldete sich nach dem Update nicht binnen {GESUND_WARTEN} s"
         else:
             self._vorige_schreiben({"tag": alt_tag, "sicherung": name, "version": sha, "unterbrochen": False})
+            # Neue Version läuft gesund: Ein Fehler in den letzten Schritten darf sie nicht mehr zurückspielen.
+            self._eingegriffen = False
             self._version_merken(sha)
             self._schritt(aid, "Agent erneuern")
             self._nachfolger_starten(aid)
@@ -738,11 +741,15 @@ class Agent:
         with self._auffrischen_sperre:
             if self._auffrischen and self._auffrischen.is_alive():
                 return
+            # Nach einem Fehlschlag 2 min Pause, sonst fragt jedes /status (alle 30 s) GitHub erneut.
+            if time.monotonic() - self._auffrischen_fehler < 120:
+                return
 
             def holen_():
                 try:
                     self.versionen_holen()
                 except Exception as e:  # noqa: BLE001
+                    self._auffrischen_fehler = time.monotonic()
                     print("Versionen nicht abrufbar:", e, file=sys.stderr)
             self._auffrischen = threading.Thread(target=holen_, name="versionen", daemon=True)
             self._auffrischen.start()
