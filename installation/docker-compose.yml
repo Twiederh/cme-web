@@ -58,7 +58,7 @@ services:
     volumes:
       - config:/data/asterisk
       - softphone:/data/push
-      - traefik:/data/traefik               # dynamische Konfiguration für Traefik (dyn/cme.json)
+      - traefik:/data/traefik               # dynamische Konfiguration für Traefik (dyn/cme.yml)
       - spool:/data/voicemail
       - aufnahmen:/data/aufnahme
       - recordings:/data/recordings
@@ -74,9 +74,13 @@ services:
     image: ${TRAEFIK_IMAGE:-traefik:v3.3.5}
     container_name: cme-anlage-traefik
     restart: unless-stopped
+    # Als uid 10001 (wie cme-web): liest key.pem (0600, gehört cme-web) ohne Root-Rechte; Ports 80/443 über die
+    # Netz-Sysctl statt NET_BIND_SERVICE (Capabilities wirken für Nicht-root-Benutzer nicht).
+    user: "10001:10001"
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
-    cap_add: [NET_BIND_SERVICE]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
     ports:
       - "80:80"
       - "443:443"

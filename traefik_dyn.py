@@ -1,5 +1,5 @@
-"""Dynamische Traefik-Konfiguration für die Installation (Datei cme.json im Ordner dyn).
-Traefik liest JSON wie YAML; die Datei ist deterministisch (sortierte Schlüssel)."""
+"""Dynamische Traefik-Konfiguration für die Installation (Datei cme.yml im Ordner dyn).
+Inhalt ist JSON (gültiges YAML); Traefiks File-Provider liest nur .yml/.yaml/.toml, eine .json-Datei ignoriert er still."""
 import ipaddress
 import json
 import os
@@ -8,7 +8,7 @@ from pathlib import Path
 STANDARD_NETZE = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,fc00::/7"
 CERT = "/data/push/tls/cert.pem"
 KEY = "/data/push/tls/key.pem"
-DATEI = "cme.json"
+DATEI = "cme.yml"
 
 
 def _pruefen(netze):

@@ -74,11 +74,11 @@ except ValueError:
 
 # Schreiben
 dd = tempfile.mkdtemp()
-ziel = os.path.join(dd, "dyn", "cme.json")
+ziel = os.path.join(dd, "dyn", "cme.yml")
 kw = dict(netz="172.31.0", verwaltung_netze=NETZE, extern=False, zertifikat=False)
 check(t.schreiben(ziel, **kw) is True, "erstes Schreiben: geändert")
 check(t.schreiben(ziel, **kw) is False, "zweites Schreiben mit gleichen Werten: False")
-check(os.listdir(os.path.dirname(ziel)) == ["cme.json"], "keine Reste der atomaren Datei")
+check(os.listdir(os.path.dirname(ziel)) == ["cme.yml"], "keine Reste der atomaren Datei")
 check(t.schreiben(ziel, **dict(kw, zertifikat=True)) is True, "andere Werte: geändert")
 check(json.load(open(ziel))["tls"]["certificates"], "Datei enthält Zertifikat")
 check(t.erzeugen(**kw) == t.erzeugen(**kw), "deterministisch")
@@ -91,21 +91,21 @@ check(t.aktualisieren(cfg, wurzel, daten) is None and not (wurzel / "dyn").exist
 os.environ["TRAEFIK_IP"] = "172.31.7.14"
 check(t.aktualisieren(cfg, wurzel / "gibtsnicht", daten) is None, "ohne Ordner traefik: nichts geschrieben")
 check(t.aktualisieren(cfg, wurzel, daten) is True, "Installation: Datei geschrieben")
-d = json.loads((wurzel / "dyn" / "cme.json").read_text())
+d = json.loads((wurzel / "dyn" / "cme.yml").read_text())
 check(d["http"]["services"]["cme-web"]["loadBalancer"]["servers"][0]["url"] == "http://172.31.7.11:8080", "Netz aus TRAEFIK_IP")
 check("tls" not in d and "cme-lan" in d["http"]["routers"]["cme-web-tls"]["middlewares"], "ohne Zertifikat, Verwaltung nur aus Netzen")
 check(t.aktualisieren(cfg, wurzel, daten) is False, "unverändert: False")
 (daten / "tls").mkdir(); (daten / "tls" / "cert.pem").write_text("x")
 check(t.aktualisieren(cfg, wurzel, daten) is False, "nur cert.pem ohne key.pem: kein Zertifikat")
 (daten / "tls" / "key.pem").write_text("x")
-check(t.aktualisieren(cfg, wurzel, daten) is True and "tls" in json.loads((wurzel / "dyn" / "cme.json").read_text()), "mit Zertifikat")
+check(t.aktualisieren(cfg, wurzel, daten) is True and "tls" in json.loads((wurzel / "dyn" / "cme.yml").read_text()), "mit Zertifikat")
 db.open_db(cfg).put("zugriff", {"extern": True})
 check(t.aktualisieren(cfg, wurzel, daten) is True
-      and "cme-lan" not in json.loads((wurzel / "dyn" / "cme.json").read_text())["http"]["routers"]["cme-web-tls"]["middlewares"],
+      and "cme-lan" not in json.loads((wurzel / "dyn" / "cme.yml").read_text())["http"]["routers"]["cme-web-tls"]["middlewares"],
       "zugriff.extern aus der DB: ohne Netzliste")
 os.environ["VERWALTUNG_NETZE"] = "10.0.0.0/8,mist"
-vorher = (wurzel / "dyn" / "cme.json").read_text()
-check(t.aktualisieren(cfg, wurzel, daten) is None and (wurzel / "dyn" / "cme.json").read_text() == vorher, "ungültige Netze: Datei bleibt")
+vorher = (wurzel / "dyn" / "cme.yml").read_text()
+check(t.aktualisieren(cfg, wurzel, daten) is None and (wurzel / "dyn" / "cme.yml").read_text() == vorher, "ungültige Netze: Datei bleibt")
 # Fix-Runde: Ordner nicht beschreibbar / TRAEFIK_IP kein IPv4: kein Absturz
 os.environ.pop("VERWALTUNG_NETZE", None)
 ro = Path(tempfile.mkdtemp()); (ro / "dyn").mkdir(); os.chmod(ro / "dyn", 0o500)
@@ -118,5 +118,5 @@ else:
 os.chmod(ro / "dyn", 0o700)
 for schlecht in ("abc", "172.31.0", "172.31.0.300", "::1"):
     os.environ["TRAEFIK_IP"] = schlecht
-    check(t.aktualisieren(cfg, ro, daten) is None and not (ro / "dyn" / "cme.json").exists(), f"TRAEFIK_IP {schlecht!r}: nichts geschrieben")
+    check(t.aktualisieren(cfg, ro, daten) is None and not (ro / "dyn" / "cme.yml").exists(), f"TRAEFIK_IP {schlecht!r}: nichts geschrieben")
 print("alles ok")

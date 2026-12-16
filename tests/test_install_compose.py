@@ -136,8 +136,10 @@ check(set(t["volumes"]) == {"./traefik/traefik.yml:/etc/traefik/traefik.yml:ro",
                             "softphone:/data/push:ro"}, "traefik: Konfiguration, dynamische Datei und Zertifikat nur lesend")
 check("ping" in " ".join(t["healthcheck"]["test"]), "traefik: Healthcheck über ping")
 check("docker.sock" not in str(t), "traefik: kein Docker-Zugriff")
-check(t["security_opt"] == ["no-new-privileges:true"] and t["cap_drop"] == ["ALL"] and t["cap_add"] == ["NET_BIND_SERVICE"],
-      "traefik: no-new-privileges, nur NET_BIND_SERVICE")
+check(t["security_opt"] == ["no-new-privileges:true"] and t["cap_drop"] == ["ALL"] and "cap_add" not in t,
+      "traefik: no-new-privileges, keine Capabilities")
+check(t["user"] == "10001:10001", "traefik: als uid 10001 (liest key.pem von cme-web)")
+check(str(t["sysctls"]["net.ipv4.ip_unprivileged_port_start"]) == "0", "traefik: Ports < 1024 ohne Capability")
 w_env = neu["services"]["web"]["environment"]
 check(w_env["TRAEFIK_IP"] == "${NETZ}.14" and w_env["VERWALTUNG_NETZE"] == "${VERWALTUNG_NETZE:-}", "web: TRAEFIK_IP, VERWALTUNG_NETZE")
 check("traefik:/data/traefik" in neu["services"]["web"]["volumes"], "web: Volume traefik schreibbar")
