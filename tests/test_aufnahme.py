@@ -1,0 +1,210 @@
+"""Laufende Aufnahmen über AMI (aufnahme.py). Start: tests/run.sh test_aufnahme"""
+import json, os, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+os.environ["MENUE_SPRACHE_ERSATZ"] = "1"
+import aufnahme
+from aufnahme import Aufnahmen, befehl
+from db import open_db
+from menue import Sprache
+from recording import RecError
+
+
+def check(cond, msg):
+    print("✓" if cond else "✗", msg)
+    assert cond, msg
+
+
+class Ami:
+    def __init__(self):
+        self.vars, self.gesendet, self.antwort = {}, [], {"Response": "Success"}
+
+    def getvar(self, ch, name):
+        return self.vars.get(ch, {}).get(name, "")
+
+    def action(self, name, **f):
+        self.gesendet.append((name, f))
+        return dict(self.antwort)
+
+
+L, G = "PJSIP/leitung-1-0001", "PJSIP/kamailio-0002"
+ID = "20261216-101500-a1b2c3"
+ID2 = "20261216-101600-d4e5f6"
+tmp = Path(tempfile.mkdtemp())
+cfg, eingang, rec = tmp / "cfg", tmp / "eingang", tmp / "rec"
+for p in (cfg, rec):
+    p.mkdir()
+db = open_db(cfg)
+
+
+class T:
+    jetzt = 1000.0
+
+
+def neu(**kw):
+    ami = Ami()
+    geladen = []
+    a = Aufnahmen(ami, db, cfg, Sprache(cfg / "tts"), eingang, rec,
+                  leitungen=lambda: [{"id": 1, "name": "Amt"}, {"id": 2, "name": "Zweit"}],
+                  namen=lambda: {"22": "Carla"}, laden=lambda: geladen.append(1), uhr=lambda: T.jetzt, **kw)
+    a.geladen = geladen
+    return a, ami
+
+
+def beginn(a, rid=ID, modus="always", richtung="in", intern="", extern="+4930123456"):
+    a.ereignis({"Event": "UserEvent", "UserEvent": "AufnahmeBeginn", "ID": rid, "Kanal": L, "Richtung": richtung,
+                "Leitung": "1", "Intern": intern, "Extern": extern, "Modus": modus})
+
+
+def eintritt(a, kanal, bruecke="b1", nr=""):
+    a.ereignis({"Event": "BridgeEnter", "Channel": kanal, "BridgeUniqueid": bruecke, "CallerIDNum": nr})
+
+
+def auflegen(a, kanal=L):
+    a.ereignis({"Event": "Hangup", "Channel": kanal})
+
+
+# --- Befehl
+check(befehl(ID, "in", "1", "22", "+49 30 123;rm") == "/usr/local/bin/aufnahme-fertig '20261216-101500-a1b2c3' 'in' '1' '22' '+4930123'",
+      "befehl: konkrete, gefilterte Werte")
+check(befehl("x';y", "quatsch", "", "", "") == "/usr/local/bin/aufnahme-fertig '' '' '' '' ''", "befehl: Unzulässiges fällt weg, leere Argumente bleiben")
+check("${AUFNAHME_ID}" in aufnahme.BEFEHL and "${AUFNAHME_EXTERN}" in aufnahme.BEFEHL, "BEFEHL ist die Vorlage für den Wählplan")
+
+# --- always: Beginn, Bridge, intern, Hangup
+a, ami = neu()
+beginn(a)
+act = a.active()
+check(len(act) == 1 and act[0]["id"] == ID and act[0]["recording"] is True and act[0]["mode"] == "always", f"Beginn always: eine Aufnahme, läuft {act}")
+check(act[0]["numbers"] == ["+4930123456"], "Rufnummern: nur die bekannte")
+ami.vars[G] = {"ANLAGE_NR": "22"}
+T.jetzt = 1005.0
+eintritt(a, L)
+eintritt(a, G, nr="99")
+check(a.active()[0]["numbers"] == ["22", "+4930123456"], f"BridgeEnter: intern 22 aus ANLAGE_NR {a.active()}")
+check(a.active()[0]["events"] == [[0.0, True]], "Nullpunkt verschoben, Zustand läuft")
+a2, ami2 = neu()
+beginn(a2)
+eintritt(a2, G, nr="23")
+eintritt(a2, L)
+check(a2.active()[0]["numbers"] == ["23", "+4930123456"], "BridgeEnter: ohne ANLAGE_NR die CallerID, Reihenfolge egal")
+a2.ereignis({"Event": "Hangup", "Channel": L})
+
+T.jetzt = 1010.0
+a.set(ID, False)
+check(ami.gesendet[-1] == ("MixMonitorMute", {"Channel": L, "Direction": "both", "State": "1"}), f"set(off): MixMonitorMute State 1 {ami.gesendet[-1]}")
+check(a.active()[0]["recording"] is False and a.active()[0]["events"] == [[0.0, True], [5.0, False]], f"events {a.active()[0]['events']}")
+T.jetzt = 1020.0
+a.set(ID, True)
+check(ami.gesendet[-1][1]["State"] == "0" and a.active()[0]["events"][-1] == [15.0, True], "set(on) im Modus always: State 0")
+n = len(ami.gesendet)
+a.set(ID, True)
+check(len(ami.gesendet) == n, "unverändert: keine Aktion")
+T.jetzt = 1030.0
+a.set(ID, False)
+auflegen(a)
+f = eingang / f"{ID}.info.json"
+info = json.loads(f.read_text())
+check(info["internal"] == "22" and info["external"] == "+4930123456" and info["direction"] == "in", f"info.json: internal 22 {info}")
+check(info["events"] == [[0.0, True], [5.0, False], [15.0, True], [25.0, False]] and info["start"] == 1005.0, "info.json: events, start = Nullpunkt")
+check(info["parties"] == [{"number": "22", "name": "Carla"}, {"number": "+4930123456", "name": ""}] and info["channels"] == ["Carla", "+4930123456"], "parties, channels")
+check(a.active() == [], "Hangup: nichts mehr aktiv")
+check(not list(eingang.glob(".*")), "keine Reste (tmp-Datei)")
+
+# --- fremde Hangups und Ereignisse stören nicht
+auflegen(a, "PJSIP/kamailio-0099")
+a.ereignis({"Event": "UserEvent", "UserEvent": "AufnahmeBeginn", "ID": "../x", "Kanal": L})
+a.ereignis({"Event": "UserEvent", "UserEvent": "Anderes", "ID": ID2, "Kanal": L})
+check(a.active() == [], "ungültige ID und fremde UserEvents werden übergangen")
+
+# --- demand
+a, ami = neu()
+beginn(a, ID2, "demand", "out", "21", "06151123456")
+act = a.active()[0]
+check(act["recording"] is False and act["mode"] == "demand" and act["numbers"] == ["21", "06151123456"], f"Beginn demand: aus {act}")
+eintritt(a, L)
+T.jetzt = 2000.0
+a.set(ID2, True)
+n, f = ami.gesendet[-1]
+check(n == "MixMonitor" and f["Options"] == "bD" and f["Channel"] == L and f["File"] == f"/var/spool/asterisk/aufnahme/{ID2}.sln16", f"set(on) demand: MixMonitor {f}")
+check(f["Command"] == "/usr/local/bin/aufnahme-fertig '20261216-101600-d4e5f6' 'out' '1' '21' '06151123456'", "Command wie im Wählplan")
+check(a.active()[0]["recording"] is True and a.active()[0]["events"] == [[0.0, True]], "demand: läuft, Nullpunkt jetzt")
+T.jetzt = 2004.0
+a.set(ID2, False)
+check(ami.gesendet[-1][0] == "MixMonitorMute" and ami.gesendet[-1][1]["State"] == "1", "danach Mute")
+T.jetzt = 2006.0
+a.set(ID2, True)
+check(ami.gesendet[-1][0] == "MixMonitorMute" and ami.gesendet[-1][1]["State"] == "0", "wieder an: Mute State 0, kein zweites MixMonitor")
+auflegen(a)
+info = json.loads((eingang / f"{ID2}.info.json").read_text())
+check(info["events"] == [[0.0, True], [4.0, False], [6.0, True]] and info["start"] == 2000.0 and info["direction"] == "out", f"demand: info.json {info}")
+
+# --- demand ohne Einschalten: nichts im Eingang
+ID3 = "20261216-102000-0a0b0c"
+a, ami = neu()
+beginn(a, ID3, "demand")
+eintritt(a, L)
+auflegen(a)
+check(not (eingang / f"{ID3}.info.json").exists() and a.active() == [] and not ami.gesendet, "demand ohne Einschalten: keine Datei, keine AMI-Aktion")
+
+# --- demand: Einschalten vor dem Verbinden, Datei beginnt beim Verbinden
+ID4 = "20261216-102100-0d0e0f"
+a, ami = neu()
+beginn(a, ID4, "demand", "out", "21", "0615")
+T.jetzt = 3000.0
+a.set(ID4, True)
+check(a.active()[0]["events"] == [], "vor dem Verbinden noch kein Nullpunkt")
+T.jetzt = 3008.0
+eintritt(a, L)
+check(a.active()[0]["events"] == [[0.0, True]], "Verbinden setzt den Nullpunkt")
+auflegen(a)
+check(json.loads((eingang / f"{ID4}.info.json").read_text())["start"] == 3008.0, "start = Verbinden")
+
+# --- Fehler
+a, ami = neu()
+try:
+    a.set(ID, True)
+    check(False, "unbekannte ID")
+except RecError as e:
+    check(str(e) == "Das Gespräch ist schon beendet.", f"unbekannte ID: {e}")
+beginn(a)
+ami.antwort = {}
+try:
+    a.set(ID, False)
+    check(False, "AMI ohne Antwort")
+except RecError as e:
+    check("Asterisk" in str(e) and a.active()[0]["recording"] is True, f"AMI ohne Antwort: Zustand bleibt ({e})")
+a.verbunden_neu()
+check(a.active() == [], "neue Verbindung zu Asterisk: Buchführung leer")
+b = Aufnahmen(None, db, cfg, Sprache(cfg / "tts"), eingang, rec, leitungen=lambda: [])
+b.ereignis({"Event": "UserEvent", "UserEvent": "AufnahmeBeginn", "ID": ID, "Kanal": L, "Modus": "demand"})
+try:
+    b.set(ID, True)
+    check(False, "ohne AMI")
+except RecError as e:
+    check("Verbindung" in str(e), f"ohne AMI: {e}")
+
+# --- leitungen, status, notice, apply
+a, ami = neu()
+check(a.leitungen() == [{"id": 1, "name": "Amt", "aktiv": False}, {"id": 2, "name": "Zweit", "aktiv": False}], "leitungen: keine gewählt")
+db.put("cme-recording", {"leitungen": [2]})
+check([l["aktiv"] for l in a.leitungen()] == [False, True], "leitungen: aktiv = gewählt")
+check(a.status() == {"online": False, "active": []}, f"status ohne Recorder {a.status()}")
+import time
+(rec / ".status.json").write_text(json.dumps({"time": time.time(), "eingang": True, "active": [{"id": "x"}]}))
+beginn(a)
+st = a.status()
+check(st["online"] is True and st["eingang"] is True and [x["id"] for x in st["active"]] == [ID], "status: Recorder online, Gespräche von hier")
+(rec / ".status.json").write_text(json.dumps({"time": time.time() - 200}))
+check(a.status()["online"] is False, "status: Lebenszeichen zu alt")
+check(a.notice_exists() is False, "keine Ansage")
+a.notice("Dieses Gespräch wird aufgezeichnet.")
+wav = cfg / "sounds" / "rec-notice.wav"
+check(a.notice_exists() and wav.read_bytes()[:4] == b"RIFF" and not list((cfg / "sounds").glob(".*")), "notice: sounds/rec-notice.wav")
+try:
+    a.notice("   ")
+    check(False, "leerer Text")
+except Exception as e:
+    check("Text" in str(e), f"leerer Text: {e}")
+a.apply({})
+check(a.geladen == [1], "apply lädt den Wählplan")
+print("alle Tests ok")

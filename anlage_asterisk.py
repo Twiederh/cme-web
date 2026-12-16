@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -31,7 +32,7 @@ from nachrichten import list_messages
 from phoneapp import AppError
 
 BASE = Path(__file__).resolve().parent
-TABS = ("anlage", "softphone", "users", "phonebook")
+TABS = ("anlage", "softphone", "users", "phonebook", "recording")
 NACHHOLEN = 10          # s, so oft wird ein gescheitertes Neuladen wiederholt
 RE_NUMMER = re.compile(r"[1-9][0-9]{1,4}")
 RE_NOTRUF = re.compile(r"11[0-9]?")       # 110, 112 und die übrigen 11x müssen immer nach draußen gehen
@@ -164,6 +165,7 @@ class AsteriskAnlage:
         self.meldung = ""                  # warum Asterisk den Stand noch nicht hat
         self.halten: Halten | None = None  # register()
         self.lampe: Lampe | None = None    # register()
+        self.aufnahmen = None              # register(): aufnahme.Aufnahmen
         # Dateien, die Asterisk noch laden muss. Nach dem Start alle: der letzte Versuch kann gescheitert sein
         self.offen = set() if demo else set(NEULADEN)
 
@@ -771,6 +773,44 @@ class AsteriskAnlage:
         return ""
 
 
+class Mithoerer:
+    """Gibt die Ereignisse des gemeinsamen AMI-Stroms (halten.py) an Nachrichtenanzeige und Aufnahmen weiter"""
+
+    def __init__(self, lampe: Lampe, aufnahmen):
+        self.lampe, self.aufnahmen = lampe, aufnahmen
+
+    def handle(self, event: dict) -> None:
+        try:
+            self.aufnahmen.ereignis(event)
+        except Exception as e:  # noqa: BLE001   die Nachrichtenanzeige und das Halten gehen weiter
+            print(f"Aufnahmen: {type(e).__name__}: {e}", flush=True)
+        self.lampe.handle(event)
+
+    def alle(self) -> None:
+        self.aufnahmen.verbunden_neu()
+        self.lampe.alle()
+
+
+def aufnahme_registrieren(app, an: AsteriskAnlage, demo: bool, cfgdir: Path, verbindung) -> None:
+    """Aufzeichnung im Tab Aufzeichnung: derselbe Tab und dieselbe API wie mit CME, der Treiber ist aufnahme.Aufnahmen"""
+    import aufnahme
+    import recording
+    recdir = Path(tempfile.gettempdir()) / "cme-web-demo-rec" if demo else Path(os.environ.get("VM_REC_DIR", "/data/recordings"))
+    an.aufnahmen = aufnahme.Aufnahmen(
+        verbindung, an.db, cfgdir, an.sprache, aufnahme.eingang_pfad(), recdir,
+        leitungen=lambda: an.daten().leitungen, namen=lambda: {a["nummer"]: a["name"] for a in an.daten().anschluesse},
+        laden=an.schreiben)
+
+    def postfach_adressen() -> dict[str, str]:
+        return {p["nummer"]: p["email"] for p in an.daten().postfaecher if p.get("email")}
+    recording.register_anlage(app, demo, {
+        "cfgdir": cfgdir, "db": an.db, "treiber": an.aufnahmen,
+        "numbers": lambda: [{"number": a["nummer"], "name": a["name"]} for a in an.daten().anschluesse],
+        "own": lambda: [r["e164"] for r in an.daten().rufnummern],
+        "vm_emails": postfach_adressen, "mail_ready": demo or bool(os.environ.get("VM_SMTP_USER")),
+        "tts_info": an.sprache.info, "host_ip": an.host_ip})
+
+
 def register(app, router, demo: bool, cfgdir: Path) -> None:
     """Ersetzt im Betrieb ohne CME den größten Teil von cme_web.create_app"""
     import acme
@@ -930,12 +970,14 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         return audio, 200, {"Content-Type": "audio/wav", "Cache-Control": "no-store"}
 
     an.schreiben()
+    verbindung = ereignisse() if an.ami else None
+    aufnahme_registrieren(app, an, demo, cfgdir, verbindung)
     if an.ami:
-        verbindung, host = ereignisse(), os.environ.get("VM_HOST_IP", "").strip()
+        host = os.environ.get("VM_HOST_IP", "").strip()
         an.lampe = Lampe(verbindung, lambda nr: an.nachrichtenstand(postfaecher["boxes"](nr)), an.telefone,
                          lambda box: [a["nummer"] for a in an.daten().anschluesse if box in postfaecher["boxes"](a["nummer"])], host)
         an.halten = Halten(verbindung, app.config["PHONEAPP_MOBILE"]["notify_held"], os.environ.get("SIP_DOMAIN", "").strip(),
-                           host, klingeln=lambda: an.einstellungen()["hinweis_ruf"], auch=an.lampe)
+                           host, klingeln=lambda: an.einstellungen()["hinweis_ruf"], auch=Mithoerer(an.lampe, an.aufnahmen))
         an.halten.start()
     if not demo:
         threading.Thread(target=an.nachholen, daemon=True, name="anlage").start()

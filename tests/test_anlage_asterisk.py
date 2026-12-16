@@ -65,7 +65,7 @@ def nein(art, key, teil, /, **w):
 
 # --- Grundzustand ---
 m = c.get("/api/meta").get_json()
-check(m["anlage"] == "asterisk" and m["tabs"] == ["anlage", "softphone", "users", "phonebook"], "/api/meta")
+check(m["anlage"] == "asterisk" and m["tabs"] == ["anlage", "softphone", "users", "phonebook", "recording"], "/api/meta")
 j = c.get("/api/anlage").get_json()
 check([s["name"] for s in j["standorte"]] == ["Zentrale"] and j["standorte"][0]["id"] == 1, "Standort 1 ist da")
 check(j["anschluesse"] == j["gruppen"] == j["rufnummern"] == j["leitungen"] == [], "sonst leer")
@@ -834,4 +834,17 @@ e = c.get(f"/client/v1/events?ext=21&since={last}&wait=0", headers=H).get_json()
 check(len(e) == 1 and {k: v for k, v in e[0].items() if k not in ("id", "time")} == {
     "type": "held", "callId": "c1", "localTag": "ast", "remoteTag": "dev", "remoteURI": "sip:22@anlage.test",
     "remoteName": "Keller", "holder": "LABgig"}, f"Ereignis für die anderen Geräte {e}")
+
+# --- Aufzeichnung: derselbe AMI-Strom, derselbe Tab wie mit CME
+check(an.aufnahmen is not None, "Aufnahmen sind eingerichtet")
+RID = "20261216-101500-a1b2c3"
+an.halten.handle({"Event": "UserEvent", "UserEvent": "AufnahmeBeginn", "ID": RID, "Kanal": "PJSIP/leitung-1-0001", "Richtung": "out",
+                  "Leitung": "1", "Intern": "21", "Extern": "+4930123456", "Modus": "demand"})
+g = c.get("/api/recording").get_json()
+check(g["ok"] and g["anlage"] is True and [a["id"] for a in g["active"]] == [RID] and g["active"][0]["numbers"] == ["21", "+4930123456"],
+      f"/api/recording zeigt das laufende Gespräch {g.get('active')}")
+check(g["settings"]["enabled"] is False and [n["number"] for n in g["numbers"]] == [a["nummer"] for a in an.daten().anschluesse],
+      f"Standard: aus; Rufnummern = Anschlüsse {g['numbers']}")
+an.halten.auch.alle()
+check(c.get("/api/recording").get_json()["active"] == [], "neue Verbindung zu Asterisk leert die Buchführung")
 os._exit(0)
