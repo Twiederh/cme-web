@@ -1,7 +1,7 @@
 #!/bin/sh
 # Dienst wg: WireGuard-Tunnel zwischen der Zentrale und den Standort-Proxys (Kamailio-Image, Host-Netz, NET_ADMIN).
-#   wg.sh zentrale   wg0 = ${WG_NETZ}.1/24, UDP 51820, Peers aus ${WG_DATA}/peers.conf (schreibt cme-web)
-#   wg.sh standort   wg0 = Tunneladresse aus ${WG_DATA}/standort.json (Kopplung), ein Peer: die Zentrale;
+#   wg.sh zentrale   cme-wg = ${WG_NETZ}.1/24, UDP 51820, Peers aus ${WG_DATA}/peers.conf (schreibt cme-web)
+#   wg.sh standort   cme-wg = Tunneladresse aus ${WG_DATA}/standort.json (Kopplung), ein Peer: die Zentrale;
 #                    dazu standort_abruf.py (Notruf-Daten von der Zentrale, alle 60 s)
 # Beide übernehmen Änderungen alle 10 s per wg syncconf. Die Schlüssel entstehen beim ersten Start im Volume
 # (private.key 0600, public.key); die Zentrale legt den öffentlichen Schlüssel zusätzlich als zentrale.pub für cme-web ab.
@@ -10,7 +10,7 @@ set -eu
 ROLLE="${1:-zentrale}"
 WG_DATA="${WG_DATA:-/data/push/wg}"
 WG_NETZ="${WG_NETZ:-10.99.0}"
-WG_IF=wg0
+WG_IF=cme-wg
 WG_PORT=51820
 TAKT="${WG_TAKT:-10}"
 CONF=/run/cme-wg.conf
@@ -18,22 +18,27 @@ CONF=/run/cme-wg.conf
 log() { echo "wg: $*"; }
 
 case "$ROLLE" in zentrale|standort) ;; *) log "Rolle $ROLLE unbekannt (zentrale oder standort)"; exit 2 ;; esac
-case "$WG_NETZ" in *[!0-9.]*|"") log "WG_NETZ=$WG_NETZ ungültig (drei Stellen, z. B. 10.99.0)"; exit 2 ;; esac
+# WG_NETZ: genau drei Oktette 0–255 (das vierte vergeben Zentrale .1 und cme-web für die Standorte)
+netz_ok() {
+  printf '%s\n' "$1" | grep -Eq '^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){2}$'
+}
+netz_ok "$WG_NETZ" || { log "WG_NETZ=$WG_NETZ ungültig: genau drei Stellen 0–255, z. B. 10.99.0"; exit 2; }
 
-# Gehört wg0 uns? Nur dann wird es gelöscht oder neu angelegt: Im Host-Netz könnte ein fremdes wg0 liegen.
-unser_wg0() {
+# Gehört cme-wg uns? Nur dann wird es gelöscht oder neu angelegt: Im Host-Netz könnte ein fremdes liegen.
+# (Nicht wg0: so heißt oft ein eigenes VPN des Betreibers.)
+unser_if() {
   [ -s "$WG_DATA/private.key" ] && [ "$(wg show "$WG_IF" private-key 2>/dev/null)" = "$(cat "$WG_DATA/private.key")" ]
 }
-wg0_weg() {
+if_weg() {
   if ip link show "$WG_IF" >/dev/null 2>&1; then
-    if unser_wg0; then ip link del "$WG_IF"; log "$WG_IF entfernt"
+    if unser_if; then ip link del "$WG_IF"; log "$WG_IF entfernt"
     else log "$WG_IF gehört nicht zu diesem Dienst, bleibt unberührt"; return 1; fi
   fi
 }
 
 if [ "$ROLLE" = zentrale ] && [ "${STANDORTE:-}" != 1 ]; then
   # Installation ohne Standorte: nichts tun. Exit 0, restart: on-failure startet den Dienst nicht neu.
-  wg0_weg || true
+  if_weg || true
   nft delete table inet cme-wg 2>/dev/null || true
   log "keine Standorte (STANDORTE nicht 1), Dienst ruht"
   exit 0
@@ -56,7 +61,7 @@ schluessel() {
 
 anlegen() {   # $1 = eigene Adresse mit /24
   if ip link show "$WG_IF" >/dev/null 2>&1; then
-    wg0_weg || { log "Abbruch: $WG_IF ist schon belegt"; exit 1; }
+    if_weg || { log "Abbruch: $WG_IF ist schon belegt"; exit 1; }
   fi
   ip link add "$WG_IF" type wireguard
   ip addr add "$1" dev "$WG_IF"
@@ -74,16 +79,22 @@ abgleichen() {   # $1 = Text der Peers
   wg syncconf "$WG_IF" "$CONF"
 }
 
-beenden() { log "beendet"; kill "${ABRUF:-}" 2>/dev/null || true; exit 0; }
+# Beim Anhalten eigenes Interface und eigene Tabelle entfernen (ein fremdes cme-wg bleibt)
+beenden() {
+  kill "${ABRUF:-}" 2>/dev/null || true
+  if if_weg && [ "$ROLLE" = zentrale ]; then nft delete table inet cme-wg 2>/dev/null || true; fi
+  log "beendet"
+  exit 0
+}
 trap beenden INT TERM
 
 schluessel
 
 if [ "$ROLLE" = zentrale ]; then
   anlegen "$WG_NETZ.1/24"
-  # erst mit wg0: cme-web koppelt Standorte nur, wenn der Tunnel der Zentrale steht
+  # erst mit cme-wg: cme-web koppelt Standorte nur, wenn der Tunnel der Zentrale steht
   cp "$WG_DATA/public.key" "$WG_DATA/.zentrale.pub.tmp" && mv "$WG_DATA/.zentrale.pub.tmp" "$WG_DATA/zentrale.pub"
-  # Kein Weg von Standort zu Standort: nichts von wg0 nach wg0 weiterleiten
+  # Kein Weg von Standort zu Standort: nichts von cme-wg nach cme-wg weiterleiten
   nft -f - <<EOF
 table inet cme-wg
 delete table inet cme-wg

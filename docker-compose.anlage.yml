@@ -168,7 +168,7 @@ services:
     volumes:
       - softphone:/data
 
-  # Tunnel zu den Standort-Proxys (WireGuard, UDP 51820 im Host-Netz, wg0 = ${WG_NETZ}.1). Schlüssel und Peers im
+  # Tunnel zu den Standort-Proxys (WireGuard, UDP 51820 im Host-Netz, cme-wg = ${WG_NETZ}.1). Schlüssel und Peers im
   # Volume softphone (wg/, peers.conf schreibt cme-web). Ohne Standorte (STANDORTE nicht 1) beendet sich der Dienst
   # sofort mit Exit 0 und bleibt aus (restart: on-failure).
   wg:

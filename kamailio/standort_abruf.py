@@ -6,6 +6,7 @@ GET <zentrale_url>/client/v1/standort/daten mit Authorization: Bearer <token>; b
 beide atomar. Bei Fehler bleibt die alte Datei stehen, der Notbetrieb arbeitet mit dem letzten Stand.
 Der Token und die Zugangsdaten der Notrufleitung erscheinen nie im Protokoll. Nur Standardbibliothek.
 """
+import http.client
 import json
 import os
 import sys
@@ -34,6 +35,8 @@ def _schreiben(pfad: Path, inhalt: bytes, rechte: int) -> None:
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, rechte)
     with os.fdopen(fd, "wb") as f:
         f.write(inhalt)
+        f.flush()
+        os.fsync(f.fileno())           # erst auf der Platte, dann umbenennen: nach Stromausfall keine leere Datei
     tmp.replace(pfad)
 
 
@@ -50,7 +53,7 @@ def abrufen() -> None:
             koerper = antwort.read(1024 * 1024)
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"{url}: HTTP {e.code}") from None
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, http.client.HTTPException) as e:   # HTTPException: abgebrochene Antwort u. Ä.
         raise RuntimeError(f"{url}: {type(e).__name__} {getattr(e, 'reason', '')}".rstrip()) from None
     try:
         daten = json.loads(koerper)
@@ -70,6 +73,8 @@ def main() -> int:
             meldung = "Abruf ok"
         except RuntimeError as e:
             meldung = f"Abruf fehlgeschlagen: {e}"
+        except Exception as e:         # nie den Abruf beenden; nur der Typ, der Text könnte Geheimnisse enthalten
+            meldung = f"Abruf fehlgeschlagen: unerwarteter Fehler {type(e).__name__}"
         if meldung != letzter:
             print(f"standort_abruf: {meldung}", flush=True)
             letzter = meldung

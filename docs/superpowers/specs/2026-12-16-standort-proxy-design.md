@@ -63,7 +63,7 @@ Lesen des Codes ersetzt durch A, weil der Proxy damit keine Kennwörter braucht 
 ```
  Zentrale (Cloud, Host-Netz)                          Standort (LAN des Kunden)
  ┌──────────────────────────────┐   WireGuard UDP 51820  ┌──────────────────────────────┐
- │ wg0 10.99.0.1 (Dienst wg)    │◄──────────────────────►│ wg0 10.99.0.<n> (Dienst wg)  │
+ │ cme-wg 10.99.0.1 (Dienst wg) │◄──────────────────────►│ cme-wg 10.99.0.<n> (Dienst wg)│
  │ Kamailio  HOST_IP, 10.99.0.1 │                        │ Kamailio  LAN-IP, 10.99.0.<n>│◄── Gigaset, Telefone
  │ rtpengine int/ext/tunnel     │                        │ rtpengine lan/tunnel         │◄── Fritz!Box
  │ Asterisk, cme-web, …         │                        └──────────────────────────────┘
@@ -78,11 +78,11 @@ Lesen des Codes ersetzt durch A, weil der Proxy damit keine Kennwörter braucht 
 - **Tunnelnetz** `WG_NETZ` (Standard `10.99.0`, /24): Zentrale `.1`, Standorte ab `.2`. Je Standort ein Peer,
   `AllowedIPs` nur die Tunneladresse des Gegenübers (`/32`), keine Netze dahinter.
 - **Dienst `wg`** in beiden Stacks: läuft aus dem Kamailio-Image (`wireguard-tools` und `iproute2` kommen dazu, kein
-  neues Image, keine Workflow-Änderung), `network_mode: host`, `cap_add: NET_ADMIN`. Legt `wg0` an, liest seine
+  neues Image, keine Workflow-Änderung), `network_mode: host`, `cap_add: NET_ADMIN`. Legt `cme-wg` an (nicht `cme-wg`: im Host-Netz kann ein eigenes VPN des Betreibers so heißen; ein fremdes `cme-wg` fasst der Dienst nicht an), liest seine
   Konfiguration aus einem Volume und übernimmt Änderungen alle 10 s per `wg syncconf` (wie Kamailio seine Tabellen).
 - **Zentrale ohne Standorte** startet `wg` nicht und ändert an Kamailio und rtpengine nichts. Der erste Standort
   schaltet über den Agent `STANDORTE=1` ein (wie `SIP_GW_NAME` nach dem Zertifikat): `wg` startet, Kamailio und
-  rtpengine werden mit der Tunnel-Adresse neu erzeugt. Ihre Entrypoints warten bis 30 s auf `wg0`.
+  rtpengine werden mit der Tunnel-Adresse neu erzeugt. Ihre Entrypoints warten bis 30 s auf `cme-wg`.
 - **Proxy-Stack** (`installation/docker-compose.standort.yml`, Projekt `cme-standort`, Container
   `cme-standort-*`): nur `wg`, `kamailio` (`KAMAILIO_ROLLE=standort`), `rtpengine`. Kein cme-web, keine Datenbank,
   kein Agent.
@@ -211,7 +211,7 @@ Lesen des Codes ersetzt durch A, weil der Proxy damit keine Kennwörter braucht 
   Vertrauensstellung für Anfragen von Geräten (Digest wie bisher). Nur `X-CME-Standort` und Path von Tunnel-Adressen
   werden beachtet. Path von Geräten außerhalb des Tunnels: abgelehnt.
 - WireGuard: `AllowedIPs` je Peer `/32`; die Zentrale leitet zwischen Standorten nicht weiter (`wg` setzt eine
-  nftables-Regel gegen Forwarding auf `wg0`).
+  nftables-Regel gegen Forwarding auf `cme-wg`).
 - Im Notbetrieb nur interne Nummern und Notruf; ein Angreifer im LAN kann höchstens, was er heute an einer Zentrale
   im LAN auch kann.
 

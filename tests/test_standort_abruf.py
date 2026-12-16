@@ -77,6 +77,27 @@ anzahl = len(gesehen)
 e = fehler()
 check("HTTP 302" in e and len(gesehen) == anzahl + 1, f"Umleitung nicht befolgt ({e})")
 
+# Kaputte Statuszeile: http.client.BadStatusLine (HTTPException, kein OSError, urllib reicht sie durch)
+import socket
+roh = socket.socket()
+roh.bind(("127.0.0.1", 0))
+roh.listen(1)
+
+
+def kaputt():
+    c, _ = roh.accept()
+    c.recv(4096)
+    c.sendall(b"HTTP/1.1 abc kaputt\r\n\r\n")
+    c.close()
+
+
+threading.Thread(target=kaputt, daemon=True).start()
+kopplung(f"http://127.0.0.1:{roh.getsockname()[1]}")
+e = fehler()
+check("BadStatusLine" in e and TOKEN not in e, f"kaputte Antwort (HTTPException): RuntimeError ({e})")
+check(n.read_bytes() == vorher, "kaputte Antwort: alte notruf.json bleibt")
+roh.close()
+
 kopplung("http://127.0.0.1:1")
 e = fehler()
 check(e.startswith("http://127.0.0.1:1:") and TOKEN not in e, f"nicht erreichbar ({e})")
@@ -105,5 +126,33 @@ with contextlib.redirect_stdout(puffer):
         pass
 check(puffer.getvalue().count("Abruf ok") == 1 and TOKEN not in puffer.getvalue() and GEHEIM not in puffer.getvalue(),
       f"Protokoll nur beim Wechsel, ohne Geheimnisse ({puffer.getvalue()!r})")
+
+# Unerwarteter Fehler: main läuft weiter, Meldung nur mit Typ (kein Text, der Geheimnisse enthalten könnte)
+folge = iter([ZeroDivisionError(GEHEIM), None, KeyboardInterrupt()])
+
+
+def wirft():
+    f = next(folge)
+    if f is not None:
+        raise f
+
+
+abruf.abrufen = wirft
+puffer = io.StringIO()
+with contextlib.redirect_stdout(puffer):
+    try:
+        abruf.main()
+    except KeyboardInterrupt:
+        pass
+check("unerwarteter Fehler ZeroDivisionError" in puffer.getvalue() and "Abruf ok" in puffer.getvalue()
+      and GEHEIM not in puffer.getvalue(), f"unerwarteter Fehler: weiter, ohne Geheimnis ({puffer.getvalue()!r})")
+
+# flush und fsync vor dem Umbenennen
+aufrufe_fsync = []
+echt_fsync = os.fsync
+os.fsync = lambda fd: aufrufe_fsync.append(fd) or echt_fsync(fd)
+abruf._schreiben(d / "probe", b"x", 0o600)
+os.fsync = echt_fsync
+check(len(aufrufe_fsync) == 1 and (d / "probe").read_bytes() == b"x", "_schreiben ruft fsync vor replace")
 srv.shutdown()
 print("alle Prüfungen ok")
