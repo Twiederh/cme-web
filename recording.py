@@ -53,6 +53,161 @@ class RecError(ValueError):
     pass
 
 
+def standard_einstellungen(anlage: bool = False) -> dict:
+    """Voreinstellungen. Ohne CME ist die Aufzeichnung aus und es sind keine Leitungen gewaehlt."""
+    s = {"enabled": True, "transcript": True, "mail": False, "emails": {}, "default_email": "",
+         "retention_days": 90, "min_secs": 3, "notice": True, "prefix": "8199", "notice_tts": None,
+         "peers": [], "internal": [], "own": [], "mode": "always"}
+    if anlage:
+        s.update(enabled=False, leitungen=[])
+    return s
+
+
+def pruefe_allgemein(b: dict) -> dict:
+    """Einstellungen, die mit und ohne CME gleich geprueft werden (Aufbewahrung, Mindestlaenge, Adressen)."""
+    try:
+        days, mins = int(b.get("retention_days") or 0), int(b.get("min_secs") or 0)
+    except ValueError:
+        raise RecError("Aufbewahrung und Mindestlänge müssen Zahlen sein.")
+    if not 0 <= days <= 3650 or not 0 <= mins <= 60:
+        raise RecError("Aufbewahrung 0–3650 Tage (0 = unbegrenzt), Mindestlänge 0–60 s.")
+    emails = {}
+    for num, mail in (b.get("emails") or {}).items():
+        num, mail = str(num).strip(), str(mail or "").strip()
+        if not mail:
+            continue
+        if not RE_NUM.match(num):
+            raise RecError(f"Ungültige Rufnummer: {num}")
+        if not RE_EMAIL.match(mail):
+            raise RecError(f"Ungültige E-Mail-Adresse: {mail}")
+        emails[num] = mail
+    default = str(b.get("default_email") or "").strip()
+    if default and not RE_EMAIL.match(default):
+        raise RecError("Ungültige Standard-E-Mail-Adresse.")
+    return {"retention_days": days, "min_secs": mins, "emails": emails, "default_email": default}
+
+
+def pruefe_modus(b: dict, s: dict) -> str:
+    mode = str(b.get("mode") or s.get("mode") or "always")
+    if mode not in ("always", "demand"):
+        raise RecError("Modus: always oder demand.")
+    return mode
+
+
+def tail(n: str) -> str:
+    d = re.sub(r"\D", "", n or "")
+    return d[-8:] if len(d) >= 8 else d
+
+
+def rec_numbers(m: dict) -> set[str]:
+    nums = {m.get("internal", ""), m.get("external", "")} | {p.get("number", "") for p in m.get("parties") or []}
+    return {n for n in nums if n}
+
+
+def matches(m: dict, nums: list[str]) -> bool:
+    """Gehoert die Aufnahme zu einer der Rufnummern? Kurze Nummern exakt, lange ueber die letzten 8 Ziffern."""
+    mine = {n for n in nums if n}
+    long_tails = {tail(n) for n in mine if len(re.sub(r"\D", "", n)) >= 8}
+    for n in rec_numbers(m):
+        if n in mine or (len(re.sub(r"\D", "", n)) >= 8 and tail(n) in long_tails):
+            return True
+    return False
+
+
+class Ablage:
+    """Fertige Aufnahmen und Status im Ordner des Recorders (mit und ohne CME gleich)."""
+
+    def __init__(self, recdir: Path):
+        self.recdir = recdir
+
+    def status(self) -> dict:
+        try:
+            st = json.loads((self.recdir / ".status.json").read_text())
+        except (FileNotFoundError, ValueError):
+            return {"online": False}
+        st["online"] = time.time() - st.get("time", 0) < 90
+        return st
+
+    def liste(self, q: str = "", limit: int = 300) -> list[dict]:
+        out = []
+        files = sorted(self.recdir.glob("*.json"), reverse=True) if self.recdir.is_dir() else []
+        q = q.strip().lower()
+        for p in files:
+            if not RE_ID.match(p.stem):
+                continue          # .status.json, .control.json usw. sind keine Aufnahmen
+            try:
+                m = json.loads(p.read_text())
+            except (ValueError, OSError):
+                continue
+            if q and q not in json.dumps(m, ensure_ascii=False).lower():
+                continue
+            m["id"] = p.stem
+            out.append(m)
+            if len(out) >= limit:
+                break
+        return out
+
+    def datei(self, rid: str) -> Path:
+        if not RE_ID.match(rid):
+            raise RecError("Ungültige Aufnahme.")
+        return self.recdir / rid
+
+    def user_recordings(self, nums: list[str], limit: int = 200) -> list[dict]:
+        if not nums:
+            return []
+        keep = ("id", "start", "duration", "direction", "internal", "external", "parties", "channels", "partial",
+                "transcript", "transcript_status")
+        return [{k: m.get(k) for k in keep} for m in self.liste(limit=5000) if matches(m, nums)][:limit]
+
+    def user_may(self, rid: str, nums: list[str]) -> bool:
+        if not RE_ID.match(rid):
+            return False
+        try:
+            m = json.loads((self.recdir / f"{rid}.json").read_text())
+        except (OSError, ValueError):
+            return False
+        return matches(m, nums)
+
+    def audio_path(self, rid: str) -> Path | None:
+        base = self.datei(rid)
+        return next((base.with_suffix(x) for x in (".mp3", ".wav") if base.with_suffix(x).exists()), None)
+
+    def delete_rec(self, rid: str) -> None:
+        base = self.datei(rid)
+        for x in (".mp3", ".wav", ".json", ".txt"):
+            base.with_suffix(x).unlink(missing_ok=True)
+
+
+def routen_gemeinsam(app, ab: Ablage, need) -> None:
+    """Fehlerbehandlung, Skript und Aufnahmedateien: mit und ohne CME dieselben Adressen."""
+
+    @app.errorhandler(RecError)
+    def on_err(e):
+        return jsonify(ok=False, error=str(e)), 400
+
+    @app.get("/static/recording.js")
+    def rec_recording_js():
+        return send_file(Path(__file__).resolve().parent / "static" / "recording.js",
+                         mimetype="text/javascript", max_age=0)
+
+    @app.get("/api/recording/files/<rid>")
+    def rec_get_file(rid):
+        need()
+        base = ab.datei(rid)
+        p = next((base.with_suffix(x) for x in (".mp3", ".wav") if base.with_suffix(x).exists()), None)
+        if not p:
+            return jsonify(ok=False, error="Aufnahme nicht gefunden"), 404
+        return send_file(p, mimetype="audio/mpeg" if p.suffix == ".mp3" else "audio/wav", max_age=0,
+                         conditional=True, download_name=f"gespraech-{rid}{p.suffix}",
+                         as_attachment=request.args.get("download") == "1")
+
+    @app.delete("/api/recording/files/<rid>")
+    def rec_delete_file(rid):
+        need()
+        ab.delete_rec(rid)
+        return jsonify(ok=True)
+
+
 def register(app, router, apply, demo: bool, ctx: dict) -> None:
     cfgdir: Path = ctx["cfgdir"]
     db = open_db(cfgdir)
@@ -69,9 +224,7 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
     # ---------------- Einstellungen ----------------
 
     def settings() -> dict:
-        s = {"enabled": True, "transcript": True, "mail": False, "emails": {}, "default_email": "",
-             "retention_days": 90, "min_secs": 3, "notice": True, "prefix": "8199", "notice_tts": None,
-             "peers": [], "internal": [], "own": [], "mode": "always"}
+        s = standard_einstellungen()
         s.update(db.get("cme-recording", {}))
         return s
 
@@ -393,52 +546,16 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
 
     # ---------------- Aufnahmen ----------------
 
-    def recorder_status() -> dict:
-        try:
-            st = json.loads((recdir / ".status.json").read_text())
-        except (FileNotFoundError, ValueError):
-            return {"online": False}
-        st["online"] = time.time() - st.get("time", 0) < 90
-        return st
-
-    def recordings(q: str = "", limit: int = 300) -> list[dict]:
-        out = []
-        files = sorted(recdir.glob("*.json"), reverse=True) if recdir.is_dir() else []
-        q = q.strip().lower()
-        for p in files:
-            if not RE_ID.match(p.stem):
-                continue          # .status.json, .control.json usw. sind keine Aufnahmen
-            try:
-                m = json.loads(p.read_text())
-            except (ValueError, OSError):
-                continue
-            if q and q not in json.dumps(m, ensure_ascii=False).lower():
-                continue
-            m["id"] = p.stem
-            out.append(m)
-            if len(out) >= limit:
-                break
-        return out
-
-    def rec_file(rid: str) -> Path:
-        if not RE_ID.match(rid):
-            raise RecError("Ungültige Aufnahme.")
-        return recdir / rid
+    ab = Ablage(recdir)
+    recorder_status, recordings = ab.status, ab.liste
 
     # ---------------- API ----------------
-
-    @app.errorhandler(RecError)
-    def on_err(e):
-        return jsonify(ok=False, error=str(e)), 400
 
     def need():
         if not ctx["enabled"]:
             raise RecError("Asterisk/Voicemail ist nicht eingerichtet (VM_HOST_IP, VM_AMI_SECRET).")
 
-    @app.get("/static/recording.js")
-    def rec_recording_js():
-        return send_file(Path(__file__).resolve().parent / "static" / "recording.js",
-                         mimetype="text/javascript", max_age=0)
+    routen_gemeinsam(app, ab, need)
 
     @app.get("/api/recording")
     def rec_get_recording():
@@ -486,38 +603,17 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
         need()
         b = request.get_json(force=True) or {}
         s = settings()
-        try:
-            days, mins = int(b.get("retention_days") or 0), int(b.get("min_secs") or 0)
-        except ValueError:
-            raise RecError("Aufbewahrung und Mindestlänge müssen Zahlen sein.")
-        if not 0 <= days <= 3650 or not 0 <= mins <= 60:
-            raise RecError("Aufbewahrung 0–3650 Tage (0 = unbegrenzt), Mindestlänge 0–60 s.")
-        emails = {}
-        for num, mail in (b.get("emails") or {}).items():
-            num, mail = str(num).strip(), str(mail or "").strip()
-            if not mail:
-                continue
-            if not RE_NUM.match(num):
-                raise RecError(f"Ungültige Rufnummer: {num}")
-            if not RE_EMAIL.match(mail):
-                raise RecError(f"Ungültige E-Mail-Adresse: {mail}")
-            emails[num] = mail
-        default = str(b.get("default_email") or "").strip()
-        if default and not RE_EMAIL.match(default):
-            raise RecError("Ungültige Standard-E-Mail-Adresse.")
+        allg = pruefe_allgemein(b)
         prefix = str(b.get("prefix") or s["prefix"]).strip()
         if not re.fullmatch(r"[0-9]{2,6}", prefix):
             raise RecError("Vorwahl für die Ansage: 2–6 Ziffern.")
         if any(n["number"].startswith(prefix) for n in ctx["numbers"]()):
             raise RecError(f"Mit {prefix} beginnt schon eine interne Rufnummer.")
         router_change = prefix != s["prefix"] or bool(b.get("notice")) != bool(s.get("notice"))
-        mode = str(b.get("mode") or s.get("mode") or "always")
-        if mode not in ("always", "demand"):
-            raise RecError("Modus: always oder demand.")
-        s.update(mode=mode)
+        s.update(mode=pruefe_modus(b, s))
         s.update(enabled=bool(b.get("enabled")), transcript=bool(b.get("transcript")), mail=bool(b.get("mail")),
-                 emails=emails, default_email=default, retention_days=days, min_secs=mins,
-                 notice=bool(b.get("notice")), prefix=prefix)
+                 emails=allg["emails"], default_email=allg["default_email"], retention_days=allg["retention_days"],
+                 min_secs=allg["min_secs"], notice=bool(b.get("notice")), prefix=prefix)
         save(s)
         res = {"ok": True, "router_change": False, "notice_router": None}
         if router_change and not demo:
@@ -566,25 +662,6 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
             s["peers"] = []
             save(s)
         return jsonify(res), (200 if res["ok"] else 400)
-
-    @app.get("/api/recording/files/<rid>")
-    def rec_get_file(rid):
-        need()
-        base = rec_file(rid)
-        p = next((base.with_suffix(x) for x in (".mp3", ".wav") if base.with_suffix(x).exists()), None)
-        if not p:
-            return jsonify(ok=False, error="Aufnahme nicht gefunden"), 404
-        return send_file(p, mimetype="audio/mpeg" if p.suffix == ".mp3" else "audio/wav", max_age=0,
-                         conditional=True, download_name=f"gespraech-{rid}{p.suffix}",
-                         as_attachment=request.args.get("download") == "1")
-
-    @app.delete("/api/recording/files/<rid>")
-    def rec_delete_file(rid):
-        need()
-        base = rec_file(rid)
-        for x in (".mp3", ".wav", ".json", ".txt"):
-            base.with_suffix(x).unlink(missing_ok=True)
-        return jsonify(ok=True)
 
     # Ansage
 
@@ -704,10 +781,6 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
         pool = ips.get(ip) or (next(iter(ips.values()), None) if demo else None)
         return nums.get(pool, []) if pool else []
 
-    def tail(n: str) -> str:
-        d = re.sub(r"\D", "", n or "")
-        return d[-8:] if len(d) >= 8 else d
-
     def calls_for(ip: str) -> list[dict]:
         mine = {tail(n) for n in phone_numbers(ip) if tail(n)}
         return [a for a in active_calls() if mine & {tail(n) for n in a.get("numbers", [])}]
@@ -787,49 +860,11 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
 
     # ---------------- Benutzerseite (portal.py) ----------------
 
-    def rec_numbers(m: dict) -> set[str]:
-        nums = {m.get("internal", ""), m.get("external", "")} | {p.get("number", "") for p in m.get("parties") or []}
-        return {n for n in nums if n}
-
-    def matches(m: dict, nums: list[str]) -> bool:
-        """Gehoert die Aufnahme zu einer der Rufnummern? Kurze Nummern exakt, lange ueber die letzten 8 Ziffern."""
-        mine = {n for n in nums if n}
-        long_tails = {tail(n) for n in mine if len(re.sub(r"\D", "", n)) >= 8}
-        for n in rec_numbers(m):
-            if n in mine or (len(re.sub(r"\D", "", n)) >= 8 and tail(n) in long_tails):
-                return True
-        return False
-
-    def user_recordings(nums: list[str], limit: int = 200) -> list[dict]:
-        if not nums:
-            return []
-        keep = ("id", "start", "duration", "direction", "internal", "external", "parties", "channels", "partial",
-                "transcript", "transcript_status")
-        return [{k: m.get(k) for k in keep} for m in recordings(limit=5000) if matches(m, nums)][:limit]
-
-    def user_may(rid: str, nums: list[str]) -> bool:
-        if not RE_ID.match(rid):
-            return False
-        try:
-            m = json.loads((recdir / f"{rid}.json").read_text())
-        except (OSError, ValueError):
-            return False
-        return matches(m, nums)
-
-    def audio_path(rid: str) -> Path | None:
-        base = rec_file(rid)
-        return next((base.with_suffix(x) for x in (".mp3", ".wav") if base.with_suffix(x).exists()), None)
-
-    def delete_rec(rid: str) -> None:
-        base = rec_file(rid)
-        for x in (".mp3", ".wav", ".json", ".txt"):
-            base.with_suffix(x).unlink(missing_ok=True)
-
-    app.config["RECORDING"] = {"enabled": lambda: bool(ctx["enabled"]), "list": user_recordings, "may": user_may,
+    app.config["RECORDING"] = {"enabled": lambda: bool(ctx["enabled"]), "list": ab.user_recordings, "may": ab.user_may,
                                # fuer die Apps (phoneapp.py): laufende Gespraeche, Aufnahme ein/aus, Einstellungen,
                                # Aufnahmen anhoeren und loeschen
                                "active": active_calls, "set": set_control, "settings": settings,
-                               "audio": audio_path, "delete": delete_rec}
+                               "audio": ab.audio_path, "delete": ab.delete_rec}
 
     # Asterisk-Datei beim Start neu schreiben (z. B. nach einem Update)
     if ctx["enabled"]:
@@ -837,6 +872,133 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
             save(settings(), refresh=False)
         except Exception:
             pass
+
+
+def register_anlage(app, demo: bool, ctx: dict) -> None:
+    """Aufzeichnung im Betrieb ohne CME: derselbe Tab, dieselbe API, dieselbe App-Schnittstelle.
+    Den Rest erledigt der Treiber (aufnahme.py): Status, laufende Gespraeche, Ein/Aus, Leitungen, Ansage, Waehlplan.
+    Es gibt keine Vorwahl fuer die Ansage, keinen Router, keinen Telefondienst und kein Hochladen der Ansage."""
+    cfgdir: Path = ctx["cfgdir"]
+    db = ctx.get("db") or open_db(cfgdir)
+    t = ctx["treiber"]
+    notice_wav = cfgdir / "sounds" / "rec-notice.wav"
+    recdir = Path(os.environ.get("VM_REC_DIR", "/data/recordings"))
+    if demo:
+        recdir = Path(tempfile.gettempdir()) / "cme-web-demo-rec"
+        demo_seed(recdir)
+    ab = Ablage(recdir)
+
+    def settings() -> dict:
+        s = standard_einstellungen(anlage=True)
+        s.update(db.get("cme-recording", {}))
+        return s
+
+    def save(s: dict, refresh: bool = True, apply: bool = True) -> None:
+        if refresh:
+            try:
+                s["internal"] = [n["number"] for n in ctx["numbers"]()]
+                s["own"] = ctx.get("own", lambda: [])()
+                s["vm_emails"] = dict(ctx["vm_emails"]())
+            except Exception:
+                pass
+        cfgdir.mkdir(parents=True, exist_ok=True)
+        db.put("cme-recording", s)
+        # der Recorder-Container liest seine Einstellungen aus der Datei
+        tmp = cfgdir / ".cme-recording.json.tmp"
+        tmp.write_text(json.dumps(s, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(cfgdir / "cme-recording.json")
+        if apply:
+            t.apply(s)
+
+    def need() -> None:
+        pass
+
+    routen_gemeinsam(app, ab, need)
+
+    @app.get("/api/recording")
+    def rec_get_recording():
+        s = settings()
+        nums = ctx["numbers"]()
+        if [n["number"] for n in nums] != s.get("internal"):
+            save(s, apply=False)          # neue Rufnummern an den Recorder weitergeben
+        s.pop("demo_router", None)
+        return jsonify(ok=True, enabled=True, anlage=True, settings=s, router=None, router_error="",
+                       host_ip=ctx.get("host_ip", ""), recorder=t.status(), active=t.active(), numbers=nums,
+                       mail_ready=ctx["mail_ready"], vm_emails=dict(ctx["vm_emails"]()),
+                       notice={"exists": bool(t.notice_exists())}, tts=ctx["tts_info"](),
+                       recordings=ab.liste(request.args.get("q", "")), notice_sync=None, leitungen=t.leitungen())
+
+    @app.put("/api/recording/settings")
+    def rec_put_settings():
+        b = request.get_json(force=True) or {}
+        s = settings()
+        allg = pruefe_allgemein(b)
+        mode = pruefe_modus(b, s)
+        known = {int(l["id"]) for l in t.leitungen()}
+        ids = []
+        for x in b.get("leitungen") or []:
+            try:
+                x = int(x)
+            except (TypeError, ValueError):
+                raise RecError(f"Ungültige Leitung: {x}")
+            if x not in known:
+                raise RecError(f"Unbekannte Leitung: {x}")
+            if x not in ids:
+                ids.append(x)
+        s.update(mode=mode, enabled=bool(b.get("enabled")), transcript=bool(b.get("transcript")), mail=bool(b.get("mail")),
+                 emails=allg["emails"], default_email=allg["default_email"], retention_days=allg["retention_days"],
+                 min_secs=allg["min_secs"], notice=bool(b.get("notice")), leitungen=ids)
+        save(s)
+        return jsonify(ok=True, router_change=False, notice_router=None)
+
+    # Ansage: nur Text, den der Treiber vorliest
+
+    @app.post("/api/recording/notice/tts")
+    def rec_notice_tts():
+        b = request.get_json(force=True) or {}
+        text = " ".join(str(b.get("text") or "").split())
+        if not text:
+            raise RecError("Text fehlt.")
+        if len(text) > 1500:
+            raise RecError("Höchstens 1500 Zeichen.")
+        try:
+            t.notice(text)
+        except Exception as e:
+            raise RecError(f"Die Ansage lässt sich nicht erzeugen: {e}")
+        s = settings()
+        s["notice_tts"] = {"text": text, "voice": str(b.get("voice") or "de_DE-thorsten-medium"),
+                           "speed": b.get("speed") or 1.0}
+        save(s, refresh=False)
+        return jsonify(ok=True)
+
+    @app.get("/api/recording/notice")
+    def rec_notice_get():
+        if not notice_wav.exists():
+            return jsonify(ok=False, error="Keine Ansage"), 404
+        return send_file(notice_wav, mimetype="audio/wav", max_age=0)
+
+    @app.delete("/api/recording/notice")
+    def rec_notice_delete():
+        notice_wav.unlink(missing_ok=True)
+        s = settings()
+        s["notice_tts"] = None
+        save(s, refresh=False)
+        return jsonify(ok=True)
+
+    @app.post("/api/recording/active/<rid>")
+    def rec_toggle(rid):
+        """Body: {on: bool}"""
+        if not RE_ID.match(rid):
+            raise RecError("Ungültiges Gespräch.")
+        if rid not in {a["id"] for a in t.active()}:
+            raise RecError("Das Gespräch ist schon beendet.")
+        on = bool((request.get_json(force=True) or {}).get("on"))
+        t.set(rid, on)
+        return jsonify(ok=True, on=on)
+
+    app.config["RECORDING"] = {"enabled": lambda: True, "list": ab.user_recordings, "may": ab.user_may,
+                               "active": t.active, "set": t.set, "settings": settings,
+                               "audio": ab.audio_path, "delete": ab.delete_rec}
 
 
 def demo_seed(recdir: Path) -> None:
