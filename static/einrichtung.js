@@ -382,14 +382,40 @@ async function api(path, opts = {}) {
 
   // ---------- 5. Push ----------
   async function schrittPush(el, g) {
-    const P = await api("/api/phoneapp");
+    const [P, Z] = await Promise.all([api("/api/phoneapp"), api("/api/push-zentrale")]);
     if (!aktuell(g)) return;
     const da = P.ok && P.apns && P.apns.configured;
-    el.innerHTML = `<div class="hint">Damit das iPhone auch bei geschlossener App klingelt, braucht die Anlage einen Push-Dienst von Apple (APNs).</div>
+    const zz = Z.ok ? (Z.zustand || {}) : {};
+    const zustand = !Z.ok ? badge("bad", Z.error || "Zustand unbekannt")
+      : !Z.gesetzt ? badge("neutral", "kein Schlüssel eingetragen")
+      : zz.ok === true ? badge("ok", "erreichbar") : zz.ok === false ? badge("bad", "nicht erreichbar: " + (zz.fehler || "unbekannt"))
+      : badge("neutral", "noch nicht geprüft");
+    el.innerHTML = `<div class="hint">Damit das iPhone auch bei geschlossener App klingelt, braucht die Anlage einen Push-Dienst von Apple (APNs).
+        Ohne eigenen APNs-Schlüssel weckt der zentrale Push-Dienst die iPhones; dafür brauchen Sie einen Schlüssel für diese Anlage.</div>
       <div>${da ? badge("ok", "eigener APNs-Schlüssel vorhanden") : badge("neutral", "kein eigener APNs-Schlüssel")}</div>
-      ${da ? "" : `<div class="hint">Einen eigenen Schlüssel laden Sie im Tab Softphone hoch. Zentraler Push-Dienst folgt mit einer späteren Version.</div>`}
       ${da || P.ok ? "" : `<div class="msg bad">${esc(P.error || "Fehler")}</div>`}
+      <form id="f-zentrale" autocomplete="off">
+        <div class="hint">Zentraler Push-Dienst${Z.url ? ` (${esc(Z.url)})` : ""}: ${zustand}${Z.gesetzt && Z.name ? ` – Anlage „${esc(Z.name)}“` : ""}</div>
+        ${da ? `<div class="hint">Mit eigenem APNs-Schlüssel ist der zentrale Push-Dienst nicht nötig.</div>` : ""}
+        <div class="row"><div><label>Schlüssel für den zentralen Push-Dienst</label>
+          <input name="schluessel" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" maxlength="100"
+            placeholder="${Z.gesetzt ? "eingetragen – zum Ändern neu eingeben" : "cpz1.…"}"></div></div>
+        <div class="actions"><button type="submit" class="primary">Speichern</button></div>
+        <div class="msg" id="zentrale-msg"></div></form>
+      <div class="hint">Einen eigenen APNs-Schlüssel laden Sie im Tab Softphone hoch.</div>
       <div class="actions"><a href="${ANLAGE}#softphone" target="_blank" rel="noopener">Tab Softphone öffnen</a></div>`;
+    const f = $("#f-zentrale", el);
+    f.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const m = $("#zentrale-msg", el);
+      const schluessel = f.elements.schluessel.value.trim();
+      if (!schluessel) { meldung(m, false, "Bitte den Schlüssel eingeben."); return; }
+      meldung(m, true, "Prüfe den Schlüssel …");
+      const r = await senden("/api/push-zentrale", "PUT", { schluessel });
+      if (!r.ok) { meldung(m, false, r.error || "Fehler"); return; }
+      await stand();
+      if (aktuell(g)) await schrittPush(el, g);
+    });
   }
 
   // ---------- 6. Testanruf ----------

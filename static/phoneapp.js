@@ -1,4 +1,5 @@
-// Tab "Softphone": CME Phone (eigene App fuer iPhone, iPad, Mac) - APNs-Schluessel, Local Push, App-Schluessel.
+// Tab "Softphone": CME Phone (eigene App fuer iPhone, iPad, Mac) - APNs-Schluessel, Local Push, App-Schluessel,
+// ohne CME zusaetzlich die Karte „Zentraler Push-Dienst“.
 // Eigene Karte; nutzt die Helfer aus index.html ($, esc, api, badge, showMsg). Server: phoneapp.py
 (() => {
   let card = document.getElementById("phoneapp-card");
@@ -313,12 +314,91 @@ telephony-service
     showMsg(document.querySelector(`#${f.id} .msg`), true, "Gespeichert.");
   });
 
+  // ---------- Karte „Zentraler Push-Dienst“ (nur ohne CME; push_zentrale.py) ----------
+  // Sie erscheint nur, wenn GET /api/push-zentrale 200 liefert. Mit CME gibt es die Route nicht.
+  let zKarte = null;
+  async function ladeZentrale() {
+    if (!ohneCme) return;
+    let r, z;
+    try { r = await fetch("/api/push-zentrale"); } catch { return; }
+    if (r.status !== 200) { if (zKarte) zKarte.hidden = true; return; }
+    try { z = await r.json(); } catch { return; }
+    if (!z.ok) return;
+    if (!zKarte) {
+      zKarte = document.createElement("section");
+      zKarte.className = "card";
+      zKarte.id = "push-zentrale-card";
+      card.after(zKarte);
+      zKarte.addEventListener("submit", zentraleSpeichern);
+      zKarte.addEventListener("click", zentraleEntfernen);
+    }
+    zKarte.hidden = false;
+    const zz = z.zustand || {}, er = zz.erreichbar;
+    const zustand = !z.gesetzt ? badge("neutral", "kein Schlüssel eingetragen")
+      : zz.ok === true ? badge("ok", "erreichbar")
+      : zz.ok === false ? badge("bad", `${zz.fehler === "Schlüssel ungültig oder gesperrt" ? "Fehler" : "nicht erreichbar"} seit ${zz.seit ? new Date(zz.seit * 1000).toLocaleString("de-DE") : "?"}: ${zz.fehler || "unbekannt"}`)
+      : badge("neutral", "noch nicht geprüft");
+    let ports = '<span class="muted">–</span>';
+    if (er && er.ports) {
+      const zu = Object.keys(er.ports).filter(p => er.ports[p] !== true);
+      ports = (zu.length ? badge("warn", `nicht erreichbar: TCP ${zu.join(", ")}`) : badge("ok", `erreichbar: TCP ${Object.keys(er.ports).join(", ")}`))
+        + ` <span class="muted">von <span class="mono">${esc(er.ip)}</span>, ${esc(ago(er.zeit))}</span>`;
+    }
+    // .kv hat sonst kein Layout: Bezeichnung und Wert nebeneinander mit Abstand (nur diese Karte)
+    zKarte.innerHTML = `<style>#push-zentrale-card .kv{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline;margin:4px 0}
+      #push-zentrale-card .kv>span:first-child{min-width:140px}</style>
+      <h2>Zentraler Push-Dienst</h2><div class="body">
+      <div class="hint">Ohne eigenen APNs-Schlüssel weckt der zentrale Push-Dienst die iPhones für Anrufe.
+        Name und Nummer des Anrufers gehen dabei für neue Apps nur verschlüsselt hinaus. Ein eigener APNs-Schlüssel (oben) geht vor.</div>
+      <div class="kv"><span class="muted">Adresse</span><span class="mono">${z.url ? esc(z.url) : '<span class="muted">keine (PUSH_ZENTRALE_URL fehlt)</span>'}</span></div>
+      <div class="kv"><span class="muted">Name der Anlage</span><span>${z.gesetzt && z.name ? esc(z.name) : '<span class="muted">–</span>'}</span></div>
+      <div class="kv"><span class="muted">Zustand</span><span>${zustand}</span></div>
+      <div class="kv"><span class="muted">Ports von außen</span><span>${ports}</span></div>
+      <form id="f-pz" autocomplete="off">
+        <div class="row">
+          <div><label>Schlüssel${z.gesetzt ? " – leer lassen, um ihn zu behalten" : ""}</label>
+            <input name="schluessel" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" maxlength="100" class="mono"
+              placeholder="${z.gesetzt ? "eingetragen" : "cpz1.…"}"></div>
+          <div><label>Meldung an (E-Mail bei Ausfall; leer: Adresse aus dem Zertifikat)</label>
+            <input name="meldung_an" type="email" value="${esc(z.meldung_an)}" maxlength="200"></div>
+        </div>
+        <div class="actions"><button class="primary" type="submit">Speichern</button>
+          ${z.gesetzt ? '<button type="button" class="danger" data-act="pz-del">Entfernen</button>' : ""}</div>
+        <div class="msg"></div>
+      </form></div>`;
+  }
+  async function zentraleSpeichern(e) {
+    e.preventDefault();
+    const f = e.target, btn = f.querySelector("button[type=submit]"), m = f.querySelector(".msg");
+    const body = { meldung_an: f.meldung_an.value.trim() };
+    const sl = f.schluessel.value.trim();
+    if (sl) body.schluessel = sl;
+    btn.disabled = true;
+    if (sl) showMsg(m, true, "Prüfe den Schlüssel …");
+    const j = await api("/api/push-zentrale", { method: "PUT", body: JSON.stringify(body) });
+    btn.disabled = false;
+    if (!j.ok) { showMsg(m, false, j.error || "Fehler"); return; }
+    await ladeZentrale();
+    showMsg(zKarte.querySelector(".msg"), true, "Gespeichert.");
+  }
+  async function zentraleEntfernen(e) {
+    const b = e.target.closest("button[data-act=pz-del]");
+    if (!b) return;
+    if (!confirm("Schlüssel für den zentralen Push-Dienst entfernen? iPhones ohne eigenen APNs-Schlüssel klingeln dann nur noch bei laufender App.")) return;
+    b.disabled = true;
+    const j = await api("/api/push-zentrale", { method: "DELETE" });
+    if (!j.ok) { b.disabled = false; showMsg(zKarte.querySelector(".msg"), false, j.error || "Fehler"); return; }
+    await ladeZentrale();
+  }
+
   load();
+  ladeZentrale();
   // Status auffrischen, solange niemand im Formular arbeitet
   setInterval(() => {
-    const busy = card.contains(document.activeElement) && document.activeElement.matches("input, select")
+    const inKarte = (k) => k && k.contains(document.activeElement) && document.activeElement.matches("input, select");
+    const busy = inKarte(card) || inKarte(zKarte)
       || [...card.querySelectorAll("input[type=file]")].some(i => i.files.length);
-    if (!document.getElementById("tab-softphone")?.hidden && !busy) load();
+    if (!document.getElementById("tab-softphone")?.hidden && !busy) { load(); ladeZentrale(); }
   }, 15000);
 })();
 

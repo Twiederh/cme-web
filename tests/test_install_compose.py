@@ -89,7 +89,9 @@ ALT = {"web": "anlage-web", "asterisk": "anlage-asterisk", "kamailio": "anlage-k
 # Abweichungen: nur Anmeldung (Einmal-Passwort statt CME_WEB_PASS) und der Agent
 ERLAUBT_NEU = {"web": {"AGENT_URL", "AGENT_TOKEN", "TRAEFIK_IP", "VERWALTUNG_NETZE", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN",
                        "CME_ACME_SERVER", "LEGO_CA_CERTIFICATES",     # beide nur im Ende-zu-Ende-Test gesetzt
-                       "HOST_IP"},                                    # zählt als Verwaltungsnetz (zugriff.py)
+                       "HOST_IP",                                     # zählt als Verwaltungsnetz (zugriff.py)
+                       "PUSH_ZENTRALE_URL"},                          # B4: zentraler Push-Dienst (Überwachung)
+               "relay": {"PUSH_ZENTRALE_URL"},                        # B4: Weiterleitung ohne eigenen APNs-Schlüssel
                "kamailio": {"SIP_GW_NAME", "SIP_PUBLIC_DOMAIN"},
                "rtpengine": {"SIP_GW_NAME", "SIP_PUBLIC_DOMAIN", "SIP_PUBLIC_IP"}}
 ERLAUBT_ALT = {"web": {"CME_WEB_USER", "CME_WEB_PASS"}}
@@ -192,6 +194,46 @@ for v in agent.VOLUMES:
     check(v in neu["volumes"], f"Volume {v} vorhanden")
 for v, wo in (("config", "web"), ("softphone", "web"), ("kamailio", "kamailio"), ("asterisk", "asterisk"), ("spool", "web")):
     check(any(str(x).startswith(v + ":") for x in neu["services"][wo]["volumes"]), f"Volume {v} wird in {wo} benutzt")
+
+# Zentraler Push-Dienst (B4): Standard-URL in relay und web, nur von Hand in .env änderbar
+for d in ("relay", "web"):
+    check(neu["services"][d]["environment"].get("PUSH_ZENTRALE_URL") == "${PUSH_ZENTRALE_URL:-https://push.wiederhol.de}",
+          f"{d}: PUSH_ZENTRALE_URL mit Standard https://push.wiederhol.de")
+check("PUSH_ZENTRALE_URL" not in agent.UMGEBUNG_ERLAUBT, "PUSH_ZENTRALE_URL nicht über den Agent änderbar")
+
+# Image des Relays: alle Module (pushenc, zentrale, weiterleitung) per Glob, keine Testdateien im Ordner
+df = [z.strip() for z in open(os.path.join(ROOT, "push-relay", "Dockerfile"), encoding="utf-8")]
+check("COPY *.py ./" in df, "push-relay/Dockerfile: COPY *.py ./")
+py = sorted(f for f in os.listdir(os.path.join(ROOT, "push-relay")) if f.endswith(".py"))
+check(py == ["pushenc.py", "relay.py", "weiterleitung.py", "zentrale.py"], f"push-relay: nur die Module des Relays ({py})")
+
+# Stack der Zentrale (nur vorbereitet, Ausrollen macht Thomas)
+zs = lesen(os.path.join(ROOT, "push-zentrale", "docker-compose.yml"))
+check(set(zs["services"]) == {"zentrale"}, "push-zentrale: nur Dienst zentrale")
+z = zs["services"]["zentrale"]
+check(re.fullmatch(r"ghcr\.io/twiederh/cme-push-relay:\$\{IMAGE_TAG:\?[^}]+\}", z["image"]) is not None,
+      f"zentrale: Image cme-push-relay mit Tag ${{IMAGE_TAG:?…}} ({z['image']})")
+check(z["container_name"] == "cme-push-zentrale", "zentrale: Container cme-push-zentrale")
+ze = z["environment"]
+check(ze["RELAY_ROLLE"] == "zentral", "zentrale: RELAY_ROLLE zentral")
+check(ze["RELAY_HTTP_HOST"] == "0.0.0.0" and str(ze["RELAY_HTTP_PORT"]) == "8093", "zentrale: hört auf 0.0.0.0:8093 (hinter Traefik)")
+check(ze["RELAY_DATA_DIR"] == "/data" and ze["APNS_KEY_PATH"] == "/data/apns/AuthKey.p8", "zentrale: Daten und APNs-Schlüssel unter /data")
+check({"APNS_TEAM_ID", "APNS_KEY_ID", "TZ"} <= set(ze), "zentrale: APNS_TEAM_ID, APNS_KEY_ID, TZ")
+check("PUSH_ZENTRALE_URL" not in ze, "zentrale: leitet nicht weiter")
+check("ports" not in z and "network_mode" not in z, "zentrale: kein Port auf dem Host")
+check(z["volumes"] == ["zentrale-daten:/data", "./apns/AuthKey.p8:/data/apns/AuthKey.p8:ro"] and "zentrale-daten" in zs["volumes"],
+      "zentrale: Volume zentrale-daten, APNs-Schlüssel nur lesbar")
+hc = z["healthcheck"]["test"]
+check(hc[:2] == ["CMD", "python3"] and "http://127.0.0.1:8093/health" in " ".join(hc), "zentrale: Healthcheck GET /health mit python3")
+check(z["networks"] == ["proxy"] and zs["networks"]["proxy"]["external"] == "true", "zentrale: nur Netz proxy (extern)")
+lab = set(z["labels"])
+for l in ("traefik.enable=true", "traefik.docker.network=proxy",
+          "traefik.http.routers.push-zentrale.rule=Host(`push.wiederhol.de`)",
+          "traefik.http.routers.push-zentrale.entrypoints=https",
+          "traefik.http.routers.push-zentrale.tls.certresolver=letsencrypt",
+          "traefik.http.services.push-zentrale.loadbalancer.server.port=8093"):
+    check(l in lab, f"zentrale: Label {l}")
+check("docker.sock" not in str(zs), "zentrale: kein Docker-Zugriff")
 
 # Container ohne Namen des CME-Stacks
 for d, s in neu["services"].items():

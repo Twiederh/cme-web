@@ -576,10 +576,14 @@ GIB = 1024 ** 3
 
 def evaluate_anlage(env: dict, cert: dict | None, name: str, dns: tuple[str, str] | None, leitungen: list[dict],
                     zustand: dict[int, str], standorte: list[dict], intern: bool, apns: bool, agent: dict | None,
-                    agent_fehler: str, frei: int | None, abgeschlossen: bool) -> list[dict]:
+                    agent_fehler: str, frei: int | None, abgeschlossen: bool, zentrale: dict | None = None,
+                    jetzt: float | None = None) -> list[dict]:
     """Statusseite ohne CME. Reine Funktion, die Daten holt register_anlage.
     dns: (Warnung, Hinweis) von acme.a_pruefung oder None (nicht geprüft). zustand: Leitung -> Zustand wie
-    AsteriskAnlage.zustand. agent: Antwort von /status, None ohne Agent."""
+    AsteriskAnlage.zustand. agent: Antwort von /status, None ohne Agent. zentrale: push_zentrale.Wache.zustand(),
+    None ohne Schlüssel für den zentralen Push-Dienst."""
+    if jetzt is None:
+        jetzt = time.time()
     rows: list[dict] = []
 
     def zeile(id_, area, title, state, detail, **mehr):
@@ -615,8 +619,24 @@ def evaluate_anlage(env: dict, cert: dict | None, name: str, dns: tuple[str, str
         zeile("dns", "Netz", "Name der Anlage im DNS", OK, f"{name} zeigt auf die Anlage.", tab="softphone",
               **({"hint": dns[1]} if dns[1] else {}))
 
-    zeile("ports", "Netz", "Erreichbarkeit der Ports von außen", OFF,
-          "Prüfung von außen braucht den zentralen Push-Dienst als Gegenstelle (noch nicht verfügbar).")
+    # Ports von außen: der zentrale Push-Dienst prüft sie (push_zentrale.Wache.ports_pruefen)
+    erreichbar = zentrale.get("erreichbar") if zentrale else None
+    ports = erreichbar.get("ports") if isinstance(erreichbar, dict) else None
+    if zentrale is None:
+        zeile("ports", "Netz", "Erreichbarkeit der Ports von außen", OFF,
+              "Prüfung von außen braucht den zentralen Push-Dienst als Gegenstelle (kein Schlüssel eingetragen).")
+    elif not ports:
+        zeile("ports", "Netz", "Erreichbarkeit der Ports von außen", INFO, "Noch nicht geprüft.")
+    else:
+        liste = sorted(ports, key=lambda p: int(p) if str(p).isdigit() else 0)
+        zu = [p for p in liste if ports[p] is not True]
+        ip = erreichbar.get("ip", "")
+        if zu:
+            zeile("ports", "Netz", "Erreichbarkeit der Ports von außen", WARN,
+                  f"Von {ip} aus nicht erreichbar: TCP {', '.join(zu)}. Portweiterleitung im Router prüfen.")
+        else:
+            zeile("ports", "Netz", "Erreichbarkeit der Ports von außen", OK,
+                  f"Von {ip} aus erreichbar: TCP {', '.join(liste)}.")
 
     # Leitungen und Notruf (Texte wie anlage_asterisk.hinweise)
     import waehlplan
@@ -652,9 +672,26 @@ def evaluate_anlage(env: dict, cert: dict | None, name: str, dns: tuple[str, str
         else:
             zeile("notruf", "Telefonie", "Notruf 110/112", OK, "Notrufleitung je Standort gewählt und erreichbar.", tab="anlage")
 
-    zeile("push", "Dienste", "Push für iPhones (APNs)", OK if apns else INFO,
-          "Schlüssel ist hochgeladen." if apns else "Kein APNs-Schlüssel: iPhones klingeln nur, solange die App läuft.",
-          tab="softphone")
+    if apns:
+        zeile("push", "Dienste", "Push für iPhones (APNs)", OK, "Schlüssel ist hochgeladen.", tab="softphone")
+    elif zentrale is not None:
+        zeile("push", "Dienste", "Push für iPhones (APNs)", OK, "Über den zentralen Push-Dienst.", tab="softphone")
+    else:
+        zeile("push", "Dienste", "Push für iPhones (APNs)", INFO,
+              "Kein APNs-Schlüssel: iPhones klingeln nur, solange die App läuft.", tab="softphone")
+    if zentrale is not None:
+        ok, seit = zentrale.get("ok"), zentrale.get("seit")
+        if ok is None:
+            zeile("push_zentrale", "Dienste", "Zentraler Push-Dienst", INFO, "Noch nicht geprüft.", tab="softphone")
+        elif ok:
+            zeile("push_zentrale", "Dienste", "Zentraler Push-Dienst", OK, "Erreichbar.", tab="softphone")
+        else:
+            seit = seit if isinstance(seit, (int, float)) else jetzt
+            fehler = zentrale.get("fehler") or "unbekannt"
+            # push_zentrale.SCHLUESSEL_UNGUELTIG: der Dienst ist da, lehnt aber den Schlüssel ab
+            was = fehler if fehler == "Schlüssel ungültig oder gesperrt" else f"nicht erreichbar: {fehler}"
+            zeile("push_zentrale", "Dienste", "Zentraler Push-Dienst", WARN if jetzt - seit < 600 else BAD,
+                  f"Seit {time.strftime('%H:%M', time.localtime(seit))} {was}", tab="softphone")
     mail = bool(env.get("VM_SMTP_HOST", "").strip() and env.get("VM_SMTP_USER", "").strip())
     zeile("smtp", "Dienste", "E-Mail-Versand (Voicemail, Aufzeichnung)", OK if mail else INFO,
           "Mailserver eingetragen." if mail else "Kein Mailserver eingetragen: Voicemails und Aufnahmen kommen nicht per Mail.")
@@ -680,6 +717,7 @@ def register_anlage(app, an, cfgdir: Path) -> None:
     from flask import jsonify, request, send_from_directory
 
     import einrichtung      # Push: dieselbe Prüfung wie der Assistent (Schlüssel und Key-ID)
+    import push_zentrale
 
     base = Path(__file__).resolve().parent
     data = Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push"))
@@ -721,6 +759,13 @@ def register_anlage(app, an, cfgdir: Path) -> None:
         except dienste.AgentFehler as e:
             return None, e.text
 
+    def zentrale() -> dict | None:
+        """Zustand der Überwachung, None ohne Schlüssel für den zentralen Push-Dienst"""
+        wache = app.config.get("PUSH_ZENTRALE")
+        if wache is None or not push_zentrale.gesetzt(open_db(cfgdir)):
+            return None
+        return wache.zustand()
+
     @app.get("/static/setup.js")
     def setup_js():
         return send_from_directory(base / "static", "setup.js", mimetype="text/javascript", max_age=0)
@@ -740,5 +785,6 @@ def register_anlage(app, an, cfgdir: Path) -> None:
                 frei = None
         rows = evaluate_anlage(dict(os.environ), cert(), n, dns(n, request.args.get("dns") == "1"), d.leitungen,
                                an.zustand(d.leitungen), d.standorte, doc.get("anbindung") == "intern",
-                               einrichtung.apns_da(data), ag, fehler, frei, bool(doc.get("abgeschlossen")))
+                               einrichtung.apns_da(data), ag, fehler, frei, bool(doc.get("abgeschlossen")),
+                               zentrale(), time.time())
         return jsonify(ok=True, rows=rows, ts=time.time())

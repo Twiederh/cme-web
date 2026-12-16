@@ -20,6 +20,7 @@ Client-Schnittstelle fuer die Apps (/client/v1/..., Anmeldung mit "Authorization
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -31,6 +32,7 @@ from pathlib import Path
 
 from flask import Response, jsonify, request, send_file
 
+import auth
 from db import open_db
 
 BASE = Path(__file__).resolve().parent
@@ -114,6 +116,32 @@ def _write(path: Path, text: str, mode: int = 0o600) -> None:
     tmp.write_text(text)
     os.chmod(tmp, mode)
     tmp.replace(path)
+
+
+_RE_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def instanz_id(roh) -> str:
+    """+sip.instance der App -> Kleinbuchstaben-UUID ('"<urn:uuid:ABC…>"' -> 'abc…'), sonst ''.
+    Gleiche Regel wie pushenc.instanz_id im push-relay (dort sucht der Relay damit den Geräteschlüssel)."""
+    s = str(roh or "").strip().strip('"').strip().lower()
+    if s.startswith("<") and s.endswith(">"):
+        s = s[1:-1]
+    if s.startswith("urn:uuid:"):
+        s = s[len("urn:uuid:"):]
+    return s if _RE_UUID.fullmatch(s) else ""
+
+
+def _write_privat(path: Path, text: str) -> None:
+    """Atomar, Datei 0600 von Anfang an, Ordner 0700 (Schlüssel)"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    tmp = path.with_name("." + path.name + ".neu")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
 
 
 RE_FCM_PROJECT = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
@@ -247,6 +275,59 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         db.put("cme-phoneapp-mobile", m)
         write_flexisip_passwd(m)
         write_sip_aliases()
+        write_geraete(m)
+
+    # Push-Schlüssel der Apps für den Relay (nur ohne CME, B4): {instanz: schluessel_base64}. Der Relay verschlüsselt
+    # damit Name und Nummer des Anrufers für Apps mit cme-enc=1 (push-relay/pushenc.py, GeraeteSchluessel).
+    geraete_path = data / "zentrale" / "geraete.json"
+
+    def write_geraete(m: dict | None = None) -> None:
+        if not ohne_cme:
+            return
+        m = mobiles() if m is None else m
+        inhalt = {v["instanz"]: v["push_key"] for _, v in sorted(m.items())
+                  if v.get("art") != "telefon" and v.get("instanz") and v.get("push_key")}
+        try:
+            _write_privat(geraete_path, json.dumps(inhalt, sort_keys=True))
+        except OSError as e:
+            print(f"Softphone: {geraete_path} nicht beschreibbar ({e})", flush=True)
+
+    def push_key_info(name: str) -> dict:
+        """/client/v1/info (ohne CME, nur Apps): push_key nur über TLS (Traefik, https) und mit gültiger Instanz –
+        beim ersten Mal erzeugt; push_key_id (erste 8 Hex-Zeichen von SHA-256 des Schlüssels), wenn einer da ist.
+        Die Instanz merkt sich cme-web auch ohne TLS: Beim Löschen des Geräts gibt der Auftrag „abmelden“ damit das
+        VoIP-Token bei der Zentrale frei (der Relay kennt es nur über die Instanz)."""
+        inst = instanz_id(request.args.get("instance", ""))
+        tls = bool(request.environ.get(auth.UEBER_TRAEFIK)) and request.scheme == "https"
+        with lock:
+            m = mobiles()
+            key = next((k for k in m if k.lower() == name.lower()), None)
+            if key is None or m[key].get("art") == "telefon":
+                return {}
+            v = m[key]
+            if inst:
+                changed = False
+                if tls and not v.get("push_key"):
+                    v["push_key"] = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+                    changed = True
+                if v.get("instanz") != inst:
+                    # eine Instanz gehört nur einem Gerät (z. B. Gerät in cme-web neu angelegt, App behalten)
+                    for k, w in m.items():
+                        if k != key and w.get("instanz") == inst:
+                            del w["instanz"]
+                    v["instanz"] = inst
+                    changed = True
+                if changed:
+                    mobile_save(m)
+                    if v.get("push_key"):
+                        print(f"Softphone: Push-Schlüssel für {key} ({inst})", flush=True)
+            schluessel = v.get("push_key", "")
+        if not schluessel:
+            return {}
+        out = {"push_key_id": hashlib.sha256(base64.b64decode(schluessel)).hexdigest()[:8]}
+        if tls and inst:
+            out["push_key"] = schluessel
+        return out
 
     # Passwortdatei für Flexisip (module::Authentication, db-implementation=file): Flexisip prüft damit die
     # Anfragen der Apps (INVITE, re-INVITE ...) per Digest. Gesucht wird nach User und Host des From und dem
@@ -640,8 +721,17 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             key = next((k for k in m if k.lower() == name.lower()), None)
             if key is None:
                 raise AppError("Unbekanntes Gerät.")
-            del m[key]
+            weg = m.pop(key)
             mobile_save(m)
+        if ohne_cme and weg.get("art") != "telefon":
+            # Tokens des Geräts beim zentralen Push-Dienst freigeben (der Relay erledigt das, auch verspätet)
+            tokens = [t for t in [str(weg.get("apns", {}).get("token", "")).lower()] if t]
+            if weg.get("instanz") or tokens:
+                job = {"time": time.time(), "art": "abmelden", "instanz": weg.get("instanz", ""), "tokens": tokens}
+                try:
+                    _write(outbox / f"{time.time_ns()}-{secrets.token_hex(3)}.json", json.dumps(job), 0o600)
+                except OSError as e:
+                    print(f"Softphone: Abmelden von {key} beim Push-Dienst nicht beauftragt ({e})", flush=True)
         return jsonify(ok=True)
 
     @app.post("/api/phoneapp/mobiles/<name>/number")
@@ -931,7 +1021,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                        mobile_auth=({"username": next(k for k in mobiles() if k.lower() == name.lower()),
                                      "password": mob["password"]} if mob and mob.get("art") != "telefon" else {}),
                        deskphone={"user": s.get("exec_user", "cmephone"), "password": s.get("exec_password", "")},
-                       recording={"available": bool(r), "mode": (r["settings"]().get("mode", "always") if r else "")})
+                       recording={"available": bool(r), "mode": (r["settings"]().get("mode", "always") if r else "")},
+                       **(push_key_info(name) if ohne_cme and mob else {}))
 
     @app.get("/client/v1/calls")
     def client_calls():
@@ -1234,6 +1325,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
 
     if not demo:
         write_flexisip_passwd()
+        write_geraete()                      # ohne CME: Datei für den Relay (z. B. nach geleertem Volume)
         # erst nach dem Start aller Teile (Faxnummern aus vmapps)
         threading.Timer(5, write_sip_aliases).start()
         try:
