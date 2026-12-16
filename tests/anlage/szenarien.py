@@ -2076,6 +2076,173 @@ def m21_stille_ohne_dienst(lab):
     return f"ok, Ansage ohne Erkennung {t:.1f} s nach dem Annehmen (davon 0,5 s Wait)"
 
 
+# ---------- Konferenzräume (Raum 300, ConfBridge) ----------
+
+def raum_anlegen(**w) -> int:
+    """Raum 300 über die Schnittstelle anlegen wie im Tab Anlage, Ergebnis: seine ID"""
+    r = ruf("PUT", "/api/anlage/konferenz/neu", {"name": "Besprechung", "number": "300", "pin": "", "mpin": "", "max": "",
+                                                 "music": "", "announce": False, **w})
+    return r["id"]
+
+
+def raeume_weg() -> None:
+    menues_weg()                                   # Menüs und die Rufnummer zuerst: sie zeigen auf den Raum
+    for r in ruf("GET", "/api/anlage").get("konferenzen", []):
+        ruf("DELETE", f"/api/anlage/konferenz/{r['id']}")
+
+
+def im_raum(raum: int) -> int:
+    """Teilnehmer im Raum laut `confbridge list`"""
+    for z in anlage_befehl("confbridge list").splitlines():
+        m = re.match(rf"^(?:Output: )?cme-{raum}\s+(\d+)", z.strip())
+        if m:
+            return int(m[1])
+    return 0
+
+
+def mit_raum(**w):
+    """Ablauf mit Leitungen und Raum 300 (Einstellungen w); der Ablauf bekommt die ID des Raums. Danach ist alles weg."""
+    def huelle(f):
+        def lauf(lab):
+            leitungen_anlegen()
+            raeume_weg()
+            raum = raum_anlegen(**w)
+            try:
+                return f(lab, raum)
+            finally:
+                raeume_weg()
+        lauf.__name__ = f.__name__
+        return scenario(lauf)
+    return huelle
+
+
+def pin_tippen(d, pin: str) -> None:
+    time.sleep(2)                                  # Wait(0.5), Ansage conf-getpin läuft nicht, Read wartet auf Tasten
+    d.dtmf(pin + "#")
+
+
+@mit_raum()
+def k1_zwei_im_raum(lab, raum):
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    da = waehlen(a, "300")
+    dc = waehlen(c, "300")
+    warten(lambda: im_raum(raum) == 2, f"nicht beide im Raum ({im_raum(raum)})", 10)
+    hoeren_sich(da, dc, "im Raum: ")
+    dc.hangup()
+    warten(lambda: im_raum(raum) == 1, "LABc ist noch im Raum", 10)
+    da.hangup()
+    warten(lambda: im_raum(raum) == 0, "LABa ist noch im Raum", 10)
+
+
+@mit_raum(pin="0123", announce=True)
+def k2_pin(lab, raum):
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    da = waehlen(a, "300")
+    pin_tippen(da, "0123")
+    warten(lambda: im_raum(raum) == 1, "richtige PIN: nicht im Raum", 15)
+    dc = waehlen(c, "300")
+    for _ in range(3):
+        pin_tippen(dc, "999")
+        time.sleep(1)
+    check(dc.wait_state("ended", 40), "nach dreimal falscher PIN legt Asterisk nicht auf")
+    time.sleep(1)
+    check(im_raum(raum) == 1, f"im Raum {im_raum(raum)} statt 1")
+    dc = waehlen(c, "300")
+    pin_tippen(dc, "0123")
+    warten(lambda: im_raum(raum) == 2, "zweiter mit richtiger PIN: nicht im Raum", 15)
+    time.sleep(6)                                  # Ansagen („Sie sind der zweite …“) sind kein Ton
+    hoeren_sich(da, dc, "mit PIN: ")
+    dc.hangup()
+    da.hangup()
+    warten(lambda: im_raum(raum) == 0, "Raum nicht leer", 10)
+    # nur falsche PIN: niemand im Raum
+    dc = waehlen(c, "300")
+    for _ in range(3):
+        pin_tippen(dc, "123")
+        time.sleep(1)
+    check(dc.wait_state("ended", 40), "falsche PIN: nicht aufgelegt")
+    check(im_raum(raum) == 0, "falsche PIN: jemand im Raum")
+
+
+@mit_raum(pin="1234", mpin="4321", music="default")
+def k3_moderator(lab, raum):
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    dc = waehlen(c, "300")
+    pin_tippen(dc, "1234")                         # Teilnehmer
+    warten(lambda: im_raum(raum) == 1, "Teilnehmer nicht im Raum", 15)
+    time.sleep(1)
+    check(dc.hears(2) == set(), f"Teilnehmer hört allein einen Telefonton: {sorted(dc.hears(1))}")
+    warten(dc.packets_recent, "Teilnehmer allein: keine Wartemusik (keine Pakete)", 5)
+    da = waehlen(a, "300")
+    pin_tippen(da, "4321")                         # Moderator
+    warten(lambda: im_raum(raum) == 2, "Moderator nicht im Raum", 15)
+    hoeren_sich(da, dc, "Moderator und Teilnehmer: ")
+    da.hangup()
+    check(dc.wait_state("ended", 10), "Moderator weg: Teilnehmer nicht entfernt")
+    warten(lambda: im_raum(raum) == 0, "Raum nicht leer", 10)
+
+
+@mit_raum(max=2)
+def k4_hoechstzahl(lab, raum):
+    a, c, d = lab.phone("LABa"), lab.phone("LABc"), lab.phone("LABd")
+    da, dc = waehlen(a, "300"), waehlen(c, "300")
+    warten(lambda: im_raum(raum) == 2, "nicht beide im Raum", 10)
+    dd = d.call("300")
+    check(dd.wait_state("ended", 15), "dritter Teilnehmer bleibt dran")
+    check(im_raum(raum) == 2, f"im Raum {im_raum(raum)} statt 2")
+    hoeren_sich(da, dc, "nach dem dritten Versuch: ")
+
+
+@mit_raum()
+def k5_amt_ruft(lab, raum):
+    a = lab.phone("LABa")
+    da = waehlen(a, "300")
+    ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "300"})
+    try:
+        amt_tippt("", danach="ton")
+        warten(lambda: im_raum(raum) == 2, "Anruf vom Amt kommt nicht in den Raum", 15)
+        check(da.hears(8) == {TON_AMT}, f"LABa hört {sorted(da.hears(1))} statt den Ton vom Amt")
+    finally:
+        amt_legt_auf()
+        ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "21"})
+    warten(lambda: im_raum(raum) == 1, "Amt nach dem Auflegen noch im Raum", 10)
+
+
+@mit_raum()
+def k6_menue_taste(lab, raum):
+    a = lab.phone("LABa")
+    da = waehlen(a, "300")
+    menue_anlegen(keys={"1": {"action": "conf", "target": str(raum)}})
+    ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "200"})
+    amt_tippt("1", danach="ton")
+    warten(lambda: im_raum(raum) == 2, "Taste 1 führt nicht in den Raum", 25)
+    check(da.hears(8) == {TON_AMT}, f"LABa hört {sorted(da.hears(1))} statt den Ton vom Amt")
+    amt_legt_auf()
+
+
+@mit_raum()
+def k7_kein_weg_nach_draussen(lab, raum):
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    da, dc = waehlen(a, "300"), waehlen(c, "300")
+    warten(lambda: im_raum(raum) == 2, "nicht beide im Raum", 10)
+    hoeren_sich(da, dc, "im Raum: ")
+    vorher = len(gesehen())
+    da.dtmf("110")
+    da.dtmf("*98")
+    time.sleep(2)
+    check(len(gesehen()) == vorher, f"beim Amt kam ein Anruf an: {gesehen()}")
+    check(amt_gespraeche() == 0, "das Amt hat ein Gespräch")
+    check(da.state == "up" and im_raum(raum) == 2, f"LABa nicht mehr im Raum ({da.state}, {im_raum(raum)})")
+    hoeren_sich(da, dc, "nach 110 und *98: ")
+    da.dtmf("1")                                   # stumm schalten
+    time.sleep(1)
+    check(dc.hears(2) == set(), "LABc hört LABa trotz Stummschaltung")
+    check(da.hears(2) == {dc.phone.tone}, "LABa hört LABc nicht mehr")
+    da.dtmf("1")                                   # wieder laut
+    time.sleep(1)
+    hoeren_sich(da, dc, "nach dem Laut: ")
+
+
 def anrufen(number: str, dauer: float = 600) -> None:
     lab = Lab()
     try:

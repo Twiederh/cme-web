@@ -32,7 +32,7 @@ done 3>&1
 rc=$(cat "$rcdatei"); rm -f "$rcdatei"
 # Fehler im Wählplan (fehlende Funktion, fehlendes Ziel) fallen in den Abläufen nicht immer auf.
 # "Request to hangup": AmtSperre legt beide Leitungen auf, die zweite ist manchmal schon mit der ersten weg.
-if dc logs --no-color --no-log-prefix anlage-asterisk 2>&1 | grep -v "Request to hangup non-existent" | grep -E "not registered|non-existent|No such function|No application"; then rc=1; fi
+if dc logs --no-color --no-log-prefix anlage-asterisk 2>&1 | grep -v "Request to hangup non-existent" | grep -E "not registered|non-existent|No such function|No application|Unable to load module|Error loading module|could not be loaded|Unable to open|does not exist in any format|Unable to find"; then rc=1; fi
 # Antworten, die topos verstümmelt: Asterisk wiederholt seine Anfrage dann
 if dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep "mandatory headers missing" | head -3 | grep .; then rc=1; fi
 if [ "$rc" -ne 0 ]; then

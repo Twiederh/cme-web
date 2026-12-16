@@ -1,7 +1,7 @@
 """Wählplan für Asterisk aus den Daten von cme-web (waehlplan.py)"""
 import os, re, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from waehlplan import Daten, aktion_anlage, e164, extensions, mailboxes, pjsip
+from waehlplan import Daten, aktion_anlage, confbridge, e164, extensions, mailboxes, pjsip
 
 
 def check(cond, msg):
@@ -278,4 +278,34 @@ def ivr3_mit(m):
     return kontexte(extensions(Daten(d.standorte, d.anschluesse, d.gruppen, d.rufnummern, [], d.postfaecher, menues=[*d.menues, m])))["ivr-3"]
 check(ivr3_mit({**sp, "sprache": False}) == ivr3_mit(menue(3, "202", {"1": {"action": "dial", "target": "21"}}, direct=False, ansage=True)),
       "Erkennung aus: Zeilen wie ohne die neuen Felder")
+
+# --- Konferenzräume ---
+check(extensions(vorher_daten()) == vorher and "conf-" not in extensions(vorher_daten()), "ohne Räume unverändert")
+raum = {"id": 4, "number": "300", "name": "Team;A\nB,C", "pin": "0123", "mpin": "", "max": 0, "music": "default", "announce": True}
+
+
+def mit_raum(*raeume, menues=()):
+    d = mit_menues()
+    return Daten(d.standorte, d.anschluesse, d.gruppen, [{"e164": "+4961871111", "leitung": 1, "ziel": "300"}], [],
+                 d.postfaecher, menues=list(menues), konferenzen=list(raeume))
+
+
+dr = mit_raum(raum)
+kr = kontexte(extensions(dr))
+check("exten => 300,1,Goto(conf-4,s,1)" in kr["von-geraet"], "Raumnummer intern wählbar")
+check(kr["eigene"] == ["exten => +4961871111,1,Goto(conf-4,s,1)"], f"Rufnummer mit Ziel Raum: {kr['eigene']}")
+check(' same => n,GotoIf($["${CPIN}" = "0123"]?user)' in kr["conf-4"], "PIN mit führender Null als Text")
+text_r = extensions(dr)
+check("\nB" not in text_r and ";A" not in text_r and "Team A B C" in text_r, "Raumname im Wählplan bereinigt")
+cb = confbridge(dr)
+check("[cme-4-bridge]" in cb and "music_on_hold_class=default" in cb and "\nB" not in cb and "; Team A B C\n" in cb,
+      "confbridge: Profile, Wartemusik, Name bereinigt")
+check(cb.startswith("; von cme-web erzeugt"), "confbridge beginnt mit dem Kopf")
+check(confbridge(vorher_daten()) == "; von cme-web erzeugt, Änderungen gehen verloren\n", "ohne Räume nur der Kopf")
+mr = mit_raum(raum, menues=[menue(1, "200", {"1": {"action": "conf", "target": "4"}, "2": {"action": "conf", "target": "99"}})])
+ivr_r = kontexte(extensions(mr))["ivr-1"]
+check(taste(ivr_r, "1") == ["Goto(conf-4,s,1)"], f"Taste -> Raum: {taste(ivr_r, '1')}")
+check(taste(ivr_r, "2") == ["Playback(vm-goodbye)", "Hangup()"], "gelöschter Raum: auflegen")
+check(aktion_anlage({"action": "conf", "target": "4"}, dr) == ["Goto(conf-4,s,1)"], "aktion_anlage conf")
+check(aktion_anlage({"action": "conf", "target": "x"}, dr) == ["Playback(vm-goodbye)", "Hangup()"], "aktion_anlage conf unbekannt")
 print("ok")

@@ -38,11 +38,11 @@ from pathlib import Path
 
 from flask import jsonify, request, send_file
 
+import konferenz
 from db import open_db
 
 BASE = Path(__file__).resolve().parent
 RE_NUM = re.compile(r"^\+?[0-9*#]{1,32}$")
-RE_PIN = re.compile(r"^[0-9]{3,8}$")
 RE_NAME = re.compile(r"^[A-Za-z0-9 äöüÄÖÜß_.,()/+\-]{1,40}$")
 CONF_DESC = "Konferenz (Asterisk)"
 
@@ -221,6 +221,20 @@ def parse_autoreg(cfg: str) -> dict:
                 res["template"] = m.group(1)
     res["enabled"] = res["present"] and not disabled
     return res
+
+
+def cme_dateien(d: dict) -> dict[str, str]:
+    """Dateiname -> Text für Asterisk auf dem cme-web-Host (Wählplan und ConfBridge-Profile)."""
+    out = ["; Von cme-web erzeugt - Aenderungen hier gehen verloren.", "", "[cme-conf]"]
+    for r in d["rooms"]:
+        for num in (r["number"], r.get("external", "")):
+            if num:
+                out.append(f"exten => {num},1,Goto(conf-{r['id']},s,1)")
+    for r in d["rooms"]:
+        out += konferenz.kontext(r)
+    return {"extensions_conf.conf": "\n".join(out) + "\n",
+            "confbridge_cme.conf": "; Von cme-web erzeugt\n\n"
+            + "\n".join(konferenz.profile(r, lambda m: f"cme-{m}") for r in d["rooms"])}
 
 
 def register(app, router, apply, demo: bool, ctx: dict) -> None:
@@ -611,59 +625,10 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
         except KeyError:
             return []
 
-    def profiles(r: dict) -> str:
-        i = r["id"]
-        moh = [f"music_on_hold_when_empty=yes", f"music_on_hold_class=cme-{r['music']}"] if r.get("music") \
-            else ["music_on_hold_when_empty=no"]
-        ann = ["announce_user_count=yes", "announce_only_user=yes"] if r.get("announce", True) \
-            else ["quiet=yes"]
-        out = [f"; {r['name']}", f"[cme-{i}-bridge]", "type=bridge"]
-        if r.get("max"):
-            out.append(f"max_members={int(r['max'])}")
-        out += ["", f"[cme-{i}-user]", "type=user", "dsp_drop_silence=yes", *moh, *ann]
-        if r.get("mpin"):
-            out += ["wait_marked=yes", "end_marked=yes"]
-        out += ["", f"[cme-{i}-admin]", "type=user", "admin=yes", "marked=yes", "dsp_drop_silence=yes", *moh, *ann, ""]
-        return "\n".join(out)
-
-    def dialplan(d: dict) -> str:
-        out = ["; Von cme-web erzeugt - Aenderungen hier gehen verloren.", "", "[cme-conf]"]
-        for r in d["rooms"]:
-            for num in (r["number"], r.get("external", "")):
-                if num:
-                    out.append(f"exten => {num},1,Goto(conf-{r['id']},s,1)")
-        for r in d["rooms"]:
-            i = r["id"]
-            user = f"ConfBridge(cme-{i},cme-{i}-bridge,cme-{i}-user,cme-user-menu)"
-            admin = f"ConfBridge(cme-{i},cme-{i}-bridge,cme-{i}-admin,cme-admin-menu)"
-            out += ["", f"; {r['name']}", f"[conf-{i}]",
-                    "exten => s,1,Answer()",
-                    " same => n,Wait(0.5)"]
-            if not r.get("pin") and not r.get("mpin"):
-                out += [f" same => n,{user}", " same => n,Hangup()"]
-                continue
-            out += [" same => n,Set(CTRY=0)",
-                    " same => n(pin),Read(CPIN,conf-getpin,8,,1,10)"]
-            if r.get("mpin"):
-                out.append(f' same => n,GotoIf($["${{CPIN}}" = "{r["mpin"]}"]?admin)')
-            out.append(f' same => n,GotoIf($["${{CPIN}}" = "{r.get("pin", "")}"]?user)')
-            out += [" same => n,Set(CTRY=$[${CTRY} + 1])",
-                    " same => n,Playback(conf-invalidpin)",
-                    " same => n,GotoIf($[${CTRY} < 3]?pin)",
-                    " same => n,Playback(vm-goodbye)",
-                    " same => n,Hangup()",
-                    f" same => n(user),{user}",
-                    " same => n,Hangup()",
-                    f" same => n(admin),{admin}",
-                    " same => n,Hangup()"]
-        return "\n".join(out) + "\n"
-
     def save(d: dict) -> None:
         cfgdir.mkdir(parents=True, exist_ok=True)
-        files = {"extensions_conf.conf": dialplan(d),
-                 "confbridge_cme.conf": "; Von cme-web erzeugt\n\n" + "\n".join(profiles(r) for r in d["rooms"])}
         db.put("cme-conf", d)
-        for name, text in files.items():
+        for name, text in cme_dateien(d).items():
             tmp = cfgdir / f".{name}.tmp"
             tmp.write_text(text, encoding="utf-8")
             tmp.replace(cfgdir / name)
@@ -748,20 +713,11 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
         for num in (number, external):
             if num and num in taken:
                 raise FeatError(f"{num} ist schon vergeben ({taken[num]}).")
-        pin, mpin = str(b.get("pin") or "").strip(), str(b.get("mpin") or "").strip()
-        for p, what in ((pin, "PIN"), (mpin, "Moderator-PIN")):
-            if p and not RE_PIN.match(p):
-                raise FeatError(f"{what}: 3–8 Ziffern.")
-        if pin and pin == mpin:
-            raise FeatError("PIN und Moderator-PIN müssen verschieden sein.")
-        mx = str(b.get("max") or "").strip()
-        if mx and (not mx.isdigit() or not 2 <= int(mx) <= 50):
-            raise FeatError("Höchstens 2–50 Teilnehmer (oder leer lassen).")
-        mus = str(b.get("music") or "")
-        if mus and mus not in {m["id"] for m in music()}:
-            raise FeatError("Unbekannte Wartemusik.")
-        return {"name": name, "number": number, "external": external, "pin": pin, "mpin": mpin,
-                "max": int(mx) if mx else 0, "music": mus, "announce": bool(b.get("announce", True))}
+        try:
+            e = konferenz.einstellungen(b, {m["id"] for m in music()})
+        except konferenz.KonferenzFehler as ex:
+            raise FeatError(str(ex)) from None
+        return {"name": name, "number": number, "external": external, **e}
 
     def need():
         if not ctx["enabled"]:
@@ -775,12 +731,7 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
             out = ami.command("confbridge list")
         except Exception:
             return {}
-        res = {}
-        for line in out.splitlines():
-            m = re.match(r"^(cme-\d+)\s+(\d+)", line.strip())
-            if m:
-                res[m.group(1)] = int(m.group(2))
-        return res
+        return konferenz.teilnehmer(out)
 
     @app.get("/api/conf")
     def conf_get():

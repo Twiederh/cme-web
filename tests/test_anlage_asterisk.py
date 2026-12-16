@@ -26,7 +26,7 @@ class Ami:
     def command(self, cmd):
         if self.kaputt:
             raise ConnectionError("Asterisk startet noch")
-        if " show " in cmd:
+        if " show " in cmd or cmd == "confbridge list":
             return self.ausgabe.get(cmd, "")
         self.befehle.append(cmd)
         return ""
@@ -216,7 +216,7 @@ check(c.delete("/api/anlage/anschluss/23").status_code == 400, "zweimal löschen
 # --- Wählplan ---
 f = Path(d + "/cfg/extensions_anlage.conf")
 check("exten => 21,1," in f.read_text() and "exten => 23,1," not in f.read_text(), "Wählplan geschrieben")
-check(ami.befehle.count("module reload res_pjsip.so") == 1 and set(ami.befehle) == {"dialplan reload", "module reload res_pjsip.so", "module reload app_voicemail.so"},
+check(ami.befehle.count("module reload res_pjsip.so") == 1 and set(ami.befehle) == {"dialplan reload", "module reload res_pjsip.so", "module reload app_voicemail.so", "module reload app_confbridge.so"},
       "Leitungen nur beim Start geladen, danach nur der Wählplan")
 n = len(ami.befehle)
 ok("anschluss", "22", name="Küche", standort=1)
@@ -355,7 +355,7 @@ for taste in ("_X.", "1,2", "11", "a"):
 for ziel in ("+4961871111", "99", "200", "*98", "110"):
     mnein("neu", "Durchstellen", number="201", keys={"1": {"action": "dial", "target": ziel}})
 mnein("neu", "ungueltige Aktion", number="201", keys={"1": {"action": "queue", "target": "1"}})
-mnein("neu", "ungueltige Aktion", number="201", keys={"1": {"action": "conf", "target": "1"}})
+mnein("neu", "ungueltige Aktion", number="201", keys={"1": {"action": "zzz", "target": "1"}})
 ok("postfach", "22", eingeschaltet=True, pin="1234")
 ok("postfach", "22", eingeschaltet=False)
 mnein("neu", "Postfach", number="201", keys={"1": {"action": "voicemail", "target": "22"}})
@@ -704,6 +704,52 @@ t = pj.read_text()
 check("leitung-1]" not in t and "leitung-2]" not in t and "[leitung-3]" in t, "nur die unlesbaren Leitungen fehlen")
 ok("leitung", "1", kennwort=PW)
 check(leitungen()[1]["kennwort_lesbar"] and "[leitung-1]" in pj.read_text(), "neu eingegeben, Leitung wieder da")
+
+# --- Konferenzräume ---
+cb = Path(d + "/cfg/confbridge_anlage.conf")
+def raeume():
+    return {r["id"]: r for r in c.get("/api/anlage").get_json()["konferenzen"]}
+befehle0 = len(ami.befehle)
+s, j = put("konferenz", "neu", name="Besprechung", number="300", pin="1234", mpin="0987", max=10, music="default", announce=True)
+check(s == 200 and j["ok"] and isinstance(j["id"], int), f"Raum angelegt {j}")
+rid = j["id"]
+check("exten => 300,1,Goto(conf-%d,s,1)" % rid in ext.read_text() and f"cme-{rid}-bridge" in cb.read_text(), "Wählplan und Profile geschrieben")
+check(ami.befehle[befehle0:].index("module reload app_confbridge.so") < ami.befehle[befehle0:].index("dialplan reload"),
+      "ConfBridge wird vor dem Wählplan geladen")
+r = raeume()[rid]
+check(r["number"] == "300" and r["pin"] == "1234" and r["mpin"] == "0987" and r["max"] == 10 and r["music"] == "default"
+      and r["announce"] is True and r["aktiv"] == 0, f"Raum in /api/anlage {r}")
+nein("konferenz", "neu", "gibt es schon (Konferenzraum)", name="Zweiter", number="300")
+nein("anschluss", "300", "gibt es schon", neu=True, name="x", standort=1)
+nein("konferenz", "neu", "gibt es schon (Anschluss)", name="x", number="21")
+nein("konferenz", "neu", "Nummer", name="x", number="")
+nein("konferenz", "neu", "PIN: 3–8 Ziffern.", name="x", number="301", pin="12")
+nein("konferenz", "neu", "Name", name="", number="301")
+nein("konferenz", str(rid + 5), "gibt es nicht", name="x", number="301")
+ok("konferenz", str(rid), name="Besprechung", number="300", pin="1234", mpin="0987", max=10, music="default")
+check(len(raeume()) == 1, "eigene Nummer beim Ändern erlaubt")
+ok("rufnummer", "+4961875555", neu=True, leitung=1, ziel="300")
+check("exten => +4961875555,1,Goto(conf-%d,s,1)" % rid in ext.read_text(), "Rufnummer → Raum")
+nein("konferenz", str(rid), "Wird noch benutzt: Rufnummer +4961875555", name="Besprechung", number="301")
+s, j = mput("neu", name="Konfmenü", number="201", keys={"1": {"action": "conf", "target": str(rid)}})
+check(s == 200 and j["ok"], f"Menü mit Raum {j}")
+mnein("neu", "Konferenzraum auswählen.", number="202", keys={"1": {"action": "conf", "target": "99"}})
+r = c.delete(f"/api/anlage/konferenz/{rid}")
+check(r.status_code == 400 and "Wird noch benutzt: Rufnummer +4961875555, Menü Konfmenü." in r.get_json()["error"], f"Raum bleibt {r.get_json()}")
+check(c.delete("/api/anlage/rufnummer/+4961875555").get_json()["ok"], "Rufnummer weg")
+ok("konferenz", str(rid), name="Besprechung", number="302", pin="1234", mpin="0987")
+check("exten => 302,1,Goto(conf-%d,s,1)" % rid in ext.read_text() and "Goto(conf-%d,s,1)" % rid in ext.read_text().split("[ivr-")[-1],
+      "Nummer ändern geht, wenn nur ein Menü per ID zeigt; das Menü springt weiter auf conf-<id>")
+ok("konferenz", str(rid), name="Besprechung", number="300", pin="1234", mpin="0987")
+check(c.delete("/api/anlage/menue/%d" % max(menues())).get_json()["ok"], "Menü weg")
+ami.ausgabe["confbridge list"] = f"Conference Bridge Name  Users  Marked  Locked?\n=====  =====\ncme-{rid}  2  0  unlocked\n"
+check(raeume()[rid]["aktiv"] == 2, "Teilnehmer aus confbridge list")
+ami.ausgabe.clear()
+ok("konferenz", str(rid), name="Besprechung", number="301", pin="1234", mpin="0987")
+check("exten => 301,1,Goto(conf-%d,s,1)" % rid in ext.read_text(), "Nummer geändert, wenn nichts darauf zeigt")
+check(c.delete(f"/api/anlage/konferenz/{rid}").get_json()["ok"] and raeume() == {} and f"cme-{rid}" not in cb.read_text()
+      and "conf-" not in ext.read_text(), "Raum gelöscht")
+check(c.delete(f"/api/anlage/konferenz/{rid}").status_code == 400, "zweimal löschen geht nicht")
 
 # --- wegräumen ---
 ok("anschluss", "21", name="Thomas", standort=1)

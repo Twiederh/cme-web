@@ -21,7 +21,7 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 | Statusseite | `setupstatus.py`, `static/setup.js`, `dnsprovider.py` (Tab Einrichtung) | Prüft alle Einrichtungsschritte; „Einrichten“ mit Vorschau für Trusted-Liste, Codec-Klasse 3, Dial-Peers zu Kamailio, fehlende SRV-Einträge bei All-Inkl (KAS, Zugangsdaten aus `cme-acme.json`; SRV-Format record_aux = Priorität noch nicht gegen das echte KAS geprüft) (Konzept „Einrichtung und Anlagen-Unabhängigkeit“, Phase 1) |
 | Jitsi (Jigasi) | `jitsi.py`, `static/jitsi.js` (Tab Jitsi) | Jigasi auf 192.168.2.111 per SSH einrichten, Räume (Nummer → Raum) für Kamailio und CME-Dial-Peers |
 | asterisk, recorder, whisper | jeweilige Ordner | Voicemail/Aufnahme/Transkription |
-| Betrieb ohne CME | `anlage.py` (Treiber), `anlage_asterisk.py`, `waehlplan.py`, `ami.py`, `halten.py`, `lampe.py`, `postfach.py`, `menue.py`, `sprache_dienst.py`, `asterisk/etc-anlage/`, `static/anlage.html/.js`, `static/menue.js` | `ANLAGE=asterisk`: Asterisk statt CME, siehe „Betrieb ohne CME“ |
+| Betrieb ohne CME | `anlage.py` (Treiber), `anlage_asterisk.py`, `waehlplan.py`, `ami.py`, `halten.py`, `lampe.py`, `postfach.py`, `menue.py`, `konferenz.py`, `sprache_dienst.py`, `asterisk/etc-anlage/`, `static/anlage.html/.js`, `static/menue.js` | `ANLAGE=asterisk`: Asterisk statt CME, siehe „Betrieb ohne CME“ |
 | Softphone | `softphone/` (`CMEPhone` = iOS, `CMEPhoneMac` = Menüleisten-App, `Shared`) | baresip über `third_party/` (CMESIP.xcframework, C-Schicht `cmesip`), gemeinsamer `CMEPhone/Core/SIPManager.swift`; iOS mit CallKit und eigenem PushKit |
 
 **Deployment:**
@@ -74,6 +74,11 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
   - Sätze als WAV `menue-<id>-<v|f>-<ext>.wav` (mit CME `ivr-<id>-…`), Stimme wie die Ansage; Umbenennen eines Ziels markiert sie nur als veraltet.
   - Dienst aus: Menü läuft ohne Erkennung weiter, nach ~3,2 s Stille bei der festen IP der Anlage (0,5 s Wait, 2 s AEAP-Zeitlimit, Rest Aufbau; M21; im CME-Stack scheitert der Name eines gestoppten `sprache` sofort); mitten im Gespräch getötet hängt der Anrufer nicht, Tasten gehen weiter (M16); vor jeder Wiederholung (`t`/`i`) baut das Menü die Sitzung ab und versucht SpeechCreate neu (M16b). Editor: „Spracherkennung nicht erreichbar – Tasten gehen weiter.“
   - Offen: echte Leitung und Geräte, Test im CME-Betrieb, echte Piper-Stimme für die Sätze; Schwellen (500, Abstand 10, `SICHER` 700) stammen von wenigen Wörtern.
+- Konferenzen (15.12., in `main`, noch nicht ausgerollt; Bericht `docs/superpowers/specs/2026-12-15-konferenzen-ohne-cme-bericht.md`): Räume mit ConfBridge, Einstellungen wie mit CME (Name, Nummer, PIN, Moderator-PIN, Höchstzahl, Wartemusik, Ansage). Karte „Konferenzräume“ im Tab Anlage, intern per Nummer, von draußen als Ziel einer Rufnummer, im Menü als Aktion „Konferenzraum“.
+  - Gemeinsamer Kern `konferenz.py` (Prüfung, Profile, `[conf-<id>]`, `confbridge list`); `features.py` (CME) nutzt ihn, Ausgabe Zeichen für Zeichen gleich (`tests/daten/konferenz-cme-vorher.*`). Ohne CME: Tabelle `konferenz` (DB-Version 6), `waehlplan.py` erzeugt die Kontexte und `confbridge_anlage.conf`, die `asterisk/etc-anlage/confbridge.conf` einbindet. Der Entrypoint legt eine leere Datei an, sonst scheitert das `#include` beim Start. Neuladen: `app_confbridge` vor dem Wählplan. Module `bridge_softmix app_confbridge app_read`.
+  - Nummer Pflicht, 2–5 Ziffern, frei unter Anschlüssen, Gruppen, Menüs, Räumen. Löschen eines benutzten Raums (Rufnummer oder Menü) und Nummer ändern, solange eine Rufnummer darauf zeigt: „Wird noch benutzt: …“ (Menüs zeigen per ID, die Nummer ist ihnen gleich). PIN bleibt Text (`0123`). Wartemusik nur ja/nein (Klasse `default`). Aus dem Raum kommt man nicht nach draußen (110, `*98` ohne Wirkung, K7).
+  - `los.sh` meldet jetzt auch `Error loading module|could not be loaded` und fehlende Ansagen; fehlende Module scheitern sonst stumm. Abläufe K1–K7 (Testanlage, gegen simuliertes Amt) grün.
+  - Offen: echte Leitung und Geräte, Test mit CME nach dem Umbau von `features.py`, Dreierkonferenz aus dem Gespräch, Aufzeichnung, eigene Wartemusik, Raumnamen in der Spracherkennung.
 - Module lädt Asterisk einzeln (`modules.conf`, `autoload=no`). Fehlt eine Funktion, scheitert der Wählplan leise; `los.sh` sucht deshalb im Protokoll danach.
 
 **Kommunikation cme-web → push-relay:**
@@ -187,7 +192,7 @@ tests/run.sh              # alle
 tests/run.sh test_jitsi   # nur eine Datei
 ```
 
-**Testanlage ohne CME:** `tests/anlage/los.sh` baut Kamailio, Asterisk und cme-web lokal, fährt 78 Abläufe mit Test-Telefonen (S: Klingeln, Halten, Übernehmen, `*8`, Missbrauch, Neustart; A: Leitungen gegen ein simuliertes Amt, `tests/anlage/amt/`; V: Voicemail; M1–M7: Ansagemenüs mit Tasten vom Amt, M8–M21 und M16b: Spracherkennung mit gesprochenen Testwörtern `tests/anlage/worte/`, Dienst aus/getötet, Rauschen, sechs Anrufe gleichzeitig; der Dienst `sprache` läuft dafür mit) und räumt auf. Einzelne: `tests/anlage/los.sh S4 S12`.
+**Testanlage ohne CME:** `tests/anlage/los.sh` baut Kamailio, Asterisk und cme-web lokal, fährt 85 Abläufe mit Test-Telefonen (S: Klingeln, Halten, Übernehmen, `*8`, Missbrauch, Neustart; A: Leitungen gegen ein simuliertes Amt, `tests/anlage/amt/`; V: Voicemail; M1–M7: Ansagemenüs mit Tasten vom Amt, M8–M21 und M16b: Spracherkennung mit gesprochenen Testwörtern `tests/anlage/worte/`, Dienst aus/getötet, Rauschen, sechs Anrufe gleichzeitig; K1–K7: Konferenzräume (PIN, Moderator, Höchstzahl, Anruf vom Amt, Menü-Taste, kein Weg nach draußen); der Dienst `sprache` läuft dafür mit) und räumt auf. Einzelne: `tests/anlage/los.sh S4 S12`.
 
 **Apps:** `softphone/build.command`
 - `ONLY=ios` oder `ONLY=mac` baut nur eine Plattform.
