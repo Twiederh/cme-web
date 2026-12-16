@@ -103,6 +103,7 @@ c = app.test_client()
 app.config["MODULE_ABGLEICH"].join(5)     # modul.py fragt beim Start einmal /status
 gesehen.clear()
 check(c.get("/static/dienste.js").status_code == 200, "dienste.js wird ausgeliefert")
+c.post("/api/einrichtung/abschliessen", json={})     # mit AGENT_URL leitet / sonst auf den Assistenten um
 check('id="dienste-card"' in c.get("/").get_data(as_text=True) and "/static/dienste.js" in c.get("/").get_data(as_text=True),
       "Startseite hat Karte und Skript")
 

@@ -18,7 +18,7 @@ import threading
 import time
 from pathlib import Path
 
-from flask import abort, jsonify, request, send_file
+from flask import abort, jsonify, redirect, request, send_file
 
 import db
 import konferenz
@@ -834,16 +834,22 @@ class AsteriskAnlage:
 
 
 class Mithoerer:
-    """Gibt die Ereignisse des gemeinsamen AMI-Stroms (halten.py) an Nachrichtenanzeige und Aufnahmen weiter"""
+    """Gibt die Ereignisse des gemeinsamen AMI-Stroms (halten.py) an Nachrichtenanzeige, Aufnahmen und den Echotest
+    des Einrichtungsassistenten weiter"""
 
-    def __init__(self, lampe: Lampe, aufnahmen):
-        self.lampe, self.aufnahmen = lampe, aufnahmen
+    def __init__(self, lampe: Lampe, aufnahmen, echo=None):
+        self.lampe, self.aufnahmen, self.echo = lampe, aufnahmen, echo
 
     def handle(self, event: dict) -> None:
         try:
             self.aufnahmen.ereignis(event)
         except Exception as e:  # noqa: BLE001   die Nachrichtenanzeige und das Halten gehen weiter
             print(f"Aufnahmen: {type(e).__name__}: {e}", flush=True)
+        if self.echo:
+            try:
+                self.echo.handle(event)
+            except Exception as e:  # noqa: BLE001   wie oben
+                print(f"Echotest: {type(e).__name__}: {e}", flush=True)
         self.lampe.handle(event)
 
     def alle(self) -> None:
@@ -951,6 +957,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     abgleichen = modul.register(app, an, dienste.Client(agent_url, os.environ.get("AGENT_TOKEN", "")) if agent_url else None)
     import setupstatus
     setupstatus.register_anlage(app, an, cfgdir)    # Tab „Einrichtung“
+    import einrichtung
+    # Assistent: im Installationsstack leitet / dorthin um, bis er abgeschlossen ist (Testanlage: nie)
+    assistent = einrichtung.register(app, an, cfgdir, installation=bool(agent_url))
     dienste.aus_umgebung(app, abgleichen)   # Karte „Dienste und Updates“ nur mit AGENT_URL (installation/)
 
     @app.get("/static/dienste.js")
@@ -971,6 +980,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
 
     @app.get("/")
     def index():
+        # Die Anmeldung (auth.require_login) kommt vorher: Erst mit eigenem Passwort geht es hier weiter
+        if agent_url and not assistent.stand()["abgeschlossen"]:
+            return redirect("/einrichtung")
         # eigene Startseite, nur Kopf und Stile aus der Oberfläche der CME
         kopf = (BASE / "static" / "index.html").read_text(encoding="utf-8").split("</head>", 1)[0]
         return (kopf.replace("<title>CME Telefonanlage</title>", "<title>Telefonanlage</title>") + "</head>\n"
@@ -1091,7 +1103,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         an.lampe = Lampe(verbindung, lambda nr: an.nachrichtenstand(postfaecher["boxes"](nr)), an.telefone,
                          lambda box: [a["nummer"] for a in an.daten().anschluesse if box in postfaecher["boxes"](a["nummer"])], host)
         an.halten = Halten(verbindung, app.config["PHONEAPP_MOBILE"]["notify_held"], os.environ.get("SIP_DOMAIN", "").strip(),
-                           host, klingeln=lambda: an.einstellungen()["hinweis_ruf"], auch=Mithoerer(an.lampe, an.aufnahmen))
+                           host, klingeln=lambda: an.einstellungen()["hinweis_ruf"], auch=Mithoerer(an.lampe, an.aufnahmen, einrichtung.Echotest(assistent)))
         an.halten.start()
     if not demo:
         threading.Thread(target=an.nachholen, daemon=True, name="anlage").start()
