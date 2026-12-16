@@ -157,6 +157,7 @@ def apns_da(data: Path) -> bool:
 def register(app, an, cfgdir: Path, installation: bool) -> Einrichtung:
     """Routen des Assistenten (nur ohne CME). installation: AGENT_URL gesetzt, dann leitet / um (anlage_asterisk.index)"""
     import acme
+    import push_zentrale
     from anlage_asterisk import RE_HOST
     from db import open_db
 
@@ -180,7 +181,7 @@ def register(app, an, cfgdir: Path, installation: bool) -> Einrichtung:
             "anbindung": bool(d.leitungen) or intern,
             "nummern": bool(d.anschluesse) and (bool(d.rufnummern) or intern),
             "module": s["schritte"]["module"] == "erledigt",
-            "push": apns_da(data),
+            "push": apns_da(data) or push_zentrale.gesetzt(db),
             "testanruf": bool(s["testanruf"] and s["testanruf"]["echo"] is not None),
         }
 

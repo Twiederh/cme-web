@@ -230,6 +230,13 @@ check(c.get("/").status_code == 200, "ohne AGENT_URL: / ohne Umleitung")
 j = c.get("/api/einrichtung").get_json()
 check(j["installation"] is False and j["stand"]["abgeschlossen"] is False, "ohne AGENT_URL: API da, installation false")
 
+# Push über den zentralen Push-Dienst: Schritt erfüllt mit Schlüssel (ohne APNs), Statusseite einig
+check(push_beide() == (False, False), "ohne APNs und ohne Schlüssel: Push fehlt")
+open_db(t / "cfg").put("push-zentrale", {"schluessel": "cpz1.0123abcd." + "A" * 43, "name": "Test", "meldung_an": ""})
+check(push_beide() == (True, True), f"mit Schlüssel für die Zentrale: Push da {push_beide()}")
+open_db(t / "cfg").put("push-zentrale", {"schluessel": "kaputt", "name": "", "meldung_an": ""})
+check(push_beide() == (False, False), "ungültiger Schlüssel zählt nicht")
+
 # Anmeldung mit Einmal-Passwort: Umleitung erst nach dem eigenen Passwort
 os.environ.pop("CME_ANMELDUNG", None)
 t = Path(tempfile.mkdtemp())
