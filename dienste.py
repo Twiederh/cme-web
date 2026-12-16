@@ -14,8 +14,8 @@ from flask import jsonify, request
 
 import agent
 
-ZEITLIMIT = 5            # Sekunden je Aufruf; lange Aufträge antworten sofort mit einer Kennung
-ZEITLIMIT_VERSIONEN = 20  # Versionsliste und Update fragen den Agenten, der GitHub fragt
+ZEITLIMIT = 5            # Sekunden je Aufruf; lange Aufträge (auch Update) antworten sofort mit einer Kennung
+ZEITLIMIT_VERSIONEN = 60  # nur die Versionsliste: frisch fragt der Agent GitHub und die Registry
 NICHT_ERREICHBAR = "Dienste-Agent nicht erreichbar"
 
 
@@ -66,18 +66,23 @@ def register(app, url: str, token: str) -> None:
 
     @app.get("/api/dienste")
     def dienste_get():
+        """Status und Sicherungen (alle 30 s); die Versionen holt die Karte getrennt (dienste_versionen)."""
         def arbeit():
             aus = {"status": ag.aufruf("GET", "/status")}
-            for schluessel, pfad, zl in (("versionen", "/versionen", ZEITLIMIT_VERSIONEN), ("sicherungen", "/sicherungen", ZEITLIMIT)):
-                try:
-                    aus[schluessel] = ag.aufruf("GET", pfad, zeitlimit=zl)
-                except AgentFehler as e:
-                    if e.status == 503:
-                        raise
-                    aus[schluessel] = {}
-                    aus[schluessel + "_fehler"] = e.text
+            try:
+                aus["sicherungen"] = ag.aufruf("GET", "/sicherungen")
+            except AgentFehler as e:
+                if e.status == 503:
+                    raise
+                aus["sicherungen"], aus["sicherungen_fehler"] = {}, e.text
             return aus
         return antwort(arbeit)
+
+    @app.get("/api/dienste/versionen")
+    def dienste_versionen():
+        """Versionsliste, beim Agenten 10 min zwischengespeichert; ?frisch=1 („Nach Updates suchen“) fragt neu."""
+        pfad = "/versionen?frisch=1" if request.args.get("frisch") == "1" else "/versionen"
+        return antwort(lambda: ag.aufruf("GET", pfad, zeitlimit=ZEITLIMIT_VERSIONEN))
 
     @app.post("/api/dienste/neustart/<dienst>")
     def dienste_neustart(dienst):
@@ -99,7 +104,7 @@ def register(app, url: str, token: str) -> None:
         sha = (request.get_json(silent=True) or {}).get("version")
         if not isinstance(sha, str) or not agent.SHA.fullmatch(sha):
             return jsonify(ok=False, error="Bitte eine Version auswählen."), 400
-        return antwort(lambda: ag.aufruf("POST", "/update", {"version": sha}, ZEITLIMIT_VERSIONEN))
+        return antwort(lambda: ag.aufruf("POST", "/update", {"version": sha}))
 
     @app.post("/api/dienste/zurueck")
     def dienste_zurueck():

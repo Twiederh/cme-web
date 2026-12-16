@@ -54,7 +54,7 @@ class Attrappe(BaseHTTPRequestHandler):
                                       "zurueck_moeglich": True, "neuer": {"sha": SHA, "datum": "2026-12-16T10:00:00Z", "titel": "neu"},
                                       "dienste": [{"dienst": "web", "zustand": "running", "status": "Up", "gesundheit": "healthy",
                                                    "start": "2026-12-16T08:00:00Z", "neustarts": 0}]})
-        if self.path == "/versionen":
+        if self.path.split("?")[0] == "/versionen":
             if verhalten["versionen"] != 200:
                 return self.antwort(verhalten["versionen"], {"fehler": "Versionen nicht abrufbar: kein Netz"})
             return self.antwort(200, {"versionen": [{"sha": SHA, "datum": "2026-12-16T10:00:00Z", "titel": "neu"}], "aktuell": "a" * 40})
@@ -107,12 +107,20 @@ check('id="dienste-card"' in c.get("/").get_data(as_text=True) and "/static/dien
 r = c.get("/api/dienste")
 j = r.get_json()
 check(r.status_code == 200 and j["ok"] and j["status"]["neuer"]["sha"] == SHA, "GET /api/dienste liefert Status")
-check(j["versionen"]["versionen"][0]["sha"] == SHA and j["sicherungen"]["sicherungen"][0]["name"] == "x.tar.gz", "… mit Versionen und Sicherungen")
-check(all(g[2] == f"Bearer {TOKEN}" for g in gesehen) and len(gesehen) == 3, "Token an jeden Aufruf des Agenten angehängt")
+check(j["sicherungen"]["sicherungen"][0]["name"] == "x.tar.gz" and "versionen" not in j, "… mit Sicherungen, ohne Versionen")
+check([g[1] for g in gesehen] == ["/status", "/sicherungen"], "regelmäßiges Neuladen fragt die Versionen nicht ab")
+r = c.get("/api/dienste/versionen")
+j = r.get_json()
+check(r.status_code == 200 and j["versionen"][0]["sha"] == SHA and gesehen[-1][1] == "/versionen",
+      "GET /api/dienste/versionen: Liste aus dem Zwischenspeicher des Agenten")
+c.get("/api/dienste/versionen?frisch=1")
+check(gesehen[-1][1] == "/versionen?frisch=1", "„Nach Updates suchen“: frisch=1 wird weitergereicht")
+check(all(g[2] == f"Bearer {TOKEN}" for g in gesehen) and len(gesehen) == 4, "Token an jeden Aufruf des Agenten angehängt")
 
 verhalten["versionen"] = 502
-j = c.get("/api/dienste").get_json()
-check(j["ok"] and "kein Netz" in j["versionen_fehler"] and j["status"]["version"], "Versionen nicht abrufbar: Rest bleibt")
+r = c.get("/api/dienste/versionen")
+check(r.status_code == 502 and "kein Netz" in r.get_json()["error"], "Versionen nicht abrufbar: eigene Meldung")
+check(c.get("/api/dienste").get_json()["ok"], "… Status und Sicherungen gehen weiter")
 verhalten["versionen"] = 200
 
 # Dienstnamen werden vor dem Weiterreichen geprüft
@@ -156,6 +164,9 @@ verhalten["langsam"] = 7
 t0 = time.time()
 r = c.post("/api/dienste/sicherung", json={})
 check(r.status_code == 503 and r.get_json()["error"] == "Dienste-Agent nicht erreichbar" and 4 < time.time() - t0 < 7, "Zeitlimit 5 s -> 503")
+t0 = time.time()
+r = c.post("/api/dienste/update", json={"version": SHA})
+check(r.status_code == 503 and 4 < time.time() - t0 < 7, "Update: Agent antwortet sofort, Zeitlimit 5 s wie überall")
 verhalten["langsam"] = 0
 tot = Flask("tot")
 dienste.register(tot, "http://127.0.0.1:9", TOKEN)
