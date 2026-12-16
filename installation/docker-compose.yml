@@ -15,7 +15,9 @@
 #   SMTP_USER, SMTP_PASSWORD, SMTP_FROM, APNS_TEAM_ID, WHISPER_URL (setzt B3 beim Einschalten von „abschrift“,
 #   http://whisper:9000), KAMAILIO_LOG_LEVEL, VM_WHISPER_MODEL (small).
 # Weitere Variablen (optional): VERWALTUNG_NETZE (Netze, aus denen die Verwaltung erreichbar ist; leer = private Netze),
-#   SIP_GW_NAME, SIP_PUBLIC_DOMAIN (setzt cme-web über den Agent nach der Zertifikatsausstellung), TRAEFIK_IMAGE.
+#   SIP_GW_NAME, SIP_PUBLIC_DOMAIN (setzt cme-web über den Agent nach der Zertifikatsausstellung), TRAEFIK_IMAGE,
+#   SIP_PUBLIC_IP (öffentliche Adresse für rtpengine, nur nötig, wenn SIP_GW_NAME über 1.1.1.1 nicht auflösbar ist;
+#   nur von Hand in .env).
 # Ports auf dem Host: TCP 80 und 443 (Traefik), TCP WEB_PORT, UDP 5074 (Anmeldungen der Apps), TCP/UDP 5062 (Geräte), UDP 5064, 5066, 5068,
 # 5080, 40000-40399. Der Agent hat keinen Port auf dem Host (nur ${NETZ}.13:9095 im internen Netz).
 name: cme
@@ -34,6 +36,7 @@ services:
       CME_PUBLIC_URL: ${CME_PUBLIC_URL:-}
       CME_SECRET_KEY: ${CME_SECRET_KEY:-}
       VM_HOST_IP: ${HOST_IP}
+      HOST_IP: ${HOST_IP}                   # Absender HOST_IP (Server selbst, SSH-Tunnel) zählt als Verwaltungsnetz
       VM_AMI_HOST: ${NETZ:?NETZ = Netz der Anlage, z. B. 172.31.0}.10
       VM_AMI_SECRET: ${AMI_SECRET:?AMI_SECRET setzen}
       PHONEAPP_DATA_DIR: /data/push
@@ -231,6 +234,11 @@ services:
     restart: unless-stopped
     environment:
       HOST_IP: ${HOST_IP}
+      # Zugang von außen: öffentliche Adresse fürs SDP (leer = SIP_GW_NAME über 1.1.1.1 auflösen); SIP_GW_NAME und
+      # SIP_PUBLIC_DOMAIN setzt cme-web nach dem Zertifikat (der Agent erzeugt rtpengine dabei neu)
+      SIP_GW_NAME: ${SIP_GW_NAME:-}
+      SIP_PUBLIC_DOMAIN: ${SIP_PUBLIC_DOMAIN:-}
+      SIP_PUBLIC_IP: ${SIP_PUBLIC_IP:-}
       TZ: Europe/Berlin
 
   relay:

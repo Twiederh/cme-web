@@ -88,8 +88,10 @@ ALT = {"web": "anlage-web", "asterisk": "anlage-asterisk", "kamailio": "anlage-k
        "rtpengine": "anlage-rtpengine", "relay": "anlage-relay", "sprache": "sprache", "recorder": "anlage-recorder"}
 # Abweichungen: nur Anmeldung (Einmal-Passwort statt CME_WEB_PASS) und der Agent
 ERLAUBT_NEU = {"web": {"AGENT_URL", "AGENT_TOKEN", "TRAEFIK_IP", "VERWALTUNG_NETZE", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN",
-                       "CME_ACME_SERVER", "LEGO_CA_CERTIFICATES"},     # beide nur im Ende-zu-Ende-Test gesetzt
-               "kamailio": {"SIP_GW_NAME", "SIP_PUBLIC_DOMAIN"}}
+                       "CME_ACME_SERVER", "LEGO_CA_CERTIFICATES",     # beide nur im Ende-zu-Ende-Test gesetzt
+                       "HOST_IP"},                                    # zählt als Verwaltungsnetz (zugriff.py)
+               "kamailio": {"SIP_GW_NAME", "SIP_PUBLIC_DOMAIN"},
+               "rtpengine": {"SIP_GW_NAME", "SIP_PUBLIC_DOMAIN", "SIP_PUBLIC_IP"}}
 ERLAUBT_ALT = {"web": {"CME_WEB_USER", "CME_WEB_PASS"}}
 for d, a in ALT.items():
     en, ea = set(neu["services"][d]["environment"]), set(alt["services"][a]["environment"])
@@ -148,6 +150,13 @@ check(w_env["TRAEFIK_IP"] == "${NETZ}.14" and w_env["VERWALTUNG_NETZE"] == "${VE
 check(w_env["SIP_GW_NAME"] == "${SIP_GW_NAME:-}" and w_env["SIP_PUBLIC_DOMAIN"] == "${SIP_PUBLIC_DOMAIN:-}",
       "web: Gateway-Name aus .env (Vergleich im Haken)")
 check("traefik:/data/traefik" in neu["services"]["web"]["volumes"], "web: Volume traefik schreibbar")
+check(w_env["HOST_IP"] == "${HOST_IP}", "web: HOST_IP (Absender des Servers selbst zählt als Verwaltungsnetz)")
+r_env = neu["services"]["rtpengine"]["environment"]
+check(r_env["SIP_GW_NAME"] == "${SIP_GW_NAME:-}" and r_env["SIP_PUBLIC_DOMAIN"] == "${SIP_PUBLIC_DOMAIN:-}"
+      and r_env["SIP_PUBLIC_IP"] == "${SIP_PUBLIC_IP:-}",
+      "rtpengine: SIP_GW_NAME, SIP_PUBLIC_DOMAIN, SIP_PUBLIC_IP wie im CME-Stack (öffentliche Adresse im SDP)")
+c_env = lesen(os.path.join(ROOT, "docker-compose.traefik.yml"))["services"]["rtpengine"]["environment"]
+check(all(r_env[k] == c_env[k] for k in ("SIP_GW_NAME", "SIP_PUBLIC_DOMAIN", "SIP_PUBLIC_IP")), "rtpengine: wie docker-compose.traefik.yml")
 check("traefik" in neu["volumes"], "Volume traefik vorhanden")
 k_env = neu["services"]["kamailio"]["environment"]
 check(k_env["SIP_GW_NAME"] == "${SIP_GW_NAME:-}" and k_env["SIP_PUBLIC_DOMAIN"] == "${SIP_PUBLIC_DOMAIN:-}",
