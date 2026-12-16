@@ -111,6 +111,7 @@ Das 8845 abonniert je Leitung `Event: dialog`. Der Prüfstand (`/dialog/<zustand
   `dialogid` aus der Meldung (aus Sicht des Telefons: `localtag` = remote-tag, `remotetag` = local-tag). Danach wartet es
   auf die Anlage; die gewählten Ziffern danach (22) waren ein neuer Anruf. Die Anlage müsste den REFER annehmen und das
   Gespräch per AMI zum Postfach schicken, oder die Softkey-Datei lässt die Taste weg.
+- Während eines Gesprächs sind die Einstellungen am 8845 ausgegraut (TFTP-Server usw. erst nach dem Auflegen änderbar).
 - „Anruf“ ist der normale Softkey für einen neuen Anruf auf der Leitung.
 - Neustart des Telefons aus der Anlage: `kamcmd tm.t_uac_start NOTIFY <Contact> . . "<From/To/Event: service-control …>" "<action=restart…>"`
   über die bestehende Verbindung von Kamailio geht (16.12.). Direkt geht es nicht, das 8845 öffnet keinen eigenen TCP-Port.
@@ -121,6 +122,22 @@ gehalten, mit Call-ID und Tags des Zweigs Asterisk ↔ Gerät, und schickt die N
 (Record-Route des Abos). „Forts.“ ergibt dann ein INVITE mit Replaces auf den Zweig des haltenden Geräts. Das nimmt
 Asterisk schon heute an (Übernehmen App ↔ App). Zu prüfen: Kamailio lässt das INVITE an `<anrufer>` mit Replaces nicht
 nach draußen laufen (heute: Replaces nur auf Gespräche derselben Nummer), Aufschalten weglassen oder per ConfBridge, iDivert per AMI oder weglassen.
+
+## ATA192 und 6901 (16.12. abends, begonnen)
+
+Beide laufen mit der Firmware für CUCM/CME (ATA190-1.2.2, SIP6901 9.3.1) und holen eine `cnf.xml` wie das 8845. Die
+Dateien der CME (`flash:/its/…`) passen als Vorlage: Server, Port 5062, Leitung (Nummer, Anmeldename, Kennwort), Voicemail
+`*98` ersetzt, Telefonbuch- und Dienste-URLs geleert. Ersetzen nur innerhalb `<sipLines>`, `<name>` steht auch bei NTP,
+Diensten und Sprachen.
+
+- ATA192: jeder Port ein eigenes Gerät, `ATA<MAC>` und für Port 2 `ATA<MAC ohne die ersten zwei Ziffern>01`, je eigene
+  Anmeldung (kein gemeinsamer Anmeldename wie bei den Leitungen des 8845). Holt per TFTP (nicht HTTP 6970),
+  `CTLSEP…tlv` fehlt ohne Folgen, `SIP_Germany/g3-tones.xml` fehlt (Töne vermutlich Standard). Beide Ports angemeldet
+  über UDP 5062 (`LABata1` 22, `LABata2` 23), Nachrichtenanzeige geschickt. Gespräche noch nicht geprüft.
+- 6901: Datei liegt bereit (`LAB6901`, 23, Shared Line mit ATA-Port 2). Ohne Display nur per DHCP-Option 150 umzustellen,
+  noch nicht gemacht.
+- Testaufbau: Der Prüfstand läuft auf dem Rechner der Testanlage nur als TFTP/HTTP-Server (`~/cisco`, als root wegen
+  Port 69), das 8845 hat dort seinen alternativen TFTP-Server.
 
 ## Offen
 1. Mehrere Leitungen: ein Anmeldename für mehrere Nummern in Kamailio (und cme-web: Gerät mit Leitungen).
