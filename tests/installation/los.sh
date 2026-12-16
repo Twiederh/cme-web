@@ -1,7 +1,7 @@
 #!/bin/sh
 # Ende-zu-Ende-Test der Installation (installation/install.sh, Dienste-Agent): Images aus dem Repo bauen, in eine
 # eigene Registry schieben, install.sh in einem leeren Debian-12-„Server“ mit eigenem dockerd (privilegiert) laufen
-# lassen und die Abläufe I1–I12 fahren (tests/installation/ablaeufe.py, von außen tests/installation/pruefer.py).
+# lassen und die Abläufe I1–I13 fahren (tests/installation/ablaeufe.py, von außen tests/installation/pruefer.py).
 # Braucht Docker, kein GitHub; aus dem Internet nur die festen Images von Traefik und Pebble (Docker Hub, ghcr.io).
 #   tests/installation/los.sh            alles, danach wegräumen
 #   BLEIBT=1 tests/installation/los.sh   danach stehen lassen (wegräumen: tests/installation/los.sh --weg)
@@ -9,10 +9,13 @@
 # Versionen: „alt“, „neu“ (cme-web mit Label cmeinst.version=neu) und „kaputt“ (cme-web ändert Daten, endet mit
 # Exit 1 und hat kein tar, tests/installation/kaputt/), als
 # Image-Tags je ein fester 40-stelliger SHA. Protokolle: $LOGS (Standard /tmp/cmeinst).
-# Festes Netz 172.28.250.0/24 (Registry .2, Server .3, Pebble .4, pebble-challtestsrv .5, Prüfer .9): Gibt es auf dem
+# Festes Netz 172.28.250.0/24 (Registry .2, Server .3, Pebble .4, pebble-challtestsrv .5, zentraler Push-Dienst .6,
+# APNs-Attrappe .7, Prüfer .9): Gibt es auf dem
 # Rechner schon ein Docker-Netz oder eine Route in diesem Bereich, scheitert `docker network create` – dann NETZ unten
 # ändern. Zertifikate (I10) stellt Pebble aus (Test-CA, tests/installation/pebble/); challtestsrv löst jeden Namen,
 # also auch $NAME, auf den Server auf. Der Prüfer liegt im äußeren Netz und gilt für die Anlage als öffentlich.
+# I13: zentraler Push-Dienst (cmeinst-zentrale, Image des Relays mit RELAY_ROLLE=zentral, Test-.p8 im Volume
+# cmeinst-zentrale) schickt an die APNs-Attrappe (cmeinst-apns, tests/installation/apns_attrappe.py) statt an Apple.
 cd "$(dirname "$0")/../.." || exit 1
 LOGS=${LOGS:-/tmp/cmeinst}
 NETZ=172.28.250
@@ -20,6 +23,8 @@ REGISTRY=$NETZ.2:5000          # so sehen Server und Anlage die Registry
 SERVER=$NETZ.3
 PEBBLE_IP=$NETZ.4
 DNS_IP=$NETZ.5
+ZENTRALE_IP=$NETZ.6
+APNS_IP=$NETZ.7
 PRUEFER_IP=$NETZ.9
 NAME=anlage.test
 TRAEFIK=traefik:v3.3.5                      # wie in installation/docker-compose.yml
@@ -32,9 +37,10 @@ BILDER="web:cme-web voicemail:cme-voicemail kamailio:cme-kamailio rtpengine:cme-
 
 # Standard-Aufräumen behält die gebauten cmeinst-*-Images als Cache für den nächsten Lauf, --weg entfernt auch sie.
 weg() {
-    docker rm -f cmeinst-server cmeinst-registry cmeinst-pruefer cmeinst-pebble cmeinst-challtestsrv >/dev/null 2>&1
+    docker rm -f cmeinst-server cmeinst-registry cmeinst-pruefer cmeinst-pebble cmeinst-challtestsrv \
+        cmeinst-zentrale cmeinst-apns >/dev/null 2>&1
     docker network rm cmeinst-netz >/dev/null 2>&1
-    docker volume rm cmeinst-server-docker cmeinst-registry-daten cmeinst-pebble >/dev/null 2>&1
+    docker volume rm cmeinst-server-docker cmeinst-registry-daten cmeinst-pebble cmeinst-zentrale >/dev/null 2>&1
     docker rmi cmeinst-neu:web cmeinst-kaputt:web >/dev/null 2>&1
     return 0
 }
@@ -75,6 +81,24 @@ docker run -d --name cmeinst-pebble --network cmeinst-netz --ip "$PEBBLE_IP" \
     -e PEBBLE_VA_NOSLEEP=1 -e PEBBLE_VA_ALWAYS_VALID=0 -e PEBBLE_WFE_NONCEREJECT=0 \
     -v cmeinst-pebble:/zert:ro -v "$PWD/tests/installation/pebble/pebble.json:/pebble.json:ro" \
     "$PEBBLE_BILD" -config /pebble.json -dnsserver "$DNS_IP:8053" >/dev/null || exit 1
+# Zentraler Push-Dienst (I13) mit Test-APNs-Schlüssel (EC P-256, hier erzeugt) und der Attrappe statt Apple;
+# RELAY_PROXY_NETZE leer: kein X-Forwarded-For, die Ports prüft er an der Adresse der Verbindung (Server)
+docker run --rm -v cmeinst-zentrale:/data --entrypoint python3 cmeinst-relay -c '
+import os
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+os.makedirs("/data/apns", exist_ok=True)
+pem = ec.generate_private_key(ec.SECP256R1()).private_bytes(serialization.Encoding.PEM,
+    serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+fd = os.open("/data/apns/AuthKey.p8", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+os.write(fd, pem)
+os.close(fd)' || { echo "Test-Schlüssel für die Zentrale gescheitert"; exit 1; }
+docker run -d --name cmeinst-apns --network cmeinst-netz --ip "$APNS_IP" -v "$PWD/tests/installation:/test:ro" \
+    --entrypoint python3 cmeinst-relay -u /test/apns_attrappe.py >/dev/null || exit 1
+docker run -d --name cmeinst-zentrale --network cmeinst-netz --ip "$ZENTRALE_IP" -v cmeinst-zentrale:/data \
+    -e RELAY_ROLLE=zentral -e RELAY_HTTP_HOST=0.0.0.0 -e RELAY_HTTP_PORT=8093 -e RELAY_DATA_DIR=/data \
+    -e APNS_TEAM_ID=TESTTEAM01 -e APNS_KEY_ID=TESTKEY001 -e APNS_KEY_PATH=/data/apns/AuthKey.p8 \
+    -e APNS_URL="http://$APNS_IP:8443" -e RELAY_PROXY_NETZE= cmeinst-relay >/dev/null || exit 1
 docker run -d --privileged --init --name cmeinst-server --hostname cmeinst-server --network cmeinst-netz --ip "$SERVER" \
     -e DOCKER_REGISTRY="$REGISTRY" -v cmeinst-server-docker:/var/lib/docker -v cmeinst-pebble:/pebble:ro \
     -v "$PWD/installation:/installation:ro" -v "$PWD/tests/installation:/test:ro" -v "$PWD/tests/anlage:/anlage:ro" \
@@ -115,9 +139,10 @@ docker exec -e ALT="$ALT" -e NEU="$NEU" -e KAPUTT="$KAPUTT" -e ZIEL="$REGISTRY/t
     || { echo "Push in die Registry gescheitert"; tail -5 "$LOGS/push.log"; exit 1; }
 echo "vorbereitet nach $(($(date +%s) - beginn)) s"
 
-ablaeufe() {
-    docker exec -e ALT="$ALT" -e NEU="$NEU" -e KAPUTT="$KAPUTT" -e REGISTRY="$REGISTRY" -e NAME="$NAME" \
-        -e TRAEFIK_BILD="$REGISTRY/$TRAEFIK" -e PEBBLE="https://$PEBBLE_IP:14000/dir" cmeinst-server \
+ablaeufe() {    # stdin geht an ablaeufe.py (I13: Schlüssel der Zentrale)
+    docker exec -i -e ALT="$ALT" -e NEU="$NEU" -e KAPUTT="$KAPUTT" -e REGISTRY="$REGISTRY" -e NAME="$NAME" \
+        -e TRAEFIK_BILD="$REGISTRY/$TRAEFIK" -e PEBBLE="https://$PEBBLE_IP:14000/dir" \
+        -e ZENTRALE="http://$ZENTRALE_IP:8093" -e APNS_ATTRAPPE="http://$APNS_IP:8443" cmeinst-server \
         python3 -u /test/ablaeufe.py "$@"
 }
 # Prüfer: anderer Rechner im äußeren Netz (öffentliche Adresse für die Anlage)
@@ -126,7 +151,7 @@ pruefer() {     # pruefer <entrypoint> <argumente …>
     docker run --rm -i --name cmeinst-pruefer --network cmeinst-netz --ip "$PRUEFER_IP" -e SERVER="$SERVER" \
         -v "$PWD/tests/installation:/test:ro" --entrypoint "$e" cmeinst-server "$@"
 }
-ablaeufe
+ablaeufe </dev/null
 rc=$?
 
 if [ "$rc" = 0 ]; then
@@ -140,18 +165,30 @@ if [ "$rc" = 0 ]; then
     fi
 fi
 [ "$rc" = 0 ] && { pruefer python3 -u /test/pruefer.py i9 || rc=1; }
-[ "$rc" = 0 ] && { ablaeufe i10 || rc=1; }
+[ "$rc" = 0 ] && { ablaeufe i10 </dev/null || rc=1; }
 if [ "$rc" = 0 ]; then
     # Zustand (Passwort, TOTP-Geheimnis) per stdin, nicht auf der Kommandozeile
     docker exec cmeinst-server cat /tmp/cmeinst-zustand.json | pruefer python3 -u /test/pruefer.py i11 || rc=1
-    [ "$rc" = 0 ] && { ablaeufe i11_nach || rc=1; }
+    [ "$rc" = 0 ] && { ablaeufe i11_nach </dev/null || rc=1; }
 fi
-[ "$rc" = 0 ] && { ablaeufe i12 || rc=1; }
+[ "$rc" = 0 ] && { ablaeufe i12 </dev/null || rc=1; }
+if [ "$rc" = 0 ]; then
+    # I13: Schlüssel der Installation von der Zentrale (Kommandozeile), per stdin an den Ablauf; danach sperren
+    neu=$(docker exec cmeinst-zentrale python3 relay.py installation neu I13) || { echo "✗ I13: installation neu: $neu"; rc=1; }
+    zid=$(printf '%s\n' "$neu" | sed -n 's/^Installation \([0-9a-f]\{8\}\) angelegt\.$/\1/p')
+    [ "$rc" = 0 ] && { printf '%s\n' "$neu" | sed -n 's/^Schlüssel: //p' | ablaeufe i13 || rc=1; }
+    if [ "$rc" = 0 ]; then
+        docker exec cmeinst-zentrale python3 relay.py installation sperren "$zid" >/dev/null \
+            || { echo "✗ I13: Installation $zid nicht gesperrt"; rc=1; }
+        [ "$rc" = 0 ] && { ablaeufe i13_gesperrt </dev/null || rc=1; }
+    fi
+fi
 
 if [ "$rc" != 0 ]; then
     docker exec cmeinst-server sh -c 'docker compose -p cme --project-directory /opt/cme-anlage logs --no-color --timestamps; cat /tmp/install-*.log' \
         >"$LOGS/dienste.log" 2>&1
     docker logs cmeinst-pebble >"$LOGS/pebble.log" 2>&1
+    docker logs cmeinst-zentrale >"$LOGS/zentrale.log" 2>&1
     echo "Protokoll der Dienste und von install.sh: $LOGS/dienste.log"
     echo "FEHLER nach $(($(date +%s) - beginn)) s"
 else

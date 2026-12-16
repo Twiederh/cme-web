@@ -8,8 +8,14 @@ die Netz-Seite prüft los.sh von einem anderen Container aus), I9 vorbereiten (V
 Dann prüft los.sh I9 von außen (tests/installation/pruefer.py) und ruft `ablaeufe.py i10` auf: I10 Zertifikat per
 HTTP-01, I11 vorbereiten (zweiter Faktor, Verwaltung von außen an); zuletzt I11 von außen und `ablaeufe.py i12`:
 I12 Einrichtungsassistent bis zum Echotest (Test-Telefon aus tests/anlage/sipclient.py, im Server unter /anlage).
+Zuletzt I13 Push über den zentralen Push-Dienst: `ablaeufe.py i13` (stdin: Schlüssel, den los.sh von der Zentrale
+holt), dann sperrt los.sh die Installation und ruft `ablaeufe.py i13_gesperrt` auf. Umgebung dafür: ZENTRALE (Adresse
+des Dienstes), APNS_ATTRAPPE (tests/installation/apns_attrappe.py).
 Zwischen den Aufrufen liegt der Stand in ZUSTAND (eigenes Passwort, Geheimnis des zweiten Faktors; nur im Test).
 """
+import base64
+import hashlib
+import http.client
 import http.cookiejar
 import json
 import os
@@ -17,11 +23,14 @@ import re
 import secrets
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
 ZIEL = Path("/opt/cme-anlage")
@@ -593,6 +602,9 @@ def i11_vorbereiten(web, eigen):
 # -- B3: Einrichtungsassistent ----------------------------------------------------------------------------------
 
 SETUP_ZEILEN = ["einrichtung", "cert", "dns", "ports", "leitung", "notruf", "push", "smtp", "agent", "platz"]
+# mit Schlüssel für den zentralen Push-Dienst (I13) kommt dessen Zeile nach "push" dazu
+SETUP_ZEILEN_ZENTRALE = SETUP_ZEILEN[:SETUP_ZEILEN.index("push") + 1] + ["push_zentrale"] + \
+    SETUP_ZEILEN[SETUP_ZEILEN.index("push") + 1:]
 
 
 def i12(web, eigen):
@@ -688,12 +700,219 @@ def i12(web, eigen):
             "GET / → 200")
 
 
+# -- B4: zentraler Push-Dienst ----------------------------------------------------------------------------------
+
+ZENTRALE = os.environ.get("ZENTRALE", "")
+APNS_ATTRAPPE = os.environ.get("APNS_ATTRAPPE", "")
+ANRUFER = "Jörg"
+ANRUFER_URI = "sip:+4969123456789@anlage.test"
+
+
+def env_setzen(schluessel, wert):
+    """Eine Zeile in .env setzen (von Hand wie ein Betreiber; der Agent darf PUSH_ZENTRALE_URL nicht ändern)"""
+    zeilen = [z for z in (ZIEL / ".env").read_text().splitlines() if not z.startswith(schluessel + "=")]
+    (ZIEL / ".env").write_text("\n".join(zeilen + [f"{schluessel}={wert}"]) + "\n")
+
+
+def compose(*args):
+    return befehl(["docker", "compose", "-p", "cme", "--project-directory", str(ZIEL), "-f",
+                   str(ZIEL / "docker-compose.yml"), *args], frist=600)
+
+
+def setup_zeilen(web):
+    s, d = web.ruf("GET", "/api/setup")
+    return s, [z["id"] for z in d.get("rows", [])], {z["id"]: z for z in d.get("rows", [])}
+
+
+def https_client(pfad, app_schluessel):
+    """GET über Traefik (443) mit dem Namen aus I10 (SNI und Host), wie die App von unterwegs: (Status, JSON)"""
+    kontext = ssl.create_default_context()
+    kontext.check_hostname = False
+    kontext.verify_mode = ssl.CERT_NONE         # Zertifikat von Pebble, geprüft in I10
+    verbindung = http.client.HTTPSConnection(NAME, 443, timeout=20, context=kontext)
+    verbindung.sock = kontext.wrap_socket(socket.create_connection((env()["HOST_IP"], 443), timeout=20),
+                                          server_hostname=NAME)
+    try:
+        verbindung.request("GET", pfad, headers={"Authorization": f"Bearer {app_schluessel}"})
+        a = verbindung.getresponse()
+        return a.status, _json(a.read())
+    finally:
+        verbindung.close()
+
+
+def push_wie_kamailio(token, call_id, instanz):
+    """GET 127.0.0.1:8092/push im Relay wie Kamailio (route PUSH mit WITH_ASTERISK, App mit cme-enc=1):
+    (Status, JSON)"""
+    q = urllib.parse.urlencode({
+        "pn-prid": f"{token}:voip", "app-id": "de.wiederhol.cmephone.voip", "pn-provider": "apns",
+        "call-id": call_id, "from-uri": ANRUFER_URI, "from-name-hex": f'"{ANRUFER}"'.encode().hex(),
+        "uid": f"<urn:uuid:{instanz}>", "video": "0", "enc": "1"})
+    skript = ("import sys, urllib.request, urllib.error\n"
+              "try:\n"
+              "    a = urllib.request.urlopen('http://127.0.0.1:8092/push?' + sys.argv[1], timeout=15)\n"
+              "    print(a.status, a.read().decode())\n"
+              "except urllib.error.HTTPError as e:\n"
+              "    print(e.code, e.read().decode())\n")
+    rc, out = befehl(["docker", "exec", "cme-anlage-relay", "python3", "-c", skript, q], frist=60)
+    if rc != 0:
+        raise Gescheitert(f"I13: Push im Relay nicht abgesetzt: {out}")
+    status, _, text = out.strip().splitlines()[-1].partition(" ")
+    return int(status), _json(text.encode())
+
+
+def attrappe():
+    with urllib.request.urlopen(APNS_ATTRAPPE + "/empfangen", timeout=10) as a:
+        return json.loads(a.read())
+
+
+def entschluesseln(schluessel_b64, call_id, enc):
+    """AES-256-GCM wie die App (CryptoKit SealedBox.combined), mit cryptography im Image des Relays, unabhängig von
+    pushenc.py. Schlüssel, AAD und enc per stdin."""
+    skript = ("import base64, json, sys\n"
+              "from cryptography.hazmat.primitives.ciphers.aead import AESGCM\n"
+              "e = json.load(sys.stdin)\n"
+              "roh = base64.b64decode(e['enc'])\n"
+              "klar = AESGCM(base64.b64decode(e['key'])).decrypt(roh[:12], roh[12:], e['aad'].encode())\n"
+              "print(klar.decode())\n")
+    r = subprocess.run(["docker", "exec", "-i", "cme-anlage-relay", "python3", "-c", skript],
+                       input=json.dumps({"key": schluessel_b64, "aad": call_id, "enc": enc}),
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise Gescheitert(f"I13: enc lässt sich mit push_key nicht entschlüsseln: {r.stderr[-500:]}")
+    return json.loads(r.stdout.strip().splitlines()[-1])
+
+
+def i13(web, eigen, schluessel):
+    pruefe(bool(ZENTRALE and APNS_ATTRAPPE), "I13", "ZENTRALE oder APNS_ATTRAPPE fehlt in der Umgebung")
+    pruefe(re.fullmatch(r"cpz1\.[0-9a-f]{8}\.[A-Za-z0-9_-]{43}", schluessel) is not None, "I13",
+           "kein Schlüssel der Zentrale auf stdin")
+    env_setzen("PUSH_ZENTRALE_URL", ZENTRALE)
+    rc, out = compose("up", "-d", "--no-deps", "relay", "web")
+    pruefe(rc == 0, "I13", f"up -d relay web: {out[-2000:]}")
+    for c in ("cme-anlage-relay", "cme-anlage-web"):
+        pruefe(env_von(c).get("PUSH_ZENTRALE_URL") == ZENTRALE, "I13", f"{c} ohne PUSH_ZENTRALE_URL={ZENTRALE}")
+    pruefe(warten(web.gesund, 180), "I13", "/healthz nach dem Neuerzeugen")
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I13", f"Anmeldung: {s} {d}")
+    s, d = web.ruf("PUT", "/api/push-zentrale", {"schluessel": schluessel})
+    pruefe(s == 200 and d.get("gesetzt") is True and d.get("name") == "I13" and schluessel not in json.dumps(d),
+           "I13", f"Schlüssel eintragen: {s} {d}")
+    stand = {}
+
+    def zeilen_ok():
+        s, ids, z = setup_zeilen(web)
+        stand.update(status=s, ids=ids, push=z.get("push"), push_zentrale=z.get("push_zentrale"))
+        return (s == 200 and ids == SETUP_ZEILEN_ZENTRALE and z["push"]["state"] == "ok"
+                and z["push_zentrale"]["state"] == "ok")
+    pruefe(warten(zeilen_ok, 10, takt=1), "I13", f"/api/setup mit Schlüssel: {stand}")
+    schritt("I13", f"PUSH_ZENTRALE_URL={ZENTRALE} in .env, Schlüssel eingetragen (Name I13), /api/setup: "
+            f"{len(stand['ids'])} Zeilen, push und push_zentrale ok")
+
+    # Ports von außen: die Wache lässt sie beim nächsten Durchlauf (alle 30 s) von der Zentrale prüfen
+    ports = {}
+
+    def geprueft():
+        ports.update(setup_zeilen(web)[2].get("ports") or {})
+        return ports.get("state") in ("ok", "warn")
+    pruefe(warten(geprueft, 45, takt=3), "I13", f"Zeile ports nicht geprüft: {ports}")
+    pruefe(ports["state"] == "ok", "I13", f"Zeile ports: {ports}")
+    schritt("I13", f"Ports von außen über die Zentrale: {ports['detail']}")
+
+    # Push-Schlüssel der App: nur über TLS (Traefik, https) und mit Instanz
+    s, d = web.ruf("GET", "/api/phoneapp")
+    pruefe(s == 200 and d.get("token"), "I13", f"App-Schlüssel: {s}")
+    app_schluessel = d["token"]
+    instanz = str(uuid.uuid4())
+    s, info = https_client(f"/client/v1/info?ext=21&device=EINapp&instance={instanz}&tls=1", app_schluessel)
+    pruefe(s == 200 and info.get("push_key"), "I13", f"/client/v1/info über {NAME}: {s} {sorted(info)}")
+    push_key = info["push_key"]
+    pruefe(len(base64.b64decode(push_key)) == 32
+           and info.get("push_key_id") == hashlib.sha256(base64.b64decode(push_key)).hexdigest()[:8], "I13",
+           f"push_key/push_key_id passen nicht: {info.get('push_key_id')}")
+    r = urllib.request.Request(f"{web.basis}/client/v1/info?ext=21&device=EINapp&instance={instanz}&tls=1",
+                               headers={"Authorization": f"Bearer {app_schluessel}"})
+    with urllib.request.urlopen(r, timeout=20) as a:
+        s, ohne = a.status, _json(a.read())
+    pruefe(s == 200 and "push_key" not in ohne and ohne.get("push_key_id") == info["push_key_id"], "I13",
+           f"über HTTP (WEB_PORT): {s} {sorted(ohne)} (erwartet: push_key_id, kein push_key)")
+    schritt("I13", f"push_key über https://{NAME}/client/v1/info (32 Byte, ID {info['push_key_id']}), über HTTP nicht")
+
+    # Anruf: Kamailio fragt den Relay, der verschlüsselt und an die Zentrale weiterreicht, die an „APNs“
+    token = secrets.token_hex(32)
+    call_id = f"i13-{secrets.token_hex(8)}@anlage.test"
+    vorher = len(attrappe())
+    stand = {}
+
+    def push_zugestellt():
+        # geraete.json schreibt cme-web beim Abruf von /client/v1/info; der Relay liest sie bei neuer mtime
+        stand["antwort"] = push_wie_kamailio(token, call_id, instanz)
+        return stand["antwort"] == (200, {"delivered": "zentrale"})
+    pruefe(warten(push_zugestellt, 15, takt=3), "I13", f"Push über die Zentrale: {stand.get('antwort')}")
+    neu = [x for x in attrappe()[vorher:] if x["token"] == token]
+    pruefe(len(neu) == 1, "I13", f"Attrappe: {len(neu)} Pushes an den Token statt 1")
+    p = neu[0]
+    pruefe(p["kopf"]["apns-push-type"] == "voip" and p["kopf"]["apns-topic"] == "de.wiederhol.cmephone.voip"
+           and p["jwt"], "I13", f"Kopfzeilen bei APNs: {p['kopf']}, JWT {p['jwt']}")
+    roh = p["koerper"]
+    for spur in (ANRUFER, json.dumps(ANRUFER)[1:-1], ANRUFER.encode().hex(), ANRUFER_URI, "4969123456789"):
+        pruefe(spur not in roh, "I13", f"Klartext des Anrufers ({spur!r}) im Push an APNs: {roh[:400]}")
+    k = json.loads(roh)
+    pruefe(k.get("enc") and k.get("display-name") == "" and k.get("from-uri") == ""
+           and k["aps"]["loc-args"] == [""] and k["aps"]["call-id"] == call_id
+           and k["aps"]["uuid"] == f"<urn:uuid:{instanz}>", "I13", f"Push an APNs: {roh[:400]}")
+    klar = entschluesseln(push_key, call_id, k["enc"])
+    pruefe(klar == {"display-name": ANRUFER, "from-uri": ANRUFER_URI}, "I13", f"entschlüsselt: {klar}")
+    ZUSTAND.write_text(json.dumps({**json.loads(ZUSTAND.read_text()),
+                                   "i13": {"token": token, "instanz": instanz, "pushes": len(attrappe())}}))
+    schritt("I13", f"Push wie Kamailio → Relay → Zentrale → Attrappe: delivered=zentrale, ein VoIP-Push, Name und "
+            f"Nummer nur in enc, entschlüsselt mit push_key: {klar['display-name']}")
+
+
+def i13_gesperrt(web, eigen):
+    z = json.loads(ZUSTAND.read_text())["i13"]
+    status, d = push_wie_kamailio(z["token"], f"i13-{secrets.token_hex(8)}@anlage.test", z["instanz"])
+    pruefe(status == 502 and d.get("error") == "zentrale" and d.get("status") == 401, "I13",
+           f"Push nach dem Sperren: {status} {d} statt 502 (Zentrale 401)")
+    pruefe(len(attrappe()) == z["pushes"], "I13", "Attrappe hat nach dem Sperren noch einen Push bekommen")
+    schritt("I13", f"Installation gesperrt: nächster Push {status} (Zentrale {d.get('status')}), nichts bei APNs")
+
+    # Gesundheit ist nicht der Schlüssel: neue Wache (cme-web neu gestartet) prüft /health → weiter ok
+    start = inspect("cme-anlage-web", "{{.State.StartedAt}}")
+    rc, out = befehl(["docker", "restart", "cme-anlage-web"], frist=120)
+    pruefe(rc == 0 and inspect("cme-anlage-web", "{{.State.StartedAt}}") != start, "I13", f"Neustart cme-web: {out}")
+    pruefe(warten(web.gesund, 180), "I13", "/healthz nach dem Neustart")
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I13", f"Anmeldung nach dem Neustart: {s} {d}")
+    stand = {}
+
+    def geprueft():
+        s, d = web.ruf("GET", "/api/push-zentrale")
+        stand.update(d.get("zustand") or {})
+        return s == 200 and d.get("gesetzt") is True and stand.get("ok") is not None
+    pruefe(warten(geprueft, 60, takt=2), "I13", f"Wache prüft nach dem Neustart nicht: {stand}")
+    s, ids, zeilen = setup_zeilen(web)
+    pruefe(s == 200 and ids == SETUP_ZEILEN_ZENTRALE and zeilen["push_zentrale"]["state"] == "ok"
+           and zeilen["push"]["state"] == "ok", "I13",
+           f"/api/setup nach dem Sperren: {ids} push={zeilen.get('push')} push_zentrale={zeilen.get('push_zentrale')}")
+    schritt("I13", "nach dem Sperren und erneuter Prüfung der Wache: push und push_zentrale weiter ok "
+            "(Gesundheit der Zentrale, nicht der Schlüssel)")
+
+
 def main():
     beginn = time.monotonic()
     teil = sys.argv[1] if len(sys.argv) > 1 else ""
     try:
         if teil == "i11_nach":
             i11_nach()
+            return 0
+        if teil == "i13":
+            schluessel = sys.stdin.readline().strip()
+            i13(Web(), json.loads(ZUSTAND.read_text())["passwort"], schluessel)
+            print(f"Ablauf I13 (bis zum Sperren) grün nach {time.monotonic() - beginn:.0f} s", flush=True)
+            return 0
+        if teil == "i13_gesperrt":
+            i13_gesperrt(Web(), json.loads(ZUSTAND.read_text())["passwort"])
+            print(f"Ablauf I13 (gesperrt) grün nach {time.monotonic() - beginn:.0f} s", flush=True)
             return 0
         if teil == "i12":
             i12(Web(), json.loads(ZUSTAND.read_text())["passwort"])
