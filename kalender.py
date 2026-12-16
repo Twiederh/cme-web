@@ -121,3 +121,87 @@ def termin_bis(intervalle_, jetzt):
         if a <= jetzt < b:
             return b
     return None
+
+
+# ---- Abruf (ICS per GET, CalDAV per REPORT) ---------------------------------
+ABRUF_ZEITLIMIT = 15
+MAX_BYTES = 20 * 1024 * 1024
+_REPORT = (
+    '<?xml version="1.0" encoding="utf-8"?>'
+    '<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+    '<d:prop><c:calendar-data/></d:prop>'
+    '<c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT">'
+    '<c:time-range start="%s" end="%s"/>'
+    '</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>')
+
+
+def _utc(t):
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _pruefe_status(r):
+    code = getattr(r, "status_code", 0)
+    if code in (401, 403):
+        raise KalenderFehler("Anmeldung abgelehnt (%d)" % code)
+    if code == 404:
+        raise KalenderFehler("Nicht gefunden (404)")
+    if not 200 <= code < 300:
+        raise KalenderFehler("Fehler %s" % code)
+    if len(r.content or b"") > MAX_BYTES:
+        raise KalenderFehler("Kalender zu groß")
+
+
+def _caldav_zusammen(xml_bytes):
+    """Alle calendar-data eines multistatus zu einem VCALENDAR."""
+    import re
+    import xml.etree.ElementTree as ET
+    try:
+        wurzel = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        raise KalenderFehler("Kein Kalender") from None
+    if not wurzel.tag.lower().endswith("multistatus"):
+        raise KalenderFehler("Kein Kalender")
+    teile, gesehen = [], set()
+    for el in wurzel.iter():
+        if not el.tag.endswith("}calendar-data") or not (el.text or "").strip():
+            continue
+        text = el.text.replace("\r\n", "\n")
+        m = re.search(r"BEGIN:VCALENDAR\n(.*)END:VCALENDAR", text, re.S)
+        if not m:
+            continue
+        inner = re.sub(r"^(VERSION|PRODID|CALSCALE|METHOD):.*\n", "", m.group(1), flags=re.M)
+        # gleiche Zeitzonendefinitionen nur einmal
+        for tz in re.findall(r"BEGIN:VTIMEZONE\n.*?END:VTIMEZONE\n", inner, re.S):
+            if tz in gesehen:
+                inner = inner.replace(tz, "", 1)
+            else:
+                gesehen.add(tz)
+        teile.append(inner)
+    return ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//cme-web//Besetztanzeige//DE\r\n"
+            + "".join(teile) + "END:VCALENDAR\r\n").replace("\n", "\r\n").replace("\r\r\n", "\r\n").encode()
+
+
+def holen(quelle, klartext_url, kennwort, von, bis, http=None):
+    """Ruft den Kalender ab und gibt ICS-Bytes zurück. Fehler: KalenderFehler mit kurzem Text
+    (ohne URL, Benutzer oder Kennwort)."""
+    import requests
+    http = http or requests
+    auth = (quelle.get("benutzer") or "", kennwort or "") if quelle.get("benutzer") else None
+    try:
+        if quelle.get("art") == "caldav":
+            r = http.request("REPORT", klartext_url, data=(_REPORT % (_utc(von), _utc(bis))).encode(),
+                             headers={"Depth": "1", "Content-Type": "application/xml; charset=utf-8"},
+                             auth=auth, timeout=ABRUF_ZEITLIMIT)
+            _pruefe_status(r)
+            return _caldav_zusammen(r.content)
+        r = http.get(klartext_url, auth=auth, timeout=ABRUF_ZEITLIMIT)
+        _pruefe_status(r)
+        if b"BEGIN:VCALENDAR" not in (r.content or b""):
+            raise KalenderFehler("Kein Kalender")
+        return r.content
+    except KalenderFehler:
+        raise
+    except requests.Timeout:
+        raise KalenderFehler("Zeitüberschreitung") from None
+    except requests.RequestException:
+        raise KalenderFehler("Nicht erreichbar") from None

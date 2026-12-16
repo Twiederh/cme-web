@@ -5,13 +5,18 @@ Kalender) melden hier ihre Kanäle und Termine, die Apps holen `liste()`.
 Zustände: frei, klingelt, spricht, gehalten, termin, unbekannt.
 Von Terminen wird nur „bis“ gespeichert, nie Titel, Ort oder Teilnehmer.
 """
+import copy
 import os
 import logging
+import random
 import re
+import secrets
 import threading
 import time
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 ZUSTAENDE = ("frei", "klingelt", "spricht", "gehalten", "termin", "unbekannt")
@@ -20,6 +25,9 @@ GESPRAECHSZUSTAENDE = ("klingelt", "spricht", "gehalten")
 GESPRAECHSQUELLEN = ("ami", "cme")
 VORRANG = {"spricht": 3, "gehalten": 2, "klingelt": 1}
 NUMMERN_TTL = 60.0
+KALENDER_TAKT = 300.0
+KALENDER_VERSATZ = 60.0
+KALENDER_PARALLEL = 4
 log = logging.getLogger("praesenz")
 
 
@@ -66,6 +74,12 @@ class Praesenz:
         self._nr_cache: list[dict] = []
         self._nr_zeit: float | None = None
         self._schnappschuss: dict | None = None
+        self.http = None  # None: requests (Tests setzen einen Fake)
+        self._kal_status: dict[tuple[str, str], dict] = {}
+        self._kal_faellig: dict[tuple[str, str], float] = {}
+        self._kal_laeuft: set[tuple[str, str]] = set()
+        self._kal_pool = ThreadPoolExecutor(max_workers=KALENDER_PARALLEL, thread_name_prefix="kalender")
+        self._kal_stop = threading.Event()
         self._schnappschuss = self._aufnahme()
 
     # ---- Nummern -----------------------------------------------------
@@ -215,7 +229,7 @@ class Praesenz:
             fest = bool(self._admin(d, nummer).get("unsichtbar_fest"))
             return {"unsichtbar": bool(a["unsichtbar"]) or fest, "unsichtbar_fest": fest,
                     "aus": list(a["aus"]), "reihenfolge": list(a["reihenfolge"]),
-                    "kalender": a["kalender"]}
+                    "kalender": copy.deepcopy(a["kalender"])}
 
     def setze_unsichtbar(self, nummer: str, an: bool) -> None:
         with self._lock:
@@ -260,6 +274,161 @@ class Praesenz:
             self.db.put("praesenz", d)
             g = self._pruefen()
         self._melden(g)
+
+    # ---- Kalender: Quellen, Abruf -------------------------------------
+    def _eigene_mails(self, nummer: str) -> set[str]:
+        n = normal(nummer)
+        try:
+            users = (self.db.get("cme-users", {}) or {}).get("users", {})
+            return {k.lower() for k, u in users.items()
+                    if "@" in k and any(normal(x) == n for x in (u or {}).get("numbers", []))}
+        except Exception:
+            return set()
+
+    def kalender_quelle_neu(self, nummer: str, art: str, url: str, benutzer: str = "",
+                            kennwort: str = "") -> dict:
+        if art == "geraet":
+            raise ValueError("Quelle nicht unterstützt.")
+        if art not in ("ics", "caldav"):
+            raise ValueError("Unbekannte Art.")
+        url = (url or "").strip()
+        sp = urlsplit(url)
+        erlaubt = ("https", "http") if os.environ.get("KALENDER_HTTP_ERLAUBT") == "1" else ("https",)
+        if sp.scheme not in erlaubt:
+            raise ValueError("Nur https-Links.")
+        if not sp.hostname:
+            raise ValueError("Ungültiger Link.")
+        q = {"id": secrets.token_hex(4), "art": art,
+             "url": self.geheim.zu(url).decode(), "host": sp.hostname,
+             "benutzer": (benutzer or "").strip(),
+             "kennwort": self.geheim.zu(kennwort).decode() if kennwort else ""}
+        with self._lock:
+            d = self._doc()
+            self._anschluss(d, nummer)["kalender"]["quellen"].append(q)
+            self.db.put("praesenz", d)
+        self._kalender_abruf(nummer, q)
+        s = self._kal_status.get((normal(nummer), q["id"])) or {}
+        return {"id": q["id"], "art": art, "host": q["host"], "benutzer": q["benutzer"],
+                "kennwort_gesetzt": bool(q["kennwort"]),
+                "status": "ok" if s.get("ok") else s.get("fehler", "")}
+
+    def kalender_quelle_weg(self, nummer: str, quelle_id: str) -> None:
+        with self._lock:
+            d = self._doc()
+            k = self._anschluss(d, nummer)["kalender"]
+            k["quellen"] = [q for q in k["quellen"] if q.get("id") != quelle_id]
+            self.db.put("praesenz", d)
+            self._kal_status.pop((normal(nummer), quelle_id), None)
+            self._kal_faellig.pop((normal(nummer), quelle_id), None)
+        self.kalender_weg(nummer, quelle_id)
+
+    def setze_schlagworte(self, nummer: str, liste: list[str]) -> None:
+        if len(liste or []) > 30 * 4:
+            raise ValueError("Zu viele Schlagworte.")
+        aus: list[str] = []
+        for w in liste or []:
+            w = str(w).strip()
+            if not w:
+                continue
+            if len(w) > 40:
+                raise ValueError("Schlagwort zu lang (höchstens 40 Zeichen).")
+            if w.lower() not in (x.lower() for x in aus):
+                aus.append(w)
+        if len(aus) > 30:
+            raise ValueError("Höchstens 30 Schlagworte.")
+        with self._lock:
+            d = self._doc()
+            k = self._anschluss(d, nummer)["kalender"]
+            k["schlagworte"] = aus
+            self.db.put("praesenz", d)
+            for q in k["quellen"]:  # neu auswerten: beim nächsten Takt abrufen
+                self._kal_faellig[(normal(nummer), q["id"])] = 0.0
+
+    def kalender_status(self, nummer: str) -> list[dict]:
+        with self._lock:
+            k = self._anschluss(self._doc(), nummer)["kalender"]
+            out = []
+            for q in k["quellen"]:
+                s = self._kal_status.get((normal(nummer), q["id"])) or {}
+                out.append({"id": q["id"], "art": q["art"], "host": q["host"],
+                            "benutzer": q.get("benutzer", ""),
+                            "kennwort_gesetzt": bool(q.get("kennwort")),
+                            "ok": bool(s.get("ok")), "fehler": s.get("fehler", ""),
+                            "stand": s.get("stand")})
+            return out
+
+    def _kalender_abruf(self, nummer: str, q: dict) -> None:
+        """Ein Abruf samt Auswertung; setzt Intervalle und Status. Wirft nie."""
+        import kalender
+        n = normal(nummer)
+        schluessel = (n, q["id"])
+        fehler = ""
+        iv: list[tuple[float, float]] = []
+        try:
+            url = self.geheim.auf(q["url"].encode())
+            if not url:
+                raise kalender.KalenderFehler("Zugangsdaten nicht lesbar")
+            kw = ""
+            if q.get("kennwort"):
+                kw = self.geheim.auf(q["kennwort"].encode())
+                if kw is None:
+                    raise kalender.KalenderFehler("Zugangsdaten nicht lesbar")
+            jetzt = self.uhr()
+            von, bis = jetzt - 3600, jetzt + 86400
+            with self._lock:
+                schlag = list(self._anschluss(self._doc(), n)["kalender"]["schlagworte"])
+            ics = kalender.holen(q, url, kw, von, bis, http=self.http)
+            iv = kalender.intervalle(ics, schlag, self._eigene_mails(n), von, bis)
+        except kalender.KalenderFehler as e:
+            fehler = str(e)
+        except Exception as e:
+            fehler = "Fehler (%s)" % type(e).__name__
+        with self._lock:
+            noch = any(x.get("id") == q["id"] for x in
+                       (self._doc()["anschluesse"].get(n) or {}).get("kalender", {}).get("quellen", []))
+            if not noch:  # inzwischen entfernt
+                return
+            self._kal_status[schluessel] = {"ok": not fehler, "fehler": fehler, "stand": self.uhr()}
+            self._kal_faellig[schluessel] = self.uhr() + KALENDER_TAKT + random.uniform(0, KALENDER_VERSATZ)
+        self.kalender_intervalle(n, q["id"], iv)  # bei Fehler leer
+        log.info("Kalender %s/%s %s: %s", n, q["id"], q["host"], fehler or "ok")
+
+    def _kalender_fertig(self, schluessel) -> None:
+        with self._lock:
+            self._kal_laeuft.discard(schluessel)
+
+    def kalender_lauf(self) -> list:
+        """Reicht fällige Quellen an den Pool (höchstens 4 gleichzeitig) und kehrt sofort zurück."""
+        jetzt = self.uhr()
+        futures = []
+        with self._lock:
+            d = self._doc()
+            alle = [(n, q) for n, a in d["anschluesse"].items()
+                    for q in (a.get("kalender") or {}).get("quellen", [])]
+            for n, q in alle:
+                s = (n, q["id"])
+                if s in self._kal_laeuft:
+                    continue
+                if s not in self._kal_faellig:  # erster Abruf mit Zufallsversatz
+                    self._kal_faellig[s] = jetzt + random.uniform(0, KALENDER_VERSATZ)
+                if self._kal_faellig[s] <= jetzt:
+                    self._kal_laeuft.add(s)
+                    f = self._kal_pool.submit(self._kalender_abruf, n, dict(q))
+                    f.add_done_callback(lambda _f, s=s: self._kalender_fertig(s))
+                    futures.append(f)
+        return futures
+
+    def kalender_starten(self) -> threading.Thread:
+        def lauf():
+            while not self._kal_stop.is_set():
+                try:
+                    self.kalender_lauf()
+                except Exception as e:
+                    log.warning("Kalendertakt fehlgeschlagen (%s)", type(e).__name__)
+                self._kal_stop.wait(5.0)
+        t = threading.Thread(target=lauf, name="kalender-takt", daemon=True)
+        t.start()
+        return t
 
     # ---- Liste -------------------------------------------------------
     def liste(self, ext: str) -> dict:
