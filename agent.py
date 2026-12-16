@@ -47,11 +47,11 @@ from pathlib import Path
 from socketserver import ThreadingMixIn
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
-DIENSTE = ("web", "asterisk", "kamailio", "rtpengine", "relay", "sprache", "recorder", "whisper", "agent")
+DIENSTE = ("web", "asterisk", "kamailio", "rtpengine", "relay", "sprache", "recorder", "whisper", "traefik", "agent")
 MODULE = {"sprache": "sprache", "aufzeichnung": "recorder", "abschrift": "whisper"}
 UMGEBUNG_ERLAUBT = ("SIP_DOMAIN", "CME_PUBLIC_URL", "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD",
-                    "SMTP_FROM", "WHISPER_URL")
-KERN = ("web", "asterisk", "kamailio", "rtpengine", "relay", "agent")   # ohne Profil, laufen immer
+                    "SMTP_FROM", "WHISPER_URL", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN", "VERWALTUNG_NETZE")
+KERN = ("web", "asterisk", "kamailio", "rtpengine", "relay", "traefik", "agent")   # ohne Profil, laufen immer
 VOLUMES = ("config", "softphone", "kamailio", "asterisk", "spool")       # in die Sicherung, Aufnahmen nicht
 BILDER = ("cme-web", "cme-voicemail", "cme-kamailio", "cme-rtpengine", "cme-push-relay", "cme-recorder")
 
@@ -203,6 +203,13 @@ def compose_adresse(sha):
     return f"https://raw.githubusercontent.com/{GITHUB_REPO}/{sha}/installation/docker-compose.yml"
 
 
+def traefik_adresse(sha):
+    q = os.environ.get("CME_QUELLE")
+    if q:
+        return str(Path(q) / sha / "traefik.yml")
+    return f"https://raw.githubusercontent.com/{GITHUB_REPO}/{sha}/installation/traefik/traefik.yml"
+
+
 def versionen(github, registry, bilder, hoechstens=20):
     """Commits auf main, für die alle Images existieren, neueste zuerst: [{"sha","datum","titel"}]."""
     daten = json.loads(github(versionen_adresse()))
@@ -325,6 +332,7 @@ class Agent:
         self.schlafen = schlafen
         self.env_datei = self.ziel / ".env"
         self.compose_datei = self.ziel / "docker-compose.yml"
+        self.traefik_datei = self.ziel / "traefik" / "traefik.yml"
         self.sicherungen = self.ziel / "sicherungen"
         self.ordner = self.ziel / "agent"
         self.auftraege_datei = self.ordner / "auftraege.json"
@@ -525,8 +533,10 @@ class Agent:
         args = ["run", "--rm", "--user", "0"]
         for v in VOLUMES:
             args += ["-v", f"{PROJEKT}_{v}:/q/{v}:ro"]
-        args += ["-v", f"{self.env_datei}:/q/.env:ro", "-v", f"{self.compose_datei}:/q/docker-compose.yml:ro",
-                 "-v", f"{self.sicherungen}:/z", bild, "sh", "-c", SICHERN_SH, "sh", name]
+        args += ["-v", f"{self.env_datei}:/q/.env:ro", "-v", f"{self.compose_datei}:/q/docker-compose.yml:ro"]
+        if self.traefik_datei.is_file():      # fehlt sie (Stand vor B2), würde Docker daraus einen Ordner machen
+            args += ["-v", f"{self.traefik_datei}:/q/traefik.yml:ro"]
+        args += ["-v", f"{self.sicherungen}:/z", bild, "sh", "-c", SICHERN_SH, "sh", name]
         rc2, out = self.docker(args)
         if rc == 0:
             self.docker(self.compose("exec", "-T", "web", "rm", "-f", SICHERUNG_DB))
@@ -547,11 +557,11 @@ class Agent:
             with tarfile.open(datei) as t:
                 for m in t.getmembers():
                     n = m.name[2:] if m.name.startswith("./") else m.name
-                    if n in (".env", "docker-compose.yml") and m.isfile():
+                    if n in (".env", "docker-compose.yml", "traefik.yml") and m.isfile():
                         dateien[n] = t.extractfile(m).read()
         except (tarfile.TarError, OSError) as e:
             raise Fehler(f"Sicherung {name} nicht lesbar: {e}")
-        if set(dateien) != {".env", "docker-compose.yml"}:
+        if not {".env", "docker-compose.yml"} <= set(dateien):
             raise Fehler(f"Sicherung {name} enthält .env oder docker-compose.yml nicht")
         env = env_lesen(self.env_datei)
         # Einspielen mit dem cme-web-Image der Version aus der Sicherung (wohin es zurückgeht, schon geladen), nicht
@@ -580,6 +590,9 @@ class Agent:
         args += ["-v", f"{self.sicherungen}:/z:ro", bild, "sh", "-c", EINSPIELEN_SH, "sh", name]
         self._muss(args, "Einspielen der Sicherung")
         _atomar_schreiben(self.compose_datei, dateien["docker-compose.yml"])
+        if "traefik.yml" in dateien:          # Sicherungen von vor B2 haben sie nicht: die vorhandene bleibt
+            self.traefik_datei.parent.mkdir(exist_ok=True)
+            _atomar_schreiben(self.traefik_datei, dateien["traefik.yml"])
         _atomar_schreiben(self.env_datei, dateien[".env"], 0o600)
         self._schritt(aid, "Dienste starten")
         self._muss(self.compose("up", "-d", *self._dienste_ohne_agent(env_lesen(self.env_datei))),
@@ -673,14 +686,25 @@ class Agent:
             raise Fehler(f"Compose-Datei der Version nicht geladen: {e}")
         if b"services:" not in inhalt:
             raise Fehler("Compose-Datei der Version ist unbrauchbar")
+        try:
+            traefik = self.github(traefik_adresse(sha))
+        except Exception as e:  # noqa: BLE001
+            raise Fehler(f"Traefik-Konfiguration der Version nicht geladen: {e}")
+        if b"entryPoints:" not in traefik:
+            raise Fehler("Traefik-Konfiguration der Version ist unbrauchbar")
         alt_compose = self.compose_datei.read_bytes()
+        alt_traefik = self.traefik_datei.read_bytes() if self.traefik_datei.is_file() else None
         self._eingegriffen = True
         _atomar_schreiben(self.compose_datei, inhalt)
+        self.traefik_datei.parent.mkdir(exist_ok=True)
+        _atomar_schreiben(self.traefik_datei, traefik)
         env_setzen(self.env_datei, {"IMAGE_TAG": sha})
         self._schritt(aid, "Images laden")
         rc, out = self.docker(self.compose("pull"))
         if rc != 0:
             _atomar_schreiben(self.compose_datei, alt_compose)
+            if alt_traefik is not None:
+                _atomar_schreiben(self.traefik_datei, alt_traefik)
             env_setzen(self.env_datei, {"IMAGE_TAG": alt_tag})
             raise Fehler(f"Laden der Images fehlgeschlagen, Version bleibt {alt_tag[:7]}: {_ende(out)}")
         self._schritt(aid, "Dienste starten")

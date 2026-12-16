@@ -88,3 +88,25 @@ def schreiben(ziel, **kw):
     tmp.write_text(text)
     os.replace(tmp, ziel)
     return True
+
+
+def aktualisieren(cfgdir, wurzel=None, datadir=None):
+    """Schreibt die dynamische Datei neu aus Umgebung und DB. Nur in der Installation (Ordner `wurzel`, Standard
+    /data/traefik, ist das Volume traefik) und mit TRAEFIK_IP; sonst None, es ändert sich nichts (Testanlage, CME-Stack).
+    Zertifikat = cert.pem und key.pem in <datadir>/tls (PHONEAPP_DATA_DIR). Gibt True zurück, wenn sich die Datei
+    geändert hat. Ungültige Netze in VERWALTUNG_NETZE: Fehler im Protokoll, die Datei bleibt unverändert (None)."""
+    wurzel = Path(wurzel or "/data/traefik")
+    ip = os.environ.get("TRAEFIK_IP", "").strip()
+    if not ip or not wurzel.is_dir():
+        return None
+    netz = ".".join(ip.split(".")[:3])
+    datadir = Path(datadir or os.environ.get("PHONEAPP_DATA_DIR", "/data/push"))
+    from db import open_db
+    extern = bool(open_db(cfgdir).get("zugriff", {}).get("extern", False))
+    zertifikat = (datadir / "tls" / "cert.pem").is_file() and (datadir / "tls" / "key.pem").is_file()
+    try:
+        return schreiben(wurzel / "dyn" / DATEI, netz=netz, verwaltung_netze=netze_aus_env(), extern=extern,
+                         zertifikat=zertifikat)
+    except ValueError as e:
+        print(f"Traefik: dynamische Datei nicht geschrieben ({e})", flush=True)
+        return None

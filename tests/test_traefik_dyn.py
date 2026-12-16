@@ -1,6 +1,7 @@
 """Dynamische Traefik-Datei (traefik_dyn.py).
 Start: tests/run.sh test_traefik_dyn"""
 import json, os, sys, tempfile
+from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import traefik_dyn as t
 
@@ -81,4 +82,28 @@ check(os.listdir(os.path.dirname(ziel)) == ["cme.json"], "keine Reste der atomar
 check(t.schreiben(ziel, **dict(kw, zertifikat=True)) is True, "andere Werte: geändert")
 check(json.load(open(ziel))["tls"]["certificates"], "Datei enthält Zertifikat")
 check(t.erzeugen(**kw) == t.erzeugen(**kw), "deterministisch")
+
+# aktualisieren (Start von cme-web in der Installation)
+import db
+cfg = tempfile.mkdtemp(); wurzel = Path(tempfile.mkdtemp()); daten = Path(tempfile.mkdtemp())
+os.environ.pop("VERWALTUNG_NETZE", None); os.environ.pop("TRAEFIK_IP", None)
+check(t.aktualisieren(cfg, wurzel, daten) is None and not (wurzel / "dyn").exists(), "ohne TRAEFIK_IP: nichts geschrieben")
+os.environ["TRAEFIK_IP"] = "172.31.7.14"
+check(t.aktualisieren(cfg, wurzel / "gibtsnicht", daten) is None, "ohne Ordner traefik: nichts geschrieben")
+check(t.aktualisieren(cfg, wurzel, daten) is True, "Installation: Datei geschrieben")
+d = json.loads((wurzel / "dyn" / "cme.json").read_text())
+check(d["http"]["services"]["cme-web"]["loadBalancer"]["servers"][0]["url"] == "http://172.31.7.11:8080", "Netz aus TRAEFIK_IP")
+check("tls" not in d and "cme-lan" in d["http"]["routers"]["cme-web-tls"]["middlewares"], "ohne Zertifikat, Verwaltung nur aus Netzen")
+check(t.aktualisieren(cfg, wurzel, daten) is False, "unverändert: False")
+(daten / "tls").mkdir(); (daten / "tls" / "cert.pem").write_text("x")
+check(t.aktualisieren(cfg, wurzel, daten) is False, "nur cert.pem ohne key.pem: kein Zertifikat")
+(daten / "tls" / "key.pem").write_text("x")
+check(t.aktualisieren(cfg, wurzel, daten) is True and "tls" in json.loads((wurzel / "dyn" / "cme.json").read_text()), "mit Zertifikat")
+db.open_db(cfg).put("zugriff", {"extern": True})
+check(t.aktualisieren(cfg, wurzel, daten) is True
+      and "cme-lan" not in json.loads((wurzel / "dyn" / "cme.json").read_text())["http"]["routers"]["cme-web-tls"]["middlewares"],
+      "zugriff.extern aus der DB: ohne Netzliste")
+os.environ["VERWALTUNG_NETZE"] = "10.0.0.0/8,mist"
+vorher = (wurzel / "dyn" / "cme.json").read_text()
+check(t.aktualisieren(cfg, wurzel, daten) is None and (wurzel / "dyn" / "cme.json").read_text() == vorher, "ungültige Netze: Datei bleibt")
 print("alles ok")

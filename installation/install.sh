@@ -14,7 +14,7 @@
 # Umgebung (vor allem für Tests):
 #   CME_ZIEL            Installationsordner (/opt/cme-anlage)
 #   CME_QUELLE          Verzeichnis oder URL statt GitHub: <CME_QUELLE>/versionen.json (Antwort der GitHub-API
-#                       /commits) und <CME_QUELLE>/<sha>/docker-compose.yml – wie im Agent (agent.py)
+#                       /commits) und <CME_QUELLE>/<sha>/docker-compose.yml und traefik.yml – wie im Agent (agent.py)
 #   IMAGE_PREFIX        Registry und Namensraum der Images (ghcr.io/twiederh). Ob ein Image existiert, fragt das
 #                       Skript immer bei dieser Registry (HEAD auf das Manifest), auch mit CME_QUELLE; ghcr.io anonym
 #                       mit Token, andere ohne Anmeldung. AGENT_REGISTRY_HTTP=1: http statt https (lokale Registry).
@@ -265,6 +265,14 @@ compose_adresse() {
     fi
 }
 
+traefik_adresse() {
+    if [ -n "$CME_QUELLE" ]; then
+        printf '%s/%s/traefik.yml' "${CME_QUELLE%/}" "$1"
+    else
+        printf 'https://raw.githubusercontent.com/%s/%s/installation/traefik/traefik.yml' "$GITHUB_REPO" "$1"
+    fi
+}
+
 declare -A REGISTRY_TOKEN=()
 REGISTRY_FEHLER=""
 
@@ -335,6 +343,17 @@ compose_holen() {
     adresse=$(compose_adresse "$sha")
     quelle_holen "$adresse" >"$ziel.neu" || { rm -f "$ziel.neu"; fehler "Compose-Datei der Version ${sha:0:7} nicht erreichbar ($adresse)."; }
     grep -q '^services:' "$ziel.neu" || { rm -f "$ziel.neu"; fehler "Unerwarteter Inhalt statt der Compose-Datei ($adresse)."; }
+    chmod 0644 "$ziel.neu"
+    mv "$ziel.neu" "$ziel"
+}
+
+# Statische Konfiguration von Traefik nach <CME_ZIEL>/traefik/traefik.yml (der Stack bindet sie ein)
+traefik_holen() {
+    local sha=$1 ziel="$CME_ZIEL/traefik/traefik.yml" adresse
+    adresse=$(traefik_adresse "$sha")
+    mkdir -p "$CME_ZIEL/traefik"
+    quelle_holen "$adresse" >"$ziel.neu" || { rm -f "$ziel.neu"; fehler "Traefik-Konfiguration der Version ${sha:0:7} nicht erreichbar ($adresse)."; }
+    grep -q '^entryPoints:' "$ziel.neu" || { rm -f "$ziel.neu"; fehler "Unerwarteter Inhalt statt der Traefik-Konfiguration ($adresse)."; }
     chmod 0644 "$ziel.neu"
     mv "$ziel.neu" "$ziel"
 }
@@ -593,6 +612,7 @@ main() {
         meldung "Version: ${tag:0:7}"
     fi
     [ -f "$CME_ZIEL/docker-compose.yml" ] || compose_holen "$tag"
+    [ -f "$CME_ZIEL/traefik/traefik.yml" ] || traefik_holen "$tag"
     host=$(env_wert HOST_IP)
     [ -n "$host" ] || host=$(host_ip)
     netz=$(env_wert NETZ)
@@ -628,13 +648,13 @@ main() {
         meldung "  Anmeldung mit dem eigenen Passwort (unverändert)."
     fi
     meldung "  Ports für Telefone und Apps (Firewall des Anbieters): TCP/UDP 5062, UDP 5080, UDP 40000-40399;"
-    meldung "  später für Zertifikat und Zugang von außen: TCP 80, 443, 5061."
+    meldung "  für Zertifikat und Zugang von außen: TCP 80 und 443 (Traefik), 5061 (SIP über TLS, sobald ein Zertifikat da ist)."
     meldung "  Protokoll dieser Installation: $CME_LOG (enthält das Einmal-Passwort)."
     meldung "  Bitte nach dem ersten Anmelden löschen: rm $CME_LOG"
 }
 
 NUR_ERLAUBT=(pruefe_system pruefe_ressourcen pruefe_ports waehle_version schreibe_env einmal_passwort freies_netz
-             host_ip env_wert version_schreiben compose_holen einmal_passwort_ablegen docker_installieren hilfsprogramme)
+             host_ip env_wert version_schreiben compose_holen traefik_holen einmal_passwort_ablegen docker_installieren hilfsprogramme)
 
 if [ "${1:-}" = --nur ]; then
     f=${2:-}

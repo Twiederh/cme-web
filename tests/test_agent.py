@@ -23,6 +23,8 @@ WEB_PORT=8080
 """
 COMPOSE_ALT = b"services:\n  web: {}\n# alt\n"
 COMPOSE_NEU = b"services:\n  web: {}\n# neu\n"
+TRAEFIK_ALT = b"entryPoints:\n  web: {}\n"
+TRAEFIK_NEU = b"entryPoints:\n  web: {}\n# neu\n"
 
 
 def check(cond, msg):
@@ -38,6 +40,8 @@ class Welt:
         (self.ziel / ".env").write_text(ENV)
         os.chmod(self.ziel / ".env", 0o600)
         (self.ziel / "docker-compose.yml").write_bytes(COMPOSE_ALT)
+        (self.ziel / "traefik").mkdir()
+        (self.ziel / "traefik" / "traefik.yml").write_bytes(TRAEFIK_ALT)
         self.log = []
         self.gesund_ok = gesund
         self.pull_rc = pull_rc
@@ -77,6 +81,8 @@ class Welt:
             with tarfile.open(self.ziel / "sicherungen" / name, "w:gz") as t:
                 t.add(self.ziel / ".env", arcname="./.env")
                 t.add(self.ziel / "docker-compose.yml", arcname="./docker-compose.yml")
+                if (self.ziel / "traefik" / "traefik.yml").is_file():
+                    t.add(self.ziel / "traefik" / "traefik.yml", arcname="./traefik.yml")
             return 0, ""
         if args[:2] == ["image", "inspect"]:
             return (1, "No such image") if self.bild_fehlt else (0, "[]")
@@ -102,6 +108,8 @@ class Welt:
         self.log.append(("github", adresse, self._aktiv()))
         if adresse.endswith("/installation/docker-compose.yml"):
             return COMPOSE_NEU
+        if adresse.endswith("/installation/traefik/traefik.yml"):
+            return TRAEFIK_NEU
         return json.dumps(self.commits).encode()
 
     def registry(self, bild, sha):
@@ -152,11 +160,12 @@ def compose(w, *args):
 
 # --- feste Listen ---
 check(agent.DIENSTE == ("web", "asterisk", "kamailio", "rtpengine", "relay", "sprache", "recorder", "whisper",
-                        "agent"), "DIENSTE")
+                        "traefik", "agent"), "DIENSTE")
 check(agent.MODULE == {"sprache": "sprache", "aufzeichnung": "recorder", "abschrift": "whisper"}, "MODULE")
 check(agent.UMGEBUNG_ERLAUBT == ("SIP_DOMAIN", "CME_PUBLIC_URL", "SMTP_HOST", "SMTP_PORT", "SMTP_USER",
-                                 "SMTP_PASSWORD", "SMTP_FROM", "WHISPER_URL"),
-      "UMGEBUNG_ERLAUBT (ohne SIP_GW_NAME/SIP_PUBLIC_DOMAIN, wirkungslos bis B2)")
+                                 "SMTP_PASSWORD", "SMTP_FROM", "WHISPER_URL", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN",
+                                 "VERWALTUNG_NETZE"),
+      "UMGEBUNG_ERLAUBT (mit SIP_GW_NAME/SIP_PUBLIC_DOMAIN/VERWALTUNG_NETZE ab B2)")
 
 # --- env_lesen / env_setzen ---
 w = Welt()
@@ -227,7 +236,7 @@ check(s == 200 and r["module"] == ["sprache", "abschrift"], "Module gesetzt")
 check(w.env()["COMPOSE_PROFILES"] == "sprache,abschrift", ".env: COMPOSE_PROFILES=sprache,abschrift")
 check((w.ziel / ".env").read_text() == env_vorher.replace("COMPOSE_PROFILES=\n", "COMPOSE_PROFILES=sprache,abschrift\n"),
       ".env: übrige Zeilen unverändert")
-KERN_OHNE_AGENT = ["web", "asterisk", "kamailio", "rtpengine", "relay"]
+KERN_OHNE_AGENT = ["web", "asterisk", "kamailio", "rtpengine", "relay", "traefik"]
 check(w.docker_aufrufe()[-1] == compose(w, "up", "-d", "--remove-orphans", "--no-deps", *KERN_OHNE_AGENT, "sprache",
                                         "whisper"), "Module: up -d --remove-orphans --no-deps mit Dienstliste")
 s, _ = w.anfrage("PUT", "/module", {"an": ["sprache"]})
@@ -377,13 +386,15 @@ check(w.vorige_beim_pull and w.vorige_beim_pull["unterbrochen"] is True and w.vo
       and w.vorige_beim_pull["sicherung"].endswith("-aaaaaaa.tar.gz"), "Zwischenstand vor dem ersten Eingriff gemerkt")
 check(not any("agent" in x for x in w.docker_aufrufe() if "up" in x), "agent steht in keiner up-Liste")
 up = [x for x in w.docker_aufrufe() if x[5:7] == ["up", "-d"]][0]
-check(up == compose(w, "up", "-d", "web", "asterisk", "kamailio", "rtpengine", "relay"), "up -d ohne agent")
+check(up == compose(w, "up", "-d", "web", "asterisk", "kamailio", "rtpengine", "relay", "traefik"), "up -d ohne agent")
 check([e[1] for e in w.log if e[0] == "gesund"] == ["http://172.30.5.11:8080/healthz"], "Healthcheck an .11:8080")
 check([e[1] for e in w.log if e[0] == "github" and e[1].endswith(".yml")]
-      == [f"https://raw.githubusercontent.com/Twiederh/cme-web/{NEU}/installation/docker-compose.yml"],
-      "Compose-Datei des SHA geladen")
-check((w.ziel / "docker-compose.yml").read_bytes() == COMPOSE_NEU and w.env()["IMAGE_TAG"] == NEU,
-      "neue Compose-Datei und IMAGE_TAG bleiben")
+      == [f"https://raw.githubusercontent.com/Twiederh/cme-web/{NEU}/installation/docker-compose.yml",
+          f"https://raw.githubusercontent.com/Twiederh/cme-web/{NEU}/installation/traefik/traefik.yml"],
+      "Compose-Datei und Traefik-Konfiguration des SHA geladen")
+check((w.ziel / "docker-compose.yml").read_bytes() == COMPOSE_NEU and w.env()["IMAGE_TAG"] == NEU
+      and (w.ziel / "traefik" / "traefik.yml").read_bytes() == TRAEFIK_NEU,
+      "neue Compose-Datei, Traefik-Konfiguration und IMAGE_TAG bleiben")
 nach = [x for x in w.docker_aufrufe() if x[:2] == ["run", "-d"]][0]
 check(nach[-4:] == [f"ghcr.io/twiederh/cme-web:{NEU}", "python3", "agent.py", "--nachfolger"]
       and f"CME_ZIEL={w.ziel}" in nach, "Nachfolger mit neuem Image")
@@ -391,6 +402,7 @@ sich = [x for x in w.docker_aufrufe() if x[:1] == ["run"] and agent.SICHERN_SH i
 check(all(f"cme_{v}:/q/{v}:ro" in sich for v in ("config", "softphone", "kamailio", "asterisk", "spool"))
       and f"ghcr.io/twiederh/cme-web:{ALT}" in sich and f"{w.ziel}/sicherungen:/z" in sich,
       "Sicherung: Volumes nur lesend, laufendes Image")
+check(f"{w.ziel}/traefik/traefik.yml:/q/traefik.yml:ro" in sich, "Sicherung: Traefik-Konfiguration dabei")
 check(agent.SICHERN_SH.startswith("umask 077") and "tar -czf" in agent.SICHERN_SH and agent.SICHERUNG_NAME.fullmatch(sich[-1]),
       "Sicherung: tar mit umask 077, Name als Argument")
 vac = [x for x in w.docker_aufrufe() if "exec" in x][0]
@@ -412,14 +424,15 @@ check(a["zustand"] == "fertig", f"Zurück fertig ({a['meldung']})")
 neu_aufrufe = w.docker_aufrufe()[n:]
 check(neu_aufrufe[0] == ["image", "inspect", f"ghcr.io/twiederh/cme-web:{ALT}"], "Zurück: zuerst Image der Zielversion geprüft")
 neu_aufrufe = neu_aufrufe[1:]
-check(neu_aufrufe[0] == compose(w, "stop", "web", "asterisk", "kamailio", "rtpengine", "relay"), "Zurück: erst anhalten")
+check(neu_aufrufe[0] == compose(w, "stop", "web", "asterisk", "kamailio", "rtpengine", "relay", "traefik"), "Zurück: erst anhalten")
 check(neu_aufrufe[1][:2] == ["run", "--rm"] and neu_aufrufe[1][-5:-1] == ["sh", "-c", agent.EINSPIELEN_SH, "sh"]
       and "cme_config:/q/config" in neu_aufrufe[1], "Zurück: Sicherung eingespielt")
 check(f"ghcr.io/twiederh/cme-web:{ALT}" in neu_aufrufe[1] and not any(NEU in x for x in neu_aufrufe[1]),
       "Zurück: Einspielen mit dem Image der Version aus der Sicherung (alt), nicht dem laufenden (neu)")
 check((w.ziel / "docker-compose.yml").read_bytes() == COMPOSE_ALT and w.env()["IMAGE_TAG"] == ALT
       and oct((w.ziel / ".env").stat().st_mode & 0o777) == "0o600", "Zurück: alte Compose-Datei und alter Tag")
-check(neu_aufrufe[2] == compose(w, "up", "-d", "web", "asterisk", "kamailio", "rtpengine", "relay")
+check((w.ziel / "traefik" / "traefik.yml").read_bytes() == TRAEFIK_ALT, "Zurück: alte Traefik-Konfiguration")
+check(neu_aufrufe[2] == compose(w, "up", "-d", "web", "asterisk", "kamailio", "rtpengine", "relay", "traefik")
       and neu_aufrufe[-1][:2] == ["run", "-d"] and f"cme-web:{ALT}" in neu_aufrufe[-1][-4],
       "Zurück: Start und Agent auf alter Version")
 s, _ = w.anfrage("POST", "/zurueck")
@@ -743,3 +756,43 @@ check(gesund_warten_mit("") == "300", "Wartezeit mit leerem AGENT_GESUND_WARTEN:
 check(gesund_warten_mit("90") == "90", "Wartezeit mit AGENT_GESUND_WARTEN=90: 90 s")
 
 print("alle Prüfungen bestanden")
+
+# --- B2: Traefik-Konfiguration bei Update und Sicherung ---
+# Stand vor B2 (keine traefik.yml): Sicherung ohne Mount, Update legt die Datei an, Zurück lässt sie liegen
+w = Welt()
+(w.ziel / "traefik" / "traefik.yml").unlink()
+(w.ziel / "traefik").rmdir()
+s, r = w.anfrage("POST", "/update", {"version": NEU})
+a = w.warten(r["auftrag"])
+sich = [x for x in w.docker_aufrufe() if x[:1] == ["run"] and agent.SICHERN_SH in x][0]
+check(a["zustand"] == "fertig" and not any("traefik.yml" in x for x in sich),
+      f"Update von einem Stand ohne traefik.yml: Sicherung ohne Mount (sonst legt Docker einen Ordner an) ({a['meldung']})")
+check((w.ziel / "traefik" / "traefik.yml").read_bytes() == TRAEFIK_NEU, "Update legt traefik/traefik.yml an")
+s, r = w.anfrage("POST", "/zurueck")
+a = w.warten(r["auftrag"])
+check(a["zustand"] == "fertig" and (w.ziel / "traefik" / "traefik.yml").read_bytes() == TRAEFIK_NEU,
+      f"Zurück auf eine Sicherung ohne traefik.yml: vorhandene Datei bleibt ({a['meldung']})")
+
+# Traefik-Konfiguration der Version nicht ladbar oder unbrauchbar: nichts geändert
+for inhalt, text in ((None, "nicht geladen"), (b"<html>", "unbrauchbar")):
+    w = Welt()
+    orig = w.github
+    def github(adresse, orig=orig, inhalt=inhalt):
+        if adresse.endswith("/traefik.yml"):
+            if inhalt is None:
+                raise OSError("404")
+            return inhalt
+        return orig(adresse)
+    w.agent.github = github
+    s, r = w.anfrage("POST", "/update", {"version": NEU})
+    a = w.warten(r["auftrag"])
+    check(a["zustand"] == "fehler" and "Traefik" in a["meldung"] and text in a["meldung"]
+          and (w.ziel / "docker-compose.yml").read_bytes() == COMPOSE_ALT
+          and (w.ziel / "traefik" / "traefik.yml").read_bytes() == TRAEFIK_ALT and w.env()["IMAGE_TAG"] == ALT
+          and not any(x[:1] == ["compose"] and "up" in x for x in w.docker_aufrufe()),
+          f"Traefik-Konfiguration {text}: Update scheitert, nichts geändert ({a['meldung']})")
+
+s, _ = Welt().anfrage("PUT", "/umgebung", {"SIP_GW_NAME": "gw.beispiel.test", "SIP_PUBLIC_DOMAIN": "gw.beispiel.test"})
+check(s == 200, "Umgebung: SIP_GW_NAME und SIP_PUBLIC_DOMAIN erlaubt")
+s, r = Welt().anfrage("POST", "/neustart/traefik")
+check(s in (200, 202), f"Neustart traefik erlaubt ({s})")

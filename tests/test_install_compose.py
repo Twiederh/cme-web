@@ -87,7 +87,8 @@ check(dienste == set(agent.DIENSTE), f"Dienstnamen wie agent.DIENSTE ({sorted(di
 ALT = {"web": "anlage-web", "asterisk": "anlage-asterisk", "kamailio": "anlage-kamailio",
        "rtpengine": "anlage-rtpengine", "relay": "anlage-relay", "sprache": "sprache", "recorder": "anlage-recorder"}
 # Abweichungen: nur Anmeldung (Einmal-Passwort statt CME_WEB_PASS) und der Agent
-ERLAUBT_NEU = {"web": {"AGENT_URL", "AGENT_TOKEN"}}
+ERLAUBT_NEU = {"web": {"AGENT_URL", "AGENT_TOKEN", "TRAEFIK_IP", "VERWALTUNG_NETZE"},
+               "kamailio": {"SIP_GW_NAME", "SIP_PUBLIC_DOMAIN"}}
 ERLAUBT_ALT = {"web": {"CME_WEB_USER", "CME_WEB_PASS"}}
 for d, a in ALT.items():
     en, ea = set(neu["services"][d]["environment"]), set(alt["services"][a]["environment"])
@@ -125,10 +126,44 @@ check(neu["services"]["asterisk"]["networks"]["anlage"]["ipv4_address"] == "${NE
 check(neu["services"]["web"]["networks"]["anlage"]["ipv4_address"] == "${NETZ}.11", "web: .11")
 check(neu["services"]["sprache"]["networks"]["anlage"]["ipv4_address"] == "${NETZ}.12", "sprache: .12")
 
+# Traefik (B2)
+t = neu["services"]["traefik"]
+check(t["image"] == "${TRAEFIK_IMAGE:-traefik:v3.3.5}", "traefik: Image fest, für den Test überschreibbar")
+check(t["container_name"] == "cme-anlage-traefik", "traefik: Container")
+check(t["networks"]["anlage"]["ipv4_address"] == "${NETZ}.14", "traefik: feste IP .14")
+check(t["ports"] == ["80:80", "443:443"], "traefik: Ports 80 und 443 auf allen Adressen")
+check(set(t["volumes"]) == {"./traefik/traefik.yml:/etc/traefik/traefik.yml:ro", "traefik:/data/traefik:ro",
+                            "softphone:/data/push:ro"}, "traefik: Konfiguration, dynamische Datei und Zertifikat nur lesend")
+check("ping" in " ".join(t["healthcheck"]["test"]), "traefik: Healthcheck über ping")
+check("docker.sock" not in str(t), "traefik: kein Docker-Zugriff")
+w_env = neu["services"]["web"]["environment"]
+check(w_env["TRAEFIK_IP"] == "${NETZ}.14" and w_env["VERWALTUNG_NETZE"] == "${VERWALTUNG_NETZE:-}", "web: TRAEFIK_IP, VERWALTUNG_NETZE")
+check("traefik:/data/traefik" in neu["services"]["web"]["volumes"], "web: Volume traefik schreibbar")
+check("traefik" in neu["volumes"], "Volume traefik vorhanden")
+k_env = neu["services"]["kamailio"]["environment"]
+check(k_env["SIP_GW_NAME"] == "${SIP_GW_NAME:-}" and k_env["SIP_PUBLIC_DOMAIN"] == "${SIP_PUBLIC_DOMAIN:-}",
+      "kamailio: SIP_GW_NAME und SIP_PUBLIC_DOMAIN leer, solange kein Zertifikat da ist")
+check(not any(str(v).startswith("traefik:") for d_, s_ in neu["services"].items() if d_ not in ("web", "traefik")
+              for v in s_.get("volumes", [])), "Volume traefik nur in web und traefik")
+
+# statische Traefik-Konfiguration: Text prüfen (kein YAML-Parser im Testimage)
+tt = open(os.path.join(ROOT, "installation", "traefik", "traefik.yml"), encoding="utf-8").read()
+tz = [ohne_kommentar(z).rstrip() for z in tt.splitlines()]
+tz = [z for z in tz if z.strip()]
+check("  web:" in tz and '    address: ":80"' in tz and "  websecure:" in tz and '    address: ":443"' in tz, "traefik.yml: Entrypoints web und websecure")
+check(not any(w_ in "\n".join(tz) for w_ in ("forwardedHeaders", "trustedIPs", "proxyProtocol", "insecure")),
+      "traefik.yml: kein forwardedHeaders, trustedIPs, proxyProtocol, insecure")
+check("api:" not in tz and "accessLog:" not in tz and "certificatesResolvers:" not in tz, "traefik.yml: kein Dashboard, kein Zugriffsprotokoll, kein ACME")
+check("  file:" in tz and "    directory: /data/traefik/dyn" in tz and "    watch: true" in tz, "traefik.yml: File-Provider mit watch")
+check("ping:" in tz and "  entryPoint: ping" in tz and '    address: ":8082"' in tz, "traefik.yml: ping auf eigenem Entrypoint")
+check("  level: INFO" in tz, "traefik.yml: Protokollstufe INFO")
+
 # Images: fester Tag aus .env, nie latest (außer whisper mit fester Version)
 for d, s in neu["services"].items():
     img = s["image"]
-    if d == "whisper":
+    if d == "traefik":
+        check(re.fullmatch(r"\$\{TRAEFIK_IMAGE:-traefik:v\d+\.\d+\.\d+\}", img), f"traefik: feste Version ({img})")
+    elif d == "whisper":
         check(re.fullmatch(r"onerahmet/openai-whisper-asr-webservice:v\d+\.\d+\.\d+", img), f"whisper: feste Version ({img})")
     else:
         check(re.search(r":\$\{IMAGE_TAG:\?[^}]+\}$", img) is not None, f"{d}: Tag ${{IMAGE_TAG:?…}}")
