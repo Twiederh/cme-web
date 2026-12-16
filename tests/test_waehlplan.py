@@ -198,6 +198,10 @@ erwartet = f"sip:{HOST}:5064;lr;cme-st=2;cme-ln=2"
 check(f"outbound_proxy = sip:{HOST}:5064\\;lr\\;cme-st=2\\;cme-ln=2\n" in roh, "Proxy-Adresse mit \\; maskiert")
 check(x[("leitung-2", "endpoint")]["outbound_proxy"] == x[("leitung-2", "registration")]["outbound_proxy"] == erwartet,
       "Endpunkt und Anmeldung der Leitung am Proxy gehen über Kamailio")
+check(x[("leitung-2", "endpoint")]["transport"] == x[("leitung-2", "registration")]["transport"] == "transport-udp",
+      "TCP-Leitung am Proxy: Weg zu Kamailio über UDP")
+check(x[("leitung-2", "registration")]["server_uri"].endswith(";transport=tcp") and x[("leitung-2", "aor")]["contact"].endswith(";transport=tcp"),
+      "…ins LAN bleibt TCP")
 check(("leitung-2", "identify") not in x, "am Proxy keine Erkennung an der Adresse")
 check(x[("leitung-2", "registration")]["line"] == "yes", "am Proxy Zuordnung über line")
 check(not any(n in ("leitung-3", "leitung-4") for n, _ in x), "TLS und ohne Anmeldung am Proxy: nicht erzeugt")
@@ -215,6 +219,9 @@ dd = Daten(ORTE, [{"nummer": "21", "name": "T", "standort": 2, "abgehend": "+496
 for l in dd.leitungen:
     l.update(format="e164", ausland=0, minuten=120, gleichzeitig=2)
 ab = kontexte(extensions(dd))["abgehend"]
+# Nummer auf eine Leitung, die es gar nicht gibt: Wählplan wie vorher
+dx = Daten(ORTE, [{"nummer": "21", "name": "T", "standort": 1, "abgehend": "+4961879999"}], [], [{"e164": "+4961879999", "leitung": 9, "ziel": "21"}], [])
+check(any("Set(_LEITUNG=9)" in z for z in kontexte(extensions(dx))["abgehend"]), "Nummer auf unbekannte Leitung: unverändert")
 check("Set(NOTRUF=2-1-)" in " ".join(ab), "Notruf am Standort mit Proxy: nur erzeugte Leitungen (2 am Standort, dann 1)")
 check(not any("ABGEHEND" in z or "_LEITUNG" in z for z in ab), "abgehende Nummer auf nicht erzeugter Leitung: kein Weg nach draußen")
 

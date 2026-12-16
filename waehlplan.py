@@ -222,7 +222,7 @@ def extensions(d: Daten) -> str:
     for a in d.anschluesse:
         ort = orte[a["standort"]]
         eigene = nummern[a["abgehend"]]["leitung"] if a["abgehend"] else None
-        if eigene not in da:       # Leitung ohne PJSIP-Abschnitte (Standort mit Proxy): nicht wählbar
+        if eigene is not None and eigene not in da and any(l["id"] == eigene for l in d.leitungen):       # Leitung ohne PJSIP-Abschnitte (Standort mit Proxy): nicht wählbar
             eigene = None
         # Notruf: Notrufleitung des Standorts, eigene Leitung, Leitungen am Standort, alle übrigen
         reihe = [ort["notruf_leitung"], eigene, *(l["id"] for l in d.leitungen if l["standort"] == ort["id"]),
@@ -304,6 +304,8 @@ def pjsip(d: Daten, host_ip: str) -> str:
         n, transport = f"leitung-{l['id']}", f"transport-{l['transport']}"
         # Am Standort mit Proxy geht alles über Kamailio (Port 5064, wie die Geräte); cme-st/cme-ln sagen ihm, wohin
         proxy = f"sip:{host_ip}:5064;lr;cme-st={l['standort']};cme-ln={l['id']}" if am_proxy(d, l) else None
+        if proxy:         # Asterisk -> Kamailio immer UDP (Port 5064); ins LAN geht der Proxy nach server_uri (transport=...)
+            transport = "transport-udp"
         auth = n if l["kennwort"] and l["benutzer"] else None
         konto = quote(l["benutzer"], safe="")
         param = "" if l["transport"] == "udp" else f";transport={l['transport']}"
