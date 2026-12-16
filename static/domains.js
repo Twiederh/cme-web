@@ -23,7 +23,7 @@
         <div class="hint">Verkehr mit fremden Domains, Anrufe von und an Adressen. Eigene Domains (${j.eigene.map(d => `<span class="mono">${h(d)}</span>`).join(", ") || "keine"}) sind immer erlaubt.
           Eine Richtlinie, keine Sicherheitsgrenze: Der Absender von Anrufen aus dem Internet lässt sich fälschen.</div>
         ${j.aktiv ? "" : `<div class="hint">Wirkt erst mit Zugang von außen (Zertifikat).</div>`}
-        <div class="dom-modi">${MODI.map(([k, t]) => `<label style="display:block"><input type="radio" name="dom-modus" value="${k}" ${j.modus === k ? "checked" : ""}> ${t}${k === "alle" ? " (Standard)" : ""}</label>`).join("")}</div>
+        <div class="dom-modi">${MODI.map(([k, t]) => `<label class="check"><input type="radio" name="dom-modus" value="${k}" ${j.modus === k ? "checked" : ""}> ${t}${k === "alle" ? " (Standard)" : ""}</label>`).join("")}</div>
         <div><label>Domains (<span class="mono">example.com</span> oder <span class="mono">*.example.com</span> für alle Unterdomains, getrennt durch Komma oder Zeilenumbruch)</label>
           <textarea class="dom-liste mono" rows="3" style="width:100%" placeholder="webex.com, *.example.org">${h(j.liste.join(", "))}</textarea></div>
         ${leer ? `<div class="msg bad">Damit ist jeder Verkehr mit fremden Domains gesperrt.</div>` : ""}
