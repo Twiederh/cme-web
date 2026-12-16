@@ -1,0 +1,351 @@
+"""Abläufe des Ende-zu-Ende-Tests der Installation, laufen im „Server“ (Container cmeinst-server, siehe los.sh) als
+root, nur Standardbibliothek. Umgebung von los.sh: ALT, NEU, KAPUTT (Versionen = Image-Tags), REGISTRY (<ip>:<port>).
+
+Reihenfolge: I1 Installation, I3 Passwort (vor I2: ohne eigenes Passwort lässt cme-web keine API-Aufrufe zu, der
+Anschluss für I2 braucht sie), I2 zweiter Lauf, I4 Modul, I5 Update, I6 kaputtes Update, I7 Zurück, I8 (Server-Seite;
+die Netz-Seite prüft los.sh von einem anderen Container aus).
+"""
+import http.cookiejar
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ZIEL = Path("/opt/cme-anlage")
+QUELLE = ZIEL / "quelle"          # unter CME_ZIEL: der Agent sieht den Ordner unter demselben Pfad
+ALT, NEU, KAPUTT = os.environ["ALT"], os.environ["NEU"], os.environ["KAPUTT"]
+REGISTRY = os.environ["REGISTRY"]
+INSTALL_UMGEBUNG = {
+    "CME_ZIEL": str(ZIEL),
+    "CME_QUELLE": str(QUELLE),
+    "IMAGE_PREFIX": f"{REGISTRY}/twiederh",
+    "AGENT_REGISTRY_HTTP": "1",
+    "CME_PRUEFUNG_ARCH": "0",
+    "AGENT_GESUND_WARTEN": "120",
+}
+AUFTRAG_FRIST = 900
+
+
+def schritt(name, text):
+    print(f"✓ {name} {text}", flush=True)
+
+
+class Gescheitert(Exception):
+    pass
+
+
+def pruefe(bedingung, name, text):
+    if not bedingung:
+        raise Gescheitert(f"{name}: {text}")
+
+
+def befehl(args, umgebung=None, frist=1800):
+    r = subprocess.run(args, capture_output=True, text=True, timeout=frist,
+                       env=None if umgebung is None else {**os.environ, **umgebung})
+    return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+
+def installieren():
+    return befehl(["bash", "/installation/install.sh"], INSTALL_UMGEBUNG)
+
+
+def env():
+    werte = {}
+    for z in (ZIEL / ".env").read_text().splitlines():
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", z)
+        if m:
+            v = m.group(2)
+            werte[m.group(1)] = v[1:-1] if len(v) >= 2 and v[0] == v[-1] == "'" else v
+    return werte
+
+
+def quelle(*shas):
+    """Versionsliste wie die GitHub-API (neueste zuerst) und je Version die Compose-Datei."""
+    liste = []
+    for i, sha in enumerate(shas):
+        (QUELLE / sha).mkdir(parents=True, exist_ok=True)
+        shutil.copy("/installation/docker-compose.yml", QUELLE / sha / "docker-compose.yml")
+        liste.append({"sha": sha, "commit": {"message": f"Testversion {i}",
+                                             "committer": {"date": f"2026-12-{16 - i:02d}T12:00:00Z"}}})
+    QUELLE.mkdir(parents=True, exist_ok=True)
+    (QUELLE / "versionen.json").write_text(json.dumps(liste))
+
+
+def inspect(container, vorlage):
+    rc, out = befehl(["docker", "inspect", "-f", vorlage, container])
+    return out.strip() if rc == 0 else None
+
+
+def warten(bedingung, frist, takt=3):
+    ende = time.monotonic() + frist
+    while True:
+        try:
+            if bedingung():
+                return True
+        except (OSError, urllib.error.URLError, ValueError):
+            pass
+        if time.monotonic() > ende:
+            return False
+        time.sleep(takt)
+
+
+# -- cme-web -----------------------------------------------------------------------------------------------------
+
+class Web:
+    def __init__(self):
+        self.basis = f"http://{env()['HOST_IP']}:{env().get('WEB_PORT') or 8080}"
+        self.neu()
+
+    def neu(self):
+        self.oeffner = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+
+    def ruf(self, methode, pfad, daten=None):
+        r = urllib.request.Request(self.basis + pfad, method=methode,
+                                   data=None if daten is None else json.dumps(daten).encode(),
+                                   headers={"Content-Type": "application/json"})
+        try:
+            with self.oeffner.open(r, timeout=40) as a:
+                return a.status, json.loads(a.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read() or b"{}")
+            except ValueError:
+                return e.code, {}
+
+    def gesund(self):
+        try:
+            with urllib.request.urlopen(self.basis + "/healthz", timeout=4) as a:
+                return a.status == 200
+        except (OSError, urllib.error.URLError):
+            return False
+
+    def anmelden(self, passwort):
+        self.neu()
+        return self.ruf("POST", "/auth/local", {"username": "admin", "password": passwort})
+
+    def anschluesse(self):
+        s, d = self.ruf("GET", "/api/anlage")
+        if s != 200:
+            raise Gescheitert(f"GET /api/anlage: {s} {d}")
+        return {a["nummer"] for a in d["anschluesse"]}
+
+    def anschluss_anlegen(self, nr, name):
+        s, d = self.ruf("PUT", f"/api/anlage/anschluss/{nr}", {"neu": True, "name": name, "standort": 1})
+        if s != 200:
+            raise Gescheitert(f"Anschluss {nr} anlegen: {s} {d}")
+
+
+# -- Agent -------------------------------------------------------------------------------------------------------
+
+def agent(methode, pfad, daten=None, frist=60):
+    e = env()
+    r = urllib.request.Request(f"http://{e['NETZ']}.13:9095{pfad}", method=methode,
+                               data=None if daten is None else json.dumps(daten).encode(),
+                               headers={"Authorization": f"Bearer {e['AGENT_TOKEN']}",
+                                        "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=frist) as a:
+            return a.status, json.loads(a.read() or b"{}")
+    except urllib.error.HTTPError as x:
+        return x.code, json.loads(x.read() or b"{}")
+
+
+def agent_bereit():
+    return warten(lambda: agent("GET", "/status")[0] == 200, 180)
+
+
+def auftrag_abwarten(aid):
+    """Endstand eines Auftrags; der Agent wird nach Update und Zurück ersetzt, kurze Ausfälle sind normal."""
+    stand = {}
+
+    def fertig():
+        s, a = agent("GET", f"/auftrag/{aid}")
+        if s == 200:
+            stand.update(a)
+        return stand.get("zustand") in ("fertig", "fehler")
+
+    if not warten(fertig, AUFTRAG_FRIST, takt=5):
+        raise Gescheitert(f"Auftrag {aid} nicht fertig: {stand}")
+    return stand
+
+
+def agent_auf(sha):
+    """Der Nachfolger hat den Agent mit dem Image der Version neu erstellt, und er antwortet."""
+    return warten(lambda: (inspect("cme-anlage-agent", "{{.Config.Image}}") or "").endswith(":" + sha)
+                  and agent("GET", "/status")[0] == 200, 180)
+
+
+def web_version_label():
+    return inspect("cme-anlage-web", '{{index .Config.Labels "cmeinst.version"}}')
+
+
+# -- Abläufe -----------------------------------------------------------------------------------------------------
+
+def i1():
+    quelle(ALT)
+    rc, out = installieren()
+    Path("/tmp/install-1.log").write_text(out)
+    pruefe(rc == 0, "I1", f"install.sh Exit {rc}:\n{out[-3000:]}")
+    m = re.search(r"Einmal-Passwort: (\S{12}) ", out)
+    pruefe(m is not None, "I1", "Einmal-Passwort fehlt in der Ausgabe")
+    web = Web()
+    pruefe(web.gesund(), "I1", "/healthz antwortet nicht mit 200")
+    e = env()
+    pruefe(e.get("IMAGE_TAG") == ALT, "I1", f"IMAGE_TAG {e.get('IMAGE_TAG')} statt alt")
+    pruefe(inspect("cme-anlage-agent", "{{.State.Running}}") == "true", "I1", "Agent läuft nicht")
+    # Testeinstellungen dauerhaft in .env: Der Agent wird nach Update und Zurück neu erstellt, dabei liest Compose sie
+    # aus .env (der Nachfolger kennt die Umgebung von install.sh nicht). Danach ist .env für I2 fest.
+    with open(ZIEL / ".env", "a") as f:
+        for k in ("CME_QUELLE", "AGENT_REGISTRY_HTTP", "AGENT_GESUND_WARTEN"):
+            f.write(f"{k}={INSTALL_UMGEBUNG[k]}\n")
+    schritt("I1", f"Installation Exit 0, /healthz 200, Einmal-Passwort in der Ausgabe, Version alt ({ALT[:7]})")
+    return web, m.group(1)
+
+
+def i3(web, einmal):
+    s, d = web.anmelden(einmal)
+    pruefe(s == 200 and d.get("passwort_setzen") is True, "I3", f"Anmeldung mit Einmal-Passwort: {s} {d}")
+    s, d = web.ruf("GET", "/api/anlage")
+    pruefe(s == 403, "I3", f"API vor dem eigenen Passwort: {s} statt 403")
+    eigen = secrets.token_urlsafe(15)      # zufällig, steht nirgends
+    s, d = web.ruf("POST", "/api/auth/passwort", {"alt": einmal, "neu": eigen})
+    pruefe(s == 200 and d.get("ok"), "I3", f"Passwort setzen: {s} {d}")
+    s, d = web.anmelden(einmal)
+    pruefe(s == 401, "I3", f"Einmal-Passwort nach dem eigenen: {s} statt 401")
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200 and d.get("passwort_setzen") is False, "I3", f"Anmeldung mit eigenem Passwort: {s} {d}")
+    rc, out = befehl(["docker", "run", "--rm", "--network", "none", "-v", "cme_config:/c:ro", "--entrypoint", "ls",
+                      f"{REGISTRY}/twiederh/cme-web:{ALT}", "/c"])
+    pruefe(rc == 0 and "einmal-passwort" not in out.split(), "I3", f"Datei einmal-passwort noch da: {out}")
+    schritt("I3", "Anmeldung mit Einmal-Passwort, eigenes gesetzt, Einmal-Passwort danach abgelehnt (401)")
+    return eigen
+
+
+def i2(web):
+    web.anschluss_anlegen("21", "Thomas")
+    pruefe("21" in web.anschluesse(), "I2", "Anschluss 21 nicht angelegt")
+    env_vorher = (ZIEL / ".env").read_bytes()
+    compose_vorher = (ZIEL / "docker-compose.yml").read_bytes()
+    rc, out = installieren()
+    Path("/tmp/install-2.log").write_text(out)
+    pruefe(rc == 0, "I2", f"zweiter Lauf Exit {rc}:\n{out[-3000:]}")
+    pruefe((ZIEL / ".env").read_bytes() == env_vorher, "I2", ".env verändert")
+    pruefe((ZIEL / "docker-compose.yml").read_bytes() == compose_vorher, "I2", "docker-compose.yml verändert")
+    pruefe("Einmal-Passwort:" not in out and "eigenen Passwort" in out, "I2",
+           "Ausgabe nennt ein Einmal-Passwort statt des eigenen")
+    pruefe(warten(web.gesund, 120), "I2", "/healthz nach dem zweiten Lauf")
+    pruefe("21" in web.anschluesse(), "I2", "Anschluss 21 nach dem zweiten Lauf weg")
+    schritt("I2", "zweiter Lauf Exit 0, .env und Compose-Datei byteweise gleich, Anschluss 21 noch da")
+
+
+def i4():
+    pruefe(agent_bereit(), "I4", "Agent antwortet nicht")
+    s, d = agent("PUT", "/module", {"an": ["sprache"]}, frist=600)
+    pruefe(s == 200, "I4", f"Modul sprache an: {s} {d}")
+    pruefe(warten(lambda: inspect("cme-anlage-sprache", "{{.State.Running}}") == "true", 60), "I4",
+           "cme-anlage-sprache läuft nicht")
+    pruefe("COMPOSE_PROFILES=sprache" in (ZIEL / ".env").read_text().splitlines(), "I4", "COMPOSE_PROFILES nicht gesetzt")
+    s, d = agent("PUT", "/module", {"an": []}, frist=600)
+    pruefe(s == 200, "I4", f"Modul sprache aus: {s} {d}")
+    pruefe(inspect("cme-anlage-sprache", "{{.State.Status}}") is None, "I4", "cme-anlage-sprache noch vorhanden")
+    schritt("I4", "Modul sprache an → Container läuft, aus → Container weg")
+
+
+def i5(web, eigen):
+    quelle(NEU, ALT)
+    s, d = agent("POST", "/update", {"version": NEU}, frist=120)
+    pruefe(s == 202, "I5", f"Update auf neu: {s} {d}")
+    a = auftrag_abwarten(d["auftrag"])
+    pruefe(a.get("zustand") == "fertig", "I5", f"Auftrag: {a}")
+    pruefe(agent_auf(NEU), "I5", "Agent nicht auf neu erneuert")
+    s, st = agent("GET", "/status")
+    pruefe(st.get("version") == NEU, "I5", f"Version {st.get('version')} statt neu")
+    pruefe(web_version_label() == "neu", "I5", f"cme-web nicht aus dem neuen Image (Label {web_version_label()!r})")
+    pruefe(warten(web.gesund, 120), "I5", "/healthz nach dem Update")
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I5", f"Anmeldung nach dem Update: {s} {d}")
+    pruefe("21" in web.anschluesse(), "I5", "Anschluss 21 nach dem Update weg")
+    s, d = agent("GET", "/sicherungen")
+    namen = [x["name"] for x in d.get("sicherungen", [])]
+    pruefe(any(n.endswith(f"-{ALT[:7]}.tar.gz") for n in namen), "I5", f"keine Sicherung der alten Version: {namen}")
+    pruefe((ZIEL / "version").read_text().split()[0] == NEU, "I5", "Datei version nicht neu")
+    # Daten nach dem Update: dürfen nach „Zurück“ (I7) nicht mehr da sein
+    web.anschluss_anlegen("22", "Küche")
+    schritt("I5", f"Update auf neu ({NEU[:7]}) fertig, Agent erneuert, Anschluss 21 da, Sicherung {namen[-1]}")
+
+
+def i6(web, eigen):
+    quelle(KAPUTT, NEU, ALT)
+    s, d = agent("POST", "/update", {"version": KAPUTT}, frist=120)
+    pruefe(s == 202, "I6", f"Update auf kaputt: {s} {d}")
+    a = auftrag_abwarten(d["auftrag"])
+    pruefe(a.get("zustand") == "fehler" and f"Zurück auf {NEU[:7]}" in a.get("meldung", ""), "I6",
+           f"kein automatisches Zurück: {a}")
+    pruefe(not a.get("meldung", "").endswith("meldet sich aber auch dort nicht."), "I6", f"alte Version krank: {a}")
+    s, st = agent("GET", "/status")
+    pruefe(st.get("version") == NEU, "I6", f"Version {st.get('version')} statt neu")
+    pruefe(env().get("IMAGE_TAG") == NEU, "I6", "IMAGE_TAG in .env nicht zurück")
+    pruefe((inspect("cme-anlage-web", "{{.Config.Image}}") or "").endswith(":" + NEU), "I6", "cme-web nicht auf neu")
+    pruefe(warten(web.gesund, 120), "I6", "/healthz nach dem Zurück")
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I6", f"Anmeldung nach dem Zurück: {s} {d}")
+    pruefe({"21", "22"} <= web.anschluesse(), "I6", "Anschlüsse 21/22 nach dem Zurück weg")
+    schritt("I6", "Update auf kaputt → automatisch zurück auf neu, gesund, Anschlüsse 21 und 22 da")
+
+
+def i7(web, eigen):
+    s, d = agent("POST", "/zurueck", frist=120)
+    pruefe(s == 202, "I7", f"Zurück: {s} {d}")
+    a = auftrag_abwarten(d["auftrag"])
+    pruefe(a.get("zustand") == "fertig", "I7", f"Auftrag: {a}")
+    pruefe(agent_auf(ALT), "I7", "Agent nicht auf alt erneuert")
+    s, st = agent("GET", "/status")
+    pruefe(st.get("version") == ALT, "I7", f"Version {st.get('version')} statt alt")
+    pruefe(not web_version_label(), "I7", "cme-web noch aus dem neuen Image")
+    pruefe(warten(web.gesund, 120), "I7", "/healthz nach dem Zurück")
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I7", f"Anmeldung nach dem Zurück: {s} {d}")
+    da = web.anschluesse()
+    pruefe("21" in da and "22" not in da, "I7", f"Daten nicht von vor dem Update: Anschlüsse {sorted(da)}")
+    schritt("I7", f"Zurück auf alt ({ALT[:7]}), Anschluss 21 da, 22 (nach dem Update angelegt) weg")
+
+
+def i8_server():
+    host = env()["HOST_IP"]
+    for adresse in (host, "127.0.0.1"):
+        try:
+            socket.create_connection((adresse, 9095), timeout=3).close()
+            raise Gescheitert(f"I8: Agent unter {adresse}:9095 erreichbar")
+        except OSError:
+            pass
+    schritt("I8", f"Agent auf dem Server unter {host}:9095 und 127.0.0.1:9095 nicht erreichbar")
+
+
+def main():
+    beginn = time.monotonic()
+    try:
+        web, einmal = i1()
+        eigen = i3(web, einmal)
+        i2(web)
+        i4()
+        i5(web, eigen)
+        i6(web, eigen)
+        i7(web, eigen)
+        i8_server()
+    except Gescheitert as e:
+        print(f"✗ {e}", flush=True)
+        return 1
+    print(f"Abläufe I1–I7 und I8 (Server) grün nach {time.monotonic() - beginn:.0f} s", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

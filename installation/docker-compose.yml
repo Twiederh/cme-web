@@ -214,6 +214,11 @@ services:
       AGENT_TOKEN: ${AGENT_TOKEN:?AGENT_TOKEN setzen}
       NETZ: ${NETZ}
       TZ: Europe/Berlin
+      # Nur für den Ende-zu-Ende-Test (tests/installation), im Betrieb leer: Versionsliste aus einem Ordner unter
+      # CME_ZIEL statt GitHub, Registry über http, kürzere Wartezeit auf cme-web nach einem Update.
+      CME_QUELLE: ${CME_QUELLE:-}
+      AGENT_REGISTRY_HTTP: ${AGENT_REGISTRY_HTTP:-}
+      AGENT_GESUND_WARTEN: ${AGENT_GESUND_WARTEN:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${CME_ZIEL:-/opt/cme-anlage}:${CME_ZIEL:-/opt/cme-anlage}

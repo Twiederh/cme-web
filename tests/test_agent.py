@@ -513,4 +513,17 @@ for _ in range(agent.AUFTRAEGE_BEHALTEN + 5):
 w.warten(r["auftrag"], frist=30)
 check(len(w.agent._auftraege) <= agent.AUFTRAEGE_BEHALTEN, "höchstens 50 Aufträge im Speicher")
 
+# --- Wartezeit auf cme-web aus der Umgebung (AGENT_GESUND_WARTEN, Ende-zu-Ende-Test), sonst 300 s ---
+import subprocess
+def gesund_warten_mit(wert):
+    umg = {k: v for k, v in os.environ.items() if k != "AGENT_GESUND_WARTEN"}
+    if wert is not None:
+        umg["AGENT_GESUND_WARTEN"] = wert
+    r = subprocess.run([sys.executable, "-c", "import agent; print(agent.GESUND_WARTEN)"], cwd=ROOT, env=umg,
+                       capture_output=True, text=True)
+    return r.stdout.strip() or r.stderr.strip()
+check(gesund_warten_mit(None) == "300", "Wartezeit ohne AGENT_GESUND_WARTEN: 300 s")
+check(gesund_warten_mit("") == "300", "Wartezeit mit leerem AGENT_GESUND_WARTEN: 300 s")
+check(gesund_warten_mit("90") == "90", "Wartezeit mit AGENT_GESUND_WARTEN=90: 90 s")
+
 print("alle Prüfungen bestanden")

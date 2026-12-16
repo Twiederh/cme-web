@@ -62,7 +62,8 @@ DOCKER_SOCK = "/var/run/docker.sock"
 SICHERUNGEN_BEHALTEN = 5
 PROTOKOLL_MAX = 2000
 PROTOKOLL_STANDARD = 200
-GESUND_WARTEN = 300          # s bis cme-web nach dem Update /healthz beantworten muss
+# s bis cme-web nach dem Update /healthz beantworten muss; AGENT_GESUND_WARTEN kürzer nur für den Ende-zu-Ende-Test
+GESUND_WARTEN = int(os.environ.get("AGENT_GESUND_WARTEN") or 300)
 GESUND_TAKT = 5
 VERSIONEN_CACHE = 600
 AUFTRAEGE_BEHALTEN = 50

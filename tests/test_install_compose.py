@@ -119,6 +119,8 @@ check(agent_s["restart"] == "unless-stopped", "agent: restart unless-stopped")
 check(agent_s["networks"]["anlage"]["ipv4_address"] == "${NETZ}.13", "agent: feste IP .13")
 check(agent_s["command"] == ["python3", "agent.py"], "agent: Startbefehl")
 check("${CME_ZIEL:-/opt/cme-anlage}:${CME_ZIEL:-/opt/cme-anlage}" in agent_s["volumes"], "agent: Ziel unter gleichem Pfad")
+for k in ("CME_QUELLE", "AGENT_REGISTRY_HTTP", "AGENT_GESUND_WARTEN"):   # nur Ende-zu-Ende-Test, im Betrieb leer
+    check(agent_s["environment"].get(k) == "${" + k + ":-}", f"agent: {k} nur aus der Umgebung, sonst leer")
 check(neu["services"]["asterisk"]["networks"]["anlage"]["ipv4_address"] == "${NETZ}.10", "asterisk: .10")
 check(neu["services"]["web"]["networks"]["anlage"]["ipv4_address"] == "${NETZ}.11", "web: .11")
 check(neu["services"]["sprache"]["networks"]["anlage"]["ipv4_address"] == "${NETZ}.12", "sprache: .12")
