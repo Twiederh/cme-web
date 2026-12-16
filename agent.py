@@ -1,0 +1,852 @@
+#!/usr/bin/env python3
+"""Dienste-Agent der Installation (Entwurf 2026-12-16-installation-design.md, §4.4).
+
+Einziger Prozess mit Zugriff auf Docker. HTTP auf Port 9095 im internen Netz, jede Anfrage mit
+`Authorization: Bearer <AGENT_TOKEN>`. Nur diese Aufrufe:
+
+  GET  /status                  Version, neuere Version, Dienste, Module, freier Platz
+  GET  /protokoll/<dienst>?zeilen=n   letzte n (≤ 2000) Zeilen
+  POST /neustart/<dienst>       docker compose restart <dienst>
+  PUT  /module {"an": [...]}    COMPOSE_PROFILES setzen, up -d --remove-orphans
+  PUT  /umgebung {k: v}         nur Schlüssel aus UMGEBUNG_ERLAUBT, danach up -d
+  GET  /versionen               Commits auf main mit allen Images (≤ 20)
+  POST /update {"version": sha} Auftrag: Sicherung, Compose-Datei, IMAGE_TAG, pull, up -d, /healthz; sonst zurück
+  POST /zurueck                 Auftrag: vorige Version samt Sicherung von vor dem Update einspielen
+  GET  /sicherungen, POST /sicherung
+  GET  /auftrag/<id>
+
+Dienste und Module stehen als feste Listen hier, alles andere ergibt 400. `docker` läuft nur mit Argumentlisten.
+Lange Aufträge (Update, Zurück, Sicherung) laufen nacheinander in einem Arbeits-Thread; ihr Stand liegt in
+<ziel>/agent/auftraege.json. Alle Außenwirkungen gehen über die Aufrufbaren `docker`, `github`, `registry`
+(und `gesund`), damit die Tests ohne Docker und Netz auskommen (tests/test_agent.py).
+
+Selbst-Update: Der Agent bringt erst alle anderen Dienste auf die neue Version und startet dann einen kurzlebigen
+Container des neuen Images (`agent.py --nachfolger`), der nach 3 s `up -d agent` ausführt.
+"""
+import argparse
+import hmac
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timedelta
+from http import HTTPStatus
+from pathlib import Path
+from socketserver import ThreadingMixIn
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
+
+DIENSTE = ("web", "asterisk", "kamailio", "rtpengine", "relay", "sprache", "recorder", "whisper", "agent")
+MODULE = {"sprache": "sprache", "aufzeichnung": "recorder", "abschrift": "whisper"}
+UMGEBUNG_ERLAUBT = ("SIP_DOMAIN", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN", "CME_PUBLIC_URL", "SMTP_HOST", "SMTP_PORT",
+                    "SMTP_USER", "SMTP_PASSWORD", "SMTP_FROM", "WHISPER_URL")
+KERN = ("web", "asterisk", "kamailio", "rtpengine", "relay", "agent")   # ohne Profil, laufen immer
+VOLUMES = ("config", "softphone", "kamailio", "asterisk", "spool")       # in die Sicherung, Aufnahmen nicht
+BILDER = ("cme-web", "cme-voicemail", "cme-kamailio", "cme-rtpengine", "cme-push-relay", "cme-recorder")
+
+PROJEKT = "cme"
+PORT = int(os.environ.get("AGENT_PORT", "9095"))
+STANDARD_PREFIX = "ghcr.io/twiederh"
+GITHUB_REPO = "Twiederh/cme-web"
+DOCKER_SOCK = "/var/run/docker.sock"
+SICHERUNGEN_BEHALTEN = 5
+PROTOKOLL_MAX = 2000
+PROTOKOLL_STANDARD = 200
+GESUND_WARTEN = 300          # s bis cme-web nach dem Update /healthz beantworten muss
+GESUND_TAKT = 5
+VERSIONEN_CACHE = 600
+AUFTRAEGE_BEHALTEN = 50
+KOERPER_MAX = 64 * 1024
+UA = "cme-anlage-agent"
+
+# Datenbank von cme-web (VM_CONFIG_DIR im Volume config). VACUUM INTO gibt eine stimmige Kopie, auch wenn
+# cme-web gerade schreibt. Ohne Datenbank (Exit 3) entsteht keine leere Kopie.
+DB_PFAD = "/data/asterisk/cme-web.db"
+SICHERUNG_DB = "/data/asterisk/sicherung.db"
+VACUUM_CODE = ("import os, sqlite3, sys\n"
+               f"q, z = {DB_PFAD!r}, {SICHERUNG_DB!r}\n"
+               "if not os.path.exists(q): sys.exit(3)\n"
+               "if os.path.exists(z): os.remove(z)\n"
+               "c = sqlite3.connect(q)\n"
+               "c.execute('VACUUM INTO ?', (z,))\n"
+               "c.close()\n")
+# Einspielen im kurzlebigen Container: Volumes leeren, Sicherung auspacken, die VACUUM-Kopie wird die Datenbank.
+# $1 = Name der Sicherung (vorher gegen SICHERUNG_NAME geprüft).
+EINSPIELEN_SH = ("set -e\n"
+                 "for v in " + " ".join(VOLUMES) + "; do find \"/q/$v\" -mindepth 1 -delete; done\n"
+                 "tar -xzf \"/z/$1\" -C /q\n"
+                 "if [ -f /q/config/sicherung.db ]; then\n"
+                 "  mv /q/config/sicherung.db /q/config/cme-web.db\n"
+                 "  rm -f /q/config/cme-web.db-wal /q/config/cme-web.db-shm\n"
+                 "fi\n")
+
+SICHERUNG_NAME = re.compile(r"\d{8}-\d{6}-[0-9a-z]{1,12}\.tar\.gz")
+SHA = re.compile(r"[0-9a-f]{40}")
+AUFTRAG_ID = re.compile(r"[0-9a-f]{12}")
+
+
+class Fehler(Exception):
+    """Auftrag oder Aufruf gescheitert; der Text geht an die Oberfläche."""
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# .env
+
+_ZEILE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
+_SCHLUESSEL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_UNGEQUOTET = re.compile(r"[A-Za-z0-9_.,:/@+%=-]*")
+
+
+def _wert_lesen(roh):
+    w = roh.strip()
+    if len(w) >= 2 and w[0] == w[-1] and w[0] in "'\"":
+        return w[1:-1]
+    return re.split(r"\s+#", w, maxsplit=1)[0]
+
+
+def _wert_schreiben(w):
+    if any(c in w for c in "\r\n\0"):
+        raise ValueError("Zeilenumbruch im Wert nicht erlaubt")
+    if _UNGEQUOTET.fullmatch(w):
+        return w
+    if "'" in w:
+        raise ValueError("Hochkomma im Wert nicht erlaubt")
+    # In einfachen Hochkommas nimmt Compose den Wert wörtlich ($, #, Leerzeichen).
+    return "'" + w + "'"
+
+
+def env_lesen(p):
+    """Schlüssel und Werte einer .env-Datei (Compose-Format); fehlt sie, leer."""
+    try:
+        text = Path(p).read_text()
+    except FileNotFoundError:
+        return {}
+    werte = {}
+    for z in text.splitlines():
+        if z.lstrip().startswith("#"):
+            continue
+        m = _ZEILE.match(z)
+        if m:
+            werte[m.group(1)] = _wert_lesen(m.group(2))
+    return werte
+
+
+def _atomar_schreiben(p, daten, modus=0o644):
+    p = Path(p)
+    tmp = p.with_name("." + p.name + ".neu")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, modus)
+    with os.fdopen(fd, "wb") as f:
+        f.write(daten)
+    os.chmod(tmp, modus)
+    os.replace(tmp, p)
+
+
+def env_setzen(p, werte):
+    """Setzt Schlüssel in der .env; Reihenfolge, Kommentare und übrige Zeilen bleiben, neue kommen ans Ende.
+    Erst alles prüfen (ValueError), dann atomar schreiben, Rechte 0600."""
+    neu = {}
+    for k, v in werte.items():
+        if not isinstance(k, str) or not _SCHLUESSEL.fullmatch(k):
+            raise ValueError(f"Ungültiger Schlüssel: {k!r}")
+        neu[k] = _wert_schreiben(str(v))
+    p = Path(p)
+    zeilen = p.read_text().splitlines() if p.exists() else []
+    offen = dict(neu)
+    aus = []
+    for z in zeilen:
+        m = None if z.lstrip().startswith("#") else _ZEILE.match(z)
+        if m and m.group(1) in neu:
+            k = m.group(1)
+            if k in offen:
+                aus.append(f"{k}={offen.pop(k)}")
+            continue                       # doppelte Zeilen desselben Schlüssels fallen weg
+        aus.append(z)
+    aus += [f"{k}={w}" for k, w in offen.items()]
+    _atomar_schreiben(p, ("\n".join(aus) + "\n").encode(), 0o600)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Versionen (GitHub, Registry)
+
+def versionen_adresse():
+    q = os.environ.get("CME_QUELLE")
+    if q:
+        return str(Path(q) / "versionen.json")
+    return f"https://api.github.com/repos/{GITHUB_REPO}/commits?sha=main&per_page=30"
+
+
+def compose_adresse(sha):
+    q = os.environ.get("CME_QUELLE")
+    if q:
+        return str(Path(q) / sha / "docker-compose.yml")
+    return f"https://raw.githubusercontent.com/{GITHUB_REPO}/{sha}/installation/docker-compose.yml"
+
+
+def versionen(github, registry, bilder, hoechstens=20):
+    """Commits auf main, für die alle Images existieren, neueste zuerst: [{"sha","datum","titel"}]."""
+    daten = json.loads(github(versionen_adresse()))
+    if not isinstance(daten, list):
+        raise Fehler("Unerwartete Antwort von GitHub")
+    aus = []
+    for c in daten:
+        sha = c.get("sha", "") if isinstance(c, dict) else ""
+        if not SHA.fullmatch(sha):
+            continue
+        if not all(registry(b, sha) for b in bilder):
+            continue
+        commit = c.get("commit") or {}
+        datum = (commit.get("committer") or {}).get("date") or (commit.get("author") or {}).get("date") or ""
+        titel = (commit.get("message") or "").split("\n", 1)[0]
+        aus.append({"sha": sha, "datum": datum, "titel": titel})
+        if len(aus) >= hoechstens:
+            break
+    return aus
+
+
+def holen(adresse):
+    """Inhalt einer https-Adresse oder (CME_QUELLE, Tests) einer lokalen Datei."""
+    if adresse.startswith(("https://", "http://")):
+        req = urllib.request.Request(adresse, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.read()
+    return Path(adresse).read_bytes()
+
+
+def registry_pruefen(prefix, name, tag):
+    """Gibt es <prefix>/<name>:<tag>? ghcr.io anonym mit Token, andere Registries (Tests) ohne Anmeldung."""
+    host, _, pfad = prefix.partition("/")
+    repo = f"{pfad}/{name}" if pfad else name
+    schema = "http" if os.environ.get("AGENT_REGISTRY_HTTP") == "1" else "https"
+    kopf = {"User-Agent": UA,
+            "Accept": ", ".join(("application/vnd.oci.image.index.v1+json",
+                                 "application/vnd.docker.distribution.manifest.list.v2+json",
+                                 "application/vnd.docker.distribution.manifest.v2+json",
+                                 "application/vnd.oci.image.manifest.v1+json"))}
+    try:
+        if host == "ghcr.io":
+            req = urllib.request.Request(f"https://ghcr.io/token?scope=repository:{repo}:pull",
+                                         headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                kopf["Authorization"] = "Bearer " + json.loads(r.read())["token"]
+        req = urllib.request.Request(f"{schema}://{host}/v2/{repo}/manifests/{tag}", headers=kopf, method="HEAD")
+        with urllib.request.urlopen(req, timeout=20):
+            return True
+    except urllib.error.HTTPError as e:
+        if 400 <= e.code < 500:
+            return False
+        raise
+
+
+def gesund_pruefen(url):
+    try:
+        with urllib.request.urlopen(url, timeout=4) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def docker_ausfuehren(args, timeout=1800):
+    """Echter Aufruf: `docker <args>` als Argumentliste. COMPOSE_* aus der eigenen Umgebung zählen nicht,
+    Compose liest sie aus <ziel>/.env."""
+    umgebung = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
+    try:
+        r = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout, env=umgebung)
+    except subprocess.TimeoutExpired:
+        return 124, f"Zeitüberschreitung nach {timeout} s"
+    return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+
+def _jetzt():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _ende(text, n=400):
+    text = (text or "").strip()
+    return text if len(text) <= n else "…" + text[-n:]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+
+class Agent:
+    def __init__(self, ziel, token, docker, github, registry, *, gesund=None, schlafen=time.sleep):
+        self.ziel = Path(ziel)
+        self.token = token or ""
+        self.docker = docker
+        self.github = github
+        self.registry = registry
+        self.gesund = gesund or gesund_pruefen
+        self.schlafen = schlafen
+        self.env_datei = self.ziel / ".env"
+        self.compose_datei = self.ziel / "docker-compose.yml"
+        self.sicherungen = self.ziel / "sicherungen"
+        self.ordner = self.ziel / "agent"
+        self.auftraege_datei = self.ordner / "auftraege.json"
+        self.vorige_datei = self.ordner / "vorige.json"
+        self.ordner.mkdir(parents=True, exist_ok=True)
+        self.sicherungen.mkdir(parents=True, exist_ok=True)
+        self._sperre = threading.Lock()        # alles, was Dienste oder Dateien der Anlage ändert
+        self._daten = threading.Lock()         # Auftragsliste
+        self._schlange = queue.Queue()
+        self._versionen = (0.0, None)
+        self.aktiv = None                      # ID des laufenden Auftrags
+        self._auftraege = self._auftraege_laden()
+        threading.Thread(target=self._arbeiter, name="auftraege", daemon=True).start()
+
+    # -- Docker ----------------------------------------------------------------------------------------------
+
+    def compose(self, *args):
+        return ["compose", "-p", PROJEKT, "--project-directory", str(self.ziel), *args]
+
+    def _muss(self, args, was):
+        rc, out = self.docker(args)
+        if rc != 0:
+            raise Fehler(f"{was} fehlgeschlagen: {_ende(out)}")
+        return out
+
+    def _bild(self, env):
+        tag = env.get("IMAGE_TAG", "")
+        if not tag:
+            raise Fehler("IMAGE_TAG fehlt in .env")
+        return f"{env.get('IMAGE_PREFIX') or STANDARD_PREFIX}/cme-web:{tag}"
+
+    @staticmethod
+    def _module(env):
+        return [m for m in (env.get("COMPOSE_PROFILES") or "").split(",") if m in MODULE]
+
+    def _dienste_ohne_agent(self, env):
+        """Dienste, die mit diesen Einstellungen laufen sollen, ohne den Agent selbst. Dienste aus Profilen nur,
+        wenn das Modul an ist: Ein ausdrücklich genannter Dienst würde sein Profil sonst einschalten."""
+        return [d for d in KERN if d != "agent"] + [MODULE[m] for m in self._module(env)]
+
+    # -- Aufträge --------------------------------------------------------------------------------------------
+
+    def _auftraege_laden(self):
+        try:
+            liste = json.loads(self.auftraege_datei.read_text())
+        except (FileNotFoundError, ValueError):
+            return []
+        for a in liste:
+            if a.get("zustand") == "läuft":
+                a["zustand"] = "fehler"
+                a["meldung"] = "Der Agent wurde während des Auftrags neu gestartet."
+            elif a.get("zustand") == "wartet":
+                self._schlange.put(a["id"])
+        self._auftraege = liste
+        self._speichern()
+        return liste
+
+    def _speichern(self):
+        daten = json.dumps(self._auftraege[-AUFTRAEGE_BEHALTEN:], ensure_ascii=False, indent=1).encode()
+        _atomar_schreiben(self.auftraege_datei, daten, 0o600)
+
+    def _auftrag(self, aid):
+        with self._daten:
+            for a in self._auftraege:
+                if a["id"] == aid:
+                    return dict(a, schritte=list(a["schritte"]))
+        return None
+
+    def _aendern(self, aid, **felder):
+        with self._daten:
+            for a in self._auftraege:
+                if a["id"] == aid:
+                    a.update(felder)
+            self._speichern()
+
+    def _schritt(self, aid, text):
+        with self._daten:
+            for a in self._auftraege:
+                if a["id"] == aid:
+                    a["schritte"].append(text)
+            self._speichern()
+
+    def auftrag_anlegen(self, art, **felder):
+        a = {"id": uuid.uuid4().hex[:12], "art": art, "zustand": "wartet", "schritte": [], "meldung": "",
+             "angelegt": _jetzt(), **felder}
+        with self._daten:
+            self._auftraege.append(a)
+            self._speichern()
+        self._schlange.put(a["id"])
+        return a
+
+    def _arbeiter(self):
+        while True:
+            aid = self._schlange.get()
+            a = self._auftrag(aid)
+            if a is None or a["zustand"] != "wartet":
+                continue
+            with self._sperre:
+                self.aktiv = aid
+                self._aendern(aid, zustand="läuft", begonnen=_jetzt())
+                try:
+                    getattr(self, "_auftrag_" + a["art"])(a)
+                    self._aendern(aid, zustand="fertig", beendet=_jetzt())
+                except Fehler as e:
+                    self._aendern(aid, zustand="fehler", meldung=str(e), beendet=_jetzt())
+                except Exception as e:  # noqa: BLE001 – Auftrag darf den Thread nicht beenden
+                    traceback.print_exc()
+                    self._aendern(aid, zustand="fehler", meldung=f"Interner Fehler: {e}", beendet=_jetzt())
+                finally:
+                    self.aktiv = None
+
+    def _nachfolger_starten(self):
+        """Kurzlebiger Container des neuen Images ersetzt den Agent (`agent.py --nachfolger`). Er wartet 3 s,
+        bis dahin ist der Auftrag abgeschlossen und gespeichert."""
+        env = env_lesen(self.env_datei)
+        ziel = str(self.ziel)
+        rc, out = self.docker(["run", "-d", "--rm", "--user", "0",
+                               "-v", f"{DOCKER_SOCK}:{DOCKER_SOCK}", "-v", f"{ziel}:{ziel}",
+                               "-e", f"CME_ZIEL={ziel}", self._bild(env), "python3", "agent.py", "--nachfolger"])
+        if rc != 0:
+            print("Nachfolger des Agents nicht gestartet:", _ende(out), file=sys.stderr)
+
+    # -- Sicherung -------------------------------------------------------------------------------------------
+
+    def sicherungen_liste(self):
+        return sorted(p.name for p in self.sicherungen.iterdir() if SICHERUNG_NAME.fullmatch(p.name))
+
+    def _vorige(self):
+        try:
+            return json.loads(self.vorige_datei.read_text())
+        except (FileNotFoundError, ValueError):
+            return None
+
+    def _aufraeumen(self):
+        namen = self.sicherungen_liste()
+        geschuetzt = (self._vorige() or {}).get("sicherung")
+        for n in namen[:-SICHERUNGEN_BEHALTEN]:
+            if n != geschuetzt:
+                (self.sicherungen / n).unlink(missing_ok=True)
+
+    def _sicherung_anlegen(self, aid):
+        env = env_lesen(self.env_datei)
+        bild = self._bild(env)
+        t = datetime.now()
+        while True:
+            name = f"{t:%Y%m%d-%H%M%S}-{env['IMAGE_TAG'][:7].lower()}.tar.gz"
+            if not (self.sicherungen / name).exists():
+                break
+            t += timedelta(seconds=1)
+        self._schritt(aid, "Datenbank kopieren")
+        rc, _ = self.docker(self.compose("exec", "-T", "web", "python", "-c", VACUUM_CODE))
+        if rc != 0:
+            self._schritt(aid, "Datenbank nicht kopiert (cme-web läuft nicht?), sie wird so gesichert")
+        self._schritt(aid, f"Sicherung {name}")
+        args = ["run", "--rm", "--user", "0"]
+        for v in VOLUMES:
+            args += ["-v", f"{PROJEKT}_{v}:/q/{v}:ro"]
+        args += ["-v", f"{self.env_datei}:/q/.env:ro", "-v", f"{self.compose_datei}:/q/docker-compose.yml:ro",
+                 "-v", f"{self.sicherungen}:/z", bild, "tar", "-czf", f"/z/{name}", "-C", "/q", "."]
+        rc2, out = self.docker(args)
+        if rc == 0:
+            self.docker(self.compose("exec", "-T", "web", "rm", "-f", SICHERUNG_DB))
+        if rc2 != 0:
+            (self.sicherungen / name).unlink(missing_ok=True)
+            raise Fehler(f"Sicherung fehlgeschlagen: {_ende(out)}")
+        self._aufraeumen()
+        return name
+
+    def _einspielen(self, aid, name):
+        """Dienste (ohne Agent) anhalten, Volumes aus der Sicherung, .env und Compose-Datei von damals, starten."""
+        datei = self.sicherungen / name
+        if not SICHERUNG_NAME.fullmatch(name) or not datei.is_file():
+            raise Fehler(f"Sicherung {name} fehlt")
+        dateien = {}
+        try:
+            with tarfile.open(datei) as t:
+                for m in t.getmembers():
+                    n = m.name[2:] if m.name.startswith("./") else m.name
+                    if n in (".env", "docker-compose.yml") and m.isfile():
+                        dateien[n] = t.extractfile(m).read()
+        except (tarfile.TarError, OSError) as e:
+            raise Fehler(f"Sicherung {name} nicht lesbar: {e}")
+        if set(dateien) != {".env", "docker-compose.yml"}:
+            raise Fehler(f"Sicherung {name} enthält .env oder docker-compose.yml nicht")
+        env = env_lesen(self.env_datei)
+        self._schritt(aid, "Dienste anhalten")
+        self._muss(self.compose("stop", *self._dienste_ohne_agent(env)), "Anhalten der Dienste")
+        self._schritt(aid, f"Sicherung {name} einspielen")
+        args = ["run", "--rm", "--user", "0"]
+        for v in VOLUMES:
+            args += ["-v", f"{PROJEKT}_{v}:/q/{v}"]
+        args += ["-v", f"{self.sicherungen}:/z:ro", self._bild(env), "sh", "-c", EINSPIELEN_SH, "sh", name]
+        self._muss(args, "Einspielen der Sicherung")
+        _atomar_schreiben(self.compose_datei, dateien["docker-compose.yml"])
+        _atomar_schreiben(self.env_datei, dateien[".env"], 0o600)
+        self._schritt(aid, "Dienste starten")
+        self._muss(self.compose("up", "-d", *self._dienste_ohne_agent(env_lesen(self.env_datei))),
+                   "Start der Dienste")
+
+    def _gesund_warten(self, aid):
+        netz = env_lesen(self.env_datei).get("NETZ", "")
+        if not netz:
+            raise Fehler("NETZ fehlt in .env")
+        url = f"http://{netz}.11:8080/healthz"
+        self._schritt(aid, "Warten auf cme-web")
+        for _ in range(max(1, GESUND_WARTEN // GESUND_TAKT)):
+            if self.gesund(url):
+                return True
+            self.schlafen(GESUND_TAKT)
+        return False
+
+    def _version_merken(self, sha):
+        _atomar_schreiben(self.ziel / "version", f"{sha}\n{_jetzt()}\n".encode())
+
+    # -- lange Aufträge --------------------------------------------------------------------------------------
+
+    def _auftrag_sicherung(self, a):
+        name = self._sicherung_anlegen(a["id"])
+        self._aendern(a["id"], sicherung=name)
+
+    def _auftrag_update(self, a):
+        aid, sha = a["id"], a["version"]
+        alt_tag = env_lesen(self.env_datei).get("IMAGE_TAG", "")
+        self._schritt(aid, "Images prüfen")
+        try:
+            fehlt = [b for b in BILDER if not self.registry(b, sha)]
+        except Exception as e:  # noqa: BLE001
+            raise Fehler(f"Registry nicht erreichbar: {e}")
+        if fehlt:
+            raise Fehler("Für diese Version fehlen Images: " + ", ".join(fehlt))
+        name = self._sicherung_anlegen(aid)
+        self._schritt(aid, "Compose-Datei laden")
+        try:
+            inhalt = self.github(compose_adresse(sha))
+        except Exception as e:  # noqa: BLE001
+            raise Fehler(f"Compose-Datei der Version nicht geladen: {e}")
+        if b"services:" not in inhalt:
+            raise Fehler("Compose-Datei der Version ist unbrauchbar")
+        alt_compose = self.compose_datei.read_bytes()
+        _atomar_schreiben(self.compose_datei, inhalt)
+        env_setzen(self.env_datei, {"IMAGE_TAG": sha})
+        self._schritt(aid, "Images laden")
+        rc, out = self.docker(self.compose("pull"))
+        if rc != 0:
+            _atomar_schreiben(self.compose_datei, alt_compose)
+            env_setzen(self.env_datei, {"IMAGE_TAG": alt_tag})
+            raise Fehler(f"Laden der Images fehlgeschlagen, Version bleibt {alt_tag[:7]}: {_ende(out)}")
+        self._schritt(aid, "Dienste starten")
+        rc, out = self.docker(self.compose("up", "-d", *self._dienste_ohne_agent(env_lesen(self.env_datei))))
+        if rc != 0:
+            grund = f"Start der neuen Version fehlgeschlagen: {_ende(out, 200)}"
+        elif not self._gesund_warten(aid):
+            grund = f"cme-web meldete sich nach dem Update nicht binnen {GESUND_WARTEN} s"
+        else:
+            _atomar_schreiben(self.vorige_datei,
+                              json.dumps({"tag": alt_tag, "sicherung": name, "version": sha}).encode(), 0o600)
+            self._version_merken(sha)
+            self._schritt(aid, "Agent erneuern")
+            self._nachfolger_starten()
+            return
+        self._schritt(aid, f"Zurück auf {alt_tag[:7]}")
+        try:
+            self._einspielen(aid, name)
+            wieder = self._gesund_warten(aid)
+        except Fehler as e:
+            raise Fehler(f"{grund}. Zurück fehlgeschlagen: {e}")
+        raise Fehler(f"{grund}. Zurück auf {alt_tag[:7]} mit der Sicherung {name}"
+                     + ("." if wieder else ", cme-web meldet sich aber auch dort nicht."))
+
+    def _auftrag_zurueck(self, a):
+        aid = a["id"]
+        vorige = self._vorige()
+        if not vorige:
+            raise Fehler("Keine vorige Version bekannt")
+        self._einspielen(aid, vorige["sicherung"])
+        self.vorige_datei.unlink(missing_ok=True)
+        self._version_merken(vorige.get("tag", ""))
+        gesund = self._gesund_warten(aid)
+        self._schritt(aid, "Agent erneuern")
+        self._nachfolger_starten()
+        if not gesund:
+            raise Fehler("Vorige Version eingespielt, cme-web meldet sich aber nicht")
+
+    # -- Abfragen --------------------------------------------------------------------------------------------
+
+    def versionen_holen(self, frisch=False):
+        zeit, liste = self._versionen
+        if frisch or liste is None or time.monotonic() - zeit > VERSIONEN_CACHE:
+            liste = versionen(self.github, self.registry, BILDER)
+            self._versionen = (time.monotonic(), liste)
+        return liste
+
+    def _dienste_status(self, env):
+        rc, out = self.docker(self.compose("ps", "-a", "--format", "json"))
+        if rc != 0:
+            raise Fehler(f"docker compose ps fehlgeschlagen: {_ende(out)}")
+        eintraege = []
+        text = out.strip()
+        if text.startswith("["):
+            eintraege = json.loads(text)
+        else:
+            for z in text.splitlines():
+                z = z.strip()
+                if z.startswith("{"):
+                    eintraege.append(json.loads(z))
+        details = {}
+        ids = [e.get("ID", "") for e in eintraege if re.fullmatch(r"[0-9a-f]{12,64}", e.get("ID", ""))]
+        if ids:
+            rc, out = self.docker(["inspect", *ids])
+            if rc == 0:
+                for c in json.loads(out or "[]"):
+                    details[c.get("Id", "")[:12]] = c
+        dienste = {}
+        for e in eintraege:
+            d = e.get("Service")
+            if d not in DIENSTE:
+                continue
+            c = details.get(e.get("ID", "")[:12], {})
+            dienste[d] = {"dienst": d, "zustand": e.get("State", ""), "status": e.get("Status", ""),
+                          "gesundheit": e.get("Health", ""), "start": (c.get("State") or {}).get("StartedAt", ""),
+                          "neustarts": c.get("RestartCount", 0)}
+        for d in KERN + tuple(MODULE[m] for m in self._module(env)):
+            dienste.setdefault(d, {"dienst": d, "zustand": "fehlt", "status": "", "gesundheit": "", "start": "",
+                                   "neustarts": 0})
+        return [dienste[d] for d in DIENSTE if d in dienste]
+
+    def _status(self):
+        env = env_lesen(self.env_datei)
+        tag = env.get("IMAGE_TAG", "")
+        aus = {"version": tag, "module": self._module(env), "frei": shutil.disk_usage(self.ziel).free,
+               "auftrag": self.aktiv, "zurueck_moeglich": self._vorige() is not None,
+               "dienste": [], "neuer": None}
+        try:
+            aus["dienste"] = self._dienste_status(env)
+        except (Fehler, ValueError) as e:
+            aus["dienste_fehler"] = str(e)
+        try:
+            liste = self.versionen_holen()
+            if liste and liste[0]["sha"] != tag:
+                aus["neuer"] = liste[0]
+        except Exception as e:  # noqa: BLE001 – Status geht auch ohne GitHub
+            aus["versionen_fehler"] = str(e)
+        return aus
+
+    # -- HTTP ------------------------------------------------------------------------------------------------
+
+    def app(self):
+        def anwendung(environ, start_response):
+            try:
+                status, inhalt = self._behandeln(environ)
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+                status, inhalt = 500, {"fehler": "Interner Fehler"}
+            daten = json.dumps(inhalt, ensure_ascii=False).encode()
+            start_response(f"{status} {HTTPStatus(status).phrase}",
+                           [("Content-Type", "application/json; charset=utf-8"),
+                            ("Content-Length", str(len(daten)))])
+            return [daten]
+        return anwendung
+
+    def _berechtigt(self, environ):
+        kopf = environ.get("HTTP_AUTHORIZATION", "")
+        if not self.token or not kopf.startswith("Bearer "):
+            return False
+        return hmac.compare_digest(kopf[7:].encode(), self.token.encode())
+
+    @staticmethod
+    def _koerper(environ):
+        try:
+            laenge = int(environ.get("CONTENT_LENGTH") or 0)
+        except ValueError:
+            laenge = -1
+        if laenge < 0 or laenge > KOERPER_MAX:
+            raise Fehler("Anfrage zu groß")
+        roh = environ["wsgi.input"].read(laenge) if laenge else b""
+        try:
+            daten = json.loads(roh or b"{}")
+        except ValueError:
+            raise Fehler("Kein gültiges JSON")
+        if not isinstance(daten, dict):
+            raise Fehler("JSON-Objekt erwartet")
+        return daten
+
+    def _behandeln(self, environ):
+        if not self._berechtigt(environ):
+            return 401, {"fehler": "Nicht angemeldet"}
+        methode = environ.get("REQUEST_METHOD", "GET")
+        pfad = environ.get("PATH_INFO", "") or "/"
+        try:
+            return self._route(methode, pfad, environ)
+        except Fehler as e:
+            return 400, {"fehler": str(e)}
+
+    def _exklusiv(self, arbeit):
+        """Kurze Änderungen (Module, Umgebung, Neustart) nur, wenn gerade kein Auftrag läuft."""
+        if not self._sperre.acquire(blocking=False):
+            return 409, {"fehler": "Ein Auftrag läuft gerade, bitte später noch einmal."}
+        try:
+            return arbeit()
+        finally:
+            self._sperre.release()
+
+    def _route(self, methode, pfad, environ):
+        def nur(m):
+            if methode != m:
+                raise _Methode()
+        try:
+            if pfad == "/status":
+                nur("GET")
+                return 200, self._status()
+            if pfad.startswith("/protokoll/"):
+                nur("GET")
+                return self._protokoll(pfad[len("/protokoll/"):], environ.get("QUERY_STRING", ""))
+            if pfad.startswith("/neustart/"):
+                nur("POST")
+                dienst = pfad[len("/neustart/"):]
+                if dienst not in DIENSTE:
+                    return 400, {"fehler": "Unbekannter Dienst"}
+                return self._exklusiv(lambda: self._ausfuehren(self.compose("restart", dienst), "Neustart"))
+            if pfad == "/module":
+                nur("PUT")
+                return self._module_setzen(self._koerper(environ))
+            if pfad == "/umgebung":
+                nur("PUT")
+                return self._umgebung_setzen(self._koerper(environ))
+            if pfad == "/versionen":
+                nur("GET")
+                try:
+                    liste = self.versionen_holen(frisch=True)
+                except Exception as e:  # noqa: BLE001
+                    return 502, {"fehler": f"Versionen nicht abrufbar: {e}"}
+                return 200, {"versionen": liste, "aktuell": env_lesen(self.env_datei).get("IMAGE_TAG", "")}
+            if pfad == "/update":
+                nur("POST")
+                sha = self._koerper(environ).get("version")
+                if not isinstance(sha, str) or not SHA.fullmatch(sha):
+                    return 400, {"fehler": "Version muss ein vollständiger Commit-SHA sein"}
+                return 202, {"auftrag": self.auftrag_anlegen("update", version=sha)["id"]}
+            if pfad == "/zurueck":
+                nur("POST")
+                vorige = self._vorige()
+                if not vorige or not (self.sicherungen / vorige.get("sicherung", "")).is_file():
+                    return 409, {"fehler": "Keine vorige Version mit Sicherung vorhanden"}
+                return 202, {"auftrag": self.auftrag_anlegen("zurueck")["id"]}
+            if pfad == "/sicherungen":
+                nur("GET")
+                liste = []
+                for n in reversed(self.sicherungen_liste()):
+                    st = (self.sicherungen / n).stat()
+                    liste.append({"name": n, "groesse": st.st_size,
+                                  "zeit": datetime.fromtimestamp(st.st_mtime).astimezone().isoformat("T", "seconds")})
+                return 200, {"sicherungen": liste}
+            if pfad == "/sicherung":
+                nur("POST")
+                return 202, {"auftrag": self.auftrag_anlegen("sicherung")["id"]}
+            if pfad.startswith("/auftrag/"):
+                nur("GET")
+                aid = pfad[len("/auftrag/"):]
+                a = self._auftrag(aid) if AUFTRAG_ID.fullmatch(aid) else None
+                return (200, a) if a else (404, {"fehler": "Auftrag unbekannt"})
+        except _Methode:
+            return 405, {"fehler": "Methode nicht erlaubt"}
+        return 404, {"fehler": "Unbekannter Aufruf"}
+
+    def _ausfuehren(self, args, was):
+        rc, out = self.docker(args)
+        if rc != 0:
+            return 502, {"fehler": f"{was} fehlgeschlagen", "ausgabe": _ende(out, 2000)}
+        return 200, {"ok": True}
+
+    def _protokoll(self, dienst, qs):
+        if dienst not in DIENSTE:
+            return 400, {"fehler": "Unbekannter Dienst"}
+        werte = urllib.parse.parse_qs(qs).get("zeilen", [str(PROTOKOLL_STANDARD)])
+        try:
+            zeilen = int(werte[0])
+        except ValueError:
+            return 400, {"fehler": "zeilen muss eine Zahl sein"}
+        zeilen = min(max(zeilen, 1), PROTOKOLL_MAX)
+        rc, out = self.docker(self.compose("logs", "--no-color", "--tail", str(zeilen), dienst))
+        if rc != 0:
+            return 502, {"fehler": "Protokoll nicht lesbar", "ausgabe": _ende(out, 2000)}
+        return 200, {"dienst": dienst, "zeilen": zeilen, "text": out}
+
+    def _module_setzen(self, daten):
+        an = daten.get("an")
+        if not isinstance(an, list) or not all(isinstance(m, str) and m in MODULE for m in an):
+            return 400, {"fehler": "Unbekanntes Modul"}
+        an = list(dict.fromkeys(an))
+
+        def arbeit():
+            vorher = self._module(env_lesen(self.env_datei))
+            env_setzen(self.env_datei, {"COMPOSE_PROFILES": ",".join(an)})
+            status = self._ausfuehren(self.compose("up", "-d", "--remove-orphans"), "Start")
+            # Dienste ausgeschalteter Module: --remove-orphans entfernt sie je nach Compose-Version nicht.
+            aus = [MODULE[m] for m in vorher if m not in an]
+            if aus and status[0] == 200:
+                status = self._ausfuehren(self.compose("rm", "-f", "-s", *aus), "Anhalten")
+            return status[0], dict(status[1], module=an)
+        return self._exklusiv(arbeit)
+
+    def _umgebung_setzen(self, daten):
+        if not daten:
+            return 400, {"fehler": "Keine Werte"}
+        werte = {}
+        for k, v in daten.items():
+            if k not in UMGEBUNG_ERLAUBT:
+                return 400, {"fehler": f"Schlüssel nicht erlaubt: {k}"}
+            if isinstance(v, bool) or not isinstance(v, (str, int)):
+                return 400, {"fehler": f"Ungültiger Wert für {k}"}
+            try:
+                _wert_schreiben(str(v))
+            except ValueError as e:
+                return 400, {"fehler": f"{k}: {e}"}
+            werte[k] = str(v)
+
+        def arbeit():
+            env_setzen(self.env_datei, werte)
+            return self._ausfuehren(self.compose("up", "-d"), "Start")
+        return self._exklusiv(arbeit)
+
+
+class _Methode(Exception):
+    pass
+
+
+class _Server(ThreadingMixIn, WSGIServer):
+    daemon_threads = True
+
+
+class _Protokoll(WSGIRequestHandler):
+    def log_message(self, format, *args):  # noqa: A002 – Name aus der Basisklasse
+        sys.stderr.write(f"{self.address_string()} {format % args}\n")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Dienste-Agent der Anlage")
+    p.add_argument("--nachfolger", action="store_true", help="nach 3 s den Agent neu erstellen (Selbst-Update)")
+    args = p.parse_args(argv)
+    ziel = Path(os.environ.get("CME_ZIEL", "/opt/cme-anlage"))
+    if args.nachfolger:
+        time.sleep(3)
+        rc, out = docker_ausfuehren(["compose", "-p", PROJEKT, "--project-directory", str(ziel),
+                                     "up", "-d", "--no-deps", "agent"])
+        print(out, end="")
+        return rc
+    token = env_lesen(ziel / ".env").get("AGENT_TOKEN") or os.environ.get("AGENT_TOKEN", "")
+    if not token:
+        print("AGENT_TOKEN fehlt in .env", file=sys.stderr)
+        return 1
+
+    def registry(name, tag):
+        return registry_pruefen(env_lesen(ziel / ".env").get("IMAGE_PREFIX") or STANDARD_PREFIX, name, tag)
+
+    agent = Agent(ziel, token, docker_ausfuehren, holen, registry)
+    server = make_server("0.0.0.0", PORT, agent.app(), server_class=_Server, handler_class=_Protokoll)
+    print(f"Agent hört auf Port {PORT}, Anlage in {ziel}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
