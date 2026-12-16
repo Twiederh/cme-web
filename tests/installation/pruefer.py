@@ -3,7 +3,7 @@ Container im äußeren Testnetz (nicht im Server), seine Adresse liegt nicht in 
 öffentlich. Nur Standardbibliothek.
 
   pruefer.py i9     Verwaltung über Traefik gesperrt, /client/v1/ offen, gefälschtes X-Forwarded-For hilft nicht
-  pruefer.py i11    Anmeldung von außen mit zweitem Faktor (ZUSTAND = JSON von ablaeufe.py: passwort, totp, schritt)
+  pruefer.py i11    Anmeldung von außen mit zweitem Faktor (stdin: JSON von ablaeufe.py mit passwort, totp, schritt)
 
 Umgebung: SERVER (Adresse des Servers).
 """
@@ -71,20 +71,29 @@ def i9():
     for kopf in ({"X-Forwarded-For": "127.0.0.1"}, {"X-Forwarded-For": "192.168.1.5", "X-Real-Ip": "192.168.1.5"}):
         s, _ = ruf(f"https://{SERVER}/", kopf=kopf)
         pruefe(s == 403, f"I9: gefälschtes {kopf}: {s} statt 403")
+    # direkt an cme-web (:8080, an Traefik vorbei): X-Forwarded-For übernimmt cme-web nur von Traefiks Adresse
+    s, d = ruf(f"http://{SERVER}:8080/auth/local", "POST", {"username": "admin", "password": "x"},
+               kopf={"X-Forwarded-For": "127.0.0.1", "X-Forwarded-Proto": "https", "X-Forwarded-Host": "localhost"})
+    pruefe(s == 403, f"I9: direkt :8080 mit X-Forwarded-For 127.0.0.1: {s} {d} statt 403")
     s, _ = ruf(f"https://{SERVER}/client/v1/info?ext=21")
     pruefe(s in (200, 401), f"I9: /client/v1/info von außen: {s} statt 200/401")
-    print(f"✓ I9 von außen: Verwaltung 403 (HTTPS, HTTP, Anmeldung, gefälschtes X-Forwarded-For), "
+    print(f"✓ I9 von außen: Verwaltung 403 (HTTPS, HTTP, Anmeldung, gefälschtes X-Forwarded-For, auch direkt an :8080), "
           f"/client/v1/info {s}", flush=True)
 
 
 def i11():
-    z = json.loads(os.environ["ZUSTAND"])
+    z = json.load(sys.stdin)
     # Der Code aus dem Zeitschritt des Einrichtens gilt nicht mehr (totp_letzter): auf den nächsten warten
     while int(time.time()) // 30 <= z["schritt"]:
         time.sleep(1)
     url = f"https://{SERVER}/auth/local"
     s, d = ruf(url, "POST", {"username": "admin", "password": z["passwort"]})
     pruefe(s == 401 and d.get("totp") is True, f"I11: ohne Code {s} {d} statt 401 mit totp")
+    # direkt an :8080 mit gefälschtem X-Forwarded-For 127.0.0.1: trotzdem von außen, also Code nötig (richtiges
+    # Passwort ohne Code zählt nicht als Fehlversuch)
+    s, d = ruf(f"http://{SERVER}:8080/auth/local", "POST", {"username": "admin", "password": z["passwort"]},
+               kopf={"X-Forwarded-For": "127.0.0.1", "X-Forwarded-Proto": "https"})
+    pruefe(s == 401 and d.get("totp") is True, f"I11: direkt :8080 mit X-Forwarded-For 127.0.0.1 {s} {d} statt 401 mit totp")
     code = totp(z["totp"], int(time.time()) // 30)
     oeffner = urllib.request.build_opener(OhneUmleitung, urllib.request.HTTPSHandler(context=KEIN_TLS_CHECK),
                                           urllib.request.HTTPCookieProcessor())
@@ -94,7 +103,7 @@ def i11():
     pruefe(s == 200 and d.get("extern") is True, f"I11: API mit der Sitzung von außen {s} {d}")
     s, d = ruf(url, "POST", {"username": "admin", "password": z["passwort"], "code": code})
     pruefe(s == 401 and d.get("totp") is True, f"I11: derselbe Code nochmal {s} {d} statt 401")
-    print("✓ I11 von außen: ohne Code 401 (totp), mit Code 200 und API offen, derselbe Code nochmal 401", flush=True)
+    print("✓ I11 von außen: ohne Code 401 (totp, auch direkt :8080 mit X-Forwarded-For 127.0.0.1), mit Code 200 und API offen, derselbe Code nochmal 401", flush=True)
 
 
 if __name__ == "__main__":

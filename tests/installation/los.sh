@@ -122,8 +122,8 @@ ablaeufe() {
 # Prüfer: anderer Rechner im äußeren Netz (öffentliche Adresse für die Anlage)
 pruefer() {     # pruefer <entrypoint> <argumente …>
     e=$1; shift
-    docker run --rm --name cmeinst-pruefer --network cmeinst-netz --ip "$PRUEFER_IP" -e SERVER="$SERVER" \
-        -e ZUSTAND="${ZUSTAND:-}" -v "$PWD/tests/installation:/test:ro" --entrypoint "$e" cmeinst-server "$@"
+    docker run --rm -i --name cmeinst-pruefer --network cmeinst-netz --ip "$PRUEFER_IP" -e SERVER="$SERVER" \
+        -v "$PWD/tests/installation:/test:ro" --entrypoint "$e" cmeinst-server "$@"
 }
 ablaeufe
 rc=$?
@@ -141,7 +141,9 @@ fi
 [ "$rc" = 0 ] && { pruefer python3 -u /test/pruefer.py i9 || rc=1; }
 [ "$rc" = 0 ] && { ablaeufe i10 || rc=1; }
 if [ "$rc" = 0 ]; then
-    ZUSTAND=$(docker exec cmeinst-server cat /tmp/cmeinst-zustand.json) && pruefer python3 -u /test/pruefer.py i11 || rc=1
+    # Zustand (Passwort, TOTP-Geheimnis) per stdin, nicht auf der Kommandozeile
+    docker exec cmeinst-server cat /tmp/cmeinst-zustand.json | pruefer python3 -u /test/pruefer.py i11 || rc=1
+    [ "$rc" = 0 ] && { ablaeufe i11_nach || rc=1; }
 fi
 
 if [ "$rc" != 0 ]; then

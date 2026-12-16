@@ -107,24 +107,35 @@ check(r.get_json()["ip"] == LAN, "auch aus dem LAN kein XFF ohne Traefik")
 
 # Echter Server (waitress wie in cme_web.main): waitress 3 verwirft X-Forwarded-* von sich aus, ohne die Optionen aus
 # auth.waitress_optionen sah cme-web hinter Traefik nur Traefiks Adresse (alle Anfragen „privat“, Ende-zu-Ende I11).
-import threading, urllib.request, waitress
+import threading, urllib.error, urllib.request, waitress
 os.environ["TRAEFIK_IP"] = "127.0.0.1"          # der Test verbindet sich von 127.0.0.1, wie Traefik von TRAEFIK_IP
 ew = app_mit(cfg)
 os.environ["TRAEFIK_IP"] = TRAEFIK
 
 
-def ueber_waitress(a, optionen, port):
+def waitress_starten(a, optionen, port):
     threading.Thread(target=lambda: waitress.serve(a, host="127.0.0.1", port=port, threads=2, **optionen),
                      daemon=True).start()
+
+
+def anfrage(port, pfad="/hooks/ip", kopf=None, daten=None):
+    """(Status, JSON) einer Anfrage von 127.0.0.1 an den waitress-Server; wartet, bis er lauscht"""
+    import json
     for _ in range(50):
+        r = urllib.request.Request(f"http://127.0.0.1:{port}{pfad}", headers={"Content-Type": "application/json",
+                                   **(kopf or {})}, data=None if daten is None else json.dumps(daten).encode())
         try:
-            r = urllib.request.Request(f"http://127.0.0.1:{port}/hooks/ip", headers={"X-Forwarded-For": AUSSEN,
-                                                                                      "X-Forwarded-Proto": "https"})
-            with urllib.request.urlopen(r, timeout=2) as x:
-                import json
-                return json.loads(x.read())
+            with urllib.request.urlopen(r, timeout=5) as x:
+                return x.status, json.loads(x.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
         except OSError:
             time.sleep(0.1)
+
+
+def ueber_waitress(a, optionen, port):
+    waitress_starten(a, optionen, port)
+    return anfrage(port, kopf={"X-Forwarded-For": AUSSEN, "X-Forwarded-Proto": "https"})[1]
 
 
 check(auth.waitress_optionen({"einmal": True}) == {"clear_untrusted_proxy_headers": False},
@@ -135,6 +146,35 @@ check(ueber_waitress(ew, auth.waitress_optionen({"einmal": True}), 18471) == {"i
       "waitress + Einmal-Modus: Adresse und Schema von Traefik kommen an")
 check(ueber_waitress(ew, {}, 18472) == {"ip": "127.0.0.1", "schema": "http"},
       "ohne die Optionen verwirft waitress X-Forwarded-* (Ursache des Fehlers)")
+
+# Gefälschte X-Forwarded-* von einer Adresse, die nicht TRAEFIK_IP ist, kommen zwar durch waitress, aber
+# _NurVonTraefik übernimmt sie nicht (würde es umgangen, sähe cme-web hier die gefälschten Werte)
+os.environ["TRAEFIK_IP"] = "10.9.9.9"
+fremd = app_mit(cfg)
+
+
+@fremd.get("/hooks/host")
+def host_zeigen():
+    return {"host": request.host}
+
+
+os.environ["TRAEFIK_IP"] = TRAEFIK
+waitress_starten(fremd, auth.waitress_optionen({"einmal": True}), 18473)
+gefaelscht = {"X-Forwarded-For": AUSSEN, "X-Forwarded-Proto": "https", "X-Forwarded-Host": "boese.example.de"}
+s, d = anfrage(18473, kopf=gefaelscht)
+check(s == 200 and d == {"ip": "127.0.0.1", "schema": "http"},
+      f"waitress, TRAEFIK_IP woanders: gefälschtes XFF/-Proto bleibt wirkungslos ({d})")
+s, d = anfrage(18473, "/hooks/host", kopf=gefaelscht)
+check(d == {"host": "127.0.0.1:18473"}, f"gefälschter X-Forwarded-Host bleibt wirkungslos ({d})")
+# umgekehrt: 127.0.0.1 ist öffentlich (VERWALTUNG_NETZE ohne 127/8) und gibt sich als LAN-Adresse aus
+os.environ["VERWALTUNG_NETZE"] = "192.168.0.0/16"
+s, d = anfrage(18473, kopf={"X-Forwarded-For": LAN})
+check(d.get("ip") == "127.0.0.1", f"gefälschte LAN-Adresse: cme-web sieht die echte ({d})")
+s, d = anfrage(18473, "/auth/local", kopf={"X-Forwarded-For": LAN}, daten={"username": "admin", "password": PW})
+check(s == 403 and d.get("error") == zugriff.EXTERN_AUS, f"Anmeldung mit gefälschter LAN-Adresse: 403 ({s} {d})")
+s, d = anfrage(18473, "/api/daten", kopf={"X-Forwarded-For": LAN})
+check(s == 403, f"Verwaltung mit gefälschter LAN-Adresse: 403 ({s})")
+os.environ.pop("VERWALTUNG_NETZE")
 os.environ["TRAEFIK_IP"] = ""
 a2 = app_mit(cfg)
 os.environ["TRAEFIK_IP"] = TRAEFIK

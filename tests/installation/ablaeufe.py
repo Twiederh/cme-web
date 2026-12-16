@@ -194,6 +194,25 @@ def agent_auf(sha):
                   and agent("GET", "/status")[0] == 200, 180)
 
 
+def anmeldung_zaehler():
+    """Fehlversuche und Sperre aus dem DB-Dokument `anmeldung` (gelesen im laufenden cme-web, ohne Geheimnisse)"""
+    rc, out = befehl(["docker", "exec", "-e", "PYTHONPATH=/app", "cme-anlage-web", "python3", "-c",
+                      "import json, os; from db import open_db; "
+                      "d = open_db(os.environ.get('VM_CONFIG_DIR', '/data/asterisk')).get('anmeldung', {}); "
+                      "print(json.dumps({k: d.get(k) for k in ('fehl_passwort', 'fehl_code', 'sperre_bis')}))"])
+    if rc != 0:
+        raise Gescheitert(f"Dokument anmeldung nicht lesbar: {out}")
+    return json.loads(out.strip().splitlines()[-1])
+
+
+def i11_nach():
+    """Nach dem Prüfer: die Proben von außen haben die Fehlversuchssperre nicht ausgelöst"""
+    z = anmeldung_zaehler()
+    pruefe(not z.get("sperre_bis") and (z.get("fehl_passwort") or 0) == 0 and (z.get("fehl_code") or 0) <= 1,
+           "I11", f"Fehlversuche nach den Proben: {z} (erwartet: kein Passwortfehler, höchstens 1 Codefehler)")
+    schritt("I11", f"Fehlversuchssperre nicht ausgelöst: {z}")
+
+
 def volume_von(container, ziel):
     """Name des Volumes, das im Container unter ziel hängt (nicht raten: ein falscher Name legte ein leeres an)."""
     for m in json.loads(inspect(container, "{{json .Mounts}}") or "[]"):
@@ -492,14 +511,22 @@ def i10(web, eigen):
     # Zweite Ausstellung: kein Neustart, neue Seriennummer auf 443 binnen 30 s, Kamailio per tls.reload
     kamailio_start = inspect("cme-anlage-kamailio", "{{.State.StartedAt}}")
     traefik_start2 = inspect("cme-anlage-traefik", "{{.State.StartedAt}}")
+    _, d = web.ruf("GET", "/api/acme")
+    zeit_vorher = (d.get("state") or {}).get("time")
     s, d = web.ruf("POST", "/api/acme/issue", {})
     pruefe(s == 200 and d.get("ok"), "I10", f"zweites Ausstellen: {s} {d}")
     stand = {}
+    gestartet = []
 
     def fertig():
+        # erst werten, wenn der neue Auftrag zu sehen war (running) oder schon mit neuer Zeit fertig ist; sonst
+        # zählte noch der Stand der ersten Ausstellung
         s, d = web.ruf("GET", "/api/acme")
+        stand.clear()
         stand.update(d.get("state") or {})
-        return s == 200 and not stand.get("running")
+        if stand.get("running") or (stand.get("time") and stand.get("time") != zeit_vorher):
+            gestartet.append(1)
+        return s == 200 and bool(gestartet) and not stand.get("running")
     pruefe(warten(fertig, 300, takt=2) and stand.get("ok") is True, "I10", f"zweites Ausstellen: {stand}")
     ende = time.monotonic()
     neu443 = {}
@@ -549,6 +576,9 @@ def main():
     beginn = time.monotonic()
     teil = sys.argv[1] if len(sys.argv) > 1 else ""
     try:
+        if teil == "i11_nach":
+            i11_nach()
+            return 0
         if teil == "i10":
             eigen = json.loads(ZUSTAND.read_text())["passwort"]
             web = Web()
