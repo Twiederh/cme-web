@@ -1,7 +1,7 @@
 #!/bin/sh
 # Ende-zu-Ende-Test der Installation (installation/install.sh, Dienste-Agent): Images aus dem Repo bauen, in eine
 # eigene Registry schieben, install.sh in einem leeren Debian-12-„Server“ mit eigenem dockerd (privilegiert) laufen
-# lassen und die Abläufe I1–I11 fahren (tests/installation/ablaeufe.py, von außen tests/installation/pruefer.py).
+# lassen und die Abläufe I1–I12 fahren (tests/installation/ablaeufe.py, von außen tests/installation/pruefer.py).
 # Braucht Docker, kein GitHub; aus dem Internet nur die festen Images von Traefik und Pebble (Docker Hub, ghcr.io).
 #   tests/installation/los.sh            alles, danach wegräumen
 #   BLEIBT=1 tests/installation/los.sh   danach stehen lassen (wegräumen: tests/installation/los.sh --weg)
@@ -77,7 +77,8 @@ docker run -d --name cmeinst-pebble --network cmeinst-netz --ip "$PEBBLE_IP" \
     "$PEBBLE_BILD" -config /pebble.json -dnsserver "$DNS_IP:8053" >/dev/null || exit 1
 docker run -d --privileged --init --name cmeinst-server --hostname cmeinst-server --network cmeinst-netz --ip "$SERVER" \
     -e DOCKER_REGISTRY="$REGISTRY" -v cmeinst-server-docker:/var/lib/docker -v cmeinst-pebble:/pebble:ro \
-    -v "$PWD/installation:/installation:ro" -v "$PWD/tests/installation:/test:ro" cmeinst-server >/dev/null || exit 1
+    -v "$PWD/installation:/installation:ro" -v "$PWD/tests/installation:/test:ro" -v "$PWD/tests/anlage:/anlage:ro" \
+    cmeinst-server >/dev/null || exit 1
 i=0
 until docker exec cmeinst-server docker info >/dev/null 2>&1; do
     i=$((i + 1)); [ "$i" -lt 60 ] || { echo "dockerd im Server startet nicht"; docker exec cmeinst-server tail -20 /var/log/dockerd.log; exit 1; }
@@ -145,6 +146,7 @@ if [ "$rc" = 0 ]; then
     docker exec cmeinst-server cat /tmp/cmeinst-zustand.json | pruefer python3 -u /test/pruefer.py i11 || rc=1
     [ "$rc" = 0 ] && { ablaeufe i11_nach || rc=1; }
 fi
+[ "$rc" = 0 ] && { ablaeufe i12 || rc=1; }
 
 if [ "$rc" != 0 ]; then
     docker exec cmeinst-server sh -c 'docker compose -p cme --project-directory /opt/cme-anlage logs --no-color --timestamps; cat /tmp/install-*.log' \

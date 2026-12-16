@@ -112,7 +112,11 @@ async function api(path, opts = {}) {
   }
 
   const aktuell = (g) => g === gen;
-  async function stand() { if (await neuLaden()) { kopf(); fuss(); } }      // nach einer Änderung: Haken und Weiter neu
+  async function stand() {          // nach einer Änderung: Haken und Weiter neu; scheitert das Laden, nach 3 s noch einmal
+    const g = gen;
+    if (await neuLaden()) { kopf(); fuss(); return; }
+    setTimeout(() => { if (aktuell(g)) stand(); }, 3000);
+  }
 
   // ---------- 1. Name und Zertifikat ----------
   async function schrittName(el, g) {
@@ -158,6 +162,7 @@ async function api(path, opts = {}) {
     });
     f.addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (verfolgtGen === g) return;            // es wird schon ausgestellt
       const art = f.elements.art.value, name = f.elements.name.value.trim(), m = $("#name-msg", el);
       let methode = "dns", provider = "", env = "";
       if (art === "duckdns") { provider = "duckdns"; env = "DUCKDNS_TOKEN=" + f.elements.duckdns.value.trim(); }
@@ -171,9 +176,7 @@ async function api(path, opts = {}) {
       const i = await senden("/api/acme/issue", "POST");
       if (!i.ok) { meldung(m, false, i.error || "Fehler"); return; }
       m.className = "msg"; m.textContent = "";
-      $("#ausstellen", el).disabled = true;
       await verfolgen(el, g);
-      if (aktuell(g)) $("#ausstellen", el).disabled = false;
     });
     zeige();
     if (A.state && A.state.running) verfolgen(el, g);
@@ -183,6 +186,9 @@ async function api(path, opts = {}) {
   async function verfolgen(el, g) {          // alle 3 s fragen, bis lego fertig ist; cme-web startet danach kurz neu
     if (verfolgtGen === g) return;
     verfolgtGen = g;
+    const knopf = $("#ausstellen", el);       // gesperrt, solange gefragt wird (auch beim Öffnen mit laufendem lego)
+    if (knopf) knopf.disabled = true;
+    const fertig = () => { verfolgtGen = -1; if (knopf && aktuell(g)) knopf.disabled = false; };
     const out = $("#acme-out", el);
     const t0 = Date.now();
     for (;;) {
@@ -193,7 +199,7 @@ async function api(path, opts = {}) {
         out.innerHTML = `<div class="msg ok" id="acme-msg"></div>`;
         $("#acme-msg", out).textContent = Date.now() - t0 > 180000 ? "cme-web antwortet nicht. Bitte die Seite neu laden."
           : "cme-web startet neu …";
-        if (Date.now() - t0 > 180000) { verfolgtGen = -1; return; }
+        if (Date.now() - t0 > 180000) { fertig(); return; }
         await warte(3000);
         if (!aktuell(g)) return;
         continue;
@@ -203,7 +209,7 @@ async function api(path, opts = {}) {
       $("#acme-msg", out).textContent = s.running ? "Das Zertifikat wird ausgestellt, das dauert bis zu einigen Minuten …"
         : s.ok === false ? "Das Ausstellen ist fehlgeschlagen. Protokoll siehe unten." : A.cert ? "Das Zertifikat ist da." : "";
       if (s.log && s.ok === false) { const l = $("#acme-log", out); l.hidden = false; l.textContent = s.log; }
-      if (!s.running) { verfolgtGen = -1; await stand(); return; }
+      if (!s.running) { fertig(); await stand(); return; }
       await warte(3000);
       if (!aktuell(g)) return;
     }
@@ -416,8 +422,11 @@ async function api(path, opts = {}) {
       const out = $("#test-out", el);
       const t = await senden("/api/einrichtung/testanruf", "POST", { geraet: name });
       if (!t.ok) {
-        meldung(m, false, t.error || "Fehler");
-        if (neuesGeraet) schrittTest(el, g);        // Gerät ist angelegt: Liste neu laden, es lässt sich nun wählen
+        if (neuesGeraet) {                          // Gerät ist angelegt: Liste neu laden, es lässt sich nun wählen
+          await schrittTest(el, g);
+          if (!aktuell(g)) return;
+          meldung($("#test-msg", el), false, t.error || "Fehler");      // nach dem Neuzeichnen, sonst gleich wieder weg
+        } else meldung(m, false, t.error || "Fehler");
         return;
       }
       out.innerHTML = `<div id="zugang-box"></div>`;
