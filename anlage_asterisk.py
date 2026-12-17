@@ -20,6 +20,7 @@ from pathlib import Path
 
 from flask import abort, jsonify, redirect, request, send_file
 
+import cisco_dialog
 import db
 import konferenz
 import menue
@@ -856,8 +857,9 @@ class Mithoerer:
     """Gibt die Ereignisse des gemeinsamen AMI-Stroms (halten.py) an Nachrichtenanzeige, Aufnahmen und den Echotest
     des Einrichtungsassistenten weiter"""
 
-    def __init__(self, lampe: Lampe, aufnahmen, echo=None, praesenz=None):
+    def __init__(self, lampe: Lampe, aufnahmen, echo=None, praesenz=None, leitungsanzeige=None):
         self.lampe, self.aufnahmen, self.echo, self.praesenz = lampe, aufnahmen, echo, praesenz
+        self.leitungsanzeige = leitungsanzeige      # cisco_dialog.Quelle
 
     def handle(self, event: dict) -> None:
         try:
@@ -874,6 +876,11 @@ class Mithoerer:
                 self.praesenz.handle(event)
             except Exception as e:  # noqa: BLE001   wie oben
                 print(f"Besetztanzeige: {type(e).__name__}: {e}", flush=True)
+        if self.leitungsanzeige:
+            try:
+                self.leitungsanzeige.handle(event)
+            except Exception as e:  # noqa: BLE001   wie oben
+                print(f"Leitungsanzeige: {type(e).__name__}: {e}", flush=True)
         self.lampe.handle(event)
 
     def alle(self) -> None:
@@ -883,6 +890,11 @@ class Mithoerer:
                 self.praesenz.alle()
             except Exception as e:  # noqa: BLE001   die Nachrichtenanzeige geht weiter
                 print(f"Besetztanzeige: {type(e).__name__}: {e}", flush=True)
+        if self.leitungsanzeige:
+            try:
+                self.leitungsanzeige.alle()
+            except Exception as e:  # noqa: BLE001   wie oben
+                print(f"Leitungsanzeige: {type(e).__name__}: {e}", flush=True)
         self.lampe.alle()
 
 
@@ -1141,6 +1153,18 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
             raise AnlageError(f"Die Ansage ließ sich nicht erzeugen: {type(e).__name__}: {e}") from None
         return audio, 200, {"Content-Type": "audio/wav", "Cache-Control": "no-store"}
 
+    def leitungsanzeige(verbindung):
+        """Gespräche der Geräte an die dialog-Abos der Cisco-Telefone (gesendet vom SIP-Teil, sharedline.Agent)"""
+        abos = app.config.get("CISCO_DIALOG")
+        if abos is None:
+            return None
+
+        def senden(liste: list) -> None:
+            agent = app.config["SHAREDLINE_AGENT"]()
+            if agent:
+                agent.senden(liste)
+        return cisco_dialog.Quelle(abos, verbindung, senden)
+
     an.schreiben()
     verbindung = ereignisse() if an.ami else None
     aufnahme_registrieren(app, an, demo, cfgdir, verbindung)
@@ -1150,7 +1174,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                          lambda box: [a["nummer"] for a in an.daten().anschluesse if box in postfaecher["boxes"](a["nummer"])], host)
         an.halten = Halten(verbindung, app.config["PHONEAPP_MOBILE"]["notify_held"], os.environ.get("SIP_DOMAIN", "").strip(),
                            host, klingeln=lambda: an.einstellungen()["hinweis_ruf"], auch=Mithoerer(an.lampe, an.aufnahmen, einrichtung.Echotest(assistent),
-                                          praesenz_ami.PraesenzAmi(app.config["PRAESENZ"], verbindung) if app.config.get("PRAESENZ") else None))
+                                          praesenz_ami.PraesenzAmi(app.config["PRAESENZ"], verbindung) if app.config.get("PRAESENZ") else None,
+                                          leitungsanzeige(verbindung)))
         an.halten.start()
     if not demo:
         threading.Thread(target=an.nachholen, daemon=True, name="anlage").start()

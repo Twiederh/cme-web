@@ -1,0 +1,339 @@
+"""Leitungsanzeige der Cisco-Telefone: dialog-Abos und NOTIFYs im Format der CME (cisco_dialog.py).
+Start: tests/run.sh test_cisco_dialog"""
+import os, re, socket, sys, time
+from pathlib import Path
+from xml.dom import minidom
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import cisco_dialog
+from cisco_dialog import Abos, Gespraech, Quelle, notify_body
+
+DATEN = Path(__file__).parent / "daten" / "cisco-dialog"
+NS = "urn:x-cisco:parmams:xml:ns:dialog-info:dialog:callinfo-dialog"
+
+
+def check(cond, msg):
+    print("✓" if cond else "✗", msg)
+    assert cond, msg
+
+
+def hdr(msg, name):
+    m = re.search(rf"^{name}\s*:\s*(.*)$", msg, re.I | re.M)
+    return m.group(1).strip() if m else ""
+
+
+def body(msg):
+    return msg.split("\r\n\r\n", 1)[1]
+
+
+# ---------- Format ----------
+
+g = Gespraech("21", "LABa", "c0ffee01-4711@anlage.test", "as-7f3e", "dev-91ab", "0612345678", "Test & Anrufer", False)
+for name, version, args in (("gespraech", 5, ([g], [])),
+                            ("gehalten", 6, ([Gespraech(**{**g.__dict__, "gehalten": True})], [])),
+                            ("ende", 7, ([], [g]))):
+    b = notify_body("21", "anlage.test", version, *args, voll=False)
+    check(b == (DATEN / f"{name}.xml").read_text().strip(), f"notify_body = Fixture {name}")
+    doc = minidom.parseString(b.encode())
+    check(doc.documentElement.getAttribute("xmlns:call") == NS, f"{name}: Namensraum mit parmams")
+    check(len(doc.getElementsByTagName("call:instance")) == 1, f"{name}: lesbar per minidom")
+check(NS in cisco_dialog.CISCO_NS and cisco_dialog.CISCO_NS == NS, "Namensraum exakt")
+leer = notify_body("21", "anlage.test", 1, [], [], voll=True)
+check('notify-state="full"' in leer and "<dialog " not in leer, "voll ohne Gespräche: leere Liste")
+anon = notify_body("21", "anlage.test", 1, [Gespraech("21", "", "x", "a", "b", "", "", False)], [], voll=True)
+check("sip:anonymous@anlage.test" in anon, "ohne Gegennummer anonymous")
+
+
+# ---------- Abos ----------
+
+GERAETE = {"laba": "21", "labb": "21", "labc": "22"}
+
+
+def abos(uhr=None):
+    a = Abos(lambda g: GERAETE.get(g.lower(), ""), "192.0.2.10", 5074, "anlage.test")
+    return a
+
+
+def subscribe(nr, geraet, cid, expires=3600, to_tag="", from_tag="ft1", cseq=1, rr=True):
+    zeilen = [f"SUBSCRIBE sip:{nr}@anlage.test SIP/2.0",
+              "Via: SIP/2.0/UDP 192.0.2.10:5062;branch=z9hG4bKk1",
+              "Via: SIP/2.0/TCP 10.0.0.5:51234;branch=z9hG4bKd1;received=10.0.0.5"]
+    if rr:
+        zeilen.append("Record-Route: <sip:192.0.2.10:5062;lr>")
+    zeilen += [f"From: <sip:{nr}@anlage.test>;tag={from_tag}",
+               f"To: <sip:{nr}@anlage.test>" + (f";tag={to_tag}" if to_tag else ""),
+               f"Call-ID: {cid}", f"CSeq: {cseq} SUBSCRIBE", "Event: dialog",
+               "Accept: application/dialog-info+xml", f"Expires: {expires}",
+               "Contact: <sip:atpsh-11-1@192.0.2.10:5062>"]
+    if geraet:
+        zeilen.append(f"X-CME-Geraet: {geraet}")
+    return "\r\n".join(zeilen + ["Content-Length: 0", "", ""])
+
+
+def status(antwort):
+    return antwort.split("\r\n", 1)[0]
+
+
+a = abos()
+antwort, notifies = a.subscribe(subscribe("21", "LABa", "abo-a"), ("192.0.2.10", 5062))
+check(status(antwort) == "SIP/2.0 200 OK", "Abo angenommen")
+check(";tag=" in hdr(antwort, "To") and hdr(antwort, "Contact").startswith("<sip:cme-web@192.0.2.10:5074"),
+      "Antwort mit To-Tag und Contact (topos)")
+check(hdr(antwort, "Expires") == "3600", "Expires wie angefragt")
+check(len(notifies) == 1 and 'notify-state="full"' in body(notifies[0]) and 'version="1"' in body(notifies[0]),
+      "erstes NOTIFY voll, Version 1")
+n = notifies[0]
+check(n.startswith("NOTIFY sip:atpsh-11-1@192.0.2.10:5062 SIP/2.0"), "NOTIFY an den Contact des Abos")
+check(hdr(n, "Route") == "<sip:192.0.2.10:5062;lr>", "Route-Satz aus Record-Route")
+check(hdr(n, "Call-ID") == "abo-a" and hdr(n, "To") == "<sip:21@anlage.test>;tag=ft1", "im Abo-Dialog")
+check(hdr(n, "From") == hdr(antwort, "To"), "From = To der Antwort (mit unserem Tag)")
+check(hdr(n, "Event") == "dialog" and hdr(n, "Subscription-State").startswith("active;expires="), "Event/State")
+check(hdr(n, "Content-Type") == "application/dialog-info+xml", "Content-Type")
+check(int(hdr(n, "Content-Length")) == len(body(n).encode()), "Content-Length stimmt")
+check(cisco_dialog.ziel(subscribe("21", "LABa", "x"), ("1.2.3.4", 9)) == ("192.0.2.10", 5062), "Ziel: oberste Record-Route")
+check(cisco_dialog.ziel(subscribe("21", "LABa", "x", rr=False), ("1.2.3.4", 9)) == ("192.0.2.10", 5062), "Ziel: Contact")
+check(a.hat_abo("LABa") and a.hat_abo("laba") and not a.hat_abo("LABb"), "hat_abo")
+tag_a = re.search(r";tag=([^;>]+)", hdr(antwort, "To")).group(1)
+
+antwort, notifies = a.subscribe(subscribe("21", "LABb", "abo-b", expires=99999), ("192.0.2.10", 5062))
+check(hdr(antwort, "Expires") == "7200", "Expires höchstens 7200")
+a.subscribe(subscribe("22", "LABc", "abo-c"), ("192.0.2.10", 5062))
+
+# Gespräch von A: nur B bekommt es
+g = Gespraech("21", "LABa", "call-1", "ast-1", "dev-1", "0612345678", "Anrufer", False)
+raus = a.aendern(g, None)
+check(len(raus) == 1 and hdr(raus[0][1], "Call-ID") == "abo-b", f"nur an B ({[hdr(t, 'Call-ID') for _, t in raus]})")
+check(raus[0][0] == ("192.0.2.10", 5062), "Adresse = Kamailio")
+b1 = body(raus[0][1])
+check("<state>confirmed</state>" in b1 and 'pval="no"' not in b1 and 'notify-state="partial"' in b1, "confirmed, partial")
+check('version="2"' in b1, "Version von B zählt hoch")
+check('local-tag="ast-1" remote-tag="dev-1"' in b1, "local-tag = Asterisk, remote-tag = Gerät (für Forts.)")
+cseq1 = int(hdr(raus[0][1], "CSeq").split()[0])
+raus = a.aendern(Gespraech(**{**g.__dict__, "gehalten": True}), None)
+check(len(raus) == 1 and 'pval="no"' in body(raus[0][1]) and 'version="3"' in body(raus[0][1]), "Halten: pval=no")
+check(int(hdr(raus[0][1], "CSeq").split()[0]) == cseq1 + 1, "CSeq je Abo +1")
+raus = a.aendern(None, g)
+check(len(raus) == 1 and "<state>terminated</state>" in body(raus[0][1]) and 'version="4"' in body(raus[0][1]),
+      "Auflegen: terminated")
+check(a.aendern(None, g) == [], "Ende eines unbekannten Gesprächs: nichts")
+
+# Gespräch auf 22: nichts an die Abos von 21
+raus = a.aendern(Gespraech("22", "LABc", "call-2", "a", "b", "", "", False), None)
+check(len(raus) == 0, "Gespräch von 22: kein NOTIFY (C selbst nicht, 21 nicht)")
+raus = a.aendern(Gespraech("22", "LABz", "call-3", "a", "b", "", "", False), None)
+check([hdr(t, "Call-ID") for _, t in raus] == ["abo-c"], "anderes Gerät von 22: nur an C")
+raus = a.aendern(Gespraech("21", "", "call-4", "a", "b", "", "", False), None)
+check(sorted(hdr(t, "Call-ID") for _, t in raus) == ["abo-a", "abo-b"], "Gerät unbekannt: an alle der Nummer")
+a.aendern(None, Gespraech("21", "", "call-4", "a", "b", "", "", False))
+
+# neues Abo, während auf 21 gehalten wird: erstes NOTIFY voll mit dem gehaltenen Gespräch
+a.aendern(Gespraech(**{**g.__dict__, "gehalten": True}), None)
+antwort, notifies = a.subscribe(subscribe("21", "LABb", "abo-b2"), ("192.0.2.10", 5062))
+b2 = body(notifies[0])
+check('notify-state="full"' in b2 and "call-1" in b2 and 'pval="no"' in b2, "neues Abo: voll mit gehaltenem Gespräch")
+check(sum(1 for t in a.abos.values() if t.geraet.lower() == "labb") == 1, "neues Abo ersetzt das alte desselben Geräts")
+a.aendern(None, g)
+
+# Auffrischen und Beenden im Dialog
+tag_b2 = re.search(r";tag=([^;>]+)", hdr(antwort, "To")).group(1)
+antwort, notifies = a.subscribe(subscribe("21", "", "abo-b2", expires=600, to_tag=tag_b2, cseq=2), ("192.0.2.10", 5062))
+check(status(antwort) == "SIP/2.0 200 OK" and hdr(antwort, "Expires") == "600" and len(notifies) == 1, "Auffrischen")
+antwort, notifies = a.subscribe(subscribe("21", "", "abo-b2", expires=0, to_tag=tag_b2, cseq=3), ("192.0.2.10", 5062))
+check(status(antwort) == "SIP/2.0 200 OK" and len(notifies) == 1
+      and hdr(notifies[0], "Subscription-State").startswith("terminated"), "expires=0 -> terminated")
+check(not a.hat_abo("LABb"), "danach kein Abo")
+antwort, _ = a.subscribe(subscribe("21", "", "abo-b2", to_tag=tag_b2, cseq=4), ("192.0.2.10", 5062))
+check(status(antwort).startswith("SIP/2.0 481"), "beendetes Abo: 481")
+antwort, n = a.subscribe(subscribe("21", "", "erfunden", to_tag="xyz"), ("192.0.2.10", 5062))
+check(status(antwort).startswith("SIP/2.0 481") and n == [], "unbekanntes Abo im Dialog: 481")
+antwort, n = a.subscribe(subscribe("21", "LABb", "abo-a", to_tag=tag_a, from_tag="anders"), ("192.0.2.10", 5062))
+check(status(antwort).startswith("SIP/2.0 481"), "falscher From-Tag: 481")
+
+# zweite Sperre hinter Kamailio
+antwort, n = a.subscribe(subscribe("22", "LABa", "fremd"), ("192.0.2.10", 5062))
+check(status(antwort).startswith("SIP/2.0 403") and n == [] and "fremd" not in str(list(a.abos)), "fremde Nummer: 403")
+antwort, n = a.subscribe(subscribe("21", "", "ohne"), ("192.0.2.10", 5062))
+check(status(antwort).startswith("SIP/2.0 403") and n == [], "ohne X-CME-Geraet: 403")
+antwort, n = a.subscribe(subscribe("21", "unbekannt", "ohne2"), ("192.0.2.10", 5062))
+check(status(antwort).startswith("SIP/2.0 403"), "unbekanntes Gerät: 403")
+antwort, n = a.subscribe(subscribe("21", "LABb", "gleich-weg", expires=0), ("192.0.2.10", 5062))
+check(status(antwort) == "SIP/2.0 200 OK" and len(n) == 1 and "terminated" in hdr(n[0], "Subscription-State")
+      and not a.hat_abo("LABb"), "erstes Abo mit expires=0: gleich terminated")
+
+# Ablauf
+jetzt = time.time()
+check(a.abgelaufen(jetzt) == [], "noch nichts abgelaufen")
+raus = a.abgelaufen(jetzt + 7300)
+check(len(raus) == 2 and all("terminated" in hdr(t, "Subscription-State") for _, t in raus), "abgelaufen -> terminated")
+check(not a.hat_abo("LABa") and a.abos == {}, "danach keine Abos")
+a.subscribe(subscribe("21", "LABa", "abo-a3"), ("192.0.2.10", 5062))
+check(a.hat_abo("LABa"), "wieder da")
+check(not a.abos[next(iter(a.abos))].ablauf < time.time(), "Ablauf in der Zukunft")
+a.abos[next(iter(a.abos))].ablauf = time.time() - 1
+check(not a.hat_abo("LABa"), "hat_abo: abgelaufenes zählt nicht, auch vor dem Aufräumen")
+# Nummer des Geräts geändert: Abo der alten Nummer endet
+a = abos()
+a.subscribe(subscribe("21", "LABa", "abo-n"), ("192.0.2.10", 5062))
+GERAETE["laba"] = "23"
+raus = a.abgelaufen(time.time())
+check(len(raus) == 1 and "terminated" in hdr(raus[0][1], "Subscription-State") and not a.hat_abo("LABa"),
+      "andere Nummer: Abo endet mit terminated")
+GERAETE["laba"] = "21"
+# 481 auf ein NOTIFY: Abo weg
+a.subscribe(subscribe("21", "LABa", "abo-481"), ("192.0.2.10", 5062))
+a.weg("abo-481")
+check(not a.hat_abo("LABa"), "weg(): Abo entfernt")
+
+
+# ---------- Quelle (AMI) ----------
+
+K = "PJSIP/kamailio-"
+
+
+class Ami:
+    def __init__(self):
+        self.vars, self.aktionen, self.bestand = {}, [], []
+        self.ev = None
+
+    def kanal(self, n, nr="21", geraet="LABa", uid=None):
+        self.vars[K + n] = {"ANLAGE_NR": nr, "GERAET": geraet, "CHANNEL(pjsip,call-id)": "call-" + n,
+                            "CHANNEL(pjsip,local_tag)": "ast-" + n, "CHANNEL(pjsip,remote_tag)": "dev-" + n}
+
+    def getvar(self, ch, name):
+        return self.vars.get(ch, {}).get(name, "")
+
+    def action(self, name, **f):
+        self.aktionen.append(name)
+        if name == "CoreShowChannels" and self.ev:
+            for e in self.bestand:
+                self.ev({"Event": "CoreShowChannel", **e})
+            self.ev({"Event": "CoreShowChannelsComplete"})
+        return {"Response": "Success"}
+
+
+def neu():
+    a = abos()
+    a.subscribe(subscribe("21", "LABa", "abo-a"), ("192.0.2.10", 5062))
+    a.subscribe(subscribe("21", "LABb", "abo-b"), ("192.0.2.10", 5062))
+    ami, gesendet = Ami(), []
+    q = Quelle(a, ami, gesendet.extend)
+    ami.ev = q.handle
+    return a, ami, q, gesendet
+
+
+def ev(art, n, **f):
+    return {"Event": art, "Channel": K + n, "Uniqueid": "u-" + n, **f}
+
+
+def an(gesendet):
+    return [(hdr(t, "Call-ID"), re.search(r"<state>(\w+)</state>", body(t)).group(1) if "<state>" in body(t) else "",
+             'pval="no"' in body(t)) for _, t in gesendet]
+
+
+a, ami, q, gesendet = neu()
+ami.kanal("1")
+q.handle(ev("Newchannel", "1", ChannelState="4", CallerIDNum="21"))
+q.handle({"Event": "UserEvent", "UserEvent": "AnlageNr", "Nummer": "21", "Uniqueid": "u-1", "Channel": K + "1"})
+q.handle(ev("Newstate", "1", ChannelState="5"))
+check(gesendet == [], "Newchannel(4)/Klingeln: kein NOTIFY (early nie)")
+q.handle(ev("Newstate", "1", ChannelState="6", ConnectedLineNum="0612345678", ConnectedLineName="Anrufer"))
+check(an(gesendet) == [("abo-b", "confirmed", False)], f"Annehmen: confirmed nur an B {an(gesendet)}")
+check("Anrufer" in body(gesendet[0][1]) and "0612345678" in body(gesendet[0][1]) and "call-1" in body(gesendet[0][1]),
+      "Gegenseite und Call-ID")
+gesendet.clear()
+q.handle(ev("Hold", "1"))
+check(an(gesendet) == [("abo-b", "confirmed", True)], "Hold: gehalten")
+gesendet.clear()
+q.handle(ev("Unhold", "1"))
+check(an(gesendet) == [("abo-b", "confirmed", False)], "Unhold: wieder confirmed")
+gesendet.clear()
+q.handle(ev("Hangup", "1"))
+check(an(gesendet) == [("abo-b", "terminated", False)], "Hangup: terminated")
+gesendet.clear()
+q.handle(ev("Hangup", "1"))
+check(gesendet == [], "doppeltes Hangup: nichts")
+# Leitung (kein Gerät) wird nicht gemeldet
+q.handle({"Event": "Newstate", "Channel": "PJSIP/leitung-1-0001", "Uniqueid": "l1", "ChannelState": "6"})
+check(gesendet == [], "Kanäle der Leitungen zählen nicht")
+# Kanal ohne Wählplan (Forts. mit Replaces): Nummer aus CallerIDNum, Gerät aus der Kopfzeile
+ami.vars[K + "2"] = {"PJSIP_HEADER(read,X-CME-Geraet)": "LABb", "CHANNEL(pjsip,call-id)": "call-2",
+                     "CHANNEL(pjsip,local_tag)": "ast-2", "CHANNEL(pjsip,remote_tag)": "dev-2"}
+q.handle(ev("Newstate", "2", ChannelState="6", CallerIDNum="21"))
+check(an(gesendet) == [("abo-a", "confirmed", False)], f"Forts.-Kanal von B: nur an A {an(gesendet)}")
+gesendet.clear()
+q.handle(ev("Hangup", "2"))
+gesendet.clear()
+# Gespräch auf 22: nichts an 21
+ami.kanal("3", nr="22", geraet="LABc")
+q.handle({"Event": "UserEvent", "UserEvent": "AnlageNr", "Nummer": "22", "Uniqueid": "u-3", "Channel": K + "3"})
+q.handle(ev("Newstate", "3", ChannelState="6"))
+check(gesendet == [], "Gespräch auf 22: kein NOTIFY an die Abos von 21")
+
+# Verbindung verloren: alles terminated; danach Bestand per CoreShowChannels -> confirmed (Review Focus 3)
+a, ami, q, gesendet = neu()
+ami.kanal("4", geraet="LABa")
+q.handle({"Event": "UserEvent", "UserEvent": "AnlageNr", "Nummer": "21", "Uniqueid": "u-4", "Channel": K + "4"})
+q.handle(ev("Newstate", "4", ChannelState="6"))
+q.handle(ev("Hold", "4"))
+gesendet.clear()
+q.handle({"Event": "CMEVerbindungVerloren"})
+check(an(gesendet) == [("abo-b", "terminated", False)], f"Verbindung weg: terminated {an(gesendet)}")
+check(a.gespraeche == {}, "keine Gespräche mehr")
+gesendet.clear()
+ami.bestand = [{"Channel": K + "4", "Uniqueid": "u-4", "ChannelState": "6", "CallerIDNum": "21",
+                "ConnectedLineNum": "0612345678", "ConnectedLineName": "Anrufer"},
+               {"Channel": K + "5", "Uniqueid": "u-5", "ChannelState": "5", "CallerIDNum": "21"},
+               {"Channel": "PJSIP/leitung-x", "Uniqueid": "u-6", "ChannelState": "6"}]
+q.alle()
+q.warten()
+check(an(gesendet) == [("abo-b", "confirmed", False)], f"Bestand: confirmed ohne pval, nie frei {an(gesendet)}")
+check("call-4" in body(gesendet[0][1]), "Bestand mit Call-ID des Kanals")
+gesendet.clear()
+antwort, notifies = a.subscribe(subscribe("21", "LABb", "abo-b9"), ("192.0.2.10", 5062))
+check("call-4" in body(notifies[0]), "Neu-Abo nach Neustart sieht das Gespräch")
+q.handle(ev("Hold", "4"))
+check(an(gesendet) == [("abo-b9", "confirmed", True)], f"erneutes Hold: gehalten {an(gesendet)}")
+gesendet.clear()
+q.handle(ev("Hangup", "4"))
+check(an(gesendet) == [("abo-b9", "terminated", False)], "Hangup nach Bestand: terminated")
+
+# alle() ohne vorheriges VERLOREN: was noch bekannt ist, endet
+a, ami, q, gesendet = neu()
+ami.kanal("7", geraet="LABa")
+q.handle(ev("Newstate", "7", ChannelState="6"))
+gesendet.clear()
+q.alle()
+q.warten()
+check(an(gesendet) == [("abo-b", "terminated", False)], f"alle(): Bekanntes endet {an(gesendet)}")
+
+
+# ---------- sharedline.Agent: SUBSCRIBE über den Socket ----------
+
+import sharedline
+
+GERAETE = {"laba": "21", "labb": "21", "labc": "22"}
+agent = sharedline.Agent("127.0.0.1", "127.0.0.1", 0, "127.0.0.1:5062", lambda n: {}, "anlage.test")
+agent.cisco = Abos(lambda g: GERAETE.get(g.lower(), ""), "127.0.0.1", agent.sock.getsockname()[1], "anlage.test")
+kam = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+kam.bind(("127.0.0.1", 0))
+kam.settimeout(2)
+kp = kam.getsockname()[1]
+ziel = ("127.0.0.1", agent.sock.getsockname()[1])
+msg = subscribe("21", "LABa", "sock-a").replace("192.0.2.10:5062", f"127.0.0.1:{kp}")
+kam.sendto(msg.encode(), ziel)
+antworten = [kam.recvfrom(65535)[0].decode() for _ in range(2)]
+check(any(t.startswith("SIP/2.0 200") for t in antworten), "Agent: 200 auf SUBSCRIBE")
+check(any(t.startswith("NOTIFY ") and 'notify-state="full"' in t for t in antworten), "Agent: erstes NOTIFY an Kamailio")
+check(agent.cisco.hat_abo("LABa"), "Agent: Abo angelegt")
+# fremde Quelle: 403, kein Abo
+agent2 = sharedline.Agent("127.0.0.1", "10.9.9.9", 0, "127.0.0.1:5062", lambda n: {}, "anlage.test")
+agent2.cisco = Abos(lambda g: GERAETE.get(g.lower(), ""), "10.9.9.9", 5074, "anlage.test")
+fremd = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+fremd.bind(("127.0.0.2", 0))
+fremd.settimeout(2)
+fremd.sendto(msg.encode(), ("127.0.0.1", agent2.sock.getsockname()[1]))
+check(fremd.recvfrom(65535)[0].decode().startswith("SIP/2.0 403"), "fremde Quelle: 403")
+check(not agent2.cisco.hat_abo("LABa"), "fremde Quelle: kein Abo")
+# senden(): Liste von (Adresse, Text)
+agent.senden([(("127.0.0.1", kp), "NOTIFY sip:x SIP/2.0\r\n\r\n")])
+check(kam.recvfrom(65535)[0].decode().startswith("NOTIFY sip:x"), "Agent.senden")
+print("alle ok")

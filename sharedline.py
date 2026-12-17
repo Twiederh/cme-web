@@ -35,6 +35,7 @@ from pathlib import Path
 
 from flask import jsonify, request, send_file
 
+import cisco_dialog
 from db import open_db
 
 BASE = Path(__file__).resolve().parent
@@ -248,6 +249,7 @@ class Agent:
         # Gespräche der Apps an Adressen (Kamailio meldet Beginn und Ende): Call-ID -> (Nummer, Beginn)
         self.gespraeche: dict[str, tuple[str, float]] = {}
         self.on_gespraech = None    # (nummer, call_id, "spricht" | None)
+        self.cisco = None           # cisco_dialog.Abos: dialog-Abos der Tischtelefone (nur ohne CME)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("0.0.0.0", port))
         threading.Thread(target=self._recv_loop, daemon=True, name="sharedline-recv").start()
@@ -256,6 +258,31 @@ class Agent:
 
     def _send(self, text: str) -> None:
         self.sock.sendto(text.encode(), (self.cme, 5060))
+
+    def senden(self, liste: list) -> None:
+        """NOTIFYs der Leitungsanzeige (cisco_dialog): [(Adresse, Text), …]"""
+        for addr, text in liste:
+            try:
+                self.sock.sendto(text.encode(), tuple(addr))
+            except OSError as e:
+                print(f"sharedline: NOTIFY nicht gesendet ({type(e).__name__})", flush=True)
+
+    def _von_kamailio(self, addr) -> bool:
+        return addr[0] in (self.host, "127.0.0.1") or addr[0].startswith("172.")
+
+    def _dialog_abo(self, msg: str, addr) -> None:
+        """SUBSCRIBE Event: dialog eines Tischtelefons, von Kamailio (X-CME-Geraet) -> cisco_dialog"""
+        if not self._von_kamailio(addr):
+            self._reply(msg, addr, "403 Forbidden")
+            return
+        try:
+            antwort, notifies = self.cisco.subscribe(msg, addr)
+        except Exception as e:  # noqa: BLE001
+            print(f"sharedline: dialog-Abo: {type(e).__name__}", flush=True)
+            self._reply(msg, addr, "500 Server Internal Error")
+            return
+        self.sock.sendto(antwort.encode(), addr)
+        self.senden([(cisco_dialog.ziel(msg, addr), n) for n in notifies])
 
     def _reply_ok(self, req: str, addr) -> None:
         keep = [l for l in req.split("\r\n") if re.match(r"(Via|From|To|Call-ID|CSeq)\s*:", l, re.I)]
@@ -276,6 +303,11 @@ class Agent:
                     if w and not msg.split()[1].startswith("1"):
                         w[1].append(msg)
                         w[0].set()
+                    elif self.cisco is not None and m.group(2).upper() == "NOTIFY" and msg.split()[1] == "481":
+                        self.cisco.weg(_header(msg, "Call-ID"))     # das Telefon kennt das Abo nicht mehr
+            elif msg.startswith("SUBSCRIBE") and self.cisco is not None \
+                    and _header(msg, "Event").split(";")[0].strip().lower() == "dialog":
+                self._dialog_abo(msg, addr)
             elif msg.startswith("REGISTER"):
                 try:
                     self._app_register(msg, addr)
@@ -284,7 +316,7 @@ class Agent:
             elif msg.startswith("NOTIFY") and _header(msg, "Event").lower() == "x-cme-app":
                 # Kamailio meldet eine erfolgreiche Anmeldung einer App (Digest prüft Kamailio selbst)
                 self._reply_ok(msg, addr)
-                if addr[0] in (self.host, "127.0.0.1") or addr[0].startswith("172."):
+                if self._von_kamailio(addr):
                     self._app_registered(msg)
             elif msg.startswith("NOTIFY") and _header(msg, "Event").lower() == "x-cme-gespraech":
                 # Kamailio meldet Beginn/Ende eines Gesprächs einer App an eine Adresse (läuft an Asterisk/CME vorbei)
@@ -756,8 +788,12 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     flexisip = f"{os.environ.get('VM_HOST_IP', '').strip()}:{mob_port}" if os.environ.get("VM_HOST_IP", "").strip() else ""
     realm = os.environ.get("SIP_DOMAIN", "").strip() or "cme-web"
     info = {"agent": None, "error": "", "last": 0.0, "candidates": []}
+    abos = None
     if ohne_cme:
         app.config["SHAREDLINE_AGENT"] = lambda: info["agent"]   # cisco_web: Neustart der Tischtelefone
+        # Leitungsanzeige der Cisco-Telefone: Abos hier, die Gespräche meldet anlage_asterisk (cisco_dialog.Quelle)
+        abos = app.config["CISCO_DIALOG"] = cisco_dialog.Abos(
+            lambda geraet: str((credentials(geraet) or {}).get("number", "")).strip(), host, port, realm)
 
     def mobile_cfg() -> dict:
         return app.config.get("PHONEAPP_MOBILE") or {}
@@ -845,6 +881,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                     a.on_gespraech = gespraech_melden
                     a.on_cme_gespraech = cme_gespraech
                     a.on_cme_quelle = cme_quelle
+                    a.cisco = abos
                     info["agent"] = a
                 check()
                 a = info["agent"]
@@ -884,5 +921,17 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
             threading.Thread(target=check, daemon=True).start()
         return jsonify(ok=True)
 
+    def abos_takt() -> None:
+        """Abgelaufene dialog-Abos und Abos einer alten Nummer mit terminated beenden"""
+        while True:
+            time.sleep(10)
+            try:
+                if info["agent"]:
+                    info["agent"].senden(abos.abgelaufen(time.time()))
+            except Exception as e:  # noqa: BLE001
+                print(f"sharedline: dialog-Abos prüfen: {type(e).__name__}", flush=True)
+
     if not demo:
         threading.Thread(target=loop, daemon=True, name="sharedline").start()
+        if abos is not None:
+            threading.Thread(target=abos_takt, daemon=True, name="leitungsanzeige").start()
