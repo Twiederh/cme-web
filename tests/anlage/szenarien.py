@@ -4036,8 +4036,20 @@ def a21_leitung_anmeldung_dauer_und_ohne_kuerzel(lab):
         x = re.search(r'contact/konto1;.*"expiration_time":"(\d+)"', amt_befehl("database show registrar/contact"))
         return x[1] if x else ""
 
-    ablauf = re.search(r"(\d+)", ablauf_amt())
-    rest = int(ablauf[1]) - int(time.time()) if ablauf else 0
+    def rest_amt():
+        x = re.search(r"(\d+)", ablauf_amt())
+        return x, (int(x[1]) - int(time.time()) if x else 0)
+
+    ablauf, rest = rest_amt()
+    frisch = ""
+    if rest <= 600:
+        # im vollen Lauf liegt die letzte Anmeldung oft schon Minuten zurück: frisch anmelden, damit sicher mehr als
+        # die alten 600 s übrig sind (Asterisk frischt sonst erst kurz vor Ablauf der 900 s auf)
+        alt = ablauf_amt()
+        ami("Command", Command="pjsip send register leitung-1")
+        warten(lambda: ablauf_amt() not in ("", alt), "Leitung 1 meldet sich beim Amt nicht neu an", 30)
+        ablauf, rest = rest_amt()
+        frisch = " (vorher frisch angemeldet)"
     check(rest > 600, f"Amt gewährt nicht mehr als 600 s (noch {rest} s)")
     vorher = kamailio_rpc("core.uptime")["uptime"]
     print("KAMAILIONEU", flush=True)
@@ -4078,7 +4090,7 @@ def a21_leitung_anmeldung_dauer_und_ohne_kuerzel(lab):
         r.hangup()
     finally:
         leitung(2, host=AMT)
-    return f"ok, Amt gewährt noch {rest} s, Neustart, ohne line"
+    return f"ok, Amt gewährt noch {rest} s{frisch}, Neustart, ohne line"
 
 
 @amtslauf
