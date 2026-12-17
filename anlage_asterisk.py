@@ -437,7 +437,8 @@ class AsteriskAnlage:
         art = b.get("art", alt.get("art"))
         if art not in LEITUNG_ARTEN:
             raise AnlageError("Art: provider, fritzbox, sip oder trunk.")
-        roh = {**LEITUNG_ARTEN[art], **alt, **b}
+        # andere Art: deren Vorgaben statt der alten Werte (sonst bliebe z. B. „anmelden“ der Fritz!Box an einer TK-Anlage)
+        roh = {**LEITUNG_ARTEN[art], **alt, **b} if alt.get("art", art) == art else {**alt, **LEITUNG_ARTEN[art], **b}
         w = {"art": art, "name": _name(roh),
              "standort": self._vorhanden(d.standorte, "id", self._id(roh.get("standort")), "Den Standort")["id"]}
         w["host"] = str(roh.get("host") or "").strip(" ").lower()

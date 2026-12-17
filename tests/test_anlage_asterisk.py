@@ -254,6 +254,16 @@ l = leitungen()[2]
 check((l["format"], l["gerufen"], l["absender"]) == ("national", "fest", "konto"), "Vorgaben für Fritz!Box")
 s, j = put("leitung", "neu", name="TK", art="trunk", standort=1, host="10.0.0.5")
 check(s == 200 and leitungen()[3]["anmelden"] == 0 and not leitungen()[3]["kennwort_gesetzt"], "TK-Anlage ohne Anmeldung")
+# Art wechseln (Assistent „Ändern“: Fritz!Box → TK-Anlage): Vorgaben der neuen Art statt der alten Werte
+s, j = put("leitung", "neu", name="Wechsel", art="fritzbox", standort=1, host="192.168.1.2", benutzer="621", kennwort=PW)
+wid = j["id"]
+s, j = put("leitung", str(wid), art="trunk", name="Wechsel", host="192.168.1.3", benutzer="621", kennwort="")
+l = leitungen()[wid]
+check(s == 200 and (l["anmelden"], l["gerufen"], l["absender"], l["format"]) == (0, "ruri", "from", "e164"),
+      f"Art gewechselt: Vorgaben der TK-Anlage ({s} {j} {l})")
+s, j = put("leitung", str(wid), art="trunk", name="Wechsel", host="192.168.1.3", gerufen="to")
+check(s == 200 and leitungen()[wid]["gerufen"] == "to" and leitungen()[wid]["anmelden"] == 0, "gleiche Art: eigene Werte bleiben")
+check(c.delete(f"/api/anlage/leitung/{wid}").status_code == 200, "Wechsel-Leitung gelöscht")
 def klartext():
     for f in Path(d).rglob("*"):
         if f.is_file() and f != pj and "Geheim-4711".encode() in f.read_bytes():
