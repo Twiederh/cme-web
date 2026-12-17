@@ -320,6 +320,7 @@ for body in ({"SMTP_HOST": "a\nb"}, {"FOO": "1"}, {"SMTP_HOST": "ok", "IMAGE_TAG
     check(s == 400, f"Umgebung {body}: 400")
 check(len(w.log) == n and (w.ziel / ".env").read_text() == env_vorher, "ungültige Umgebung: nichts geändert")
 w.alle_laufen = True
+m = len(w.docker_aufrufe())
 s, r = w.anfrage("PUT", "/umgebung", {"SMTP_HOST": "smtp.beispiel.test", "SMTP_PORT": 587, "SIP_DOMAIN": "anlage.test"})
 check(s == 202 and r.get("auftrag"), "Umgebung gültig: 202 mit Auftrag")
 a = w.warten(r["auftrag"])
@@ -327,7 +328,9 @@ check(a["zustand"] == "fertig" and a["art"] == "umgebung"
       and a.get("schluessel") == ["SMTP_HOST", "SIP_DOMAIN"], f"Umgebung: Auftrag fertig, SMTP_PORT = Vorgabe zählt nicht ({a})")
 check((w.ziel / ".env").read_text() == env_vorher.replace("SIP_DOMAIN=192.168.1.50", "SIP_DOMAIN=anlage.test")
       + "SMTP_HOST=smtp.beispiel.test\n", "Umgebung: Werte in .env, andere Zeilen unverändert")
-check(compose(w, "up", "-d", *KERN_OHNE_AGENT, "sprache") in w.docker_aufrufe(), "Umgebung: up -d mit Dienstliste")
+check(compose(w, "up", "-d", "--no-deps", "web", "asterisk", "kamailio") in w.docker_aufrufe()
+      and not any(x[5:7] == ["up", "-d"] and "relay" in x for x in w.docker_aufrufe()[m:]),
+      "Umgebung: up -d --no-deps nur mit den betroffenen Diensten")
 w.alle_laufen = False
 
 # --- 409, solange ein Auftrag läuft ---
