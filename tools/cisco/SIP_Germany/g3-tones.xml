@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<tones>
+<!-- Deutschland (1TR110), 425 Hz, -19 dBm wie die Werte am ATA; c = 32768*cos(2*pi*f/8000), i = -2873*sin(2*pi*f/8000), t in ms -->
+<tone c1="30959" i1="-941" d="1" t="idial">
+<part m="on" t="65535"/>
+<repeat c="65535"/>
+</tone>
+<tone c1="30959" i1="-941" d="1" t="odial">
+<part m="on" t="65535"/>
+<repeat c="65535"/>
+</tone>
+<tone c1="30959" i1="-941" d="1" t="ringing">
+<part m="on" t="1000"/>
+<part m="off" t="4000"/>
+<repeat c="65535"/>
+</tone>
+<tone c1="30959" i1="-941" d="1" t="busy">
+<part m="on" t="480"/>
+<part m="off" t="480"/>
+<repeat c="65535"/>
+</tone>
+<tone c1="30959" i1="-941" d="1" t="reorder">
+<part m="on" t="240"/>
+<part m="off" t="240"/>
+<repeat c="65535"/>
+</tone>
+</tones>

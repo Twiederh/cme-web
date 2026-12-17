@@ -132,7 +132,7 @@ Diensten und Sprachen.
 
 - ATA192: jeder Port ein eigenes Gerät, `ATA<MAC>` und für Port 2 `ATA<MAC ohne die ersten zwei Ziffern>01`, je eigene
   Anmeldung (kein gemeinsamer Anmeldename wie bei den Leitungen des 8845). Holt per TFTP (nicht HTTP 6970),
-  `CTLSEP…tlv` fehlt ohne Folgen, `SIP_Germany/g3-tones.xml` fehlt (Töne vermutlich Standard). Beide Ports angemeldet
+  `CTLSEP…tlv` fehlt ohne Folgen, `SIP_Germany/g3-tones.xml` hatte auch die CME nicht (Töne amerikanisch). Beide Ports angemeldet
   über UDP 5062 (`LABata1` 22, `LABata2` 23), Nachrichtenanzeige geschickt. Gespräche noch nicht geprüft.
 - ATA192, Gespräche (17.12.), nach Umstecken an 192.168.1.81:
   - Ohne Wählplan schickt der ATA das INVITE nach der ersten Ziffer (`sip:2@…`) und will den Rest per KPML
@@ -156,3 +156,13 @@ Diensten und Sprachen.
 3. Softkeys mit remotecc (Konferenz, Parken): nachbauen, durch eigene Softkey-Datei ersetzen oder weglassen.
 4. Sprache Deutsch ohne CME-Locale-Installer, Firmware-Ablage, HTTPS-Bereitstellung mit eigener ITL (Kennwort nicht im Klartext).
 5. Gespräche intern zwischen 8845 und App, Weiterleiten/Verbinden am 8845, DTMF im Ansagemenü.
+
+## Deutsche Töne (`g3-tones.xml`, 17.12.)
+
+ATA und 8845 fragen bei jedem Start nach `SIP_Germany/g3-tones.xml` (ATA per TFTP, 8845 per HTTP). Die CME hat die Datei
+nicht, das ATA lief deshalb mit amerikanischen Tönen. Neu: `tools/cisco/SIP_Germany/g3-tones.xml`, 425 Hz für
+`idial`/`odial` (dauernd), `ringing` (1 s an, 4 s aus), `busy` (480/480 ms), `reorder` (240/240 ms).
+- Koeffizienten je Frequenz: `c = 32768·cos(2π·f/8000)`, `i = −A·sin(2π·f/8000)`, `A = 2873` bei −19 dBm (trifft die
+  US-Werte 350/440 Hz der Cisco-Datei genau), `t` in ms, `65535` = dauernd, `d` = Zahl der Frequenzen (`d="1"` geht).
+- Am ATA geholt und gehört (17.12.): klingt richtig. Gilt am ATA nur das Gebietsschema von Port 1 (Cisco). Anklopfton
+  fehlt (Name im Format unbekannt). Am 8845 noch nicht geprüft.
