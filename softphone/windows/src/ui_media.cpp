@@ -184,11 +184,7 @@ void Fill()
 		if (it.key == sel)
 			ListView_SetItemState(g_list, (int)r, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
 	}
-	std::wstring title = L"CME Phone – Voicemail und Aufnahmen";
-	if (g_newCount)
-		title += L" (" + std::to_wstring(g_newCount) + L" neu)";
-	SetWindowTextW(g_win, title.c_str());
-	UpdateButtons();
+	UpdateButtons();   // Zahl neuer Nachrichten steht im Reiter „Voicemail“
 }
 
 void StopPlayback()
@@ -347,9 +343,6 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 	case WM_SIZE:
 		LayoutWin();
 		return 0;
-	case WM_GETMINMAXINFO:
-		((MINMAXINFO *)lp)->ptMinTrackSize = { S(640), S(360) };
-		return 0;
 	case WM_COMMAND:
 		switch (LOWORD(wp)) {
 		case ID_PLAY: TogglePlay(); return 0;
@@ -367,7 +360,7 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		case ID_DELETE: Delete(); return 0;
 		case ID_REFRESH: MediaRefresh(true); return 0;
 		case ID_FOLDER: ShellExecuteW(nullptr, L"open", RecordingsFolder().c_str(), nullptr, nullptr, SW_SHOWNORMAL); return 0;
-		case IDCANCEL: ShowWindow(h, SW_HIDE); return 0;
+		case IDCANCEL: ReiterZurueck(); return 0;   // Wiedergabe läuft weiter, wie beim Reiterwechsel
 		}
 		break;
 	case WM_NOTIFY: {
@@ -384,9 +377,8 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 			Fill();
 		}
 		return 0;
-	case WM_CLOSE:
-		StopPlayback();
-		ShowWindow(h, SW_HIDE);
+	case WM_CLOSE:   // Esc in der Abschrift (mehrzeilig) schickt WM_CLOSE ans Elternfenster; nie zerstören
+		ReiterZurueck();
 		return 0;
 	}
 	return DefWindowProcW(h, msg, wp, lp);
@@ -394,17 +386,7 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
 void Create()
 {
-	WNDCLASSEXW wc{ sizeof(wc) };
-	wc.lpfnWndProc = Proc;
-	wc.hInstance = g_app.inst;
-	wc.lpszClassName = L"CMEPhoneMedia";
-	wc.hIcon = g_app.icon;
-	wc.hIconSm = g_app.iconSmall;
-	wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-	wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-	RegisterClassExW(&wc);
-	g_win = CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, L"CME Phone – Voicemail und Aufnahmen", WS_OVERLAPPEDWINDOW,
-	                        CW_USEDEFAULT, CW_USEDEFAULT, S(760), S(520), nullptr, nullptr, g_app.inst, nullptr);
+	g_win = ReiterBereichErzeugen(L"CMEPhoneMedia", Proc);   // Reiter „Voicemail“ im Hauptfenster
 	g_list = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL |
 	                         LVS_SHOWSELALWAYS, 0, 0, 10, 10, g_win, (HMENU)ID_LIST, g_app.inst, nullptr);
 	ListView_SetExtendedListViewStyle(g_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
@@ -519,7 +501,5 @@ void ShowMedia()
 		Create();
 	MediaRefresh(false);
 	Fill();
-	ShowWindow(g_win, IsIconic(g_win) ? SW_RESTORE : SW_SHOWNORMAL);
-	SetForegroundWindow(g_win);
-	SetFocus(g_list);
+	ReiterZeigen(Reiter::Voicemail, g_win);
 }

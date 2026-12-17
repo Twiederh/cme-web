@@ -1,7 +1,10 @@
-// ui_dialpad.cpp – Hauptfenster „Anrufe“ mit Wähltastatur (Strg+D, Klick aufs Symbol, Taskleiste).
-// Aufbau wie die Anruf-Ansicht gängiger Büro-Telefonie: Reiter oben, Eingabefeld mit Akzentlinie, große Ziffern
+// ui_dialpad.cpp – Hauptfenster mit Reitern (Strg+D, Klick aufs Symbol, Taskleiste).
+// Reiter „Telefon“: Aufbau wie die Anruf-Ansicht gängiger Büro-Telefonie: Eingabefeld mit Akzentlinie, große Ziffern
 // mit Buchstaben darunter, Knopf „Anruf“ mit Kamera-Feld rechts für Videoanrufe (wie am Mac), darunter die eigene
 // Nummer und der Status.
+// Die übrigen Reiter (Anrufliste, Voicemail, Kollegen, Nachrichten, Einstellungen, Protokoll) sind Kindfenster
+// („Bereiche“) der jeweiligen Module unter der Reiterleiste, wie die Reiter am Mac. Jeder Reiter hat seine eigene
+// Fenstergröße (Telefon und Einstellungen fest, die anderen mit der Maus änderbar, gemerkt in der Registry).
 //
 // Das Fenster hat einen festen Knopf in der Taskleiste: Schließen (X, Esc) minimiert nur. Beenden über das
 // Menü des Symbols im Infobereich.
@@ -35,7 +38,9 @@ const COLORREF kAccent = RGB(40, 132, 220), kAccentHover = RGB(28, 110, 192), kA
                kRed = RGB(196, 49, 75), kRedHover = RGB(170, 38, 62), kLine = RGB(209, 209, 209);
 
 // Bereiche (Client-Koordinaten), bei jeder Größen-/DPI-Änderung neu
-enum Hit { H_NONE = 0, H_TAB_PHONE, H_TAB_HISTORY, H_TAB_MEDIA, H_TAB_KOLLEGEN, H_TAB_CHAT, H_BACK, H_CALL, H_MENU, H_VOICEMAIL, H_KEY0 = 100 };
+// Reiter-IDs in der Reihenfolge von enum class Reiter
+enum Hit { H_NONE = 0, H_TAB_PHONE, H_TAB_HISTORY, H_TAB_MEDIA, H_TAB_KOLLEGEN, H_TAB_CHAT, H_TAB_SETTINGS, H_TAB_LOG,
+           H_BACK, H_CALL, H_MENU, H_VOICEMAIL, H_KEY0 = 100 };
 struct Area { int id; RECT rc; };
 std::vector<Area> g_areas;
 RECT g_editLine{};
@@ -45,7 +50,119 @@ bool g_longDone = false;        // langes Drücken hat „+“ geschrieben
 HFONT g_fTitle, g_fTab, g_fDigit, g_fLetters, g_fEdit, g_fSmall, g_fButton, g_fIcon;
 std::wstring g_iconFace;
 
+// Reiter und Bereich (Kindfenster des Moduls; beim Reiter „Telefon“ keiner)
+Reiter g_reiter = Reiter::Telefon;
+HWND g_bereich = nullptr, g_fokus = nullptr;   // g_fokus: zuletzt fokussiertes Element im Bereich
+
+int TabId(Reiter r) { return H_TAB_PHONE + (int)r; }
+bool IsTab(int id) { return id >= H_TAB_PHONE && id <= H_TAB_LOG; }
+
+// Größe je Reiter: Client-Fläche samt Reiterleiste in 96-dpi-Punkten; min = Standard heißt feste Größe
+struct Groesse { int w, h, minW, minH; };
+const Groesse kGroesse[7] = {
+	{ 420, 520, 420, 520 },   // Telefon (fest)
+	{ 560, 500, 400, 300 },   // Anrufliste
+	{ 760, 580, 640, 420 },   // Voicemail (Knopfreihe braucht 640)
+	{ 520, 540, 460, 300 },   // Kollegen
+	{ 800, 580, 560, 360 },   // Nachrichten
+	{ 500, 730, 500, 730 },   // Einstellungen (feste Anordnung, fest)
+	{ 900, 650, 480, 300 },   // Protokoll
+};
+SIZE g_groesse[7];             // gemerkte Größen (96 dpi)
+const wchar_t *kFensterKey = L"Software\\CME Phone\\Fenster";
+
 int Scale(int v) { return MulDiv(v, g_pad ? (int)GetDpiForWindow(g_pad) : (int)GetDpiForSystem(), 96); }
+int Unscale(int v) { return MulDiv(v, 96, g_pad ? (int)GetDpiForWindow(g_pad) : (int)GetDpiForSystem()); }
+int KopfH() { return Scale(52); }   // Höhe der Reiterleiste
+
+bool Fest(Reiter r) { const Groesse &g = kGroesse[(int)r]; return g.w == g.minW && g.h == g.minH; }
+
+void GroessenLaden()
+{
+	for (int i = 0; i < 7; i++) {
+		g_groesse[i] = { kGroesse[i].w, kGroesse[i].h };
+		if (Fest((Reiter)i))
+			continue;
+		DWORD v = 0, n = sizeof(v);
+		std::wstring name = L"Reiter" + std::to_wstring(i);
+		if (RegGetValueW(HKEY_CURRENT_USER, kFensterKey, name.c_str(), RRF_RT_REG_DWORD, nullptr, &v, &n) == ERROR_SUCCESS) {
+			g_groesse[i].cx = std::max<int>(LOWORD(v), kGroesse[i].minW);
+			g_groesse[i].cy = std::max<int>(HIWORD(v), kGroesse[i].minH);
+		}
+	}
+}
+
+void GroesseMerken()
+{
+	int i = (int)g_reiter;
+	if (Fest(g_reiter) || IsZoomed(g_pad) || IsIconic(g_pad))
+		return;
+	RECT rc;
+	GetClientRect(g_pad, &rc);
+	g_groesse[i] = { std::max(Unscale(rc.right), kGroesse[i].minW), std::max(Unscale(rc.bottom), kGroesse[i].minH) };
+	DWORD v = MAKELONG(g_groesse[i].cx, g_groesse[i].cy);
+	std::wstring name = L"Reiter" + std::to_wstring(i);
+	RegSetKeyValueW(HKEY_CURRENT_USER, kFensterKey, name.c_str(), REG_DWORD, &v, sizeof(v));
+}
+
+// Fensterrahmen in Bildschirmpunkten zur Client-Größe (cw, ch) mit dem aktuellen Stil
+SIZE RahmenGroesse(int cw, int ch)
+{
+	RECT r = { 0, 0, cw, ch };
+	AdjustWindowRectExForDpi(&r, (DWORD)GetWindowLongW(g_pad, GWL_STYLE), FALSE, (DWORD)GetWindowLongW(g_pad, GWL_EXSTYLE),
+	                         GetDpiForWindow(g_pad));
+	return { r.right - r.left, r.bottom - r.top };
+}
+
+// Stil (änderbar oder fest) und Größe des Reiters anwenden; die obere rechte Ecke bleibt, wo sie war
+void FensterAnpassen()
+{
+	bool fest = Fest(g_reiter);
+	DWORD style = (DWORD)GetWindowLongW(g_pad, GWL_STYLE);
+	DWORD neu = fest ? (style & ~(WS_THICKFRAME | WS_MAXIMIZEBOX)) : (style | WS_THICKFRAME | WS_MAXIMIZEBOX);
+	if (IsZoomed(g_pad)) {
+		if (!fest)
+			return;   // maximiert bleibt maximiert
+		ShowWindow(g_pad, SW_RESTORE);
+	}
+	if (neu != style)
+		SetWindowLongW(g_pad, GWL_STYLE, (LONG)neu);
+	const SIZE &g = g_groesse[(int)g_reiter];
+	SIZE s = RahmenGroesse(Scale(g.cx), Scale(g.cy));
+	RECT alt;
+	GetWindowRect(g_pad, &alt);
+	MONITORINFO mi{ sizeof(mi) };
+	GetMonitorInfoW(MonitorFromWindow(g_pad, MONITOR_DEFAULTTONEAREST), &mi);
+	RECT wa = mi.rcWork;
+	int w = std::min<int>(s.cx, wa.right - wa.left), h = std::min<int>(s.cy, wa.bottom - wa.top);
+	int x = std::clamp<int>(alt.right - w, wa.left, wa.right - w), y = std::clamp<int>(alt.top, wa.top, wa.bottom - h);
+	SetWindowPos(g_pad, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+// Bereich unter die Reiterleiste legen und je nach Zustand des Hauptfensters zeigen
+void BereichAnordnen()
+{
+	if (!g_bereich)
+		return;
+	RECT rc;
+	GetClientRect(g_pad, &rc);
+	int top = KopfH();
+	SetWindowPos(g_bereich, nullptr, 0, top, rc.right, std::max<int>(rc.bottom - top, 0),
+	             SWP_NOZORDER | SWP_NOACTIVATE);
+	bool zeigen = !IsIconic(g_pad);   // minimiert: verbergen, damit Kollegen/Protokoll nicht weiter abfragen
+	if (zeigen != (IsWindowVisible(g_bereich) != FALSE))
+		ShowWindow(g_bereich, zeigen ? SW_SHOWNA : SW_HIDE);
+}
+
+void BereichFokus()
+{
+	if (!g_bereich)
+		return;
+	HWND f = g_fokus && IsChild(g_bereich, g_fokus) && IsWindowVisible(g_fokus) && IsWindowEnabled(g_fokus)
+	             ? g_fokus
+	             : GetNextDlgTabItem(g_bereich, nullptr, FALSE);
+	SetFocus(f ? f : g_bereich);
+}
 
 bool FontExists(const wchar_t *face)
 {
@@ -117,14 +234,17 @@ CallBtn CallButtonState()
 	return RedialNumber().empty() ? CallBtn::Disabled : CallBtn::Redial;
 }
 
-bool g_tabShort = false;   // zu eng für alle Reiter: „Nachr.“ wie am Mac
+int g_tabShort = 0;   // zu eng für alle Reiter: 1 = „Nachr.“ wie am Mac, 2 = zusätzlich „Anrufe“
 
-// „Nachrichten“ ist der Chat (wie am Mac), Voicemail und Aufnahmen stehen unter „Voicemail“
+// „Nachrichten“ ist der Chat (wie am Mac), Voicemail und Aufnahmen stehen unter „Voicemail“.
+// Einstellungen und Protokoll sind Symbole rechts in der Reiterleiste.
 std::wstring TabLabel(int id)
 {
 	switch (id) {
 	case H_TAB_PHONE: return L"Telefon";
-	case H_TAB_HISTORY: return L"Anrufliste";
+	case H_TAB_HISTORY: return g_tabShort >= 2 ? L"Anrufe" : L"Anrufliste";
+	case H_TAB_SETTINGS: return L"\xE713";   // Zahnrad
+	case H_TAB_LOG: return L"\xE8A5";        // Dokument
 	case H_TAB_MEDIA: {
 		int n = MediaNewVoicemails();
 		return n ? L"Voicemail (" + std::to_wstring(n) + L")" : L"Voicemail";
@@ -132,7 +252,7 @@ std::wstring TabLabel(int id)
 	case H_TAB_KOLLEGEN: return L"Kollegen";
 	case H_TAB_CHAT: {
 		int n = ChatUngelesen();
-		std::wstring l = g_tabShort ? L"Nachr." : L"Nachrichten";
+		std::wstring l = g_tabShort >= 1 ? L"Nachr." : L"Nachrichten";
 		return n > 0 ? l + L" (" + std::to_wstring(n) + L")" : l;
 	}
 	}
@@ -150,18 +270,21 @@ void Layout()
 {
 	g_areas.clear();
 	int w = CW(), pad = Scale(16);
-	// Reiter: Breite nach Text, Abstand so groß, wie der Platz bis zum rechten Rand erlaubt
+	// Reiter: Breite nach Text, Abstand so groß, wie der Platz bis zu den Symbolen rechts erlaubt
 	{
+		int iw = Scale(30), right = w - Scale(8);
+		g_areas.push_back({ H_TAB_LOG, { right - iw, Scale(14), right, Scale(44) } });
+		g_areas.push_back({ H_TAB_SETTINGS, { right - 2 * iw, Scale(14), right - iw, Scale(44) } });
 		std::vector<int> ids = { H_TAB_PHONE, H_TAB_HISTORY, H_TAB_MEDIA, H_TAB_KOLLEGEN };
 		if (ChatAn())   // Chat bei cme-web eingeschaltet (info.chat)
 			ids.push_back(H_TAB_CHAT);
-		int n = (int)ids.size(), x = Scale(50), avail = w - Scale(4) - x;
+		int n = (int)ids.size(), x = Scale(50), avail = right - 2 * iw - Scale(6) - x;
 		std::vector<int> tw(n);
 		int sum = 0;
 		HDC dc = GetDC(g_pad);
 		HGDIOBJ of = SelectObject(dc, g_fTab);
-		for (int pass = 0; pass < 2; pass++) {
-			g_tabShort = pass == 1;
+		for (int pass = 0; pass < 3; pass++) {
+			g_tabShort = pass;
 			sum = 0;
 			for (int i = 0; i < n; i++) {
 				std::wstring l = TabLabel(ids[i]);
@@ -181,6 +304,8 @@ void Layout()
 			x += tw[i] + gap;
 		}
 	}
+	if (g_reiter != Reiter::Telefon)
+		return;   // übrige Reiter: Bereich des Moduls unter der Leiste
 	// Eingabe
 	int ey = Scale(70);
 	SetWindowPos(g_edit, nullptr, pad, ey, w - 2 * pad - Scale(36), Scale(30), SWP_NOZORDER | SWP_NOACTIVATE);
@@ -265,24 +390,30 @@ void Paint(HWND h)
 	RECT ic = { pad, Scale(16), pad + Scale(28), Scale(44) };
 	Fill(dc, ic, kAccent, Scale(8));
 	DrawIconEx(dc, ic.left + Scale(4), ic.top + Scale(4), g_app.iconSmall, Scale(20), Scale(20), 0, nullptr, DI_NORMAL);
-	if (const RECT *t = AreaRect(H_TAB_PHONE)) {
-		Text(dc, TabLabel(H_TAB_PHONE), *t, g_fTab, kText, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-		RECT u = { t->left + Scale(4), t->bottom - Scale(3), t->right - Scale(4), t->bottom };
-		Fill(dc, u, kAccent, Scale(3));
+	for (int id = H_TAB_PHONE; id <= H_TAB_LOG; id++) {
+		const RECT *t = AreaRect(id);
+		if (!t)
+			continue;
+		bool sel = id == TabId(g_reiter), icon = id == H_TAB_SETTINGS || id == H_TAB_LOG;
+		bool neu = (id == H_TAB_MEDIA && MediaNewVoicemails() > 0) || (id == H_TAB_CHAT && ChatUngelesen() > 0);
+		if (icon && g_hover == id && !sel)
+			Fill(dc, { t->left + Scale(2), t->top + Scale(2), t->right - Scale(2), t->bottom - Scale(4) }, kKeyHover, Scale(6));
+		COLORREF c = neu && !sel ? kAccent : sel || g_hover == id ? kText : kSub;
+		Text(dc, TabLabel(id), *t, icon ? g_fIcon : g_fTab, c, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+		if (sel) {
+			RECT u = { t->left + Scale(4), t->bottom - Scale(3), t->right - Scale(4), t->bottom };
+			Fill(dc, u, kAccent, Scale(3));
+		}
 	}
-	if (const RECT *t = AreaRect(H_TAB_HISTORY)) {
-		Text(dc, TabLabel(H_TAB_HISTORY), *t, g_fTab, g_hover == H_TAB_HISTORY ? kText : kSub, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-	}
-	if (const RECT *t = AreaRect(H_TAB_MEDIA)) {
-		int n = MediaNewVoicemails();
-		Text(dc, TabLabel(H_TAB_MEDIA), *t, g_fTab, n ? kAccent : g_hover == H_TAB_MEDIA ? kText : kSub, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-	}
-	if (const RECT *t = AreaRect(H_TAB_KOLLEGEN)) {
-		Text(dc, TabLabel(H_TAB_KOLLEGEN), *t, g_fTab, g_hover == H_TAB_KOLLEGEN ? kText : kSub, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-	}
-	if (const RECT *t = AreaRect(H_TAB_CHAT)) {
-		int n = ChatUngelesen();
-		Text(dc, TabLabel(H_TAB_CHAT), *t, g_fTab, n > 0 ? kAccent : g_hover == H_TAB_CHAT ? kText : kSub, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+	if (g_reiter != Reiter::Telefon) {   // Rest zeichnet der Bereich; hier nur eine Linie unter der Leiste
+		Fill(dc, { 0, KopfH() - 1, rc.right, KopfH() }, kLine);
+		BitBlt(dc0, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+		SelectObject(dc, oldFont);
+		SelectObject(dc, oldBmp);
+		DeleteObject(bmp);
+		DeleteDC(dc);
+		EndPaint(h, &ps);
+		return;
 	}
 
 	// Eingabe: Akzentlinie, Löschen-Taste
@@ -451,10 +582,13 @@ void Backspace()
 void Click(int id)
 {
 	switch (id) {
-	case H_TAB_HISTORY: ShowHistory(); break;
-	case H_TAB_MEDIA: ShowMedia(); break;
-	case H_TAB_KOLLEGEN: ShowKollegen(); break;
-	case H_TAB_CHAT: ShowChat(); break;
+	case H_TAB_PHONE: ReiterZurueck(); return;
+	case H_TAB_HISTORY: ShowHistory(); return;
+	case H_TAB_MEDIA: ShowMedia(); return;
+	case H_TAB_KOLLEGEN: ShowKollegen(); return;
+	case H_TAB_CHAT: ShowChat(); return;
+	case H_TAB_SETTINGS: ShowSettings(); return;
+	case H_TAB_LOG: ShowLog(); return;
 	case H_BACK: Backspace(); break;
 	case H_CALL: if (CallButtonState() != CallBtn::Disabled) CallOrHangup(); break;
 	case H_MENU: if (CallButtonState() == CallBtn::Call) Dial(true); break;   // Videoanruf
@@ -466,8 +600,7 @@ void Click(int id)
 		if (id >= H_KEY0 && id < H_KEY0 + 12)
 			Key(kKeys[id - H_KEY0]);
 	}
-	if (id != H_TAB_HISTORY && id != H_TAB_MEDIA && id != H_TAB_KOLLEGEN && id != H_TAB_CHAT)
-		SetFocus(g_edit);
+	SetFocus(g_edit);
 	Refresh();
 }
 
@@ -507,6 +640,17 @@ LRESULT CALLBACK PadProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 	}
 	case WM_COMMAND: {
 		int id = LOWORD(wp);
+		// Enter/Esc schickt IsDialogMessage ans Hauptfenster: im Bereich gelten sie dem Modul
+		// (Enter = Standardknopf, Esc = zurück zum Reiter „Telefon“)
+		if ((id == IDOK || id == IDCANCEL) && g_bereich && lp == 0) {
+			SendMessageW(g_bereich, WM_COMMAND, wp, lp);
+			return 0;
+		}
+		// Enter auf einem Knopf im Bereich: IsDialogMessage meldet ihn hier, er gehört seinem Elternfenster
+		if (lp && GetParent((HWND)lp) != h) {
+			SendMessageW(GetParent((HWND)lp), WM_COMMAND, wp, lp);
+			return 0;
+		}
 		if (id == IDOK) { if (CallButtonState() != CallBtn::Disabled) CallOrHangup(); return 0; }
 		if (id == IDCANCEL) { ShowWindow(h, SW_MINIMIZE); return 0; }
 		if (id == ID_EDIT && HIWORD(wp) == EN_CHANGE) { Refresh(); return 0; }
@@ -579,14 +723,41 @@ LRESULT CALLBACK PadProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		Refresh();
 		return 0;
 	}
+	case WM_SIZE:
+		if (wp != SIZE_MINIMIZED)
+			Refresh();   // Reiterleiste hängt von der Breite ab
+		BereichAnordnen();
+		return 0;
+	case WM_GETMINMAXINFO: {
+		if (!g_pad)
+			break;
+		const Groesse &g = kGroesse[(int)g_reiter];
+		SIZE s = RahmenGroesse(Scale(g.minW), Scale(g.minH));
+		((MINMAXINFO *)lp)->ptMinTrackSize = { s.cx, s.cy };
+		return 0;
+	}
+	case WM_EXITSIZEMOVE:
+		GroesseMerken();
+		return 0;
 	case WM_CLOSE:   // Taskleisten-Knopf bleibt: nur minimieren
 		ShowWindow(h, SW_MINIMIZE);
 		return 0;
 	case WM_ACTIVATE:
-		if (LOWORD(wp) != WA_INACTIVE) {
+		if (LOWORD(wp) == WA_INACTIVE) {
+			HWND f = GetFocus();
+			if (g_bereich && f && IsChild(g_bereich, f))
+				g_fokus = f;   // beim nächsten Aktivieren dorthin zurück
+			break;
+		}
+		if (!HIWORD(wp)) {   // nicht minimiert
 			MediaRefresh(false);   // Zahl neuer Nachrichten im Reiter
 			Refresh();
-			SetFocus(g_edit);
+			if (g_bereich) {
+				BereichFokus();
+				SendMessageW(g_bereich, WM_REITER_AKTIV, 0, 0);
+			} else {
+				SetFocus(g_edit);
+			}
 			return 0;
 		}
 		break;
@@ -606,9 +777,10 @@ void Create()
 	wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
 	RegisterClassExW(&wc);
 
+	GroessenLaden();
 	int dpi = (int)GetDpiForSystem();
-	RECT r = { 0, 0, MulDiv(352, dpi, 96), MulDiv(520, dpi, 96) };   // breit genug für fünf Reiter
-	DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+	RECT r = { 0, 0, MulDiv(g_groesse[0].cx, dpi, 96), MulDiv(g_groesse[0].cy, dpi, 96) };   // Reiter „Telefon“
+	DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 	AdjustWindowRectExForDpi(&r, style, FALSE, WS_EX_CONTROLPARENT, dpi);
 	RECT wa;
 	SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
@@ -629,16 +801,75 @@ void Create()
 
 } // namespace
 
-void ShowDialpad(const std::string &number)
+HWND ReiterHost()
 {
 	if (!g_pad)
 		Create();
+	return g_pad;
+}
+
+HWND ReiterBereichErzeugen(const wchar_t *klasse, WNDPROC proc)
+{
+	HWND host = ReiterHost();
+	WNDCLASSEXW wc{ sizeof(wc) };
+	if (!GetClassInfoExW(g_app.inst, klasse, &wc)) {
+		wc = { sizeof(wc) };
+		wc.lpfnWndProc = proc;
+		wc.hInstance = g_app.inst;
+		wc.lpszClassName = klasse;
+		wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+		wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+		RegisterClassExW(&wc);
+	}
+	RECT rc;
+	GetClientRect(host, &rc);
+	return CreateWindowExW(WS_EX_CONTROLPARENT, klasse, L"", WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, KopfH(),
+	                       rc.right, std::max<int>(rc.bottom - KopfH(), Scale(100)), host, nullptr, g_app.inst, nullptr);
+}
+
+void ReiterZeigen(Reiter r, HWND bereich)
+{
+	ReiterHost();
+	if (r == Reiter::Telefon)
+		bereich = nullptr;
+	if (g_bereich && g_bereich != bereich)
+		ShowWindow(g_bereich, SW_HIDE);
+	if (g_bereich != bereich)
+		g_fokus = nullptr;
+	bool wechsel = r != g_reiter;
+	g_reiter = r;
+	g_bereich = bereich;
+	g_hover = H_NONE;
+	ShowWindow(g_edit, r == Reiter::Telefon ? SW_SHOW : SW_HIDE);
+	if (IsIconic(g_pad))
+		ShowWindow(g_pad, SW_RESTORE);
+	if (wechsel || !IsWindowVisible(g_pad))
+		FensterAnpassen();
+	ShowWindow(g_pad, IsZoomed(g_pad) ? SW_SHOW : SW_SHOWNORMAL);   // SW_SHOWNORMAL höbe die Maximierung auf
+	BereichAnordnen();
+	Refresh();
+	SetForegroundWindow(g_pad);
+	if (g_bereich) {
+		BereichFokus();
+		SendMessageW(g_bereich, WM_REITER_AKTIV, 0, 0);
+	} else {
+		SetFocus(g_edit);
+	}
+}
+
+void ReiterZurueck() { ReiterZeigen(Reiter::Telefon, nullptr); }
+
+bool ReiterVorn(Reiter r)
+{
+	return g_pad && g_reiter == r && !IsIconic(g_pad) && IsWindowVisible(g_pad) && GetForegroundWindow() == g_pad;
+}
+
+void ShowDialpad(const std::string &number)
+{
+	ReiterZurueck();
 	if (!number.empty())
 		SetWindowTextW(g_edit, W(number).c_str());
 	Refresh();
-	ShowWindow(g_pad, IsIconic(g_pad) ? SW_RESTORE : SW_SHOWNORMAL);
-	SetForegroundWindow(g_pad);
-	SetFocus(g_edit);
 	int len = GetWindowTextLengthW(g_edit);
 	SendMessageW(g_edit, EM_SETSEL, len, len);
 }

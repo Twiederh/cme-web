@@ -223,10 +223,11 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		switch (LOWORD(wp)) {
 		case IDOK:
 			if (SaveAndApply())
-				ShowWindow(h, SW_HIDE);   // wie Abbrechen nur ausblenden; Status der Anmeldung steht im Hauptfenster
+				ReiterZurueck();   // zurück zum Reiter „Telefon“, dort steht der Status der Anmeldung
 			return 0;
 		case IDCANCEL:
-			ShowWindow(h, SW_HIDE);
+			Load();   // Änderungen verwerfen
+			ReiterZurueck();
 			return 0;
 		case ID_VIDEO:
 			EnableWindow(GetDlgItem(h, ID_CAM), Checked(ID_VIDEO));
@@ -246,8 +247,9 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 	case WM_CTLCOLORSTATIC:
 		SetBkMode((HDC)wp, TRANSPARENT);
 		return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
-	case WM_CLOSE:
-		ShowWindow(h, SW_HIDE);
+	case WM_CLOSE:   // Bereich im Hauptfenster: nie zerstören; wie Abbrechen
+		Load();
+		ReiterZurueck();
 		return 0;
 	case WM_SHOWWINDOW:
 		if (wp) SetTimer(h, 1, 1000, nullptr);
@@ -277,25 +279,10 @@ HWND Check(int id, const wchar_t *t, int x, int y, int w)
 
 void Create()
 {
-	WNDCLASSEXW wc{ sizeof(wc) };
-	wc.lpfnWndProc = Proc;
-	wc.hInstance = g_app.inst;
-	wc.lpszClassName = L"CMEPhoneSettings";
-	wc.hIcon = g_app.icon;
-	wc.hIconSm = g_app.iconSmall;
-	wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-	wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-	RegisterClassExW(&wc);
-
+	// Reiter „Einstellungen“ im Hauptfenster; feste Anordnung, die Größe des Reiters (ui_dialpad.cpp) passt dazu
+	g_win = ReiterBereichErzeugen(L"CMEPhoneSettings", Proc);
 	int pad = S(16), lw = S(150), fw = S(300), row = S(34);
 	int cw = pad + lw + fw + pad;
-	int ch = pad + 5 * row + S(10) + 3 * row + S(10) + S(28) + S(28) + S(28) + row + S(10) + S(28) + row + S(10) + S(70) +
-	         S(14) + S(32) + pad + S(28);
-	DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-	RECT r = { 0, 0, cw, ch };
-	AdjustWindowRectExForDpi(&r, style, FALSE, WS_EX_CONTROLPARENT, GetDpiForSystem());
-	g_win = CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, L"CME Phone – Einstellungen", style, CW_USEDEFAULT,
-	                        CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, g_app.inst, nullptr);
 
 	int x2 = pad + lw, y = pad;
 	Label(L"cme-web-Adresse", pad, y, lw); Edit(ID_URL, x2, y, fw); y += row;
@@ -366,8 +353,7 @@ void ShowSettings()
 {
 	if (!g_win)
 		Create();
-	Load();
-	ShowWindow(g_win, SW_SHOWNORMAL);
-	SetForegroundWindow(g_win);
-	SetFocus(GetDlgItem(g_win, ID_URL));
+	if (!IsWindowVisible(g_win))
+		Load();   // schon offen: Eingaben nicht überschreiben
+	ReiterZeigen(Reiter::Einstellungen, g_win);
 }

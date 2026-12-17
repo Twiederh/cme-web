@@ -53,6 +53,18 @@ void ShowSettings();
 void ShowLog();
 void ToastUpdate();            // Anruf-Fenster an den aktuellen Zustand anpassen
 void DialpadOnCallsChanged();
+
+// Reiter des Hauptfensters (ui_dialpad.cpp, wie die Reiter am Mac). Anrufliste, Voicemail, Kollegen, Nachrichten,
+// Einstellungen und Protokoll sind Kindfenster des Hauptfensters (Bereiche), keine eigenen Fenster. Jeder Reiter
+// hat seine eigene, gemerkte Fenstergröße.
+enum class Reiter { Telefon, Anrufliste, Voicemail, Kollegen, Nachrichten, Einstellungen, Protokoll };
+HWND ReiterHost();                          // Elternfenster der Bereiche (Hauptfenster, wird bei Bedarf erzeugt)
+HWND ReiterBereichErzeugen(const wchar_t *klasse, WNDPROC proc);   // unsichtbares Kindfenster im Hauptfenster
+void ReiterZeigen(Reiter r, HWND bereich);  // Reiter wählen, Bereich zeigen, Hauptfenster nach vorn
+void ReiterZurueck();                       // zurück zum Reiter „Telefon“ (Esc, Abbrechen, Speichern)
+bool ReiterVorn(Reiter r);                  // Reiter gewählt, Hauptfenster nicht minimiert und im Vordergrund
+// An den gezeigten Bereich, wenn das Hauptfenster aktiviert oder der Reiter gewählt wird (statt WM_ACTIVATE)
+constexpr UINT WM_REITER_AKTIV = WM_APP + 60;
 void ShowVideo();                 // Videofenster des laufenden Gesprächs (ui_video.cpp)
 bool VideoWindowActive(const std::string &callId);   // Videofenster mit Anruf-Leiste offen (ersetzt das Anruf-Fenster)
 void CallShareMenu(const std::string &callId, POINT screenPt);   // Auswahl Bildschirm/Fenster teilen (ui_toast.cpp)

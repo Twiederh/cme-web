@@ -163,7 +163,7 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 	case WM_COMMAND:
 		if (LOWORD(wp) == ID_CALL || LOWORD(wp) == IDOK) { CallSelected(); return 0; }
 		if (LOWORD(wp) == ID_VIDEO) { CallSelected(true); return 0; }
-		if (LOWORD(wp) == IDCANCEL) { ShowWindow(h, SW_HIDE); return 0; }
+		if (LOWORD(wp) == IDCANCEL) { ReiterZurueck(); return 0; }
 		if (LOWORD(wp) == ID_CLEAR) {
 			if (MessageBoxW(h, L"Anrufliste wirklich leeren?", L"CME Phone", MB_YESNO | MB_ICONQUESTION) == IDYES) {
 				g_entries.clear();
@@ -195,8 +195,8 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 			return 0;
 		}
 		break;
-	case WM_CLOSE:
-		ShowWindow(h, SW_HIDE);
+	case WM_CLOSE:   // Bereich im Hauptfenster: nie zerstören
+		ReiterZurueck();
 		return 0;
 	}
 	return DefWindowProcW(h, msg, wp, lp);
@@ -234,17 +234,7 @@ void ShowHistory()
 {
 	Load();
 	if (!g_win) {
-		WNDCLASSEXW wc{ sizeof(wc) };
-		wc.lpfnWndProc = Proc;
-		wc.hInstance = g_app.inst;
-		wc.lpszClassName = L"CMEPhoneHistory";
-		wc.hIcon = g_app.icon;
-		wc.hIconSm = g_app.iconSmall;
-		wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-		wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-		RegisterClassExW(&wc);
-		g_win = CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, L"CME Phone – Anrufliste", WS_OVERLAPPEDWINDOW,
-		                        CW_USEDEFAULT, CW_USEDEFAULT, S(560), S(440), nullptr, nullptr, g_app.inst, nullptr);
+		g_win = ReiterBereichErzeugen(L"CMEPhoneHistory", Proc);   // Reiter „Anrufliste“ im Hauptfenster
 		g_list = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL |
 		                         LVS_SHOWSELALWAYS, 0, 0, 10, 10, g_win, (HMENU)ID_LIST, g_app.inst, nullptr);
 		ListView_SetExtendedListViewStyle(g_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
@@ -269,7 +259,5 @@ void ShowHistory()
 		Fill();
 	}
 	EnableWindow(GetDlgItem(g_win, ID_VIDEO), g_settings.videoEnabled);
-	ShowWindow(g_win, SW_SHOWNORMAL);
-	SetForegroundWindow(g_win);
-	SetFocus(g_list);
+	ReiterZeigen(Reiter::Anrufliste, g_win);
 }
