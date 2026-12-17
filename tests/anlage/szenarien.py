@@ -12,6 +12,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -2982,6 +2983,230 @@ def d9_klingelt_laenger(lab):
     ra.hangup()
     warten(lambda: gegen_wert("ende").startswith("ANSWER"), f"Gegenstelle: {gegen_wert('ende')}", 5)
     return f"ok, angenommen nach {time.time() - start:.0f} s"
+
+
+# ---------- Besetztanzeige (Abläufe P): Zustand je Anschluss aus Asterisk, Kamailio und Kalender ----------
+
+def pz(ext: str = "23") -> dict[str, dict]:
+    """Liste der Kollegen, wie die Apps sie holen (/client/v1/praesenz), nach Nummer"""
+    return {k["nummer"]: k for k in ruf("GET", f"/client/v1/praesenz?ext={ext}", schluessel=KEY)["kollegen"]}
+
+
+def pz_ist(nr: str, soll: str, ext: str = "", sekunden: float = 10) -> None:
+    ext = ext or ("22" if nr == "23" else "23")
+    ende = time.time() + sekunden
+    while True:
+        z = pz(ext).get(nr, {}).get("zustand")
+        if z == soll:
+            return
+        check(time.time() < ende, f"{nr} aus Sicht von {ext}: {z!r} statt {soll!r}")
+        time.sleep(0.2)
+
+
+def pz_alle_frei() -> None:
+    """Frisch eingerichtete Anschlüsse erscheinen binnen 60 s (Zwischenspeicher der Anschlussliste)"""
+    for n in ("21", "22", "23"):
+        pz_ist(n, "frei", sekunden=75)
+
+
+@scenario
+def p1_anruf(lab):
+    """21 ruft 22: 22 klingelt, 21 spricht; nach dem Annehmen sprechen beide; nach dem Auflegen frei. Der Long-Poll
+    mit praesenz=<Stand> endet beim Klingeln vor Ablauf, einer ohne den Parameter nicht"""
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    pz_alle_frei()
+    stand = ruf("GET", "/client/v1/praesenz?ext=23", schluessel=KEY)["stand"]
+    ergebnis: dict = {}
+
+    def poll(name: str, pfad: str) -> None:
+        t0 = time.time()
+        ergebnis[name] = (ruf("GET", pfad, schluessel=KEY), time.time() - t0)
+    last = events(0, 0)["last"]
+    ts = [threading.Thread(target=poll, args=("neu", f"/client/v1/events?ext=23&since={last}&wait=15&praesenz={stand}")),
+          threading.Thread(target=poll, args=("alt", f"/client/v1/events?ext=23&since={last}&wait=4"))]
+    for t in ts:
+        t.start()
+    time.sleep(0.7)
+    out = a.call("22")
+    inc = c.wait_incoming()
+    check(inc, "LABc klingelt nicht")
+    pz_ist("22", "klingelt")
+    pz_ist("21", "spricht")
+    for t in ts:
+        t.join(20)
+    r, dauer = ergebnis["neu"]
+    check(dauer < 8 and r["praesenz"] != stand, f"Long-Poll mit praesenz: nach {dauer:.1f} s, Stand {r['praesenz']} (vorher {stand})")
+    r, dauer = ergebnis["alt"]
+    check(dauer >= 3.5 and r["events"] == [] and "praesenz" in r, f"Long-Poll ohne praesenz: nach {dauer:.1f} s, {r}")
+    inc.answer()
+    check(out.wait_state("up"), "nicht verbunden")
+    pz_ist("22", "spricht")
+    pz_ist("21", "spricht")
+    out.hangup()
+    check(inc.wait_state("ended"), "LABc spricht weiter")
+    pz_alle_frei()
+
+
+@scenario
+def p2_halten(lab):
+    """21 hält ein Gespräch mit 22: 21 gehalten, nach dem Fortsetzen spricht"""
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    pz_alle_frei()
+    dc, da = connect(c, a)
+    pz_ist("21", "spricht")
+    halten(da)
+    pz_ist("21", "gehalten")
+    check(da.resume() == 200, "Fortsetzen abgelehnt")
+    pz_ist("21", "spricht")
+    dc.hangup()
+    check(da.wait_state("ended"), "LABa spricht weiter")
+    pz_alle_frei()
+
+
+@scenario
+def p3_zwei_geraete(lab):
+    """23 ruft 21, LABa und LABb klingeln: 21 erscheint einmal als klingelt; LABa nimmt an: spricht"""
+    a, b, d = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABd")
+    pz_alle_frei()
+    out = d.call("21")
+    da, db = a.wait_incoming(), b.wait_incoming()
+    check(da and db, "nicht beide Geräte klingeln")
+    pz_ist("21", "klingelt", ext="22")
+    check(sum(1 for k in ruf("GET", "/client/v1/praesenz?ext=22", schluessel=KEY)["kollegen"] if k["nummer"] == "21") == 1,
+          "21 mehrfach in der Liste")
+    da.answer()
+    check(out.wait_state("up"), "nicht verbunden")
+    check(db.wait_state("ended", 3), "LABb klingelt weiter")
+    pz_ist("21", "spricht", ext="22")
+    out.hangup()
+    pz_alle_frei()
+
+
+@scenario
+def p4_unsichtbar(lab):
+    """21 unsichtbar: 23 sieht 21 unbekannt, auch im Gespräch; vom Administrator fest unsichtbar: Ausschalten 409"""
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    try:
+        ruf("PUT", "/client/v1/praesenz/unsichtbar", {"ext": "21", "an": True}, schluessel=KEY)
+        pz_ist("21", "unbekannt")
+        dc, da = connect(c, a)
+        time.sleep(1)
+        check(pz("23")["21"]["zustand"] == "unbekannt", f"unsichtbar im Gespräch: {pz('23')['21']}")
+        dc.hangup()
+        check(da.wait_state("ended"), "LABa spricht weiter")
+        ruf("PUT", "/client/v1/praesenz/unsichtbar", {"ext": "21", "an": False}, schluessel=KEY)
+        pz_ist("21", "frei")
+        ruf("PUT", "/api/praesenz/admin/22", {"verborgen": False, "unsichtbar_fest": True})
+        pz_ist("22", "unbekannt")
+        for pfad, daten in (("/client/v1/praesenz/unsichtbar", {"ext": "22", "an": False}),
+                            ("/api/praesenz/mein/22", {"unsichtbar": False})):
+            try:
+                ruf("PUT", pfad, daten, schluessel=KEY)
+                raise Fehler(f"PUT {pfad} nicht abgelehnt")
+            except RuntimeError as e:
+                check(": 409 " in str(e), f"PUT {pfad}: {e}")
+    finally:
+        ruf("PUT", "/api/praesenz/admin/22", {"verborgen": False, "unsichtbar_fest": False})
+        ruf("PUT", "/client/v1/praesenz/unsichtbar", {"ext": "21", "an": False}, schluessel=KEY)
+    pz_alle_frei()
+
+
+@scenario
+def p5_heranholen(lab):
+    """21 ruft 22; 23 wählt **22: 23 ist mit 21 verbunden, LABc klingelt nicht mehr. **99 (kein Anschluss): abgelehnt,
+    nichts nach draußen"""
+    a, c, d = lab.phone("LABa"), lab.phone("LABc"), lab.phone("LABd")
+    vorher = len(gesehen()) if AMT else 0
+    out = a.call("22")
+    inc = c.wait_incoming()
+    check(inc, "LABc klingelt nicht")
+    pz_ist("22", "klingelt")
+    hol = d.call("**22")
+    check(hol.wait_state("up", 8), f"**22: {hol.state}, Status {hol.status}")
+    check(out.wait_state("up", 5), f"LABa nicht verbunden ({out.state})")
+    check(inc.wait_state("ended", 3), f"LABc klingelt weiter ({inc.state})")
+    hoeren_sich(hol, out, "nach dem Heranholen: ")
+    pz_ist("23", "spricht", ext="22")
+    out.hangup()
+    check(hol.wait_state("ended", 5), "LABd spricht weiter")
+    pz_alle_frei()
+    x = d.call("**99")
+    check(x.wait_state("ended", 8), f"**99 nicht abgelehnt ({x.state})")
+    if AMT:
+        check(len(gesehen()) == vorher and amt_gespraeche() == 0, f"**99 kam beim Amt an: {gesehen()}")
+    return f"ok, **99: Status {x.status}"
+
+
+def kalender_server(ics: str):
+    import http.server
+    daten = ics.encode()
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/calendar")
+            self.send_header("Content-Length", str(len(daten)))
+            self.end_headers()
+            self.wfile.write(daten)
+
+        def log_message(self, *a):
+            pass
+    server = http.server.ThreadingHTTPServer(("0.0.0.0", 0), H)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://{HOST_IP}:{server.server_port}/kalender.ics"
+
+
+@scenario
+def p6_kalender(lab):
+    """Termin jetzt für 30 min („Kunde Test“) im ICS-Kalender von 23: Schlagwort „kunde“ → termin mit bis, „xyz“ →
+    frei; der Titel steht nirgends in der Antwort"""
+    jetzt = time.time()
+
+    def f(t):
+        return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(t))
+    ics = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//\r\nBEGIN:VEVENT\r\nUID:p6@test\r\n"
+           f"DTSTAMP:{f(jetzt)}\r\nDTSTART:{f(jetzt - 60)}\r\nDTEND:{f(jetzt + 1800)}\r\nSUMMARY:Kunde Test\r\n"
+           "LOCATION:Raum Geheim\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    server, url = kalender_server(ics)
+    q = None
+    try:
+        q = ruf("POST", "/api/praesenz/mein/23/quellen", {"art": "ics", "url": url})["quelle"]
+        check(q["status"] == "ok", f"Kalender nicht abgerufen: {q}")
+        ruf("PUT", "/api/praesenz/mein/23", {"schlagworte": ["kunde"]})
+        pz_ist("23", "termin", ext="21")
+        k = pz("21")["23"]
+        check(re.fullmatch(r"\d\d:\d\d", k.get("bis", "")), f"bis fehlt: {k}")
+        ruf("PUT", "/api/praesenz/mein/23", {"schlagworte": ["xyz"]})
+        pz_ist("23", "frei", ext="21")
+        ruf("PUT", "/api/praesenz/mein/23", {"schlagworte": []})
+        pz_ist("23", "termin", ext="21")
+        roh = json.dumps(ruf("GET", "/client/v1/praesenz?ext=21", schluessel=KEY), ensure_ascii=False)
+        for geheim in ("Kunde", "Geheim", "kalender.ics", url):
+            check(geheim not in roh, f"{geheim!r} steht in der Antwort der Apps")
+        mein = json.dumps(ruf("GET", "/api/praesenz/mein"), ensure_ascii=False)
+        check(url not in mein and "kalender.ics" not in mein and "Kunde" not in mein, "Link oder Titel in der Benutzerseite")
+    finally:
+        try:
+            ruf("PUT", "/api/praesenz/mein/23", {"schlagworte": []})
+            if q:
+                ruf("DELETE", f"/api/praesenz/mein/23/quellen/{q['id']}")
+        finally:
+            server.shutdown()
+    pz_ist("23", "frei", ext="21")
+
+
+@adresslauf()
+def p7_adresse(lab):
+    """21 (App) ruft bob@fremd.test: der Anruf läuft an Asterisk vorbei, 21 spricht trotzdem (Meldung von Kamailio),
+    nach dem Auflegen frei"""
+    a = lab.phone("LABa")
+    pz_ist("21", "frei")
+    d = waehlen(a, "bob@fremd.test")
+    pz_ist("21", "spricht")
+    echo(d)
+    d.hangup()
+    warten(lambda: gegen_gespraeche() == 0, "Gespräch bei der Gegenstelle bleibt", 5)
+    pz_ist("21", "frei")
 
 
 def anrufen(number: str, dauer: float = 600) -> None:
