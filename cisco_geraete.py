@@ -1,0 +1,191 @@
+"""Erzeuger der Telefondateien für Cisco-Telefone (8845, 6901, ATA192) in der Anlage ohne CME.
+
+Ohne Flask, ohne Netz. Die Vorlagen unter cisco/vorlagen/ enthalten nur Platzhalter; hier werden
+Werte eingesetzt (immer escaped). Geschrieben wird atomar in das Volume `cisco`."""
+import os
+import zlib
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+MODELLE = ("8845", "6901", "ata")
+_HIER = Path(__file__).resolve().parent
+VORLAGEN = _HIER / "cisco" / "vorlagen"
+TOENE = _HIER / "tools" / "cisco" / "SIP_Germany" / "g3-tones.xml"
+
+# Server und Port der Telefone (Kamailio, Tischtelefone)
+SIP_PORT = 5062
+# Transport laut Telefondatei: TCP (1) für 8845/6901, UDP (2) für das ATA
+_TRANSPORT = {"8845": "1", "6901": "1", "ata": "2"}
+_CODEC = {"8845": "g722", "6901": "g722", "ata": "g711ulaw"}
+
+_ZONEN = {
+    "W. Europe Standard/Daylight Time": (
+        "Berlin", "Vienna", "Zurich", "Amsterdam", "Brussels", "Paris", "Rome", "Madrid",
+        "Stockholm", "Oslo", "Copenhagen", "Prague", "Warsaw"),
+    "GMT Standard/Daylight Time": ("London", "Dublin", "Lisbon"),
+}
+
+
+def normal_mac(text):
+    """MAC ohne `:.-` und Leerzeichen, groß; sonst ValueError."""
+    m = "".join(c for c in str(text or "") if c not in ":.- \t").upper()
+    if len(m) != 12 or any(c not in "0123456789ABCDEF" for c in m):
+        raise ValueError("MAC: 12 Hex-Ziffern")
+    return m
+
+
+def dateiname(modell, mac, port=1):
+    """Name der Telefondatei: SEP<MAC>.cnf.xml; ATA Port 1 ATA<MAC>, Port 2 ATA<MAC[2:]>01."""
+    mac = normal_mac(mac)
+    if modell == "ata":
+        return "ATA%s.cnf.xml" % (mac if int(port or 1) == 1 else mac[2:] + "01")
+    if modell not in MODELLE:
+        raise ValueError("Modell unbekannt")
+    return "SEP%s.cnf.xml" % mac
+
+
+def zeitzone(tz):
+    """Windows-artiger Zonenname der Telefone aus TZ (Europe/Berlin ...); sonst UTC."""
+    kont, _, ort = str(tz or "").partition("/")
+    if kont == "Europe":
+        for name, orte in _ZONEN.items():
+            if ort in orte:
+                return name
+    return "Greenwich Standard Time"
+
+
+def dialplan(nummern):
+    """dialplan.xml: interne Nummern und 110/112 sofort, sonst Ende nach 3 s."""
+    muster = ["110", "112"]
+    for n in nummern:
+        n = str(n)
+        if n.isdigit() and n not in ("110", "112"):
+            m = n[0] + "." * (len(n) - 1)
+            if m not in muster:
+                muster.append(m)
+    z = ['  <TEMPLATE MATCH="%s" Timeout="0" User="Phone"/>' % m for m in muster]
+    z.append('  <TEMPLATE MATCH="*" Timeout="3" User="Phone"/>')
+    return "<DIALTEMPLATE>\n" + "\n".join(z) + "\n</DIALTEMPLATE>\n"
+
+
+# Softkeys: ohne Aufschalten (Barge, cBarge), Umleiten (iDivert), Konferenz (Confrn), Parken (Park)
+_SOFTKEYS = [  # (keyID, tag, eventID, helpID)
+    ("Redial", 1, 1, 301), ("NewCall", 2, 2, 302), ("Hold", 3, 3, 303), ("Transfer", 4, 4, 304),
+    ("CFwdALL", 5, 5, 305), ("&lt;&lt;", 8, 8, 308), ("EndCall", 9, 9, 309), ("Resume", 10, 10, 310),
+    ("Answer", 11, 11, 311), ("Join", 15, 15, 315), ("MeetMe", 16, 16, 316), ("PickUp", 17, 17, 317),
+    ("GPickUp", 18, 18, 318), ("RmLstC", 57, 19, 319), ("DirTrfr", 77, 28, 328), ("Select", 78, 29, 329),
+    ("Dial", 0, 100, 0), ("DND", 63, 69, 369), ("Mobility", 7723, 37, 337), ("HLog", 92, 35, 335),
+    ("Recents", 7768, 81, 382), ("Favorites", 7769, 82, 383), ("Contacts", 7770, 83, 384),
+    ("Messages", 7771, 84, 385), ("Settings", 7772, 85, 386), ("Apps", 7773, 86, 387),
+]
+_SETS = [
+    ("Ring Out", ["EndCall"]),
+    ("Connected", ["Hold", "EndCall", "Transfer", "Mobility"]),
+    ("On Hold", ["Resume", "NewCall"]),
+    ("On Hook", ["Redial", "NewCall", "CFwdALL", "PickUp", "DND", "Mobility"]),
+    ("Off Hook", ["Redial", "EndCall", "CFwdALL", "PickUp", "GPickUp"]),
+    ("Remote In Use", ["Resume", "NewCall"]),
+    ("Ring In", ["Answer", "DND"]),
+    ("Off Hook With Feature", ["Redial", "EndCall"]),
+    ("Digits After First", ["&lt;&lt;", "EndCall"]),
+    ("Connected Transfer", ["EndCall", "Transfer"]),
+    ("Connected Conference", ["EndCall"]),
+    ("Local Conferenced", ["Hold", "EndCall"]),
+    ("Connected No Feature", ["EndCall"]),
+]
+
+
+def softkeys():
+    """softkey_cme.xml: Standardtasten ohne Aufschalten, Umleiten, Konferenz und Parken."""
+    o = ["<softKeyCfg>", "<versionStamp>1</versionStamp>", "<typeSoftKey>"]
+    for k, tag, ev, hlp in _SOFTKEYS:
+        o.append('<softKeyDef keyID="%s">\n<tag>%d</tag>\n<eventID>%d</eventID>\n<helpID>%d</helpID>\n</softKeyDef>'
+                 % (k, tag, ev, hlp))
+    o += ["</typeSoftKey>", "<softKeySets>"]
+    for name, tasten in _SETS:
+        o.append('<softKeySet id="%s">' % name)
+        o += ['<softKey keyID="%s"></softKey>' % t for t in tasten]
+        o.append("</softKeySet>")
+    o += ["</softKeySets>", "</softKeyCfg>", ""]
+    return "\n".join(o)
+
+
+def _vorlage(modell):
+    if modell not in MODELLE:
+        raise ValueError("Modell unbekannt")
+    return (VORLAGEN / (modell + ".xml")).read_text(encoding="utf-8")
+
+
+def telefondatei(modell, geraet, leitungen, umgebung):
+    """Telefondatei eines Geräts als Text.
+
+    geraet = {"name", "password", "mac", "port"}; leitungen = [{"nummer", "anzeige"}];
+    umgebung = {"host", "tz", "firmware"}: `firmware` ist hier der Name (str) der Firmware dieses
+    Modells oder None (dann bleibt loadInformation leer)."""
+    x = _vorlage(modell)
+    a, b = x.index("<sipLines>") + len("<sipLines>"), x.index("</sipLines>")
+    block = x[a:b].strip("\n")
+    zeilen = []
+    for i, ln in enumerate(leitungen, 1):
+        z = block
+        for k, v in (("{{INDEX}}", str(i)), ("{{NAME}}", ln["nummer"]), ("{{LABEL}}", ln["nummer"]),
+                     ("{{ANZEIGE}}", ln.get("anzeige", "")), ("{{AUTHNAME}}", geraet["name"]),
+                     ("{{KENNWORT}}", geraet["password"])):
+            z = z.replace(k, escape(str(v)))
+        zeilen.append(z)
+    x = x[:a] + "\n" + "\n".join(zeilen) + "\n" + x[b:]
+    for k, v in (("{{HOST}}", umgebung["host"]), ("{{TRANSPORT}}", _TRANSPORT[modell]),
+                 ("{{CODEC}}", _CODEC[modell]), ("{{ZEITZONE}}", zeitzone(umgebung.get("tz"))),
+                 ("{{LOAD}}", umgebung.get("firmware") or "")):
+        x = x.replace(k, escape(str(v)))
+    # Stand der Datei: ändert sich mit dem Inhalt
+    return x.replace("{{STAMP}}", str(zlib.crc32(x.encode("utf-8"))))
+
+
+def _atomar(pfad, text, modus):
+    pfad.parent.mkdir(parents=True, exist_ok=True)
+    tmp = pfad.with_name(pfad.name + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, modus)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(text if isinstance(text, bytes) else text.encode("utf-8"))
+        os.chmod(str(tmp), modus)
+        os.replace(str(tmp), str(pfad))
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def schreiben(ordner, geraete, anzeige, umgebung):
+    """Schreibt alle Telefondateien plus dialplan.xml, softkey_cme.xml und SIP_Germany/g3-tones.xml.
+
+    geraete = Dokument cme-phoneapp-mobile ({name: {"number", "password", "cisco": {...}}}, nur
+    Einträge mit `cisco` zählen); anzeige(nummer) -> Name des Anschlusses;
+    umgebung = {"host", "tz", "firmware": {modell: Name oder None}}.
+    Löscht SEP*/ATA*.cnf.xml ohne Gerät; fremde Dateien bleiben. Gibt die geschriebenen Namen zurück."""
+    ordner = Path(ordner)
+    firm = umgebung.get("firmware") or {}
+    fertig, nummern = set(), []
+    for name, g in sorted(geraete.items()):
+        c = g.get("cisco")
+        if not c:
+            continue
+        modell = c["modell"]
+        leit = [{"nummer": str(l["nummer"]), "anzeige": anzeige(str(l["nummer"]))}
+                for l in (c.get("leitungen") or [{"nummer": g["number"]}])]
+        nummern += [l["nummer"] for l in leit]
+        datei = dateiname(modell, c["mac"], c.get("port") or 1)
+        text = telefondatei(modell, {"name": name, "password": g["password"], "mac": c["mac"],
+                                     "port": c.get("port") or 1}, leit,
+                            {"host": umgebung["host"], "tz": umgebung.get("tz"), "firmware": firm.get(modell)})
+        _atomar(ordner / datei, text, 0o640)
+        fertig.add(datei)
+    _atomar(ordner / "dialplan.xml", dialplan(nummern), 0o644)
+    _atomar(ordner / "softkey_cme.xml", softkeys(), 0o644)
+    _atomar(ordner / "SIP_Germany" / "g3-tones.xml", TOENE.read_bytes(), 0o644)
+    fertig |= {"dialplan.xml", "softkey_cme.xml", "SIP_Germany/g3-tones.xml"}
+    for p in ordner.iterdir():
+        if p.is_file() and p.name.endswith(".cnf.xml") and p.name.startswith(("SEP", "ATA")) \
+                and p.name not in fertig:
+            p.unlink()
+    return fertig
