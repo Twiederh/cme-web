@@ -175,7 +175,7 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 ## Netz und Geräte
 
 - **CME (vcube):** 192.168.11.4
-- **Cisco 8845:** 192.168.11.46, Pool 4
+- **Cisco 8845:** MAC 009E.1EAC.45AF (`SEP009E1EAC45AF`), Pool 4, seit 17.12. (das alte 8845 `SEP5006AB818C20`, 192.168.11.46, hängt jetzt am Prüfstand der Anlage ohne CME; nur das ATA192 dort gehört noch zur CME)
 - **Gigaset N610 IP Pro:** 192.168.11.6, Pool 1
 - **Mac mini:** 192.168.7.116, Pool 6 (SIPMacMini)
 - **iPhone (MOBIphone):** über Kamailio, MOB-Pool `MOB4961874191283`
@@ -187,8 +187,8 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 **Codecs**
 - Die CME hat keinen Transcoder. Wenn das übernehmende Gerät einen anderen Codec spricht als der Trunk (sipgate), meldet die CME `%VOICE_IEC-3-GW: CCAPI: Internal Error` und legt auf.
 - Beim Übernehmen per `Replaces` antwortet die CME dem Gerät in der Reihenfolge **seines** Angebots, nicht nach ihrer Codec-Liste. Das übernehmende Gerät muss also den Codec des Trunks zuerst anbieten.
-- Die CME schreibt in die cnf `<preferredCodec>g722-64</preferredCodec>` (ihr Codec-Name). Die 8845-Firmware (CUCM-Stand) versteht nur `g722` und setzt sonst PCMU an die erste Stelle. Deshalb überschreibt eine phonecfg-Regel in cme-web den Wert in `SEP5006AB818C20.cnf.xml` mit `g722`. Seitdem klappt die Übernahme Mac → 8845 (getestet 25.11.). Das 8845 liest die Datei nur beim Start: Bietet es beim Übernehmen PCMU zuerst an (Abbruch mit `Internal Error`), das Telefon neu starten (`voice register pool 4` → `restart`).
-- **`create profile` nie direkt auf der CME ausführen** (13.12.): Die CME erzeugt dabei alle cnf-Dateien neu, die phonecfg-Anpassungen (u. a. `g722`) sind weg, und das 8845 lädt die falsche Datei beim nächsten Einschalten (es wird nachts ausgeschaltet). Nur Änderungen über cme-web setzen sie sofort wieder ein; sonst sieht cme-web alle 30 min nach (`phonecfg.watch`, Meldung „Telefon-Anpassungen: auf CME verloren, wieder eingesetzt“). Prüfen: `more flash:/its/SEP5006AB818C20.cnf.xml`, `preferredCodec` muss `g722` sein.
+- Die CME schreibt in die cnf `<preferredCodec>g722-64</preferredCodec>` (ihr Codec-Name). Die 8845-Firmware (CUCM-Stand) versteht nur `g722` und setzt sonst PCMU an die erste Stelle. Deshalb überschreibt eine phonecfg-Regel in cme-web den Wert in `SEP009E1EAC45AF.cnf.xml` mit `g722` (17.12. vom alten 8845 übernommen, samt Kennwort, Adressbuch, Dienste, Nachrichten; ein neues Gerät braucht die Regeln neu). Seitdem klappt die Übernahme Mac → 8845 (getestet 25.11.). Das 8845 liest die Datei nur beim Start: Bietet es beim Übernehmen PCMU zuerst an (Abbruch mit `Internal Error`), das Telefon neu starten (`voice register pool 4` → `restart`).
+- **`create profile` nie direkt auf der CME ausführen** (13.12.): Die CME erzeugt dabei alle cnf-Dateien neu, die phonecfg-Anpassungen (u. a. `g722`) sind weg, und das 8845 lädt die falsche Datei beim nächsten Einschalten (es wird nachts ausgeschaltet). Nur Änderungen über cme-web setzen sie sofort wieder ein; sonst sieht cme-web alle 30 min nach (`phonecfg.watch`, Meldung „Telefon-Anpassungen: auf CME verloren, wieder eingesetzt“). Prüfen: `more flash:/its/SEP009E1EAC45AF.cnf.xml`, `preferredCodec` muss `g722` sein.
 - Getestet und verworfen: `voice-class sip midcall-signaling passthru media-change` auf dial-peer 1/2. Die CME schickt das re-INVITE zum Trunk, wartet die Antwort aber nicht ab. `codec g722-64` direkt im Pool 4 funktioniert, ist aber für Anrufe nach draußen zu riskant (nur ein Codec).
 - Ein Pool ohne Codec-Angabe bekommt G.729 angeboten. liblinphone kann kein G.729, die Folge ist 488. Deshalb setzt cme-web für MOB-Pools `voice-class codec 3` (G.722 + G.711), siehe `MOBILE_CODEC` in `phoneapp.py`.
 
