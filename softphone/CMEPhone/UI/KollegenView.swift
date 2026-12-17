@@ -6,6 +6,7 @@ import UIKit
 struct KollegenView: View {
     let aktiv: Bool
     @ObservedObject private var modell = KollegenModell.shared
+    @ObservedObject private var chat = ChatModell.shared
     @EnvironmentObject private var settings: PhoneSettings
     @State private var bearbeiten = false
     @State private var einstellungen = false
@@ -67,6 +68,10 @@ struct KollegenView: View {
             } else {
                 if modell.heranholen && k.zustand == .klingelt {
                     Button("Heranholen") { wählen("**" + k.nummer) }.buttonStyle(.bordered)
+                }
+                if chat.hatZiel(k.nummer) {
+                    Button { ChatNavigation.shared.oeffnen(k.nummer) } label: { Image(systemName: "bubble.left") }
+                        .buttonStyle(.bordered).accessibilityLabel("Nachricht")
                 }
                 Button { wählen(k.nummer) } label: { Image(systemName: "phone.fill") }
                     .buttonStyle(.bordered).tint(.green).accessibilityLabel("Anrufen")

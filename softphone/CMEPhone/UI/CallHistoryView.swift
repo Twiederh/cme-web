@@ -4,6 +4,7 @@ import SwiftUI
 /// Auf dem iPhone gibt es zusätzlich „Zuletzt“ in der Telefon-App, auf iPad und Vision Pro nur diese Liste.
 struct CallHistoryView: View {
     @ObservedObject private var history = CallHistory.shared
+    @ObservedObject private var chat = ChatModell.shared
     let onCall: (String) -> Void
     @State private var confirmClear = false
 
@@ -15,7 +16,17 @@ struct CallHistoryView: View {
             } else {
                 List {
                     ForEach(history.entries) { e in
-                        Button { onCall(e.number) } label: { row(e) }
+                        // Zeile und „Nachricht“ liegen nebeneinander, nie ein Knopf im Label des anderen
+                        HStack(spacing: 8) {
+                            Button { onCall(e.number) } label: { row(e) }
+                                .buttonStyle(.borderless)
+                            if chat.hatZiel(DialInput.digits(e.number)) {
+                                Button { ChatNavigation.shared.oeffnen(DialInput.digits(e.number)) } label: {
+                                    Image(systemName: "bubble.left")
+                                }
+                                .buttonStyle(.borderless).accessibilityLabel("Nachricht")
+                            }
+                        }
                             .swipeActions {
                                 Button(role: .destructive) { history.remove(e) } label: { Label("Löschen", systemImage: "trash") }
                             }
