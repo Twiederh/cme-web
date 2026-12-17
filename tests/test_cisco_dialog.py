@@ -324,6 +324,32 @@ gesendet.clear()
 q.handle(ev("Hangup", "4"))
 check(an(gesendet) == [("abo-b9", "terminated", False)], "Hangup nach Bestand: terminated")
 
+# Anruf nach draußen: ConnectedLineNum „s“ (Dial mit b(amt-kanal^s^1)) -> gewählte Nummer aus AUFNAHME_EXTERN
+a, ami, q, gesendet = neu()
+ami.kanal("8", geraet="LABa")
+ami.vars[K + "8"]["AUFNAHME_EXTERN"] = "+496187999"
+q.handle(ev("Newstate", "8", ChannelState="6", ConnectedLineNum="s", ConnectedLineName="s"))
+t = body(gesendet[0][1])
+check("sip:+496187999@" in t and "sip:s@" not in t and ">s<" not in t, f"nach draußen: gewählte Nummer statt s {t}")
+gesendet.clear()
+q.handle(ev("BridgeEnter", "8", ConnectedLineNum="s", ConnectedLineName=""))
+check(gesendet == [], f"BridgeEnter mit s überschreibt die Nummer nicht {an(gesendet)}")
+q.handle(ev("BridgeEnter", "8", ConnectedLineNum="+496187999", ConnectedLineName="Echo"))
+check("Echo" in body(gesendet[0][1]) and "sip:+496187999@" in body(gesendet[0][1]), "BridgeEnter mit Nummer und Name gilt")
+gesendet.clear()
+q.handle(ev("Hold", "8"))
+check("sip:+496187999@" in body(gesendet[0][1]), "Halten behält die Nummer")
+# ohne Ersatz: „s“ wird nicht angezeigt (anonymous), eine echte Nummer bleibt unverändert
+a, ami, q, gesendet = neu()
+ami.kanal("9", geraet="LABa")
+q.handle(ev("Newstate", "9", ChannelState="6", ConnectedLineNum="s"))
+check("sip:s@" not in body(gesendet[0][1]) and "anonymous" in body(gesendet[0][1]), "s ohne Ersatz: anonymous")
+a, ami, q, gesendet = neu()
+ami.kanal("10", geraet="LABa")
+ami.vars[K + "10"]["AUFNAHME_EXTERN"] = "+499999"
+q.handle(ev("Newstate", "10", ChannelState="6", ConnectedLineNum="0612345678"))
+check("sip:0612345678@" in body(gesendet[0][1]), "echte ConnectedLineNum geht vor")
+
 # alle() ohne vorheriges VERLOREN: was noch bekannt ist, endet
 a, ami, q, gesendet = neu()
 ami.kanal("7", geraet="LABa")

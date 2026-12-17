@@ -87,9 +87,11 @@ für `gesehen/`) ohne Änderung an den Compose-Dateien.
 
 ## Bekannte Grenzen und offene Kleinigkeiten
 
-- Bei Anrufen nach draußen meldet Asterisk als Gegenseite `s` (`ConnectedLineNum` des Dial mit
-  `b(amt-kanal^s^1)`), das NOTIFY nennt dann `sip:s@…`. Das 8845 zeigt vermutlich „s“; „Forts.“ geht trotzdem, weil
-  `NUR_EIGENE` die Ziel-URI auf `uebernehmen` umschreibt (Z5).
+- Behoben (Nachbesserung 1): Bei Anrufen nach draußen meldet Asterisk als Gegenseite `s` (`ConnectedLineNum` des
+  Dial mit `b(amt-kanal^s^1)`), das NOTIFY nannte `sip:s@…`. Jetzt nimmt `Quelle._gegen` in `cisco_dialog.py` dann
+  die gewählte Nummer aus `AUFNAHME_EXTERN` am Gerätekanal (gesetzt in `[raus]`), BridgeEnter überschreibt eine
+  Nummer nie mit `s`, ohne Ersatz steht `anonymous`. Wählplan unverändert. Unit-Test in `tests/test_cisco_dialog.py`;
+  Z5 prüft `+496187999` (vor dem Fix rot mit `'s'`). Der Anzeigename bleibt leer, wenn Asterisk nur `s` meldet.
 - Ein aus der Datei geladenes Abo gilt bis zu seinem Ablauf als aktiv. Hat das Telefon es in Wahrheit nicht mehr,
   klingelt es so lange beim Hinweis-Anruf nicht.
 - Quelle 172.16/12 für das Neustart-NOTIFY ist zu breit, wenn `HOST_IP` selbst in 172.16/12 liegt (`install.sh`

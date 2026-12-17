@@ -4485,6 +4485,7 @@ def z5_fortsetzen(lab):
     x = dialoge(b, da.call_id)[-1]
     lt, rt = re.search(r'local-tag="([^"]+)"', x).group(1), re.search(r'remote-tag="([^"]+)"', x).group(1)
     nummer = re.search(r"<remote><identity[^>]*>sip:([^@<]+)@", x).group(1)
+    check(nummer == "+496187999", f"Gegenseite im NOTIFY ist die gewählte Nummer, nicht {nummer!r}")
     d = b.call(nummer, f"{da.call_id};to-tag={lt};from-tag={rt}")
     check(d.wait_state("up"), f"Forts.: {d.state}, Status {d.status}")
     check(da.wait_state("ended") and da.bye is not None, "LABa bekam kein BYE")
@@ -4638,4 +4639,3 @@ def main(args: list[str]) -> int:
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
-

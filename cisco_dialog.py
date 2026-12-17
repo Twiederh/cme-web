@@ -404,6 +404,10 @@ def _bekannt(wert: str) -> str:
     return "" if wert in ("<unknown>", None) else wert
 
 
+def _rufnummer(wert: str) -> bool:
+    return bool(re.fullmatch(r"\+?[0-9*#]+", wert or ""))
+
+
 class Quelle:
     """Gespräche der Geräte aus dem AMI-Strom (wie halten.py/praesenz_ami.py) -> Abos.aendern -> senden"""
 
@@ -440,8 +444,19 @@ class Quelle:
         return Gespraech(nummer.strip(), re.sub(r"[^A-Za-z0-9]", "", geraet), call_id,
                          self.ami.getvar(kanal, "CHANNEL(pjsip,local_tag)"),
                          self.ami.getvar(kanal, "CHANNEL(pjsip,remote_tag)"),
-                         _bekannt(event.get("ConnectedLineNum", "")), _bekannt(event.get("ConnectedLineName", "")),
-                         gehalten)
+                         *self._gegen(kanal, event), gehalten)
+
+    def _gegen(self, kanal: str, event: dict) -> tuple[str, str]:
+        """Gegenseite. Bei Anrufen nach draußen nennt Asterisk als ConnectedLine die Extension des Gosub im Dial
+        (`b(amt-kanal^s^1)` -> „s“); dann gilt die gewählte Nummer aus [raus] (AUFNAHME_EXTERN am Gerätekanal)."""
+        nr, name = _bekannt(event.get("ConnectedLineNum", "")), _bekannt(event.get("ConnectedLineName", ""))
+        if _rufnummer(nr):
+            return nr, name
+        name = "" if name == nr else name
+        ersatz = (self.ami.getvar(kanal, "AUFNAHME_EXTERN") or "").strip()
+        if _rufnummer(ersatz):
+            return ersatz, name
+        return ("" if nr == "s" else nr), name
 
     def _setzen(self, uid: str, g: Gespraech) -> None:
         with self.lock:
@@ -495,6 +510,8 @@ class Quelle:
         elif art == "BridgeEnter" and uid in self.laufend:
             alt = self.laufend[uid]
             nr, name = _bekannt(event.get("ConnectedLineNum", "")), _bekannt(event.get("ConnectedLineName", ""))
+            if not _rufnummer(nr):      # „s“ o. ä. überschreibt nie eine bekannte Nummer
+                nr, name = alt.gegen_nr, (name if name and name != nr else alt.gegen_name)
             if (nr or name) and (nr, name) != (alt.gegen_nr, alt.gegen_name):
                 self._setzen(uid, Gespraech(**{**alt.__dict__, "gegen_nr": nr, "gegen_name": name}))
         elif art == "Hangup":
