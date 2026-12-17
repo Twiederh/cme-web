@@ -98,11 +98,13 @@ check(cg.zeitzone("Mars/Olympus") == "Greenwich Standard Time", "Zone unbekannt"
 check(cg.zeitzone("") == "Greenwich Standard Time", "Zone leer")
 
 # Wählplan
-dp = cg.dialplan(["21", "22", "230"])
-for m in ('MATCH="2." Timeout="0"', 'MATCH="2.." Timeout="0"', 'MATCH="110" Timeout="0"', 'MATCH="112" Timeout="0"'):
-    check(m in dp, "Wählplan " + m)
-check(dp.count('MATCH="2."') == 1, "Muster nicht doppelt")
-check(dp.strip().splitlines()[-2].strip().startswith('<TEMPLATE MATCH="*" Timeout="3"'), "letzte Regel *")
+dp = cg.dialplan(["21", "210", "12", "123", "11"])
+regeln = re.findall(r'MATCH="([^"]*)" Timeout="(\d)"', dp)
+check(regeln[:2] == [("110", "0"), ("112", "0")], "110/112 zuerst, Timeout 0")
+check(dict(regeln[2:-1]) == {"21": "3", "210": "0", "12": "3", "123": "0", "11": "3"}, "Timeouts nach Präfix")
+check(not any("." in m for m, _ in regeln), "keine Platzhalterregeln")
+check(regeln[-1] == ("*", "3"), "letzte Regel *")
+check(len(regeln) == 8, "je Nummer eine Regel")
 parseString(dp.encode("utf-8"))
 
 # Softkeys
@@ -134,7 +136,7 @@ with tempfile.TemporaryDirectory() as td:
     check("sip8845_65.14-4-1-0401-1" in t and "NameN" not in t and "Name21" in t, "Firmware je Modell, Anzeige")
     a = (o / "ATADBFD18A80601.cnf.xml").read_text(encoding="utf-8")
     check("<loadInformation></loadInformation>" in a and "<name>23</name>" in a, "ATA ohne Firmware, Nummer")
-    check('MATCH="2." ' in (o / "dialplan.xml").read_text(), "Wählplan aus Nummern")
+    check('MATCH="21" Timeout="0"' in (o / "dialplan.xml").read_text(), "Wählplan aus Nummern")
     check(not [p for p in o.rglob("*") if p.name.endswith(".tmp")], "keine Reste")
     # zweiter Lauf: Gerät weg
     cg.schreiben(o, {}, lambda n: "", um)

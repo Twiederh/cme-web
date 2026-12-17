@@ -55,15 +55,20 @@ def zeitzone(tz):
 
 
 def dialplan(nummern):
-    """dialplan.xml: interne Nummern und 110/112 sofort, sonst Ende nach 3 s."""
-    muster = ["110", "112"]
+    """dialplan.xml: 110/112 zuerst, je interne Nummer eine genaue Regel, zuletzt `*` (Ende nach 3 s).
+
+    Eine Nummer, die Anfang einer anderen internen Nummer oder von 110/112 ist, wartet 3 s (sonst
+    würde z. B. 21 vor 210 oder 11 vor 110 abgeschickt); alle anderen gehen sofort (Timeout 0)."""
+    notruf = ["110", "112"]
+    intern = []
     for n in nummern:
         n = str(n)
-        if n.isdigit() and n not in ("110", "112"):
-            m = n[0] + "." * (len(n) - 1)
-            if m not in muster:
-                muster.append(m)
-    z = ['  <TEMPLATE MATCH="%s" Timeout="0" User="Phone"/>' % m for m in muster]
+        if n.isdigit() and n not in notruf and n not in intern:
+            intern.append(n)
+    z = ['  <TEMPLATE MATCH="%s" Timeout="0" User="Phone"/>' % n for n in notruf]
+    for n in intern:
+        warten = any(m != n and m.startswith(n) for m in intern + notruf)
+        z.append('  <TEMPLATE MATCH="%s" Timeout="%d" User="Phone"/>' % (n, 3 if warten else 0))
     z.append('  <TEMPLATE MATCH="*" Timeout="3" User="Phone"/>')
     return "<DIALTEMPLATE>\n" + "\n".join(z) + "\n</DIALTEMPLATE>\n"
 
