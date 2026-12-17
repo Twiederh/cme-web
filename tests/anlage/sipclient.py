@@ -292,6 +292,8 @@ class Phone:
         self.letzte: Message | None = None            # letzte endgültige Antwort auf REGISTER
         self.texte: list[str] = []                    # empfangene SIP-Nachrichten (MESSAGE)
         self.notifies: list[Message] = []             # Nachrichtenanzeige (Event: message-summary)
+        self.dialog_notifies: list[Message] = []      # Leitungsanzeige (Event: dialog, abonnieren())
+        self.notify_q: queue.Queue[Message] = queue.Queue()   # NOTIFY außerhalb eines Gesprächs (wait_notify)
         self.hz = 0                                   # > 0: hörbarer Ton für Menschen statt des festen Werts
         self.erstes_fremd = False                     # erstes RTP-Paket mit anderer SSRC und Folgenummer (wie Asterisk vor
                                                       # seiner nativen Brücke, Ablauf D10)
@@ -317,13 +319,14 @@ class Phone:
             return f"sip:{self.number}@{self.local_ip}:{self.port};transport=udp"
         return f"<sip:{self.number}@{self.local_ip}:{self.port}{self.app}>{self.kontakt_extra}"
 
-    def _build(self, method, uri, frm, to, call_id, cseq, extra=(), body="", branch=None) -> tuple[bytes, str]:
+    def _build(self, method, uri, frm, to, call_id, cseq, extra=(), body="", branch=None,
+               ctype: str = "application/sdp") -> tuple[bytes, str]:
         branch = branch or "z9hG4bK" + secrets.token_hex(8)
         h = [f"{method} {uri} SIP/2.0", f"Via: SIP/2.0/UDP {self.local_ip}:{self.port};branch={branch};rport",
              "Max-Forwards: 70", f"From: {frm}", f"To: {to}", f"Call-ID: {call_id}", f"CSeq: {cseq} {method}",
              f"Contact: {self.contact}", "User-Agent: versuch-telefon", *extra]
         if body:
-            h.append("Content-Type: application/sdp")
+            h.append(f"Content-Type: {ctype}")
         return ("\r\n".join(h + [f"Content-Length: {len(body.encode())}", "", ""]) + body).encode(), branch
 
     def response(self, req: Message, code: int, reason: str, tag: str = "", body: str = "") -> bytes:
@@ -387,6 +390,64 @@ class Phone:
             extra = [f"Expires: {expires}", *zusatz, self._auth(r, "REGISTER", uri)]
         self.letzte = r
         return r.status if r else 408
+
+    def _digest(self, method: str, ziel: str, frm: str, to: str, cid: str, cseq: int, extra: list[str],
+                routen: list[str] = (), body: str = "", ctype: str = "", auth: bool = True) -> tuple[Message | None, int]:
+        """Anfrage außerhalb eines Gesprächs, bei 401/407 einmal mit Digest wiederholt. (Antwort, letzte CSeq)"""
+        zusatz, r = list(extra), None
+        for _ in (1, 2):
+            cseq += 1
+            raw, br = self._build(method, ziel, frm, to, cid, cseq, [f"Route: {x}" for x in routen] + zusatz, body,
+                                  ctype=ctype or "application/sdp")
+            r = self._transact(raw, br, _addr(_uri(routen[0])) if routen else self.server, timeout=12)
+            if r is None or r.status not in (401, 407) or not auth:
+                break
+            zusatz = list(extra) + [self._auth(r, method, ziel)]
+        return r, cseq
+
+    def anfrage(self, method: str, nummer: str, body: str = "", ctype: str = "", extra: tuple[str, ...] = ()) -> Message | None:
+        """Anfrage außerhalb eines Gesprächs an nummer mit Digest (z. B. der Alarm-REFER des 8845); endgültige Antwort"""
+        uri, me = f"sip:{nummer}@{self.domain}", f"<sip:{self.number}@{self.domain}>"
+        return self._digest(method, uri, f"{me};tag={secrets.token_hex(4)}", f"<{uri}>", secrets.token_hex(10), 0,
+                            list(extra), body=body, ctype=ctype)[0]
+
+    def subscribe(self, event: str = "dialog", expires: int = 3600, nummer: str = "", auth: bool = True) -> Message | None:
+        """SUBSCRIBE wie das 8845 (Event dialog auf die eigene Nummer, mit Digest); endgültige Antwort oder None.
+        nummer: andere Nummer in R-URI und To (Fälschung), auth=False: ohne Digest. Ein angenommenes dialog-Abo auf
+        die eigene Nummer wird gemerkt (self.abo); weitere Aufrufe laufen in dessen Dialog, expires=0 beendet es."""
+        eigen = event == "dialog" and nummer in ("", self.number) and auth
+        uri, me = f"sip:{nummer or self.number}@{self.domain}", f"<sip:{self.number}@{self.domain}>"
+        alt = getattr(self, "abo", None) if eigen else None
+        cid, tag, to, ziel, routen, cseq = alt if alt else (secrets.token_hex(10), secrets.token_hex(4), f"<{uri}>", uri, [], 0)
+        extra = [f"Event: {event}", *(["Accept: application/dialog-info+xml"] if event == "dialog" else []),
+                 f"Expires: {expires}"]
+        r, cseq = self._digest("SUBSCRIBE", ziel, f"{me};tag={tag}", to, cid, cseq, extra, routen, auth=auth)
+        if eigen:
+            if r and r.status < 300 and expires:
+                self.abo = (cid, tag, r.header("to"), _uri(r.header("contact")) or uri,
+                            list(reversed(self._split(r.all("record-route")))), cseq)
+            else:
+                self.abo = None
+        return r
+
+    def abonnieren(self, expires: int = 3600) -> int:
+        """dialog-Abo auf die eigene Nummer (subscribe), Ergebnis: Status. expires=0 beendet das Abo."""
+        if getattr(self, "abo", None) is None and not expires:
+            return 200
+        r = self.subscribe("dialog", expires)
+        return r.status if r else 408
+
+    def wait_notify(self, timeout: float = 5, event: str = "") -> Message | None:
+        """nächstes NOTIFY außerhalb eines Gesprächs (mit event: nur dieses, andere werden übergangen)"""
+        ende = time.time() + timeout
+        while (rest := ende - time.time()) > 0:
+            try:
+                m = self.notify_q.get(timeout=rest)
+            except queue.Empty:
+                return None
+            if not event or m.header("event").split(";")[0].strip().lower() == event:
+                return m
+        return None
 
     def call(self, number: str, replaces: str | None = None, extra: tuple[str, ...] = (), call_id: str = "",
              von: str = "", an: str = "") -> Dialog:
@@ -471,6 +532,7 @@ class Phone:
         for d in list(self.dialogs.values()):
             d.hangup()
         try:
+            self.abonnieren(0)
             self.register(0)
         except OSError:         # Ziel nicht erreichbar (ICMP von einem früheren Paket): nur noch schließen
             pass
@@ -489,10 +551,15 @@ class Phone:
             if self.nur_von and addr[0] != self.nur_von:
                 self.fremd.append(addr)
             m = parse_message(raw)
-            if m.status:
-                self._on_response(m)
-            else:
-                self._on_request(m, addr)
+            try:
+                if m.status:
+                    self._on_response(m)
+                else:
+                    self._on_request(m, addr)
+            except OSError:
+                if self.running:
+                    raise
+                return                  # während close(): Socket schon zu
 
     def _on_response(self, m: Message) -> None:
         if "CANCEL" in m.header("cseq"):              # gleiche Branch wie das INVITE, ist aber nicht dessen Antwort
@@ -559,6 +626,10 @@ class Phone:
                 self.texte.append(m.body)
             if m.method == "NOTIFY" and m.header("event").startswith("message-summary"):
                 self.notifies.append(m)
+            if m.method == "NOTIFY" and m.header("event").split(";")[0].strip() == "dialog":
+                self.dialog_notifies.append(m)
+            if m.method == "NOTIFY" and not d:
+                self.notify_q.put(m)
             self._reply(m, addr, 200, "OK")
             if m.method == "NOTIFY" and d and (r := re.match(r"SIP/2.0 (\d+)", m.body)):
                 d.refer_status = max(d.refer_status, int(r.group(1)))

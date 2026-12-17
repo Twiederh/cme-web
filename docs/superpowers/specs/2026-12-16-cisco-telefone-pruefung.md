@@ -179,8 +179,10 @@ nicht, das ATA lief deshalb mit amerikanischen Tönen. Neu: `tools/cisco/SIP_Ger
   Ton in beide Richtungen; 6901 → 21 ging schon über UDP.
 - Das 6901 schickt außerhalb eines Dialogs REFER mit der MAC als From (`e840400d4bee`); Kamailio lehnt das mit 403 ab
   („gehört nicht zu“). Zweck noch nicht untersucht.
+  Ohne Folge: Halten und Übernehmen auf der Shared Line 22 (6901 ↔ analoges Telefon am ATA-Port 1) gingen in beide
+  Richtungen (17.12., Test des Nutzers).
 - Uhrzeit: In den cnf steht NTP `0.0.0.0`. Die Telefone stellen die Uhr nach dem `Date` der Antwort auf REGISTER, das
   die CME schickt, Kamailio bisher nicht (8845 zeigte 2:26). Kamailio setzt `Date` jetzt in `route[REGISTER]` (nur
   `WITH_ASTERISK`); danach stimmte die Uhr am 8845. NTP gäbe es auf der CME (192.168.11.4), nicht am Gateway.
-- Das erste 6901 (`SEP108CCF75E087`, 23) hat sich noch nicht gemeldet (DHCP-Option 150 zeigte noch auf die CME).
+- Das erste 6901 (`SEP108CCF75E087`, `LAB6901`, 23) ist aus dem Test genommen (Gerät und cnf gelöscht, 17.12.); die 23 hat nur noch ATA-Port 2. Klingeltöne und Hintergründe (`RingList.xml`, `CTU24.raw`, `Desktops/800x480x24/`) von der CME auf den Prüfstand gelegt, das 8845 zeigt sie an.
 

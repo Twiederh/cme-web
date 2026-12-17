@@ -119,9 +119,9 @@ def liste(client=None):
 
 
 # --- Modulliste ---
-check(set(modul.MODULE) == {"voicemail", "ansagemenue", "konferenzen", "telefonbuch", "sprache", "aufzeichnung", "abschrift"},
+check(set(modul.MODULE) == {"voicemail", "ansagemenue", "konferenzen", "telefonbuch", "chat", "sprache", "aufzeichnung", "abschrift", "cisco"},
       "feste Kennungen")
-check({k for k, m in modul.MODULE.items() if m["container"]} == {"sprache", "aufzeichnung", "abschrift"}, "Container-Module")
+check({k for k, m in modul.MODULE.items() if m["container"]} == {"sprache", "aufzeichnung", "abschrift", "cisco"}, "Container-Module")
 check(modul.MODULE["abschrift"]["bedarf"] == {"speicher_mb": 1500, "platz_mb": 3000, "ports": [], "hinweis": "2 Prozessorkerne"},
       "Bedarf der Abschrift")
 check(all(m["bedarf"]["ports"] == [] for m in modul.MODULE.values()), "keine Ports von außen")
@@ -129,10 +129,10 @@ class OhneStand:
     def get(self, name, default):
         return default
 check(modul.aus(OhneStand(), agent=False) == set(), "ohne Agent: alles an")
-check(modul.aus(OhneStand(), agent=True) == {"sprache", "aufzeichnung", "abschrift"},
+check(modul.aus(OhneStand(), agent=True) == {"sprache", "aufzeichnung", "abschrift", "cisco"},
       "mit Agent, noch ohne gemerkten Stand: Container-Module aus (B1-Standard)")
 app.config["MODULE_ABGLEICH"].join(5)
-check(dokument()["container_an"] == ["aufzeichnung"] and modul.aus(an.db) == {"sprache", "abschrift"},
+check(dokument()["container_an"] == ["aufzeichnung"] and modul.aus(an.db) == {"sprache", "abschrift", "cisco"},
       "Start: Stand des Agenten im Hintergrund übernommen")
 
 # --- Grunddaten ---
@@ -147,15 +147,15 @@ vorher_ext, vorher_mb = ext.read_bytes(), mb.read_bytes()
 check(b"exten => *98,1" in vorher_ext and b"21 => 0471" in vorher_mb and b"*43" in vorher_ext, "vorher: *98, *43 und Postfach")
 j = c.get("/api/module").get_json()
 an_ = {m["id"]: m["an"] for m in j["module"]}
-check(j["agent"] is True and an_ == {**{k: True for k in modul.MODULE}, "sprache": False, "abschrift": False},
+check(j["agent"] is True and an_ == {**{k: True for k in modul.MODULE}, "sprache": False, "abschrift": False, "cisco": False},
       f"GET: interne an, Container-Module wie der Agent meldet {an_}")
 check(isinstance(j["frei"], int) and not isinstance(j["frei"], bool) and j["frei"] == 7, f"frei in MB aus dem Agenten {j['frei']}")
 check(j["speicher_frei"] is None or isinstance(j["speicher_frei"], int), "speicher_frei: Zahl oder None")
 check(dokument()["container_an"] == ["aufzeichnung"], "GET merkt sich die Container-Module aus /status")
-check(modul.aus(an.db) == {"sprache", "abschrift"}, "aus: Container-Module laut Zwischenspeicher")
+check(modul.aus(an.db) == {"sprache", "abschrift", "cisco"}, "aus: Container-Module laut Zwischenspeicher")
 agent["module"] = ["sprache", "aufzeichnung", "abschrift"]
 c.get("/api/module")
-check(modul.aus(an.db) == set(), "alle Container-Module wieder an")
+check(modul.aus(an.db) == {"cisco"}, "alle Container-Module (außer cisco, nie an) wieder an")
 
 s, j = schalten("voicemail", False)
 check(s == 200 and j["ok"], f"Voicemail aus {j}")
@@ -224,6 +224,15 @@ check(schalten("konferenzen", True)[0] == 200 and ext.read_bytes() == vorher_ext
 vorher_ext = ext.read_bytes()
 check(schalten("telefonbuch", False)[0] == 200 and ext.read_bytes() == vorher_ext, "Telefonbuch aus: Wählplan gleich")
 check(schalten("telefonbuch", True)[0] == 200, "Telefonbuch wieder an")
+
+# --- Chat: kein Einfluss auf den Wählplan, Schalter in /client/v1/info ---
+vorher_ext = ext.read_bytes()
+H_APP = {"Authorization": "Bearer " + c.get("/api/phoneapp").get_json()["token"]}
+check(c.get("/client/v1/info?ext=21", headers=H_APP).get_json()["chat"] is True, "Chat an: info chat true")
+check(schalten("chat", False)[0] == 200 and ext.read_bytes() == vorher_ext, "Chat aus: Wählplan gleich")
+check(c.get("/client/v1/info?ext=21", headers=H_APP).get_json()["chat"] is False, "Chat aus: info chat false")
+check(c.get("/client/v1/chat?ext=21", headers=H_APP).status_code == 404, "Chat aus: 404")
+check(schalten("chat", True)[0] == 200, "Chat wieder an")
 
 # --- Spracherkennung (Container) ---
 ok("menue", str(mid), name="Hauptmenü", number="200", tts=TTS, sprache=True, namen=True,

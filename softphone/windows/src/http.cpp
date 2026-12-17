@@ -3,6 +3,7 @@
 #include "app.h"
 #include "settings.h"
 #include "kollegen_logik.h"
+#include "chat_logik.h"
 #include <winhttp.h>
 #include <atomic>
 #include <cctype>
@@ -267,6 +268,27 @@ HttpResult SetUnsichtbar(bool an)
 HttpResult SetAuswahl(const std::string &jsonBody)
 {
 	return Put("/client/v1/praesenz/auswahl", jsonBody);
+}
+
+HttpResult Chat(long long seit)
+{
+	return Get("/client/v1/chat", { { "ext", SettingsCopy().extensionNumber }, { "seit", std::to_string(seit) } });
+}
+
+HttpResult ChatSenden(const std::string &an, const std::string &text)
+{
+	Settings st = SettingsCopy();
+	return Post("/client/v1/chat", chat::SendenJson(st.extensionNumber, an, text, st.deviceLabel));
+}
+
+HttpResult ChatGelesen(const std::string &mit, long long bis)
+{
+	return Post("/client/v1/chat/gelesen", chat::GelesenJson(SettingsCopy().extensionNumber, mit, bis));
+}
+
+HttpResult ChatZiele()
+{
+	return Get("/client/v1/chat/ziele", { { "ext", SettingsCopy().extensionNumber } });
 }
 
 HttpResult ReportHeld(bool held, const std::string &callId, const std::string &localTag, const std::string &remoteTag,

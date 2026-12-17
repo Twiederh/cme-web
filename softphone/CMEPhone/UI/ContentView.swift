@@ -1,12 +1,14 @@
 import SwiftUI
 import UIKit
 
-/// Wurzel: Tab „Telefon“ (bisheriger Startbildschirm) und Tab „Kollegen“ (Besetztanzeige).
+/// Wurzel: Tab „Telefon“ (bisheriger Startbildschirm) und Tab „Kollegen“ (Besetztanzeige) und Tab „Nachrichten“ (Chat).
 struct ContentView: View {
-    private enum Reiter { case telefon, kollegen }
+    private enum Reiter { case telefon, kollegen, nachrichten }
     @State private var reiter = Reiter.telefon
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var sip: SIPManager
+    @ObservedObject private var chat = ChatModell.shared
+    @ObservedObject private var chatNav = ChatNavigation.shared
 
     var body: some View {
         TabView(selection: $reiter) {
@@ -17,11 +19,31 @@ struct ContentView: View {
             KollegenView(aktiv: reiter == .kollegen && scenePhase == .active)
                 .tabItem { Label("Kollegen", systemImage: "person.2") }
                 .tag(Reiter.kollegen)
+            if chat.an {
+                NachrichtenView(aktiv: reiter == .nachrichten && scenePhase == .active)
+                    .tabItem { Label("Nachrichten", systemImage: "bubble.left.and.bubble.right") }
+                    .badge(chat.ungelesenGesamt)
+                    .tag(Reiter.nachrichten)
+            }
         }
+        // Nachrichten: Einsprung aus Kollegen, Anrufliste und Mitteilung; Badge beim Wechsel in den Vordergrund aktuell
+        .onChange(of: chatNav.anforderungen) { _, _ in wechselZuNachrichten() }
+        .onChange(of: chat.an) { _, _ in wechselZuNachrichten() }
+        .onChange(of: scenePhase) { _, p in if p == .active { Task { await chat.aktualisieren() } } }
         // Gesprächssteuerung (Karte, Video-Vollbild) hängt nur im Tab Telefon: bei jedem Gespräch dorthin wechseln,
         // auch wenn die App schon mit laufendem Gespräch startet (CallKit-Annehmen)
         .onChange(of: sip.calls.first?.id) { _, id in if id != nil { reiter = .telefon } }
-        .onAppear { if sip.calls.first != nil { reiter = .telefon } }
+        .onAppear {
+            wechselZuNachrichten()
+            if sip.calls.first != nil { reiter = .telefon }
+        }
+    }
+
+    /// Offene Anforderung (Tippen auf Mitteilung, Knopf „Nachricht“) erst ausführen, wenn der Tab existiert
+    private func wechselZuNachrichten() {
+        guard chatNav.ausstehend != nil, chat.an else { return }
+        reiter = .nachrichten
+        chatNav.erledigt()
     }
 }
 

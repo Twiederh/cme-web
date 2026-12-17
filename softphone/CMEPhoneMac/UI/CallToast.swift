@@ -174,6 +174,50 @@ final class ToastController: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { (NSSound(named: name)?.copy() as? NSSound)?.play() }
     }
 
+    // MARK: Chat-Banner (ohne Ton)
+
+    /// Läuft ein Gespräch (Softphone oder Tischtelefon)? Dann gibt es für Nachrichten nur ein stilles Banner.
+    var imGespraech: Bool {
+        if sip.calls.contains(where: { ![.End, .Error, .Released].contains($0.state) }) { return true }
+        return settings.macMode == .deskPhone && [.busy, .dialing, .ringing].contains(desk.status.state)
+    }
+
+    private var chatPanel: NSPanel?
+    private var chatVersteck: Task<Void, Never>?
+
+    /// Banner „Name: Text“ oben über dem Anruf-Toast, ohne Ton und ohne die Audio-Sitzung zu berühren;
+    /// verschwindet nach 6 s oder per Klick.
+    func chatBanner(name: String, text: String) {
+        guard let screen = NSScreen.main else { return }
+        let host = NSHostingView(rootView: ChatBannerView(name: name, text: text) { [weak self] in self?.chatBannerWeg() })
+        let p = chatPanel ?? NSPanel(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 64),
+                                     styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        p.isFloatingPanel = true
+        p.level = .statusBar
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        p.backgroundColor = .clear
+        p.isOpaque = false
+        p.hasShadow = true
+        p.hidesOnDeactivate = false
+        host.frame = NSRect(x: 0, y: 0, width: Self.width, height: 64)
+        p.contentView = host
+        let f = screen.visibleFrame
+        let unten = f.minY + 16 + ((panel?.isVisible == true) ? Self.toastHeight + 8 : 0)
+        p.setFrame(NSRect(x: f.maxX - Self.width - 16, y: unten, width: Self.width, height: 64), display: true)
+        p.orderFrontRegardless()
+        chatPanel = p
+        chatVersteck?.cancel()
+        chatVersteck = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(6))
+            if !Task.isCancelled { self?.chatBannerWeg() }
+        }
+    }
+
+    private func chatBannerWeg() {
+        chatVersteck?.cancel()
+        chatPanel?.orderOut(nil)
+    }
+
     // MARK: Fenster
 
     static let width: CGFloat = 440
@@ -558,5 +602,33 @@ struct RoundKey: View {
         .opacity(enabled ? 1 : 0.35)
         .help(help)
         .onHover { hover = $0 }
+    }
+}
+
+
+/// Stilles Banner für eine Chat-Nachricht während eines Gesprächs
+struct ChatBannerView: View {
+    let name: String
+    let text: String
+    let zu: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "bubble.left.fill").foregroundStyle(.white.opacity(0.7))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
+                Text(text).font(.system(size: 12)).foregroundStyle(.white.opacity(0.7)).lineLimit(2)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .frame(width: ToastController.width, height: 64)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(.ultraThinMaterial)
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(white: 0.28).opacity(0.72)))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.white.opacity(0.12)))
+        )
+        .onTapGesture(perform: zu)
     }
 }

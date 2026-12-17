@@ -175,6 +175,11 @@ services:
     image: ${PROJEKT:-anlagetest}-web
     container_name: !reset null
     depends_on: [anlage-web]
+  cisco:                        # TFTP/HTTP für Cisco-Telefone (aus dem cme-web-Image), im Netzwerkraum der Anlage
+    image: ${PROJEKT:-anlagetest}-web
+    container_name: !reset null
+    network_mode: !override service:netz
+    depends_on: [anlage-web]
   fremd:                        # fremdes Gerät im selben Netz
     image: python:3.12-slim
     init: true

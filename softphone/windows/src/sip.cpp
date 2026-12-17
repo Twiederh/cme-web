@@ -4,6 +4,7 @@
 #include "http.h"
 #include "json.h"
 #include "kollegen.h"
+#include "chat.h"
 #include "settings.h"
 #include "cmesip.h"
 #include <mmsystem.h>
@@ -185,6 +186,7 @@ void Sip::Provision(bool thenApply)
 			bool changed = false;
 			if (r.ok()) {
 				changed = g_settings.apply(r.json);
+				ChatAnAus(r.json["chat"].truthy());   // fehlt das Feld (älteres cme-web): aus
 				std::string st = "Von cme-web übernommen (" + NowText().substr(11, 5) + ")";
 				if (r.json["mobile_auth"]["password"].s().empty())
 					st = g_settings.deviceLabel.empty()
@@ -593,6 +595,8 @@ void Sip::OnAppEvent(const Json &ev)
 		Changed();
 	} else if (type == "heldEnd") {
 		DismissHeld(ev["callId"].s());
+	} else if (type == "chat") {
+		ChatLaden();   // Ereignis ohne Inhalt: nur „es gibt Neues“, die App holt es selbst
 	} else if (type == "lobby") {
 		TrayBalloon(W("Lobby " + ev["room"].s()), W(ev["name"].s("Jemand") + " wartet"));
 	}

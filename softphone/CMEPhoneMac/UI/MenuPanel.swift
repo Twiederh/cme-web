@@ -77,9 +77,16 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
     func popoverDidShow(_ notification: Notification) {
         KollegenModell.shared.aktiv = true
-        if UserDefaults.standard.string(forKey: "menuPanelList") == "kollegen" { KollegenModell.shared.laden() }
+        ChatModell.shared.aktiv = true
+        let liste = UserDefaults.standard.string(forKey: "menuPanelList")
+        if liste == "kollegen" { KollegenModell.shared.laden() }
+        if liste == "chat", let nr = ChatModell.shared.offen { ChatModell.shared.gelesen(mit: nr) }
+        if liste == "chat" { Task { await ChatModell.shared.aktualisieren(); await ChatModell.shared.zieleLaden() } }
     }
-    func popoverDidClose(_ notification: Notification) { KollegenModell.shared.aktiv = false }
+    func popoverDidClose(_ notification: Notification) {
+        KollegenModell.shared.aktiv = false
+        ChatModell.shared.aktiv = false
+    }
 }
 
 struct MenuPanel: View {
@@ -88,9 +95,13 @@ struct MenuPanel: View {
     @EnvironmentObject private var desk: DeskPhoneController
     @EnvironmentObject private var history: CallHistory
     @ObservedObject private var media = MediaLibrary.shared
+    @ObservedObject private var chat = ChatModell.shared
     @State private var showLog = false
     /// unterer Bereich: Anrufliste, Voicemail oder Aufnahmen (cme-web)
     @AppStorage("menuPanelList") private var list = "history"
+
+    /// „chat“ nur, solange das Modul bei cme-web an ist
+    private var liste: String { list == "chat" && !chat.an ? "history" : list }
 
     var body: some View {
         VStack(spacing: 10) {
@@ -127,21 +138,27 @@ struct MenuPanel: View {
 
             Divider()
 
-            Picker("", selection: $list) {
+            Picker("", selection: Binding(get: { liste }, set: { list = $0 })) {
                 Text("Anrufe").tag("history")
                 Text(media.newVoicemails > 0 ? "Voicemail (\(media.newVoicemails))" : "Voicemail").tag("voicemail")
                 Text("Aufnahmen").tag("recordings")
                 Text("Kollegen").tag("kollegen")
+                if chat.an {
+                    Text(chat.ungelesenGesamt > 0 ? "Nachr. (\(chat.ungelesenGesamt))" : "Nachrichten").tag("chat")
+                }
             }
             .pickerStyle(.segmented)
+            .controlSize(.small)
             .labelsHidden()
             .padding(.horizontal, 14)
             .onAppear { media.refresh() }
 
-            if list == "kollegen" {
+            if liste == "kollegen" {
                 KollegenListe()
-            } else if list != "history" {
-                MediaListView(source: list == "voicemail" ? .voicemail : .recordings) { number in
+            } else if liste == "chat" {
+                ChatBereich()
+            } else if liste != "history" {
+                MediaListView(source: liste == "voicemail" ? .voicemail : .recordings) { number in
                     StatusBarController.shared.close()
                     URLRouter.dial(number)
                 }
@@ -166,7 +183,7 @@ struct MenuPanel: View {
                 .padding(.bottom, 10)
             }
         }
-        .frame(width: 300)
+        .frame(width: 340)
     }
 
     private func callBack(_ e: CallHistory.Entry) {
@@ -199,31 +216,39 @@ private struct HistoryRow: View {
     let entry: CallHistory.Entry
     let action: () -> Void
     @State private var hover = false
+    @ObservedObject private var chat = ChatModell.shared
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: entry.symbol)
-                    .foregroundStyle(entry.direction == .missed ? .red : .secondary)
-                    .frame(width: 18)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(entry.title).lineLimit(1)
-                        .foregroundStyle(entry.direction == .missed ? .red : .primary)
-                    Text(entry.viaDeskPhone ? "Tischtelefon" : (entry.name.isEmpty ? "" : entry.number))
-                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+        HStack(spacing: 0) {
+            Button(action: action) {
+                HStack(spacing: 10) {
+                    Image(systemName: entry.symbol)
+                        .foregroundStyle(entry.direction == .missed ? .red : .secondary)
+                        .frame(width: 18)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(entry.title).lineLimit(1)
+                            .foregroundStyle(entry.direction == .missed ? .red : .primary)
+                        Text(entry.viaDeskPhone ? "Tischtelefon" : (entry.name.isEmpty ? "" : entry.number))
+                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer()
+                    Text(Self.when(entry.date)).font(.caption).foregroundStyle(.secondary)
+                    Image(systemName: "phone.fill").font(.caption).foregroundStyle(.green).opacity(hover ? 1 : 0)
                 }
-                Spacer()
-                Text(Self.when(entry.date)).font(.caption).foregroundStyle(.secondary)
-                Image(systemName: "phone.fill").font(.caption).foregroundStyle(.green).opacity(hover ? 1 : 0)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 14)
-            .frame(height: 40)
-            .background(hover ? Color.primary.opacity(0.06) : .clear)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .help("Rückruf")
+            if chat.hatZiel(entry.number) {
+                Button { ChatBereich.oeffnen(entry.number) } label: { Image(systemName: "bubble.left") }
+                    .buttonStyle(.borderless).help("Nachricht schreiben")
+                    .padding(.leading, 8)
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 14)
+        .frame(height: 40)
+        .background(hover ? Color.primary.opacity(0.06) : .clear)
         .onHover { hover = $0 }
-        .help("Rückruf")
     }
 
     static func when(_ d: Date) -> String {
@@ -279,6 +304,7 @@ private struct KollegeZeile: View {
     let bearbeiten: Bool
     let heranholen: Bool
     @State private var hover = false
+    @ObservedObject private var chat = ChatModell.shared
 
     var body: some View {
         HStack(spacing: 8) {
@@ -302,6 +328,10 @@ private struct KollegeZeile: View {
             } else {
                 if heranholen && kollege.zustand == .klingelt {
                     Button("Heranholen") { wählen("**" + kollege.nummer) }
+                        .buttonStyle(.borderless).font(.caption)
+                }
+                if chat.hatZiel(kollege.nummer) {
+                    Button("Nachricht") { ChatBereich.oeffnen(kollege.nummer) }
                         .buttonStyle(.borderless).font(.caption)
                 }
                 Button("Anrufen") { wählen(kollege.nummer) }

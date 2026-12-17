@@ -1,0 +1,239 @@
+"""Chat intern, Schnittstellen: App-Seite (/client/v1/chat…), Verwaltung (/api/chat), Ereignis, Push, Aufbewahrung.
+
+Der Kern steht in chat.py. Der Text einer Nachricht kommt nie in ein Protokoll, nie in den Ereignispuffer des
+Long-Polls und nie in eine Fehlermeldung. Protokoll nur: `Chat: <von> -> <an> (<n> Zeichen)`.
+
+Nummern gelten überall normalisiert (`praesenz.normal`, letzte 8 Ziffern): in den Nachrichten, in `namen`, in
+`ziele[].nummer` und im Feld `ich` (eigene Nummer); die Apps vergleichen nur diese Form."""
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+from flask import jsonify, request
+
+import chat
+import einrichtung
+import modul
+import praesenz
+
+LIMIT_MINUTE = 30
+PUSH_KUERZEL = 100
+BESETZT = ("klingelt", "spricht", "gehalten")
+STANDARD_TAGE = 90
+AUFRAEUMEN_PAUSE = 3600
+AUS_TEXT = "Das Modul Chat ist ausgeschaltet."
+SQL_MAX = 2 ** 63 - 1   # größere Werte für seit/bis lehnt SQLite mit OverflowError ab
+
+
+def _fehler(text: str, status: int = 400):
+    return jsonify(ok=False, error=text), status
+
+
+def register(app, db, cfgdir: Path, data: Path, notify_event, queue_push, mobiles, signed_off, demo=False):
+    from phoneapp import RE_EXT, tail
+
+    cfgdir = Path(cfgdir)
+    cfgdir.mkdir(parents=True, exist_ok=True)
+    c = chat.Chat(cfgdir / "cme-chat.db")
+    app.config["CHAT"] = c
+    fenster: dict[str, deque] = {}
+    fenster_lock = threading.Lock()
+
+    def chat_an() -> bool:
+        return "chat" not in modul.aus(db, False)
+
+    app.config["CHAT_AN"] = chat_an
+
+    def tage() -> int:
+        d = db.get("chat", {})
+        t = d.get("tage") if isinstance(d, dict) else None
+        return t if isinstance(t, int) and not isinstance(t, bool) and 1 <= t <= 3650 else STANDARD_TAGE
+
+    def aufraeumen() -> int:
+        n = c.aufraeumen(tage())
+        if n:
+            print(f"Chat: {n} Nachricht(en) nach {tage()} Tagen gelöscht", flush=True)
+        return n
+
+    app.config["CHAT_AUFRAEUMEN"] = aufraeumen
+
+    def schleife() -> None:
+        while True:
+            time.sleep(AUFRAEUMEN_PAUSE)
+            try:
+                aufraeumen()
+            except Exception as e:  # noqa: BLE001 - der nächste Lauf versucht es wieder
+                print(f"Chat: Aufräumen fehlgeschlagen ({type(e).__name__})", flush=True)
+
+    if not demo:
+        try:
+            aufraeumen()
+        except Exception as e:  # noqa: BLE001
+            print(f"Chat: Aufräumen fehlgeschlagen ({type(e).__name__})", flush=True)
+        threading.Thread(target=schleife, daemon=True, name="chat-aufraeumen").start()
+
+    # ---- Hilfen ----
+    def anschluesse() -> dict[str, str]:
+        """normalisierte Nummer -> Name aller internen Anschlüsse"""
+        return {praesenz.normal(n.get("number")): str(n.get("name") or "")
+                for n in app.config["ANLAGE"].numbers() if praesenz.normal(n.get("number"))}
+
+    def app_geraete(nr: str) -> list[tuple[str, dict]]:
+        n = praesenz.normal(nr)
+        return [(k, v) for k, v in mobiles().items()
+                if praesenz.normal(v.get("number", "")) == n and v.get("art") != "telefon"]
+
+    def ereignis(nummern) -> None:
+        stand = c.stand
+        for n in dict.fromkeys(nummern):
+            notify_event(n, {"type": "chat", "stand": stand})
+
+    def ext_arg(d: dict | None = None) -> str:
+        e = str((d or {}).get("ext") or request.args.get("ext") or "").strip()
+        if not RE_EXT.match(e):
+            raise chat.ChatFehler("Nebenstelle fehlt oder ist ungültig.")
+        return praesenz.normal(e)
+
+    def aus_antwort():
+        return _fehler(AUS_TEXT, 404) if not chat_an() else None
+
+    @app.errorhandler(chat.ChatFehler)
+    def on_chat_fehler(e):
+        return _fehler(str(e))
+
+    # ---- Push ----
+    def push(von: str, nachricht: dict) -> None:
+        """Alert-Push an die App-Geräte der Empfängernummer (nur neue Nachricht)"""
+        an = nachricht["an"]
+        namen = anschluesse()
+        eigener_schluessel = einrichtung.apns_da(data)
+        passiv_zustand = app.config["PRAESENZ"].zustand(an)[0] in BESETZT
+        aus = signed_off()
+        if eigener_schluessel:
+            t = nachricht["text"]
+            title = namen.get(von) or von
+            body = t if len(t) <= PUSH_KUERZEL else t[:PUSH_KUERZEL] + "…"
+        else:
+            title, body = "Neue Nachricht", "Tippen zum Lesen"
+        for name, v in app_geraete(an):
+            token = (v.get("apns") or {}).get("token")
+            if not token:
+                continue
+            aps = {"alert": {"title": title, "body": body}, "category": "CHAT", "thread-id": f"chat-{von}"}
+            if passiv_zustand or name.lower() in aus:
+                aps["interruption-level"] = "passive"
+            else:
+                aps["sound"] = "default"
+            queue_push(token, v["apns"].get("env", "prod"),
+                       {"aps": aps, "chat": {"von": von, "id": nachricht["id"]}})
+
+    # ---- App-Schnittstelle ----
+    @app.get("/client/v1/chat")
+    def chat_abholen():
+        if (r := aus_antwort()):
+            return r
+        ext = ext_arg()
+        try:
+            seit = int(request.args.get("seit", "0"))
+        except ValueError:
+            raise chat.ChatFehler("seit ungültig.")
+        if seit > SQL_MAX:
+            raise chat.ChatFehler("seit ungültig.")
+        a = c.abholen(ext, max(seit, 0))
+        if a["zugestellt_an"]:
+            ereignis(a["zugestellt_an"])
+        namen = anschluesse()
+        vor = {n for m in a["nachrichten"] for n in (m["von"], m["an"])}
+        return jsonify(ok=True, ich=ext, stand=a["stand"], nachrichten=a["nachrichten"], mehr=a["mehr"],
+                       namen={n: namen[n] for n in sorted(vor) if n in namen})
+
+    @app.post("/client/v1/chat")
+    def chat_senden():
+        if (r := aus_antwort()):
+            return r
+        d = request.get_json(force=True, silent=True)
+        if not isinstance(d, dict):
+            raise chat.ChatFehler("Ungültige Anfrage.")
+        ext = ext_arg(d)
+        schluessel = str(d.get("device") or "").strip()[:40].lower() or "nr:" + ext
+        jetzt = time.monotonic()
+        with fenster_lock:
+            q = fenster.setdefault(schluessel, deque())
+            while q and jetzt - q[0] >= 60:
+                q.popleft()
+            if len(q) >= LIMIT_MINUTE:
+                antwort = _fehler("Zu viele Nachrichten, bitte kurz warten.", 429)
+                antwort[0].headers["Retry-After"] = str(max(1, int(60 - (jetzt - q[0])) + 1))
+                return antwort
+            q.append(jetzt)
+        an = praesenz.normal(d.get("an"))
+        if an == ext:
+            raise chat.ChatFehler("Nachricht an sich selbst geht nicht.")
+        if an not in anschluesse():
+            raise chat.ChatFehler("Nur interne Empfänger.")
+        if not app_geraete(an):
+            raise chat.ChatFehler("Dieser Anschluss hat keine App.")
+        text = d.get("text")
+        if not isinstance(text, str):
+            raise chat.ChatFehler("Text fehlt.")
+        m = c.senden(ext, an, text)
+        print(f"Chat: {ext} -> {an} ({len(m['text'])} Zeichen)", flush=True)
+        ereignis([an, ext])
+        try:
+            push(ext, m)
+        except Exception as e:  # noqa: BLE001 - die Nachricht ist gespeichert, ein erneutes Senden gäbe ein Duplikat
+            print(f"Chat: Push an {an} gescheitert: {type(e).__name__}", flush=True)
+        return jsonify(ok=True, ich=ext, nachricht=m)
+
+    @app.post("/client/v1/chat/gelesen")
+    def chat_gelesen():
+        if (r := aus_antwort()):
+            return r
+        d = request.get_json(force=True, silent=True)
+        if not isinstance(d, dict):
+            raise chat.ChatFehler("Ungültige Anfrage.")
+        ext = ext_arg(d)
+        mit = praesenz.normal(d.get("mit"))
+        bis = d.get("bis")
+        if not mit or isinstance(bis, bool) or not isinstance(bis, int):
+            raise chat.ChatFehler("mit und bis fehlen.")
+        if not -SQL_MAX <= bis <= SQL_MAX:
+            raise chat.ChatFehler("bis ungültig.")
+        geaendert = c.gelesen(ext, mit, bis)
+        if geaendert:
+            ereignis(geaendert + [ext])
+        return jsonify(ok=True, stand=c.stand)
+
+    @app.get("/client/v1/chat/ziele")
+    def chat_ziele():
+        if (r := aus_antwort()):
+            return r
+        ext = ext_arg()
+        # nummer = Kennung wie in den Nachrichten (letzte 8 Ziffern), anzeige = Rufnummer der Anlage zum Anzeigen
+        ziele = [{"nummer": praesenz.normal(n.get("number")), "anzeige": str(n.get("number")),
+                  "name": str(n.get("name") or "")}
+                 for n in app.config["ANLAGE"].numbers()
+                 if praesenz.normal(n.get("number")) not in ("", ext) and app_geraete(n.get("number"))]
+        return jsonify(ok=True, ziele=sorted(ziele, key=lambda z: z["nummer"]))
+
+    # ---- Verwaltung (Administrator, wie /api/domains) ----
+    @app.get("/static/chat.js")
+    def chat_js():
+        from flask import send_file
+        return send_file(Path(__file__).parent / "static" / "chat.js", mimetype="text/javascript", max_age=0)
+
+    @app.get("/api/chat")
+    def chat_verwaltung_lesen():
+        return jsonify(ok=True, tage=tage(), modul_an=chat_an())
+
+    @app.put("/api/chat")
+    def chat_verwaltung_speichern():
+        b = request.get_json(silent=True)
+        t = b.get("tage") if isinstance(b, dict) else None
+        if isinstance(t, bool) or not isinstance(t, int) or not 1 <= t <= 3650:
+            return _fehler("Aufbewahrung: 1 bis 3650 Tage.")
+        db.put("chat", {"tage": t})
+        return jsonify(ok=True, tage=t, modul_an=chat_an())
+
+    return c

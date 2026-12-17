@@ -185,8 +185,8 @@ check(tl["external_signaling_address"] == tl["external_media_address"] == "192.1
       "transport-leitung: Signalisierung HOST_IP:5080, Medien HOST_IP")
 tm = abschnitte(pjsip(Daten([], [], [], [], [leitung(1)]), "192.168.1.110", "172.30.88.10"))[("transport-leitung", "transport")]
 check(tm["external_media_address"] == "172.30.88.10" and tm["external_signaling_address"] == "192.168.1.110", "Medienadresse eigens (Testanlage)")
-check([t for n, t in mit(leitung(1)) if t == "transport"] == ["transport"] and ("transport-leitung", "transport") in mit(leitung(1)),
-      "nur UDP: genau transport-leitung")
+check({n for n, t in mit(leitung(1)) if t == "transport"} == {"transport-leitung", "transport-tls"},
+      "nur UDP: transport-leitung und (immer) transport-tls")
 for i, tp in ((1, ""), (2, "\\;cme-tp=tcp"), (4, "")):
     e, roh1 = x[(f"leitung-{i}", "endpoint")], pjsip(Daten([], [], [], [], [leitung(1), leitung(2, transport="tcp"),
                                                                         leitung(4, art="trunk", anmelden=0, benutzer="", kennwort=None, host="10.0.0.5")]), "192.168.1.110")
@@ -223,6 +223,11 @@ lo = [leitung(1), leitung(4, anmelden=0, host="10.0.0.5"), leitung(6, anmelden=0
 check(leitungen_ohne_anmeldung(Daten([], [], [], [], lo), aufloesen) == [("10.0.0.5", 4), ("10.0.0.7", 6), ("10.0.0.8", 6), ("10.0.0.9", 8)],
       "Leitungen ohne Anmeldung: IP direkt, Namen aufgelöst, ohne TLS")
 check(gefragt == ["tk.example.net"], f"IP-Literale nicht aufgelöst: {gefragt}")
+# TLS immer, auch ohne Leitung (Resolver von Asterisk kennt nur Transporte vom Start, 777cbef); kein transport-tcp
+leer = abschnitte(pjsip(Daten([], [], [], [], []), "192.168.1.110"))
+check({n for n, t in leer if t == "transport"} == {"transport-tls"},
+      "ohne Leitung nur TLS (TCP geht über Kamailio, transport-leitung nur mit Leitung über Kamailio)")
+check(leer[("transport-tls", "transport")] == x[("transport-tls", "transport")], "TLS-Transport unabhängig von den Leitungen")
 check(x[("leitung-3", "aor")]["contact"] == "sip:sip3.example.net:5061;transport=tls", "Contact mit Transport")
 check(x[("leitung-1", "registration")]["client_uri"] == "sip:konto1@sip1.example.net", "Anmeldename")
 e = [x[(f"leitung-{i}", "endpoint")] for i in range(1, 5)]
@@ -255,8 +260,8 @@ check(x[("leitung-2", "endpoint")]["transport"] == x[("leitung-2", "registration
       "TCP-Leitung am Proxy: Weg zu Kamailio über UDP")
 check(x[("leitung-2", "registration")]["server_uri"].endswith(";transport=tcp") and x[("leitung-2", "aor")]["contact"].endswith(";transport=tcp"),
       "…ins LAN bleibt TCP")
-check(("transport-tcp", "transport") not in x and ("transport-tls", "transport") not in x,
-      "Leitungen nur am Proxy: kein eigener Transport TCP/TLS (alles über transport-udp zu Kamailio)")
+check(not any(e.get("transport") == "transport-tls" for (_, t), e in x.items() if t in ("endpoint", "registration")),
+      "Leitungen am Proxy nutzen den TLS-Transport nicht (alles über transport-udp zu Kamailio)")
 check(("leitung-2", "identify") not in x, "am Proxy keine Erkennung an der Adresse")
 check(x[("leitung-2", "registration")]["line"] == "yes", "am Proxy Zuordnung über line")
 check(not any(n in ("leitung-3", "leitung-4") for n, _ in x), "TLS und ohne Anmeldung am Proxy: nicht erzeugt")

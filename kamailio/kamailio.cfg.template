@@ -143,7 +143,8 @@ modparam("htable", "htable", "conf=>size=6;dbtable=conf_room;")
 #!ifdef WITH_ASTERISK
 # Wem gehört ein Gespräch: Call-ID -> Nummer (Übernehmen nur mit der eigenen Nummer). Bleibt nach dem Auflegen stehen.
 modparam("htable", "htable", "own=>size=10;autoexpire=43200;")
-# Anmeldename klein -> Adresse ip:port; Call-ID -> Anmeldename des Anrufers (er klingelt nicht selbst mit)
+# Anmeldename klein -> Adresse ip:port, "@" + Adresse -> Anmeldename (wer hat angenommen, ANGENOMMEN_MELDEN);
+# Call-ID -> Anmeldename des Anrufers (er klingelt nicht selbst mit)
 modparam("htable", "htable", "adr=>size=8;autoexpire=700000;")
 modparam("htable", "htable", "von=>size=8;autoexpire=120;")
 # Angenommene Anrufe, gegen verspätetes Klingeln anderer Geräte (onreply_route[TO_APP])
@@ -291,6 +292,9 @@ request_route {
 #!endif
 		route(REGISTER);
 	}
+#!ifdef WITH_ASTERISK
+	route(NEUSTART);
+#!endif
 
 	if ($Rp == ${CONF_PORT}) {
 		route(CONF);
@@ -544,6 +548,7 @@ route[REGISTER] {
 #!endif
 #!ifdef WITH_ASTERISK
 	$sht(adr=>$(au{s.tolower})) = $var(gadr);
+	$sht(adr=>@$var(gadr)) = $(au{s.tolower});
 	# Cisco-Tischtelefone ohne NTP stellen ihre Uhr nach dem Date der Antwort auf REGISTER (wie bei der CME);
 	# ohne die Kopfzeile zeigte das 8845 eine falsche Uhrzeit (17.12.)
 	append_to_reply("Date: $utimef(%a, %d %b %Y %H:%M:%S GMT)\r\n");
@@ -797,6 +802,14 @@ branch_route[TO_APP] {
 		if ($ru =~ "pn-provider=|cme-srtp=1" || $var(za) == $sht(hinweis=>$ci)) {
 			drop;
 		}
+		$var(gk) = "@" + $var(za);
+		if ($sht(adr=>$var(gk)) != $null) {
+			$var(ok) = "o:" + $ci + ":" + $sht(adr=>$var(gk));
+			if ($sht(hinweis=>$var(ok)) != $null) {
+				xlog("L_INFO", "Hinweis-Anruf: $sht(adr=>$var(gk)) zeigt das Gespräch schon an\n");
+				drop;
+			}
+		}
 	}
 #!endif
 	xlog("L_INFO", "Zweig $T_branch_idx an $ru über $du\n");
@@ -844,8 +857,10 @@ onreply_route[TO_APP] {
 		xlog("L_INFO", "Antwort $rs $rr von $si:$sp\n");
 	}
 #!ifdef WITH_ASTERISK
-	# Adresse des antwortenden Geräts (pc_keep): hinter einem Standort-Proxy aus X-CME-Quelle, sonst aus dem Contact
+	# Adresse des antwortenden Geräts (pc_keep): hinter einem Standort-Proxy aus X-CME-Quelle, sonst aus dem Contact.
+	# $var(gant) = ip:port wie $var(gadr) der Anmeldung (Schlüssel "@" + Adresse in adr, ANGENOMMEN_MELDEN)
 	$var(gip) = $si;
+	$var(gant) = $si + ":" + $sp;
 #!ifdef WITH_STANDORTE
 	if ($Ri == "${WG_IP}" && $si =~ "^${WG_NETZ_RE}[0-9]+$") {
 		$var(ph) = $si;
@@ -854,6 +869,7 @@ onreply_route[TO_APP] {
 		if (is_present_hf("X-CME-Quelle")) $var(q) = $(hdr(X-CME-Quelle){s.trim});
 		if ($hdrc(X-CME-Quelle) == 1 && $var(q) =~ "^[0-9]{1,3}(\.[0-9]{1,3}){3}:[0-9]{1,5}$") {
 			$var(gip) = $var(zpre) + $(var(q){s.select,0,:});
+			$var(gant) = $var(zpre) + $var(q);
 		} else if (is_present_hf("Contact")) {
 			$var(gip) = $var(zpre) + $(ct{nameaddr.uri}{uri.host});
 		}
@@ -892,6 +908,7 @@ onreply_route[TO_APP] {
 	if ($rm == "INVITE") {
 		if ($rs =~ "^2") {
 			$sht(fertig=>$ci) = 1;
+			route(ANGENOMMEN_MELDEN);
 		} else if ($rs =~ "^1" && $sht(fertig=>$ci) != $null) {
 			xlog("L_INFO", "klingelt erst nach dem Annehmen: $si:$sp\n");
 			usleep("20000");
@@ -1002,11 +1019,22 @@ route[FROM_APP] {
 	$var(geraet) = $au;
 	if ($sht(adr=>$(var(geraet){s.tolower})) == $null) {
 		$sht(adr=>$(var(geraet){s.tolower})) = $var(gadr);   # Kamailio neu gestartet, Anmeldung gilt noch
+		$sht(adr=>@$var(gadr)) = $(var(geraet){s.tolower});
 	}
 #!endif
 	consume_credentials();
 #!ifdef WITH_ASTERISK
+	# Cisco-Tischtelefone melden beim Start Alarme (DeviceTLInfo, LastOutOfServiceInformation) als REFER außerhalb
+	# eines Dialogs: nur Information, bestätigen und nicht weitergeben (NUR_EIGENE lehnte jedes REFER ohne Dialog ab)
+	if (is_method("REFER") && !has_totag() && $(cT{s.tolower}) =~ "^application/x-cisco-alarm\+xml") {
+		xlog("L_INFO", "Cisco-Alarm von $var(geraet) bestätigt\n");
+		sl_send_reply("202", "Accepted");
+		exit;
+	}
 	route(NUR_EIGENE);
+	if (is_method("SUBSCRIBE") && $(hdr(Event){s.trim}{s.tolower}) =~ "^dialog *(;|$)") {
+		route(DIALOG_ABO);
+	}
 	if (is_method("INVITE")) {
 		$sht(own=>$ci) = $fU;
 		# Cisco ATA/6901 schicken *<Ziffern> als Kurzwahl (sip:x-cisco-serviceuri-abbrdial-43@…); die CME übersetzt
@@ -1095,6 +1123,7 @@ route[GERAET_HDR] {
 	remove_hf("X-CME-Geraet");
 	remove_hf("X-CME-Ziel");
 	remove_hf("X-CME-Adresse");
+	remove_hf("X-CME-Ohne");
 }
 
 # Asterisk -> Anbieter (Leitung über Kamailio, nicht am Standort-Proxy): Asterisk schickt von transport-leitung (Port
@@ -1572,6 +1601,8 @@ route[TO_TELEFON] {
 
 # Hinweis-Anruf von Asterisk (halten.py): klingelt an den Tischtelefonen, ohne Push und ohne die Apps. Wer abhebt,
 # bekommt das gehaltene Gespräch. Die Auswahl trifft branch_route[TO_APP].
+# X-CME-Ohne nennt Cisco-Telefone mit dialog-Abo (Gerätenamen, ";" getrennt): Sie zeigen das Gespräch schon an und
+# bekommen keinen Zweig ($sht(hinweis=>o:<Call-ID>:<name>)). Bleibt keiner übrig: 480.
 route[HINWEIS_RUF] {
 	$var(halt) = $sht(halt=>$(hdr(X-CME-Call){s.trim}));
 	$sht(hinweis=>$ci) = "-";
@@ -1579,6 +1610,20 @@ route[HINWEIS_RUF] {
 		$sht(hinweis=>$ci) = $var(halt);
 	}
 	remove_hf("X-CME-Call");
+	if (is_present_hf("X-CME-Ohne")) {
+		$var(ohne) = $(hdr(X-CME-Ohne){s.trim}{s.tolower});
+		$var(n) = 0;
+		while ($var(ohne) != "" && $var(n) < 20) {
+			$var(on) = $(var(ohne){re.subst,/;.*//});
+			$var(ohne) = $(var(ohne){re.subst,/^[^;]*;?//});
+			if ($var(on) =~ "^[a-z0-9]+$") {
+				$var(ok) = "o:" + $ci + ":" + $var(on);
+				$sht(hinweis=>$var(ok)) = 1;
+			}
+			$var(n) = $var(n) + 1;
+		}
+		remove_hf("X-CME-Ohne");
+	}
 	if (!lookup("location")) {
 		t_reply("480", "Temporarily Unavailable");
 		exit;
@@ -1613,6 +1658,103 @@ branch_route[TO_TELEFON] {
 		drop;
 	}
 	xlog("L_INFO", "$rm für Tischtelefone an $var(za)\n");
+}
+
+# Leitungsanzeige: Ein Gerät hat einen Anruf von Asterisk angenommen (2xx in onreply_route[TO_APP]). Asterisk weiß
+# nicht, welches Gerät der Nummer es war; cme-web (cisco_dialog) meldet das Gespräch dann allen anderen Geräten der
+# Nummer, nur nicht ihm selbst. Einmal je Call-ID; Gerät unbekannt (Adresse nicht in adr): keine Meldung.
+route[ANGENOMMEN_MELDEN] {
+	if ($sht(fertig=>g$ci) != $null) return;
+	$sht(fertig=>g$ci) = 1;
+	$var(gk) = "@" + $var(gant);
+	if ($sht(adr=>$var(gk)) == $null) return;
+	$uac_req(method) = "NOTIFY";
+	$uac_req(ruri) = "sip:cme-web@${HOST_IP}:${SHARED_LINE_PORT}";
+	$uac_req(furi) = "sip:kamailio@${HOST_IP}";
+	$uac_req(turi) = "sip:cme-web@${HOST_IP}";
+	$uac_req(hdrs) = "Event: x-cme-angenommen\r\nX-CME-Call: " + $ci + "\r\nX-CME-Geraet: " + $sht(adr=>$var(gk)) + "\r\n";
+	uac_req_send();
+}
+
+# Leitungsanzeige der Tischtelefone (Cisco 8845): SUBSCRIBE Event: dialog geht an den SIP-Teil von cme-web
+# (${HOST_IP}:${SHARED_LINE_PORT}, wie die Meldungen x-cme-app), das die Gespräche der anderen Geräte der Nummer meldet.
+# Asterisk kennt das Paket nicht (489). Nur die eigene Nummer: den From prüft FROM_APP, hier To und R-URI. Apps
+# abonnieren es nicht für sich, für sie bleibt es beim Weg zu Asterisk. Die NOTIFYs von cme-web kommen im Abo-Dialog
+# über das Record-Route zurück (WITHINDLG, loose_route).
+route[DIALOG_ABO] {
+	if ($ct =~ "pn-provider=|cme-srtp=1") return;
+	if ($tU != $fU || $rU != $fU) {
+		xlog("L_WARN", "dialog-Abo von $var(geraet) ($fU) für fremde Nummer $tU/$rU abgelehnt\n");
+		sl_send_reply("403", "Nur die eigene Nummer");
+		exit;
+	}
+	record_route();
+	route(GERAET_HDR);
+	append_hf("X-CME-Geraet: $var(geraet)\r\n");
+	$du = "sip:${HOST_IP}:${SHARED_LINE_PORT};transport=udp";
+	force_send_socket(udp:${HOST_IP}:${APP_PORT});
+	xlog("L_INFO", "dialog-Abo von $var(geraet) ($fU) an cme-web\n");
+	route(RELAY);
+}
+
+# Neustart eines Tischtelefons (cme-web, sharedline.Agent.neustart): NOTIFY Event: service-control ohne Dialog an
+# sip:<nummer>@…, zugestellt nur an das Gerät aus X-CME-Geraet (Adresse aus der Anmeldung, htable adr), sonst 480.
+# Quelle: cme-web sendet von seinem SIP-Port ${SHARED_LINE_PORT} per UDP an ${HOST_IP}:${APP_PORT}. Kamailio sieht
+# dann ${HOST_IP} (Testanlage im selben Netzwerkraum, Rückweg der Portweiterleitung) oder die Adresse des Containers im
+# Docker-Netz (172.16.0.0/12) – dieselbe Prüfung wie für Asterisk in AST_CONTACT und CONF. Alles andere: wie bisher.
+route[NEUSTART] {
+	if (!is_method("NOTIFY") || has_totag() || $sp != ${SHARED_LINE_PORT} || $Rp != ${APP_PORT} || $pr != "udp") return;
+	if (!($si == "${HOST_IP}" || $si =~ "^172\.(1[6-9]|2[0-9]|3[01])\.")) return;
+	if (!($(hdr(Event){s.trim}{s.tolower}) =~ "^service-control *(;|$)") || !is_present_hf("X-CME-Geraet")) return;
+	$var(ng) = $(hdr(X-CME-Geraet){s.trim}{s.tolower});
+	remove_hf("X-CME-Geraet");
+	$var(nur) = $sht(adr=>$var(ng));
+	if (!t_newtran()) {
+		sl_reply_error();
+		exit;
+	}
+	if ($var(nur) == $null || $var(nur) == "" || $var(nur) == "0") {
+		xlog("L_INFO", "Neustart: $var(ng) nicht angemeldet\n");
+		t_reply("480", "Temporarily Unavailable");
+		exit;
+	}
+	$ru = "sip:" + $rU + "@${SIP_DOMAIN}";
+#!ifdef WITH_STANDORTE
+	$var(aor) = $rU;
+#!endif
+	if (!lookup("location")) {
+		t_reply("480", "Temporarily Unavailable");
+		exit;
+	}
+	record_route();              # wie TO_TELEFON: ohne meldet topos "no local address" und verstümmelt die Antwort
+	t_on_branch("NEUSTART");
+	if (!t_relay()) {
+		t_reply("480", "Temporarily Unavailable");
+	}
+	exit;
+}
+
+# nur der Zweig zum genannten Gerät ($var(nur) = Adresse wie in adr); Adresse wie in branch_route[TO_TELEFON]
+branch_route[NEUSTART] {
+	$var(za) = $dd + ":" + $dp;
+	if ($du == $null || $du == "") {
+		$var(za) = $rd + ":" + $rp;
+	}
+#!ifdef WITH_STANDORTE
+	$var(ziel) = $du;
+	if ($var(ziel) == $null || $var(ziel) == "") {
+		$var(ziel) = $ru;
+	}
+	route(TUNNEL_ZIEL);
+	if ($var(tziel) == 1) {
+		$var(za) = $var(zpre) + $(var(ziel){uri.host}) + ":" + $(var(ziel){uri.port});
+		force_send_socket(tcp:${WG_IP}:5060);
+	}
+#!endif
+	if ($var(za) != $var(nur)) {
+		drop;
+	}
+	xlog("L_INFO", "Neustart an $var(za)\n");
 }
 
 # $var(selbst) = 1, wenn $var(ziel) (SIP-URI) das Gerät ist, von dem dieser Anruf kommt

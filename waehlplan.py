@@ -340,12 +340,17 @@ def pjsip(d: Daten, host_ip: str, medien_ip: str | None = None) -> str:
         out.append(_abschnitt(
             "transport-leitung", type="transport", protocol="udp", bind="0.0.0.0:5082",
             external_media_address=medien_ip or host_ip, external_signaling_address=host_ip, external_signaling_port=5080))
-    if any(l["transport"] == "tls" and not am_proxy(d, l) for l in erz):
-        # nur für Verbindungen, die Asterisk selbst aufbaut, der Port ist nicht veröffentlicht
-        out.append(_abschnitt(
-            "transport-tls", type="transport", protocol="tls", bind="0.0.0.0:5081",
-            external_media_address=host_ip, external_signaling_address=host_ip,
-            method="tlsv1_2", verify_server="yes", ca_list_path="/etc/ssl/certs"))
+    # TLS immer, auch ohne Leitung dafür: Asterisk legt beim Start fest, für welche Transporte sein Resolver Namen
+    # auflöst ("'TLS+IPv4' is not an available SIP transport"). Ein später per reload ergänzter Transport bekommt keine
+    # Namensauflösung mehr, die Leitung schickte dann nichts hinaus ("No response received", telefon2 17.12.).
+    # transport-tcp gibt es nicht mehr: TCP-Leitungen gehen über Kamailio (transport-leitung, UDP), Asterisk baut keine
+    # TCP-Verbindung selbst auf. transport-leitung darf von den Leitungen abhängen: UDP kennt der Resolver vom Start
+    # (transport-udp), und das Ziel ist immer Kamailio als IP-Adresse.
+    # Nur für Verbindungen, die Asterisk selbst aufbaut, der Port ist nicht veröffentlicht.
+    out.append(_abschnitt(
+        "transport-tls", type="transport", protocol="tls", bind="0.0.0.0:5081",
+        external_media_address=host_ip, external_signaling_address=host_ip,
+        method="tlsv1_2", verify_server="yes", ca_list_path="/etc/ssl/certs"))
     for l in erz:
         n, transport = f"leitung-{l['id']}", f"transport-{l['transport']}"
         # Am Standort mit Proxy geht alles über Kamailio (Port 5064, wie die Geräte); cme-st/cme-ln sagen ihm, wohin

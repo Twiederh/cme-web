@@ -1,0 +1,419 @@
+"""Cisco-Telefone ohne CME: Geräte anlegen, übernehmen, Neustart, gesehene Geräte (cisco_web.py).
+Start: tests/run.sh test_cisco_web"""
+import contextlib, io, json, os, socket, sys, tempfile, threading
+from pathlib import Path
+d = tempfile.mkdtemp()
+os.environ.update(ANLAGE="asterisk", CME_ANMELDUNG="offen", CME_DEMO="", VM_CONFIG_DIR=d + "/cfg", PHONEAPP_DATA_DIR=d + "/push",
+                  VM_SPOOL_DIR=d + "/spool", VM_HOST_IP="192.168.1.110", SIP_DOMAIN="anlage.test", VM_AMI_SECRET="probe",
+                  SIP_GW_NAME="", CISCO_DIR=d + "/cisco", TZ="Europe/Berlin")
+os.environ.pop("CME_HOST", None)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import anlage_asterisk
+import cisco_web
+import cme_web
+import sharedline
+
+cisco_web.ASYNC = False
+
+
+def check(cond, msg):
+    print("✓" if cond else "✗", msg)
+    assert cond, msg
+
+
+class Ami:
+    def command(self, cmd):
+        return ""
+
+
+anlage_asterisk.ami_verbindung = lambda: Ami()
+anlage_asterisk.Halten.start = lambda self: None
+
+
+class Router(anlage_asterisk.KeineCme):
+    pass
+
+
+class Attrappe:
+    """Agent-Attrappe: merkt sich die Neustarts"""
+    def __init__(self):
+        self.neustarts, self.antwort, self.nummern = [], True, []
+
+    def neustart(self, geraet):
+        # wie der echte Agent: Nummer aus dem gespeicherten Stand
+        self.nummern.append(app.config["PHONEAPP_MOBILE"]["mobiles"]()[geraet]["number"])
+        self.neustarts.append(geraet)
+        return self.antwort
+
+
+att = Attrappe()
+log = io.StringIO()
+with contextlib.redirect_stdout(log):
+    app = cme_web.create_app(Router())
+app.config["SHAREDLINE_AGENT"] = lambda: att
+c = app.test_client()
+an = app.config["ANLAGE"]
+CD = Path(d) / "cisco"
+PW_TEXT = []
+
+
+def api(methode, url, **kw):
+    with contextlib.redirect_stdout(log):
+        r = getattr(c, methode)(url, **kw)
+    return r.status_code, r.get_json()
+
+
+for nr, name in (("21", "Thomas"), ("22", "Küche")):
+    s, j = api("put", f"/api/anlage/anschluss/{nr}", json={"neu": True, "name": name, "standort": 1})
+    check(s == 200, f"Anschluss {nr}")
+
+# --- Anlegen ---
+s, j = api("post", "/api/phoneapp/mobiles", json={"name": "LAB6901", "dn": "21", "art": "telefon",
+                                                    "cisco": {"modell": "6901", "mac": "e8:40:40:0d:4b:ee"}})
+check(s == 200 and j["ok"], f"Cisco 6901 angelegt {j}")
+datei = CD / "SEPE840400D4BEE.cnf.xml"
+check(datei.exists(), "Telefondatei da")
+check(oct(datei.stat().st_mode)[-3:] == "640", "Datei 0640")
+s, j = api("get", "/api/phoneapp/mobiles")
+g = next(x for x in j["devices"] if x["name"] == "LAB6901")
+check(g["cisco"]["mac"] == "E840400D4BEE" and g["cisco"]["modell"] == "6901"
+      and g["cisco"]["leitungen"] == [{"nummer": "21"}], f"Liste zeigt cisco {g['cisco']}")
+check("password" not in json.dumps(j), "Liste ohne Kennwort")
+pw = app.config["PHONEAPP_MOBILE"]["mobiles"]()["LAB6901"]["password"]
+check(pw in datei.read_text(), "Kennwort steht in der Datei")
+check(att.neustarts == ["LAB6901"], f"Neustart beim Anlegen {att.neustarts}")
+att.neustarts.clear()
+
+# --- Fehler ---
+s, j = api("post", "/api/phoneapp/mobiles", json={"name": "LAB6901x", "dn": "21", "art": "telefon",
+                                                    "cisco": {"modell": "6901", "mac": "E8-40-40-0D-4B-EE"}})
+check(s == 400 and j["error"] == "Diese MAC gibt es schon.", f"gleiche MAC abgelehnt: {j}")
+check("LAB6901x" not in app.config["PHONEAPP_MOBILE"]["mobiles"](), "Gerät nicht angelegt")
+s, j = api("post", "/api/phoneapp/mobiles", json={"name": "LABkurz", "dn": "21", "art": "telefon",
+                                                    "cisco": {"modell": "6901", "mac": "E840400D4BE"}})
+check(s == 400 and j["error"] == "MAC: 12 Hex-Ziffern", f"11 Ziffern abgelehnt: {j}")
+s, j = api("post", "/api/phoneapp/mobiles", json={"name": "LABapp", "dn": "21", "art": "app",
+                                                    "cisco": {"modell": "6901", "mac": "E840400D4B01"}})
+check(s == 400, f"cisco mit art=app abgelehnt: {j}")
+s, j = api("post", "/api/phoneapp/mobiles", json={"name": "LABmod", "dn": "21", "art": "telefon",
+                                                    "cisco": {"modell": "9999", "mac": "E840400D4B02"}})
+check(s == 400, "unbekanntes Modell abgelehnt")
+
+# --- ATA: gleiche MAC, anderer Port ---
+for port, ok_ in ((1, 200), (2, 200), (2, 400)):
+    s, j = api("post", "/api/phoneapp/mobiles", json={"name": f"ATA{port}{ok_}", "dn": "22", "art": "telefon",
+                                                        "cisco": {"modell": "ata", "mac": "AABBCCDDEEFF", "port": port}})
+    check(s == ok_, f"ATA Port {port} -> {s}")
+check((CD / "ATAAABBCCDDEEFF.cnf.xml").exists() and (CD / "ATABBCCDDEEFF01.cnf.xml").exists(), "ATA-Dateien beider Ports")
+att.neustarts.clear()
+
+# --- Nummer und Kennwort ändern ---
+att.nummern.clear()
+s, j = api("post", "/api/phoneapp/mobiles/LAB6901/number", json={"dn": "22"})
+check(s == 200, "Nummer geändert")
+check(">22<" in datei.read_text() or "22" in datei.read_text(), "Datei mit neuer Nummer")
+check(app.config["PHONEAPP_MOBILE"]["mobiles"]()["LAB6901"]["cisco"]["leitungen"][0]["nummer"] == "22",
+      "leitungen[0] folgt number")
+check(att.neustarts == ["LAB6901"], f"Neustart einmal nach Nummernänderung {att.neustarts}")
+check(att.nummern == ["22"], f"Neustart sieht schon die neue Nummer {att.nummern}")
+att.neustarts.clear()
+alt = app.config["PHONEAPP_MOBILE"]["mobiles"]()["LAB6901"]["password"]
+s, j = api("post", "/api/phoneapp/mobiles/LAB6901/password")
+neu_pw = app.config["PHONEAPP_MOBILE"]["mobiles"]()["LAB6901"]["password"]
+check(s == 200 and neu_pw != alt and neu_pw in datei.read_text() and alt not in datei.read_text(), "neues Kennwort in der Datei")
+check(att.neustarts == ["LAB6901"], "Neustart einmal nach neuem Kennwort")
+att.neustarts.clear()
+
+# --- Neustart-Route ---
+s, j = api("post", "/api/cisco/neustart/LAB6901")
+check(s == 200 and j == {"ok": True, "gesendet": True} and att.neustarts == ["LAB6901"], f"neustart {j}")
+att.antwort = False
+s, j = api("post", "/api/cisco/neustart/LAB6901")
+check(s == 200 and j["gesendet"] is False, "gesendet=false bei 480/Zeitablauf")
+att.antwort = True
+s, j = api("post", "/api/cisco/neustart/gibtsnicht")
+check(s == 400, "unbekanntes Gerät")
+api("post", "/api/phoneapp/mobiles", json={"name": "PLAIN", "dn": "22", "art": "telefon"})
+s, j = api("post", "/api/cisco/neustart/PLAIN")
+check(s == 400, "Telefon ohne cisco: kein Neustart")
+att.neustarts.clear()
+
+# --- Übernehmen ---
+api("post", "/api/phoneapp/mobiles", json={"name": "LAB6901b", "dn": "21", "art": "telefon"})
+vorher = app.config["PHONEAPP_MOBILE"]["mobiles"]()["LAB6901b"]["password"]
+s, j = api("post", "/api/cisco/uebernehmen", json={"name": "LAB6901b", "modell": "8845", "mac": "00:11:22:33:44:55"})
+check(s == 200, f"übernommen {j}")
+e = app.config["PHONEAPP_MOBILE"]["mobiles"]()["LAB6901b"]
+check(e["password"] == vorher and e["cisco"]["mac"] == "001122334455", "Kennwort bleibt, cisco da")
+check((CD / "SEP001122334455.cnf.xml").exists(), "Datei für das 8845")
+s, j = api("post", "/api/cisco/uebernehmen", json={"name": "LAB6901b", "modell": "8845", "mac": "E840400D4BEE"})
+check(s == 400 and j["error"] == "Diese MAC gibt es schon.", "Übernehmen mit belegter MAC")
+s, j = api("post", "/api/phoneapp/mobiles", json={"name": "MOBapp", "dn": "21"})
+s, j = api("post", "/api/cisco/uebernehmen", json={"name": "MOBapp", "modell": "8845", "mac": "001122334466"})
+check(s == 400, "Übernehmen nur bei Tischtelefonen")
+
+# --- Gesehene Geräte ---
+(CD / "gesehen").mkdir(exist_ok=True)
+(CD / "gesehen" / "E840400D4BEE.json").write_text(json.dumps({"datei": "SEPE840400D4BEE.cnf.xml", "adresse": "192.168.1.5",
+                                                               "weg": "tftp", "zeit": 1000}))
+(CD / "gesehen" / "112233445566.json").write_text(json.dumps({"datei": "SEP112233445566.cnf.xml", "adresse": "192.168.1.6",
+                                                              "weg": "http", "zeit": 2000}))
+(CD / "gesehen" / "kaputt.json").write_text("{")
+s, j = api("get", "/api/cisco/gesehen")
+check([x["mac"] for x in j] == ["112233445566"], f"gesehen ohne angelegte: {j}")
+check(set(j[0]) == {"mac", "datei", "adresse", "weg", "zeit"}, "Felder")
+s, _ = api("post", "/api/cisco/gesehen/11:22:33:44:55:66/ausblenden", json={})
+check(s == 200, "ausgeblendet")
+s, j = api("get", "/api/cisco/gesehen")
+check(j == [], "nach Ausblenden weg")
+check(app.config["ANLAGE"].db.get("cisco", {})["ausgeblendet"] == ["112233445566"], "im Dokument cisco")
+(CD / "gesehen" / "665544332211.json").write_text(json.dumps({"datei": "x", "adresse": "a", "weg": "tftp", "zeit": 1}))
+s, j = api("get", "/api/cisco/gesehen")
+check([x["mac"] for x in j] == ["665544332211"], "neues Gerät erscheint")
+api("post", "/api/phoneapp/mobiles", json={"name": "LABneu", "dn": "21", "art": "telefon",
+                                              "cisco": {"modell": "8845", "mac": "665544332211"}})
+s, j = api("get", "/api/cisco/gesehen")
+check(j == [], "angelegte MAC nicht mehr in der Liste")
+
+# --- Fehler im Cisco-Haken verhindert das Speichern nie ---
+orig = cisco_web.cisco_geraete.schreiben
+def kaputt(*a, **k):
+    raise TypeError("kaputt")
+cisco_web.cisco_geraete.schreiben = kaputt
+s, j = api("post", "/api/phoneapp/mobiles/PLAIN/password")
+check(s == 200, f"Speichern trotz TypeError im Haken {j}")
+s, j = api("post", "/api/phoneapp/mobiles", json={"name": "PLAIN2", "dn": "22", "art": "telefon"})
+check(s == 200 and "PLAIN2" in app.config["PHONEAPP_MOBILE"]["mobiles"](), "Anlegen trotz TypeError im Haken")
+check("TypeError" in log.getvalue() and "kaputt" not in log.getvalue(), "Protokoll nennt nur die Klasse")
+cisco_web.cisco_geraete.schreiben = orig
+
+# --- Löschen ---
+s, j = api("delete", "/api/phoneapp/mobiles/LAB6901")
+check(s == 200 and not datei.exists(), "Löschen entfernt die Datei")
+
+# --- Periodischer Abgleich: Umbenennen eines Anschlusses ---
+s, j = api("put", "/api/anlage/anschluss/21", json={"name": "Chef", "standort": 1})
+check(s == 200, f"umbenannt {j}")
+app.config["CISCO"]["dateien_neu"]()
+check("Chef" in (CD / "SEP001122334455.cnf.xml").read_text(), "dateien_neu übernimmt den neuen Namen")
+
+# --- Protokoll ohne Kennwörter ---
+alle = [v["password"] for v in app.config["PHONEAPP_MOBILE"]["mobiles"]().values()] + [pw, neu_pw, alt, vorher]
+check(not any(p in log.getvalue() for p in alle), "Protokoll enthält nie ein Kennwort")
+
+# --- ANLAGE=cme: Haken fehlen, cisco abgelehnt ---
+check(app.config.get("CISCO_NEU") is not None, "Haken gesetzt (asterisk)")
+
+# --- Agent.neustart gegen einen Kamailio-Ersatz ---
+srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+srv.bind(("127.0.0.1", 0))
+srv.settimeout(5)
+empfangen, codes = [], ["200 OK", "480 Temporarily Unavailable"]
+
+
+def kamailio():
+    for code in codes:
+        data, addr = srv.recvfrom(65535)
+        msg = data.decode()
+        empfangen.append(msg)
+        keep = [l for l in msg.split("\r\n") if l.split(":")[0] in ("Via", "From", "To", "Call-ID", "CSeq")]
+        srv.sendto("\r\n".join(["SIP/2.0 " + code] + keep + ["Content-Length: 0", "", ""]).encode(), addr)
+
+
+t = threading.Thread(target=kamailio, daemon=True)
+t.start()
+ag = sharedline.Agent("", "127.0.0.1", 0, flexisip="127.0.0.1:%d" % srv.getsockname()[1],
+                      credentials=lambda n: {"number": "21", "password": "x"} if n == "TEL" else {}, realm="anlage.test")
+ag.sock.close()
+ag.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+ag.sock.bind(("127.0.0.1", 0))
+ag.port = ag.sock.getsockname()[1]
+threading.Thread(target=ag._recv_loop, daemon=True).start()
+check(ag.neustart("TEL") is True, "Agent.neustart: 200 -> True")
+m = empfangen[0]
+check(m.startswith("NOTIFY sip:21@anlage.test SIP/2.0") and "Event: service-control" in m
+      and "X-CME-Geraet: TEL" in m and "Subscription-State: active" in m and "action=restart" in m
+      and "ConfigVersionStamp={00000000-0000-0000-0000-000000000000}" in m, "NOTIFY im Format der CME")
+check(ag.neustart("TEL") is False, "Agent.neustart: 480 -> False")
+check(ag.neustart("unbekannt") is False, "Agent.neustart: unbekanntes Gerät -> False")
+t.join(2)
+
+# --- Hochladen (Task 6) ---
+import struct
+import zipfile
+MB = 1024 * 1024
+
+
+def zipbytes(eintraege, symlinks=()):
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w") as z:
+        for n, inhalt in eintraege:
+            z.writestr(n, inhalt)
+        for n, ziel in symlinks:
+            zi = zipfile.ZipInfo(n)
+            zi.external_attr = (0o120777 << 16)
+            z.writestr(zi, ziel)
+    return b.getvalue()
+
+
+def hoch(name, daten):
+    with contextlib.redirect_stdout(log):
+        r = c.post("/api/cisco/dateien", data={"datei": (io.BytesIO(daten), name)}, content_type="multipart/form-data")
+    return r.status_code, r.get_json()
+
+
+def alle_dateien():
+    return sorted(str(p.relative_to(CD)) for p in CD.rglob("*") if p.is_file())
+
+
+s, j = api("get", "/api/cisco")
+check(s == 200 and j["modul_an"] is True and j["firmware"] == {"8845": None, "6901": None, "ata": None}
+      and j["klingeltoene"] == 0 and j["hintergruende"] == 0, f"GET /api/cisco leer {j}")
+api("post", "/api/phoneapp/mobiles", json={"name": "LAB8845", "dn": "22", "art": "telefon",
+                                             "cisco": {"modell": "8845", "mac": "009E1EAC45AF"}})
+api("post", "/api/phoneapp/mobiles", json={"name": "LAB6901c", "dn": "21", "art": "telefon",
+                                             "cisco": {"modell": "6901", "mac": "E840400D4BEE"}})
+api("post", "/api/phoneapp/mobiles", json={"name": "LABata", "dn": "21", "art": "telefon",
+                                             "cisco": {"modell": "ata", "mac": "112233445566"}})
+d8845 = CD / "SEP009E1EAC45AF.cnf.xml"
+t0 = d8845.read_text()
+check("sip8845" not in t0 and "sip88xx" not in t0, "ohne Firmware: loadInformation leer")
+
+vorher = alle_dateien()
+for bez, z in (("../x.raw", zipbytes([("../x.raw", "a")])), ("absolut", zipbytes([("/etc/x.raw", "a")])),
+               ("Symlink", zipbytes([("ok.raw", "a")], symlinks=[("link.raw", "/etc/passwd")])),
+               ("x.sh", zipbytes([("ok.raw", "a"), ("x.sh", "echo")])), ("gesehen/", zipbytes([("gesehen/AABBCCDDEEFF.json", "{}")])),
+               ("Konfig", zipbytes([("SEPAABBCCDDEEFF.cnf.xml", "x")])), ("dialplan", zipbytes([("dialplan.xml", "x")]))):
+    s, j = hoch("t.zip", z)
+    check(s == 400 and j["error"].startswith("Unzulässige Datei im ZIP: "), f"ZIP {bez} abgelehnt: {j}")
+    check(alle_dateien() == vorher, f"nichts geschrieben ({bez})")
+s, j = hoch("../x.raw", b"a")
+check(s == 400 and "Unzulässige Datei" in j["error"], f"Einzeldatei mit Pfad abgelehnt {j}")
+s, j = hoch("x.sh", b"a")
+check(s == 400, "Einzeldatei x.sh abgelehnt")
+check(alle_dateien() == vorher, "nichts geschrieben (einzeln)")
+
+# gemeldete Größe über 300 MB: ohne Entpacken abgelehnt
+b = io.BytesIO()
+with zipfile.ZipFile(b, "w") as z:
+    for i in range(2):
+        z.writestr(f"g{i}.raw", "a")
+roh = bytearray(b.getvalue())
+pos = 0
+while True:
+    pos = roh.find(b"PK\x01\x02", pos)
+    if pos < 0:
+        break
+    roh[pos + 24:pos + 28] = struct.pack("<I", 200 * MB)
+    pos += 4
+s, j = hoch("gross.zip", bytes(roh))
+check(s == 400 and "300 MB" in j["error"], f"ZIP über 300 MB abgelehnt: {j}")
+check(alle_dateien() == vorher, "nichts geschrieben (zu groß)")
+s, j = hoch("kaputt.zip", b"kein zip")
+check(s == 400, "kaputtes ZIP abgelehnt")
+
+# Firmware-Bündel
+s, j = hoch("fw.zip", zipbytes([("sip8845_65.14-4-1-0401-1.loads", "L"), ("sip8845_65.14-4-1-0401-1.zz.sgn", "S")]))
+check(s == 200 and j["firmware"]["8845"] == "sip8845_65.14-4-1-0401-1", f"Firmware erkannt {j}")
+check((CD / "sip8845_65.14-4-1-0401-1.loads").exists() and (CD / "sip8845_65.14-4-1-0401-1.zz.sgn").exists(), "Firmware-Dateien da")
+check("sip8845_65.14-4-1-0401-1" in d8845.read_text(), "Telefondatei des 8845 nennt sie")
+check("sip8845" not in (CD / "SEPE840400D4BEE.cnf.xml").read_text(), "die des 6901 nicht")
+s, j = api("get", "/api/cisco")
+check(j["firmware"] == {"8845": "sip8845_65.14-4-1-0401-1", "6901": None, "ata": None}, f"Liste zeigt Firmware {j}")
+
+# Töne und Hintergründe unter denselben Pfaden
+s, j = hoch("ton.zip", zipbytes([("CTU24.raw", "r"), ("RingList.xml", "<x/>"), ("Desktops/800x480x24/List.xml", "<x/>"),
+                                 ("Desktops/800x480x24/Blau.png", "p"), ("Desktops/800x480x24/Blau-tn.png", "p")]))
+check(s == 200 and j["klingeltoene"] == 1 and j["hintergruende"] == 1, f"Zähler {j}")
+check((CD / "CTU24.raw").read_bytes() == b"r" and (CD / "RingList.xml").exists()
+      and (CD / "Desktops/800x480x24/List.xml").exists(), "Pfade unverändert")
+check(oct((CD / "CTU24.raw").stat().st_mode)[-3:] == "644", "Datei 0644")
+s, j = hoch("Zwei.raw", b"z")
+check(s == 200 and j["klingeltoene"] == 2, "Einzeldatei, Zähler 2")
+s, j = hoch("sip6901.12-1-1.loads", b"L")
+check(s == 200 and j["firmware"]["6901"] == "sip6901.12-1-1" and "sip6901.12-1-1" in (CD / "SEPE840400D4BEE.cnf.xml").read_text(), "6901 aus Einzeldatei")
+s, j = hoch("ata192.11-0-1.loads", b"L")
+check(j["firmware"]["ata"] == "ata192.11-0-1", "ata aus Namen")
+
+# Entfernen
+s, j = api("delete", "/api/cisco/firmware/8845")
+check(s == 200 and j["firmware"]["8845"] is None, f"Firmware entfernt {j}")
+check("sip8845" not in d8845.read_text(), "loadInformation wieder leer")
+check(not (CD / "sip8845_65.14-4-1-0401-1.loads").exists(), "Firmware-Datei weg")
+s, j = api("delete", "/api/cisco/firmware/9999")
+check(s == 400, "unbekanntes Modell beim Entfernen")
+
+# Liste der Anschlüsse nennt Cisco-Angaben, nie Kennwort
+s, j = api("get", "/api/anlage")
+gs = [g for a in j["anschluesse"] for g in a["geraete"]]
+check(any(g.get("cisco", {}).get("modell") == "6901" for g in gs) and "password" not in json.dumps(gs) and pw not in json.dumps(gs), "geraete mit cisco-Angabe")
+
+# Fix 2: Firmware entfernen vergleicht Namen genau (kein Muster)
+s, j = hoch("sip8845*.loads", b"L")
+check(s == 400, "Muster-Zeichen im Namen abgelehnt")
+(CD / "sip*.loads").write_text("L")
+(CD / "sipAndere.loads").write_text("L")
+(CD / "sipAndere.zz.sgn").write_text("S")
+doc = an.db.get("cisco", {})
+doc["firmware"] = {"8845": "sip*"}
+an.db.put("cisco", doc)
+s, j = api("delete", "/api/cisco/firmware/8845")
+check(s == 200 and not (CD / "sip*.loads").exists() and (CD / "sipAndere.loads").exists() and (CD / "sipAndere.zz.sgn").exists(),
+      "Entfernen trifft nur die Datei mit genau diesem Namen")
+
+# Fix 3: Konflikt in der Ordnerkette -> nichts abgelegt
+(CD / "Desktops").mkdir(exist_ok=True)
+(CD / "Desktops" / "Datei").write_text("x")
+vorher = alle_dateien()
+s, j = hoch("k.zip", zipbytes([("Neu1.raw", "a"), ("Desktops/Datei/List.xml", "<x/>")]))
+check(s == 400 and "Unzulässige Datei" in j["error"] and alle_dateien() == vorher, f"Datei statt Ordner: nichts abgelegt {j}")
+(CD / "Ordner.raw").mkdir()
+s, j = hoch("k.zip", zipbytes([("Neu2.raw", "a"), ("Ordner.raw", "<x/>")]))
+check(s == 400 and not (CD / "Neu2.raw").exists(), f"Ordner statt Datei: nichts abgelegt {j}")
+(CD / "Ordner.raw").rmdir()
+(CD / "Desktops" / "Datei").unlink()
+# Befund 1: Wählplan der Telefone kennt alle internen Nummern (Gruppe 210 neben Leitung 21)
+s, j = api("put", "/api/anlage/gruppe/210", json={"neu": True, "name": "Team", "mitglieder": ["21"], "sekunden": 20})
+check(s == 200, f"Gruppe 210 angelegt {j}")
+app.config["CISCO"]["dateien_neu"]()
+import re as _re
+r = dict(_re.findall(r'MATCH="([^"]*)" Timeout="(\d)"', (CD / "dialplan.xml").read_text()))
+check(r.get("21") == "3" and r.get("210") == "0" and r.get("22") == "0", f"21 wartet, 210 sofort: {r}")
+
+# Befund 3: Abgleich zwischen Haken und Speichern überschreibt nie mit dem alten Stand
+m = json.loads(json.dumps(app.config["PHONEAPP_MOBILE"]["mobiles"]()))
+alt_pw = m["LAB8845"]["password"]
+m["LAB8845"]["password"] = "frischXYZ123"
+danach = app.config["CISCO_NEU"](m, ())
+check("frischXYZ123" not in d8845.read_text(), "Haken schreibt noch nicht (vor dem Speichern)")
+app.config["CISCO"]["dateien_neu"]()             # Abgleich alle 60 s im falschen Augenblick
+an.db.put("cme-phoneapp-mobile", m)               # phoneapp.mobile_save speichert
+check(danach is not None, "Haken liefert den Schritt nach dem Speichern")
+danach()
+check("frischXYZ123" in d8845.read_text() and alt_pw not in d8845.read_text(), "Datei hat den gespeicherten Stand")
+m["LAB8845"]["password"] = alt_pw
+an.db.put("cme-phoneapp-mobile", m)
+app.config["CISCO"]["dateien_neu"]()
+
+# Befund 5: Entpacken ohne die Sperre, Ablegen mit ihr
+sp = app.config["CISCO"]["sperre"]
+beim_lesen = []
+
+
+class Strom(io.BytesIO):
+    def read(self, *a):
+        beim_lesen.append(sp.locked())
+        return super().read(*a)
+
+
+unter = []
+fertig = cisco_web.hochladen(CD, "Sperre.raw", Strom(b"x" * 10), sp, lambda f: unter.append((sp.locked(), f)))
+check(fertig == ["Sperre.raw"] and beim_lesen and not any(beim_lesen), f"Lesen ohne Sperre {beim_lesen}")
+check(unter == [(True, ["Sperre.raw"])], f"Ablegen und Firmware-Dokument unter der Sperre {unter}")
+(CD / "Sperre.raw").unlink()
+# Befund 10: ATA Port 2 erscheint als ATA<MAC[2:]>01; angelegt verschwindet die Meldung
+(CD / "gesehen").mkdir(exist_ok=True)
+(CD / "gesehen" / "BBCCDDEEFF01.json").write_text(json.dumps({"datei": "ATABBCCDDEEFF01.cnf.xml", "adresse": "a", "weg": "tftp", "zeit": 5}))
+s, j = api("get", "/api/cisco/gesehen")
+check("BBCCDDEEFF01" not in [x["mac"] for x in j], f"Port 2 des angelegten ATA AABBCCDDEEFF nicht als neu gemeldet {j}")
+print("alle Prüfungen bestanden")

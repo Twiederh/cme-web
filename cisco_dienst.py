@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Dienst „cisco“: TFTP (69) und HTTP (6970) für Cisco-Telefone im LAN.
+
+Liefert Dateien aus CISCO_DIR (Standard /cisco): Telefondateien, Töne, später Firmware.
+Fragt ein Telefon eine unbekannte SEP<MAC>.cnf.xml / ATA<MAC>.cnf.xml an, legt der Dienst
+gesehen/<MAC>.json ab (höchstens einmal je MAC und 60 s); cme-web liest den Ordner.
+
+Lauscht nur auf HOST_IP und antwortet nur Absendern aus privaten Netzen (10/8, 172.16/12,
+192.168/16, 127/8), sonst gar nicht. Protokoll: Weg, Absender, Dateiname, Status, nie Inhalt.
+Aufruf: python3 cisco_dienst.py
+"""
+from __future__ import annotations
+
+import http.server
+import ipaddress
+import json
+import os
+import re
+import socket
+import struct
+import sys
+import threading
+import time
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+NETZE = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"))
+MELDEPAUSE = 60          # Sekunden je MAC zwischen zwei Meldungen
+GESEHEN_MAX = 200        # höchstens so viele Meldungen in gesehen/ (die ältesten fallen weg)
+HTTP_TIMEOUT = 10        # Sekunden je HTTP-Verbindung ohne Daten (sonst hält ein stummer Client einen Faden)
+GERAET = re.compile(r"^(?:SEP|ATA)([0-9A-Fa-f]{12})\.cnf\.xml$")
+TEXT = {".xml": "text/xml"}
+
+
+def erlaubt(adresse: str) -> bool:
+    try:
+        a = ipaddress.ip_address(adresse)
+    except ValueError:
+        return False
+    return any(a in n for n in NETZE)
+
+
+def rechte_abgeben(system=os, uid: int = 10001, gid: int = 10001) -> bool:
+    """Nach dem Binden der Ports (69 braucht root) auf den Benutzer cme (10001) wechseln.
+    Nur als root; sonst nichts tun (Tests, Aufruf ohne root). Scheitert der Wechsel: Fehler."""
+    if system.geteuid() != 0:
+        return False
+    system.setgroups([])
+    system.setgid(gid)
+    system.setuid(uid)
+    return True
+
+
+def _sauber(text: str) -> str:
+    """Namen aus dem Netz für das Protokoll: keine Steuerzeichen, begrenzt"""
+    return "".join(c if c.isprintable() else "?" for c in text)[:120]
+
+
+class Dienst:
+    def __init__(self, ordner: Path, host: str, tftp_port: int = 69, http_port: int = 6970, uhr=time.monotonic, abgeben: bool = True):
+        self.ordner = Path(ordner)
+        self.host = host
+        self.tftp_port = tftp_port
+        self.http_port = http_port
+        self.uhr = uhr
+        self.abgeben = abgeben
+        self.log = lambda zeile: print(zeile, flush=True)
+        self._gemeldet: dict[str, float] = {}
+        self._sperre = threading.Lock()
+        self._laeufe = threading.BoundedSemaphore(32)
+        self._tftp = None
+        self._http = None
+        self._weiter = False
+
+    # ---------------- Dateien ----------------
+
+    def datei(self, name: str) -> Path | None:
+        """Reguläre Datei unter dem Ordner (nach resolve), sonst None; der Ordner gesehen/ wird nicht geliefert"""
+        if not name or "\0" in name:
+            return None
+        wurzel = self.ordner.resolve()
+        try:
+            p = (wurzel / name.lstrip("/")).resolve()
+            rel = p.relative_to(wurzel)
+        except (ValueError, OSError, RuntimeError):
+            return None
+        if rel.parts and rel.parts[0] == "gesehen":
+            return None
+        return p if p.is_file() else None
+
+    def melden(self, name: str, adresse: str, weg: str) -> None:
+        m = GERAET.match(name)
+        if not m:
+            return
+        mac = m.group(1).upper()
+        jetzt = self.uhr()
+        with self._sperre:
+            if jetzt - self._gemeldet.get(mac, -1e9) < MELDEPAUSE:
+                return
+            if len(self._gemeldet) >= GESEHEN_MAX:          # nur die letzte Minute zählt
+                for k in [k for k, t in self._gemeldet.items() if jetzt - t >= MELDEPAUSE]:
+                    del self._gemeldet[k]
+                if len(self._gemeldet) >= 4 * GESEHEN_MAX:  # Flut mit erfundenen MACs: nichts mehr melden
+                    return
+            self._gemeldet[mac] = jetzt
+        ziel = self.ordner / "gesehen"
+        try:
+            ziel.mkdir(parents=True, exist_ok=True)
+            tmp = ziel / f".{mac}.tmp"
+            tmp.write_text(json.dumps({"mac": mac, "datei": name, "adresse": adresse, "weg": weg,
+                                       "zeit": time.strftime("%Y-%m-%dT%H:%M:%S%z")}), encoding="utf-8")
+            os.replace(tmp, ziel / f"{mac}.json")
+            self._aufraeumen(ziel)
+        except OSError as e:
+            self.log(f"cisco: Meldung für {mac} nicht geschrieben ({e.__class__.__name__})")
+
+    def _aufraeumen(self, ziel: Path) -> None:
+        """gesehen/ auf GESEHEN_MAX Meldungen begrenzen, die ältesten (Änderungszeit) zuerst löschen"""
+        with self._sperre:
+            dateien = []
+            for p in ziel.glob("*.json"):
+                try:
+                    dateien.append((p.stat().st_mtime, p.name, p))
+                except OSError:
+                    pass
+            dateien.sort()
+            for _, _, p in dateien[:max(0, len(dateien) - GESEHEN_MAX)]:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+    def _protokoll(self, weg: str, adresse: str, name: str, status: int) -> None:
+        self.log(f"cisco: {weg} {adresse} {_sauber(name)} {status}")
+
+    # ---------------- TFTP ----------------
+
+    def _tftp_schleife(self) -> None:
+        s = self._tftp
+        while self._weiter:
+            try:
+                data, addr = s.recvfrom(2048)
+            except OSError:
+                return
+            if not erlaubt(addr[0]) or len(data) < 4 or struct.unpack("!H", data[:2])[0] != 1:
+                continue
+            teile = data[2:].split(b"\0")
+            name = teile[0].decode(errors="replace")
+            opts = {}
+            for i in range(2, len(teile) - 1, 2):
+                if teile[i]:
+                    opts[teile[i].decode(errors="replace").lower()] = teile[i + 1].decode(errors="replace")
+            if not self._laeufe.acquire(blocking=False):
+                continue
+            threading.Thread(target=self._tftp_senden, args=(name, opts, addr), daemon=True).start()
+
+    def _tftp_senden(self, name: str, opts: dict, addr) -> None:
+        try:
+            t = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                t.bind((self.host, 0))          # Antwort von neuem Port
+                t.settimeout(2)
+                p = self.datei(name)
+                if p is None:
+                    self._protokoll("tftp", addr[0], name, 404)
+                    self.melden(name, addr[0], "tftp")
+                    t.sendto(struct.pack("!HH", 5, 1) + b"File not found\0", addr)
+                    return
+                try:
+                    f = p.open("rb")
+                except OSError:
+                    t.sendto(struct.pack("!HH", 5, 1) + b"File not found\0", addr)
+                    self._protokoll("tftp", addr[0], name, 404)
+                    return
+                with f:
+                    groesse = p.stat().st_size
+                    blk = 512
+                    oack = {}
+                    if "blksize" in opts:
+                        try:
+                            blk = max(8, min(int(opts["blksize"]), 1428))
+                            oack["blksize"] = str(blk)
+                        except ValueError:
+                            pass
+                    if "tsize" in opts:
+                        oack["tsize"] = str(groesse)
+                    if oack:
+                        pkt = struct.pack("!H", 6) + b"".join(
+                            k.encode() + b"\0" + v.encode() + b"\0" for k, v in oack.items())
+                        if not _senden_warten(t, pkt, addr, 0):
+                            self._protokoll("tftp", addr[0], name, 408)
+                            return
+                    n = 1
+                    while True:
+                        chunk = f.read(blk)
+                        if not _senden_warten(t, struct.pack("!HH", 3, n & 0xFFFF) + chunk, addr, n & 0xFFFF):
+                            self._protokoll("tftp", addr[0], name, 408)
+                            return
+                        n += 1
+                        if len(chunk) < blk:
+                            break
+                self._protokoll("tftp", addr[0], name, 200)
+            finally:
+                t.close()
+        except Exception as e:      # ein kaputter Auftrag darf den Dienst nie anhalten
+            self.log(f"cisco: tftp {addr[0]} Fehler {e.__class__.__name__}")
+        finally:
+            self._laeufe.release()
+
+    # ---------------- HTTP ----------------
+
+    def _handler(self):
+        dienst = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            timeout = HTTP_TIMEOUT
+
+            def log_message(self, *a):
+                pass
+
+            def handle(self):
+                if not erlaubt(self.client_address[0]):
+                    return              # keine Antwort
+                super().handle()
+
+            def _antwort(self, kopf: bool):
+                roh = urlsplit(self.path).path
+                name = unquote(roh)
+                p = dienst.datei(name)
+                if p is None:
+                    body = b"Not found\n"
+                    self.send_response(404)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    if not kopf:
+                        self.wfile.write(body)
+                    dienst._protokoll("http", self.client_address[0], name.lstrip("/"), 404)
+                    dienst.melden(name.lstrip("/"), self.client_address[0], "http")
+                    return
+                try:
+                    f = p.open("rb")
+                except OSError:
+                    self.send_error(404)
+                    return
+                with f:
+                    groesse = p.stat().st_size
+                    self.send_response(200)
+                    self.send_header("Content-Type", TEXT.get(p.suffix.lower(), "application/octet-stream"))
+                    self.send_header("Content-Length", str(groesse))
+                    self.end_headers()
+                    if not kopf:
+                        while True:
+                            b = f.read(65536)
+                            if not b:
+                                break
+                            self.wfile.write(b)
+                dienst._protokoll("http", self.client_address[0], name.lstrip("/"), 200)
+
+            def do_GET(self):
+                self._antwort(False)
+
+            def do_HEAD(self):
+                self._antwort(True)
+
+        return H
+
+    # ---------------- Start und Stopp ----------------
+
+    def start(self) -> None:
+        self._weiter = True
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((self.host, self.tftp_port))
+        self.tftp_port = s.getsockname()[1]
+        self._tftp = s
+        http.server.ThreadingHTTPServer.allow_reuse_address = True
+        http.server.ThreadingHTTPServer.daemon_threads = True
+        self._http = http.server.ThreadingHTTPServer((self.host, self.http_port), self._handler())
+        self.http_port = self._http.server_address[1]
+        try:
+            if self.abgeben and rechte_abgeben():
+                self.log("cisco: Rechte auf Benutzer cme abgegeben")
+        except OSError as e:
+            self.log(f"cisco: Wechsel auf Benutzer cme gescheitert ({e.__class__.__name__}), Dienst beendet")
+            sys.exit(1)
+        threading.Thread(target=self._tftp_schleife, daemon=True).start()
+        threading.Thread(target=self._http.serve_forever, daemon=True).start()
+        self.log(f"cisco: gestartet auf {self.host}, TFTP {self.tftp_port}, HTTP {self.http_port}")
+
+    def stop(self) -> None:
+        self._weiter = False
+        if self._http:
+            self._http.shutdown()
+            self._http.server_close()
+        if self._tftp:
+            self._tftp.close()
+
+
+def _senden_warten(t, pkt, addr, ack) -> bool:
+    for _ in range(5):
+        t.sendto(pkt, addr)
+        try:
+            while True:
+                d, a = t.recvfrom(1024)
+                if a[0] == addr[0] and len(d) >= 4 and struct.unpack("!HH", d[:4]) == (4, ack):
+                    return True
+        except socket.timeout:
+            continue
+    return False
+
+
+def main() -> None:
+    host = os.environ.get("HOST_IP", "").strip()
+    if not host:
+        print("cisco: HOST_IP fehlt, der Dienst lauscht nicht auf allen Adressen", file=sys.stderr, flush=True)
+        sys.exit(1)
+    d = Dienst(Path(os.environ.get("CISCO_DIR", "/cisco")), host)
+    d.start()
+    while True:
+        time.sleep(3600)
+
+
+if __name__ == "__main__":
+    main()

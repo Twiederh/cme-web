@@ -34,6 +34,7 @@ from flask import Response, jsonify, request, send_file
 
 import auth
 import domains
+import chat_web
 import praesenz_web
 from db import open_db
 
@@ -273,11 +274,16 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             off ^= {device.lower()}
             _write(signed_off_path, json.dumps(sorted(off)), 0o600)
 
-    def mobile_save(m: dict) -> None:
+    def mobile_save(m: dict, neustart: tuple = ()) -> None:
+        """neustart: Geräte, deren Nummer oder Kennwort sich geändert hat (nur für den Haken CISCO_NEU)"""
+        neu = app.config.get("CISCO_NEU")      # ohne CME von cisco_web.register gesetzt; sonst nie
+        danach = neu(m, neustart) if neu else None     # liefert, was erst nach dem Speichern laufen darf
         db.put("cme-phoneapp-mobile", m)
         write_flexisip_passwd(m)
         write_sip_aliases()
         write_geraete(m)
+        if danach:
+            danach()
 
     # Push-Schlüssel der Apps für den Relay (nur ohne CME, B4): {instanz: schluessel_base64}. Der Relay verschlüsselt
     # damit Name und Nummer des Anrufers für Apps mit cme-enc=1 (push-relay/pushenc.py, GeraeteSchluessel).
@@ -693,7 +699,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     def admin_mobiles():
         return jsonify(ok=True, devices=[{"name": k, "number": v["number"], "set": v.get("set", ""),
                                           "art": v.get("art", "app"),
-                                          "push": bool(v.get("apns", {}).get("token"))}
+                                          "push": bool(v.get("apns", {}).get("token")),
+                                          **({"cisco": v["cisco"]} if v.get("cisco") else {})}
                                          for k, v in sorted(mobiles().items())])
 
     @app.post("/api/phoneapp/mobiles")
@@ -709,15 +716,23 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         art = str(d.get("art") or "app")
         if art not in (("app", "telefon") if ohne_cme else ("app",)):
             raise AppError("Unbekannte Art des Geräts.")
+        cisco = d.get("cisco")
+        if cisco is not None and (art != "telefon" or not app.config.get("CISCO_PRUEFEN")):
+            raise AppError("Unbekannte Art des Geräts." if art != "telefon" and not ohne_cme
+                           else "Cisco-Angaben gibt es nur bei Tischtelefonen.")
         ziel = str(d.get("dn", "")).strip()
         number = app.config["ANLAGE"].device_number(ziel)
         group = app.config["ANLAGE"].prepare_device(ziel)
         with lock:
             m = mobiles()
+            if cisco is not None:
+                cisco = app.config["CISCO_PRUEFEN"](m, name, number, cisco)
             m[name] = {"number": number, "password": new_pw(), "set": time.strftime("%Y-%m-%d %H:%M")}
             if art != "app":
                 m[name]["art"] = art
-            mobile_save(m)
+            if cisco is not None:
+                m[name]["cisco"] = cisco
+            mobile_save(m, (name,) if cisco is not None else ())
         return jsonify(ok=True, name=name, pool=group)
 
     @app.delete("/api/phoneapp/mobiles/<name>")
@@ -758,7 +773,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             old = m[key].get("number", "")
             m[key]["number"] = number
             m[key]["set"] = time.strftime("%Y-%m-%d %H:%M")
-            mobile_save(m)
+            mobile_save(m, (key,))
         print(f"Softphone: {key} von {old} auf {number} umgestellt (Pool {group})", flush=True)
         return jsonify(ok=True, name=key, number=number, pool=group)
 
@@ -864,7 +879,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             m[key]["password"] = new_pw()
             m[key]["set"] = time.strftime("%Y-%m-%d %H:%M")
             m[key].pop("gezeigt", None)
-            mobile_save(m)
+            mobile_save(m, (key,))
         return jsonify(ok=True)
 
     @app.get("/api/phoneapp/mobiles/<name>/zugang")
@@ -1029,6 +1044,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                                      "password": mob["password"]} if mob and mob.get("art") != "telefon" else {}),
                        deskphone={"user": s.get("exec_user", "cmephone"), "password": s.get("exec_password", "")},
                        recording={"available": bool(r), "mode": (r["settings"]().get("mode", "always") if r else "")},
+                       chat=app.config["CHAT_AN"](),
                        **(push_key_info(name) if ohne_cme and mob else {}))
 
     @app.get("/client/v1/calls")
@@ -1307,6 +1323,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         with events_cv:
             events_cv.notify_all()
     app.config["PRAESENZ"].beobachter.append(praesenz_geaendert)
+    chat_web.register(app, db, cfgdir, data, notify_event, queue_push, mobiles, signed_off, demo)
 
     @app.get("/client/v1/events")
     def client_events():
@@ -1335,7 +1352,18 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                            last=max([since, event_seq[0]]), praesenz=pz.stand)
 
     # fuer sharedline.py: Mobilgeraete-Pools anmelden, Passwoerter der Apps pruefen, gehaltene Gespräche melden
-    app.config["PHONEAPP_MOBILE"] = {"prefix": MOBILE_PREFIX, "pools": app_pools, "credentials": device_credentials,
+    def aendern(name: str, fn, neustart: bool = False) -> dict:
+        """Eintrag eines Geräts unter der Sperre ändern: fn(eintrag, alle) darf AppError werfen. Gibt den Namen zurück."""
+        with lock:
+            m = mobiles()
+            key = next((k for k in m if k.lower() == name.lower()), None)
+            if key is None:
+                raise AppError("Unbekanntes Gerät.")
+            fn(m[key], m)
+            mobile_save(m, (key,) if neustart else ())
+            return key
+
+    app.config["PHONEAPP_MOBILE"] = {"mobiles": mobiles, "aendern": aendern, "prefix": MOBILE_PREFIX, "pools": app_pools, "credentials": device_credentials,
                                      "account": mobile_account, "notify_held": notify_held, "app_registered": app_registered,
                                      "notify_event": notify_event}
 

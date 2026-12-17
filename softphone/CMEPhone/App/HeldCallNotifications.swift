@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import CallKit
 @preconcurrency import UserNotifications
 
 /// Mitteilung „Thomas Handy – Gehalten, tippen zum Übernehmen“: Hält ein anderes Gerät der Shared Line ein Gespräch
@@ -17,6 +18,8 @@ final class HeldCallNotifications: NSObject, ObservableObject {
     /// „Anna wartet in der Lobby von team“ (cme-web, Tab Jitsi → Benachrichtigen): Tippen öffnet den Raum
     nonisolated static let lobbyCategory = "JITSI_LOBBY"
     nonisolated static let openAction = "OPEN"
+    /// Neue Nachricht (Chat intern): Daten unter "chat" = {von, id}, thread-id `chat-<von>`
+    nonisolated static let chatCategory = "CHAT"
 
     /// Zuletzt von iOS vergebener Push-Token (hex) – wird bei jeder Einstellungs-Aktualisierung an cme-web gemeldet.
     private(set) var token = ""
@@ -38,7 +41,8 @@ final class HeldCallNotifications: NSObject, ObservableObject {
             UNNotificationCategory(identifier: Self.category, actions: [take], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: Self.lobbyCategory,
                                    actions: [UNNotificationAction(identifier: Self.openAction, title: "Raum öffnen", options: [.foreground])],
-                                   intentIdentifiers: [], options: [])
+                                   intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: Self.chatCategory, actions: [], intentIdentifiers: [], options: [])
         ])
         center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
         application.registerForRemoteNotifications()
@@ -144,6 +148,26 @@ extension HeldCallNotifications: UNUserNotificationCenterDelegate {
         if let h = Self.held(from: info) {
             Task { @MainActor in HeldCallNotifications.shared.remember(h) }
         }
+        if notification.request.content.categoryIdentifier == Self.chatCategory {
+            // Eine Nachricht darf nie die Audio-Sitzung anfassen: nur Anzeige, Ton nur ohne Gespräch
+            let von = ChatModell.normal((info["chat"] as? [String: Any])?["von"] as? String ?? "")
+            let box = HandlerBox(completionHandler)
+            Task { @MainActor in
+                let chat = ChatModell.shared
+                if chat.aktiv, !von.isEmpty, chat.offen == von {
+                    // Unterhaltung ist offen: nichts zeigen, als gelesen melden (sobald die Nachricht geladen ist)
+                    Task { @MainActor in
+                        _ = await chat.aktualisieren()
+                        chat.gelesen(mit: von)
+                    }
+                    box.handler([])
+                } else {
+                    Task { await chat.aktualisieren() }
+                    box.handler(Self.imGespraech ? [.banner, .list] : [.banner, .sound, .list])
+                }
+            }
+            return
+        }
         completionHandler([.banner, .sound, .list])
     }
 
@@ -156,6 +180,11 @@ extension HeldCallNotifications: UNUserNotificationCenterDelegate {
            let h = Self.held(from: content.userInfo) {
             Task { @MainActor in HeldCallNotifications.shared.takeOver(h) }
         }
+        if content.categoryIdentifier == HeldCallNotifications.chatCategory,
+           action == UNNotificationDefaultActionIdentifier,
+           let von = (content.userInfo["chat"] as? [String: Any])?["von"] as? String, !von.isEmpty {
+            Task { @MainActor in ChatNavigation.shared.oeffnen(von) }
+        }
         if content.categoryIdentifier == HeldCallNotifications.lobbyCategory,
            action == HeldCallNotifications.openAction || action == UNNotificationDefaultActionIdentifier,
            let s = (content.userInfo["lobby"] as? [String: Any])?["url"] as? String,
@@ -164,4 +193,18 @@ extension HeldCallNotifications: UNUserNotificationCenterDelegate {
         }
         completionHandler()
     }
+}
+
+/// Läuft ein Gespräch (CallKit, also auch ein fremdes, oder die App selbst)? Dann gibt es für Nachrichten
+/// kein Geräusch.
+extension HeldCallNotifications {
+    @MainActor static var imGespraech: Bool {
+        !SIPManager.shared.calls.isEmpty || CXCallObserver().calls.contains { !$0.hasEnded }
+    }
+}
+
+/// Der Abschluss-Handler von UserNotifications ist nicht Sendable, darf aber auf dem Hauptthread aufgerufen werden.
+private final class HandlerBox: @unchecked Sendable {
+    let handler: (UNNotificationPresentationOptions) -> Void
+    init(_ h: @escaping (UNNotificationPresentationOptions) -> Void) { handler = h }
 }

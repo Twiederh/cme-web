@@ -1,0 +1,280 @@
+import SwiftUI
+import UIKit
+
+/// Einsprung aus Kollegen, Anrufliste und Mitteilung: Unterhaltung öffnen und auf den Tab „Nachrichten“ wechseln.
+@MainActor
+final class ChatNavigation: ObservableObject {
+    static let shared = ChatNavigation()
+    /// zählt jede Anforderung, damit ContentView auch beim erneuten Öffnen derselben Nummer wechselt
+    @Published private(set) var anforderungen = 0
+    /// Unterhaltung, die geöffnet werden soll, aber deren Tab noch fehlt (Kaltstart: `chat.an` wird erst nach
+    /// /client/v1/info wahr). ContentView löscht sie, sobald auf den Tab gewechselt wurde.
+    @Published private(set) var ausstehend: String?
+
+    func oeffnen(_ roh: String) {
+        let nummer = ChatModell.normal(roh)   // +49…/0049… aus Kollegen, Anrufliste, Mitteilung
+        guard !nummer.isEmpty else { return }
+        ChatModell.shared.offen = nummer
+        ausstehend = nummer
+        anforderungen += 1
+    }
+
+    func erledigt() { ausstehend = nil }
+}
+
+/// Tab „Nachrichten“: Unterhaltungen der Anschlussnummer (cme-web /client/v1/chat).
+/// Der Long-Poll läuft nur, solange der Tab sichtbar und die App im Vordergrund ist (`aktiv`).
+/// Der Text steht nie im Protokoll.
+struct NachrichtenView: View {
+    let aktiv: Bool
+    @ObservedObject private var chat = ChatModell.shared
+    @EnvironmentObject private var settings: PhoneSettings
+    @State private var pfad: [String] = []
+    @State private var neu = false
+
+    var body: some View {
+        NavigationStack(path: $pfad) {
+            Group {
+                if !settings.hasCmeWeb {
+                    platzhalter("Keine Verbindung zu cme-web eingerichtet.")
+                } else if chat.unterhaltungen.isEmpty {
+                    platzhalter(chat.fehler ?? "Keine Nachrichten")
+                } else {
+                    List {
+                        if let f = chat.fehler { Text(f).font(.caption).foregroundStyle(.red) }
+                        ForEach(chat.unterhaltungen) { u in
+                            NavigationLink(value: u.nummer) { UnterhaltungZeile(u: u) }
+                        }
+                    }
+                    .listStyle(.plain)
+                }
+            }
+            .navigationTitle("Nachrichten")
+            .navigationDestination(for: String.self) { UnterhaltungAnsicht(nummer: $0, aktiv: aktiv) }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { neu = true } label: { Image(systemName: "square.and.pencil") }
+                        .accessibilityLabel("Neue Nachricht")
+                        .disabled(!settings.hasCmeWeb)
+                }
+            }
+            .refreshable { await chat.aktualisieren() }
+            .sheet(isPresented: $neu) { ZielAuswahl { nr in neu = false; pfad = [nr] } }
+        }
+        // offene Unterhaltung <-> Navigationspfad
+        .onChange(of: chat.offen, initial: true) { _, nr in
+            if let nr { if pfad != [nr] { pfad = [nr] } } else if !pfad.isEmpty { pfad = [] }
+        }
+        .onChange(of: pfad) { _, p in if chat.offen != p.last { chat.offen = p.last } }
+        .onChange(of: aktiv, initial: true) { _, a in
+            chat.aktiv = a
+            if a { Task { await chat.aktualisieren(); await chat.zieleLaden() } }
+        }
+        .task(id: aktiv) { if aktiv { await schleife() } }
+    }
+
+    private func platzhalter(_ text: String) -> some View {
+        Text(text).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity, maxHeight: .infinity).padding()
+    }
+
+    /// Long-Poll: fragt nur `events` ab (lesend). Ein Ereignis `chat` (ohne Text) löst das Holen der Nachrichten
+    /// aus. Sofortige leere Antworten warten 2 s, damit nie eine Dauerabfrage entsteht.
+    private func schleife() async {
+        var since = 0
+        var ext = ""
+        var fehler = 0
+        while !Task.isCancelled {
+            let s = PhoneSettings.shared
+            let jetzt = s.extensionNumber.trimmingCharacters(in: .whitespaces)
+            if jetzt != ext { ext = jetzt; since = 0 }
+            guard s.hasCmeWeb, !ext.isEmpty, chat.an else {
+                try? await Task.sleep(for: .seconds(30)); continue
+            }
+            do {
+                let beginn = Date()
+                let r = try await ClientAPI.events(ext: ext, since: since, wait: since == 0 ? 0 : 25)
+                since = max(r.last, 1)
+                fehler = 0
+                if r.events.contains(where: { $0.type == "chat" }) || chat.fehler != nil {
+                    await chat.aktualisieren()
+                }
+                if r.events.isEmpty, Date().timeIntervalSince(beginn) < 1 {
+                    try? await Task.sleep(for: .seconds(2))
+                }
+            } catch {
+                if Task.isCancelled { break }
+                fehler += 1
+                try? await Task.sleep(for: .seconds(min(60, 5 * fehler)))
+            }
+        }
+    }
+}
+
+private func kurzeZeit(_ d: Date) -> String {
+    if Calendar.current.isDateInToday(d) { return d.formatted(date: .omitted, time: .shortened) }
+    if Calendar.current.isDateInYesterday(d) { return "gestern" }
+    return d.formatted(.dateTime.day().month(.twoDigits))
+}
+
+private struct UnterhaltungZeile: View {
+    let u: Unterhaltung
+
+    var body: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(u.anzeigename).lineLimit(1).fontWeight(u.ungelesen > 0 ? .semibold : .regular)
+                Text(u.letzte.text).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Text(kurzeZeit(u.letzte.datum)).font(.caption).foregroundStyle(.secondary)
+            if u.ungelesen > 0 {
+                Text("\(u.ungelesen)").font(.caption2.bold()).foregroundStyle(.white)
+                    .padding(.horizontal, 6).padding(.vertical, 1).background(Capsule().fill(Color.blue))
+            }
+        }
+    }
+}
+
+private struct ZielAuswahl: View {
+    @ObservedObject private var chat = ChatModell.shared
+    @Environment(\.dismiss) private var dismiss
+    let gewaehlt: (String) -> Void
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if chat.ziele.isEmpty {
+                    Text(chat.zieleFehler ?? "Keine Anschlüsse mit App").font(.callout).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List(chat.ziele) { z in
+                        Button { gewaehlt(z.nummer) } label: {
+                            HStack {
+                                Text(z.anzeigename).lineLimit(1)
+                                Spacer()
+                                Text(z.anzeige).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .foregroundStyle(.primary)
+                    }
+                }
+            }
+            .navigationTitle("Neue Nachricht an …")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Abbrechen") { dismiss() } } }
+        }
+        .onAppear { Task { await chat.zieleLaden() } }
+    }
+}
+
+private struct UnterhaltungAnsicht: View {
+    let nummer: String
+    let aktiv: Bool
+    @ObservedObject private var chat = ChatModell.shared
+    @State private var text = ""
+
+    private var verlauf: [ChatNachricht] { chat.nachrichten(mit: nummer) }
+    private var ungelesen: Int { verlauf.filter { $0.von == nummer && $0.gelesen == nil }.count }
+    private var laenge: Int { ChatModell.laenge(text) }
+    private var kannSenden: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && laenge <= ChatModell.maxZeichen && !chat.sendet
+    }
+    private var titel: String {
+        let n = chat.name(von: nummer)
+        return n.isEmpty ? chat.anzeige(von: nummer) : n
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(verlauf) { m in Blase(m: m, eigene: m.von != nummer).id(m.id) }
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                }
+                .onAppear { if let l = verlauf.last { proxy.scrollTo(l.id, anchor: .bottom) } }
+                .onChange(of: verlauf.last?.id) { _, id in if let id { withAnimation { proxy.scrollTo(id, anchor: .bottom) } } }
+            }
+            Divider()
+            if let f = chat.fehler { meldung(f) }
+            if let f = chat.sendeFehler { meldung(f) }
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField("Nachricht", text: $text, axis: .vertical)
+                    .lineLimit(1...5)
+                    .textFieldStyle(.roundedBorder)
+                    .onChange(of: text) { chat.sendeFehlerLoeschen() }
+                Button(action: senden) { Image(systemName: "arrow.up.circle.fill").font(.title2) }
+                    .disabled(!kannSenden)
+                    .accessibilityLabel("Senden")
+            }
+            .padding(.horizontal, 12).padding(.top, 8)
+            if laenge >= 1800 {
+                Text("\(laenge)/\(ChatModell.maxZeichen)").font(.caption2)
+                    .foregroundStyle(laenge > ChatModell.maxZeichen ? .red : .secondary)
+            }
+            Color.clear.frame(height: 6)
+        }
+        .navigationTitle(titel)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { anrufen() } label: { Image(systemName: "phone.fill") }.accessibilityLabel("Anrufen")
+            }
+        }
+        .onAppear { if aktiv { chat.gelesen(mit: nummer) } }
+        .onChange(of: aktiv) { _, a in if a { chat.gelesen(mit: nummer) } }
+        // Neue Nachrichten der offenen Unterhaltung sofort als gelesen melden
+        .onChange(of: ungelesen) { _, n in if n > 0, aktiv { chat.gelesen(mit: nummer) } }
+    }
+
+    private func meldung(_ t: String) -> some View {
+        Text(t).font(.caption).foregroundStyle(.red).lineLimit(2).padding(.horizontal, 12).padding(.top, 4)
+    }
+
+    private func senden() {
+        guard kannSenden else { return }
+        let t = text
+        Task { @MainActor in
+            if await chat.senden(an: nummer, text: t) { text = "" }
+        }
+    }
+
+    /// Wie das Wahlfeld: über CallKit; ContentView wechselt dabei auf den Tab Telefon
+    private func anrufen() {
+        let n = DialInput.digits(nummer)
+        guard DialInput.isDialable(n) else { return }
+        CallKitProvider.shared.startOutgoing(number: n, video: false)
+    }
+}
+
+private struct Blase: View {
+    let m: ChatNachricht
+    let eigene: Bool
+
+    var body: some View {
+        HStack {
+            if eigene { Spacer(minLength: 50) }
+            VStack(alignment: eigene ? .trailing : .leading, spacing: 1) {
+                Text(m.text).textSelection(.enabled)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(eigene ? Color.blue.opacity(0.25) : Color.primary.opacity(0.1)))
+                HStack(spacing: 3) {
+                    Text(m.datum.formatted(date: .omitted, time: .shortened))
+                    if eigene { status }
+                }
+                .font(.caption2).foregroundStyle(.secondary)
+            }
+            if !eigene { Spacer(minLength: 50) }
+        }
+    }
+
+    @ViewBuilder private var status: some View {
+        switch m.status {
+        case .gesendet: Text("✓").accessibilityLabel("Gesendet")
+        case .zugestellt: Text("✓✓").accessibilityLabel("Zugestellt")
+        case .gelesen: Text("✓✓").foregroundStyle(.blue).accessibilityLabel("Gelesen")
+        }
+    }
+}

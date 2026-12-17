@@ -79,9 +79,11 @@ class AmtSperre:
 
 class Halten:
     def __init__(self, ami, melden: Callable, domain: str, host: str, warten: float = WARTEN,
-                 uhr: Callable = time.monotonic, klingeln: Callable[[], bool] = lambda: True, auch: Lampe | None = None):
+                 uhr: Callable = time.monotonic, klingeln: Callable[[], bool] = lambda: True, auch: Lampe | None = None,
+                 ohne: Callable[[str], list[str]] = lambda nummer: []):
         self.ami, self.melden, self.domain, self.warten, self.uhr = ami, melden, domain, warten, uhr
         self.klingeln = klingeln                    # sollen die Tischtelefone klingeln? (Tab Anlage)
+        self.ohne = ohne                            # Nummer -> Cisco-Telefone mit dialog-Abo, klingeln beim Hinweis nicht
         self.auch = auch                            # bekommt jedes Ereignis mit
         self.kamailio = f"{host}:5064"
         self.sperre = AmtSperre(ami)
@@ -175,11 +177,21 @@ class Halten:
             self.rufe[kennung] = Ruf(g, self.uhr())
         # Die Call-ID bestimmt das Gerät. Mit Zeichen, die hier eine Bedeutung haben, bleibt sie weg.
         call_id = g.dlg["call_id"] if re.fullmatch(r"[\w.@:+-]+", g.dlg["call_id"], re.A) else "unbekannt"
+        variablen = f"ANLAGE_NR={g.nummer},HALTER={g.kanal},PJSIP_HEADER(add,X-CME-Call)={call_id}"
+        # Cisco-Telefone mit Leitungsanzeige sehen das gehaltene Gespräch schon (Forts.): Kamailio lässt sie aus.
+        # Namen nur aus Buchstaben und Ziffern, alles andere könnte Variablen oder Kopfzeilen einschleusen.
+        try:
+            ohne = [n for n in self.ohne(g.nummer) if re.fullmatch(r"[A-Za-z0-9]+", n or "", re.A)]
+        except Exception as e:  # noqa: BLE001   dann klingeln sie eben wie bisher
+            print(f"Halten: Leitungsanzeige unbekannt ({type(e).__name__})", flush=True)
+            ohne = []
+        if ohne:
+            variablen += f",PJSIP_HEADER(add,X-CME-Ohne)={';'.join(ohne)}"
         # Der Timeout ist nur die Absicherung, faellig() beendet den Anruf vorher
         self.ami.action("Originate", Channel=f"PJSIP/{g.nummer}@kamailio", ChannelId=kennung, Async="true",
                         Context="hinweis-ruf", Exten="s", Priority="1", Timeout=str(int(RUFDAUER * 1000) + 5000),
                         CallerID=f'"Gehalten: {text(wer)}" <*8>',
-                        Variable=f"ANLAGE_NR={g.nummer},HALTER={g.kanal},PJSIP_HEADER(add,X-CME-Call)={call_id}")
+                        Variable=variablen)
 
     def _ruf_beenden(self, nummer: str) -> None:
         with self.lock:

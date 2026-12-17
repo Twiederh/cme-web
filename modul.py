@@ -1,7 +1,7 @@
 """
 modul.py - Module der Anlage ein- und ausschalten (Betrieb ohne CME)
 
-Module ohne Container (voicemail, ansagemenue, konferenzen, telefonbuch) stehen im DB-Dokument module als {"aus": [...]},
+Module ohne Container (voicemail, ansagemenue, konferenzen, telefonbuch, chat) stehen im DB-Dokument module als {"aus": [...]},
 Standard an. „Aus“ filtert die Daten vor dem Wählplan (fuer_waehlplan), die Daten selbst bleiben. Module mit Container
 (sprache, aufzeichnung, abschrift = agent.MODULE) schaltet der Dienste-Agent; cme-web merkt sich seinen Stand in
 container_an (beim Start, bei jedem GET /api/module und nach jedem Schalten). Fehlt der Stand noch, gelten sie wie in B1
@@ -37,9 +37,11 @@ MODULE: dict[str, dict] = {
     "ansagemenue": _modul("Ansagemenü", False, hinweis="Ansagen je Menü unter 1 MB"),
     "konferenzen": _modul("Konferenzräume", False, hinweis="Rechenzeit je Teilnehmer"),
     "telefonbuch": _modul("Telefonbuch", False),
+    "chat": _modul("Chat", False, hinweis="Nachrichten zwischen den Apps"),
     "sprache": _modul("Spracherkennung", True, 300, 150),
     "aufzeichnung": _modul("Aufzeichnung", True, 100, 0, "etwa 0,5 MB je Gesprächsminute"),
     "abschrift": _modul("Abschrift", True, 1500, 3000, "2 Prozessorkerne"),
+    "cisco": _modul("Cisco-Telefone", True, 50, 50, "TFTP/HTTP für Cisco-Telefone im LAN (Ports 69, 6970)"),
 }
 INTERN = tuple(k for k, m in MODULE.items() if not m["container"])
 CONTAINER = tuple(k for k, m in MODULE.items() if m["container"])

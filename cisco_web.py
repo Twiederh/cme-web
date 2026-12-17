@@ -1,0 +1,427 @@
+"""Cisco-Telefone in der Anlage ohne CME: Gerätedaten, Telefondateien, Neustart, gesehene Geräte.
+
+Nur mit ANLAGE=asterisk (anlage_asterisk.register). phoneapp.py kennt kein Cisco und ruft nur die Haken
+`CISCO_PRUEFEN` (Prüfung beim Anlegen) und `CISCO_NEU` (nach jeder Änderung der Geräte), die hier gesetzt werden."""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import re
+import shutil
+import stat
+import tempfile
+import threading
+import time
+import zipfile
+from pathlib import Path
+
+from flask import jsonify, request
+
+import cisco_geraete
+import modul
+from phoneapp import AppError
+
+ASYNC = True            # Neustarts der Telefone im eigenen Thread (der Test schaltet das ab)
+INTERVALL = 60          # Sekunden zwischen zwei Abgleichen der Dateien
+MAX_HOCHLADEN = 400 * 1024 * 1024     # Größe der Anfrage (ZIP oder Datei)
+MAX_ENTPACKT = 300 * 1024 * 1024      # entpackt, Summe aller Dateien
+MAX_EINTRAEGE = 5000
+ENDUNGEN = (".loads", ".sgn", ".zz", ".raw", ".xml", ".png", ".jpg", ".tar")
+# diese Dateien schreibt cme-web selbst oder der Dienst: nie durch Hochladen ersetzen
+GESCHUETZT = ("dialplan.xml", "softkey_cme.xml", "sip_germany/g3-tones.xml")
+FIRMWARE_MODELL = (("sip88xx", "8845"), ("sip8845", "8845"), ("sip6901", "6901"), ("ata192", "ata"))
+
+
+def pfad_pruefen(name: str) -> tuple[str, ...]:
+    """Teile des relativen Pfads einer hochgeladenen Datei, sonst ValueError. Keine absoluten Pfade, kein `..`,
+    nur zulässige Endungen, keine Dateien, die cme-web oder der Dienst selbst schreiben."""
+    if not name or "\0" in name or "\\" in name or name.startswith("/") or re.match(r"^[A-Za-z]:", name):
+        raise ValueError(name)
+    teile = tuple(name.split("/"))
+    if len(teile) > 5 or any(t in ("", ".", "..") or t.startswith(".") for t in teile):
+        raise ValueError(name)
+    if not teile[-1].lower().endswith(ENDUNGEN) or any(re.search(r"[*?\[\]]", t) for t in teile):
+        raise ValueError(name)
+    low = "/".join(teile).lower()
+    if teile[0].lower() == "gesehen" or low in GESCHUETZT \
+            or (len(teile) == 1 and low.endswith(".cnf.xml") and low.startswith(("sep", "ata"))):
+        raise ValueError(name)
+    return teile
+
+
+def hochladen(ordner: Path, name: str, stream, sperre=None, fertig_fn=None) -> list[str]:
+    """Legt eine Einzeldatei oder den Inhalt eines ZIP unter `ordner` ab. Alles oder nichts: zuerst in einen
+    Ordner im selben Dateisystem, dann umbenennen. Gibt die abgelegten relativen Pfade zurück.
+
+    Entpackt wird ohne `sperre` (bis 300 MB dauern; sonst warteten Gerätänderungen und damit phoneapp); nur die
+    Prüfung der Ziele, das Umbenennen und `fertig_fn(fertig)` (Firmware-Dokument) laufen unter der Sperre."""
+    ordner.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=".hochladen-", dir=str(ordner)))
+    try:
+        dateien: list[tuple[tuple[str, ...], Path]] = []
+        if name.lower().endswith(".zip"):
+            try:
+                z = zipfile.ZipFile(stream)
+            except (zipfile.BadZipFile, OSError):
+                raise AppError("Kein gültiges ZIP.") from None
+            with z:
+                infos = [i for i in z.infolist() if not i.is_dir()]
+                if len(infos) > MAX_EINTRAEGE:
+                    raise AppError("ZIP hat zu viele Dateien.")
+                for i in infos:
+                    try:
+                        teile = pfad_pruefen(i.filename)
+                    except ValueError:
+                        raise AppError(f"Unzulässige Datei im ZIP: {i.filename[:80]}") from None
+                    if stat.S_IFMT(i.external_attr >> 16) not in (0, stat.S_IFREG) or i.flag_bits & 1:
+                        raise AppError(f"Unzulässige Datei im ZIP: {i.filename[:80]}")
+                if sum(i.file_size for i in infos) > MAX_ENTPACKT:
+                    raise AppError("ZIP zu groß: entpackt höchstens 300 MB.")
+                rest = MAX_ENTPACKT
+                for n, i in enumerate(infos):
+                    teile = pfad_pruefen(i.filename)
+                    ziel = stage / f"{n}.teil"
+                    with z.open(i) as quelle, open(ziel, "wb") as f:
+                        while True:
+                            block = quelle.read(1 << 20)
+                            if not block:
+                                break
+                            rest -= len(block)
+                            if rest < 0:
+                                raise AppError("ZIP zu groß: entpackt höchstens 300 MB.")
+                            f.write(block)
+                    dateien.append((teile, ziel))
+        else:
+            try:
+                teile = pfad_pruefen(name)
+            except ValueError:
+                raise AppError(f"Unzulässige Datei: {name[:80]}") from None
+            if len(teile) != 1:
+                raise AppError(f"Unzulässige Datei: {name[:80]}")
+            ziel = stage / "0.teil"
+            with open(ziel, "wb") as f:
+                shutil.copyfileobj(stream, f, 1 << 20)
+            dateien.append((teile, ziel))
+        ziele = [(teile, quelle, ordner.joinpath(*teile)) for teile, quelle in dateien]
+        for _, quelle, _ in ziele:
+            os.chmod(quelle, 0o644)
+        with sperre or contextlib.nullcontext():
+            for teile, quelle, endziel in ziele:     # vorher: keine Datei wo ein Ordner hin soll und umgekehrt
+                kette = [endziel, *endziel.parents]
+                for q in kette[:kette.index(ordner)]:
+                    if q.is_symlink() or (q.exists() and q != endziel and not q.is_dir()) \
+                            or (q == endziel and q.exists() and not q.is_file()):
+                        raise AppError(f"Unzulässige Datei: {'/'.join(teile)[:80]}")
+            fertig = []
+            try:
+                for teile, quelle, endziel in ziele:
+                    endziel.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(quelle, endziel)
+                    fertig.append("/".join(teile))
+            except OSError as e:
+                print(f"Cisco: Hochladen teilweise abgelegt ({type(e).__name__})", flush=True)
+                raise AppError(f"Teilweise abgelegt ({len(fertig)} von {len(ziele)} Dateien), der Rest ließ sich nicht ablegen.") from None
+            if fertig_fn:
+                fertig_fn(fertig)
+        return fertig
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def firmware_modell(datei: str) -> str | None:
+    low = datei.lower()
+    for anfang, modell in FIRMWARE_MODELL:
+        if low.startswith(anfang):
+            return modell
+    return None
+
+
+def cisco_dir() -> Path:
+    return Path(os.environ.get("CISCO_DIR", "/cisco"))
+
+
+def pruefen(m: dict, name: str, number: str, cisco) -> dict:
+    """Prüft die Angaben `cisco` eines Geräts (Name `name` ist noch nicht in `m` oder wird ersetzt)."""
+    if not isinstance(cisco, dict):
+        raise AppError("Cisco-Angaben fehlen.")
+    modell = str(cisco.get("modell", "")).strip()
+    if modell not in cisco_geraete.MODELLE:
+        raise AppError("Modell: 8845, 6901 oder ata.")
+    try:
+        mac = cisco_geraete.normal_mac(cisco.get("mac"))
+    except ValueError as e:
+        raise AppError(str(e)) from None
+    neu = {"modell": modell, "mac": mac}
+    if modell == "ata":
+        try:
+            port = int(cisco.get("port") or 1)
+        except (TypeError, ValueError):
+            port = 0
+        if port not in (1, 2):
+            raise AppError("Port: 1 oder 2.")
+        neu["port"] = port
+    datei = cisco_geraete.dateiname(modell, mac, neu.get("port", 1))
+    for k, v in m.items():
+        c = v.get("cisco")
+        if c and k.lower() != name.lower() \
+                and cisco_geraete.dateiname(c["modell"], c["mac"], c.get("port") or 1) == datei:
+            raise AppError("Diese MAC gibt es schon.")
+    neu["leitungen"] = [{"nummer": str(number)}]
+    return neu
+
+
+def register(app, an) -> dict:
+    db = an.db
+    sperre = threading.Lock()
+    zustand = {"letzter_fehler": ""}
+
+    def agent():
+        f = app.config.get("SHAREDLINE_AGENT")
+        return f() if f else None
+
+    def anzeige_fn():
+        namen = {str(n["number"]): n["name"] for n in an.numbers()}
+        return lambda nr: namen.get(str(nr), "")
+
+    def firmware() -> dict:
+        """{modell: Name ohne .loads oder None}; nur, was als Datei noch da ist"""
+        doc = db.get("cisco", {}).get("firmware", {})
+        ordner = cisco_dir()
+        return {k: (doc.get(k) if doc.get(k) and (ordner / f"{doc[k]}.loads").is_file() else None)
+                for k in cisco_geraete.MODELLE}
+
+    def intern() -> list[str]:
+        """Alle internen Nummern der Anlage (Wählplan der Telefone: eine Nummer, die Anfang einer anderen ist, wartet)"""
+        d = an.daten()
+        return [str(x) for x in ([a["nummer"] for a in d.anschluesse] + [g["nummer"] for g in d.gruppen]
+                                 + [m["number"] for m in d.menues] + [r["number"] for r in d.konferenzen])]
+
+    def dateien_neu(m: dict | None = None) -> None:
+        """Schreibt die Telefondateien neu. Ohne `m` liest es die Geräte erst unter der Sperre: Der Abgleich alle
+        60 s überschreibt so nie eine frische Datei mit einem älteren Stand (Nummer, Kennwort)."""
+        ordner = cisco_dir()
+        with sperre:
+            if m is None:
+                m = app.config["PHONEAPP_MOBILE"]["mobiles"]()
+            if not any(v.get("cisco") for v in m.values()) and not ordner.exists():
+                return
+            try:
+                cisco_geraete.schreiben(
+                    ordner, m, anzeige_fn(),
+                    {"host": os.environ.get("VM_HOST_IP", "").strip(), "tz": os.environ.get("TZ", ""),
+                     "firmware": firmware()}, intern())
+                zustand["letzter_fehler"] = ""
+            except (OSError, KeyError, ValueError) as e:
+                meldung = type(e).__name__
+                if meldung != zustand["letzter_fehler"]:
+                    print(f"Cisco: Telefondateien nicht geschrieben ({meldung})", flush=True)
+                zustand["letzter_fehler"] = meldung
+
+    def neustarten(namen: list[str]) -> None:
+        a = agent()
+        if a is None:
+            return
+        for n in namen:
+            try:
+                a.neustart(n)
+            except Exception as e:  # noqa: BLE001
+                print(f"Cisco: Neustart von {n} gescheitert ({type(e).__name__})", flush=True)
+
+    def neu(m: dict, neustart=()):
+        """Haken von phoneapp.mobile_save (vor dem Speichern): Nummer der Leitung angleichen. Gibt die Funktion zurück,
+        die nach dem Speichern die Dateien schreibt (aus dem gespeicherten Stand, unter der Sperre) und die Telefone
+        mit geänderter Nummer oder geändertem Kennwort neu starten lässt. Ein Fehler hier verhindert nie das Speichern."""
+        try:
+            for v in m.values():
+                c = v.get("cisco")
+                if c:
+                    c["leitungen"] = [{"nummer": str(v["number"])}] + list(c.get("leitungen") or [])[1:]
+            namen = [n for n in neustart if (m.get(n) or {}).get("cisco")]
+        except Exception as e:  # noqa: BLE001
+            print(f"Cisco: Telefondateien nicht geschrieben ({type(e).__name__})", flush=True)
+            return None
+
+        def danach() -> None:
+            try:
+                dateien_neu()
+            except Exception as e:  # noqa: BLE001
+                print(f"Cisco: Telefondateien nicht geschrieben ({type(e).__name__})", flush=True)
+            if not namen:
+                return
+            try:
+                if ASYNC:
+                    threading.Thread(target=neustarten, args=(namen,), daemon=True, name="cisco-neustart").start()
+                else:
+                    neustarten(namen)
+            except Exception as e:  # noqa: BLE001
+                print(f"Cisco: Neustart gescheitert ({type(e).__name__})", flush=True)
+        return danach
+
+    app.config["MAX_CONTENT_LENGTH"] = max(app.config.get("MAX_CONTENT_LENGTH") or 0, MAX_HOCHLADEN)
+    app.config["CISCO_PRUEFEN"] = pruefen
+    app.config["CISCO_NEU"] = neu
+    app.config["CISCO"] = {"dateien_neu": dateien_neu, "sperre": sperre}
+
+    def mobil():
+        return app.config["PHONEAPP_MOBILE"]
+
+    @app.post("/api/cisco/uebernehmen")
+    def cisco_uebernehmen():
+        d = request.get_json(force=True) or {}
+        name = str(d.get("name", "")).strip()
+
+        def aendern(e: dict, alle: dict) -> None:
+            if e.get("art") != "telefon":
+                raise AppError("Nur Tischtelefone können Cisco-Telefone sein.")
+            e["cisco"] = pruefen(alle, name, e["number"], {k: d.get(k) for k in ("modell", "mac", "port")})
+
+        key = mobil()["aendern"](name, aendern, neustart=True)
+        return jsonify(ok=True, name=key)
+
+    @app.post("/api/cisco/neustart/<name>")
+    def cisco_neustart(name):
+        e = next((v for k, v in mobil()["mobiles"]().items() if k.lower() == name.lower()), None)
+        if e is None:
+            raise AppError("Unbekanntes Gerät.")
+        if not e.get("cisco"):
+            raise AppError("Das ist kein Cisco-Telefon.")
+        a = agent()
+        gesendet = False
+        if a is not None:
+            try:
+                gesendet = bool(a.neustart(next(k for k in mobil()["mobiles"]() if k.lower() == name.lower())))
+            except Exception as ex:  # noqa: BLE001
+                print(f"Cisco: Neustart von {name} gescheitert ({type(ex).__name__})", flush=True)
+        return jsonify(ok=True, gesendet=gesendet)
+
+    def angelegt() -> set[str]:
+        s = set()
+        for v in mobil()["mobiles"]().values():
+            c = v.get("cisco")
+            if c:
+                s.add(c["mac"])
+                if c.get("modell") == "ata" and int(c.get("port") or 1) == 2:   # Port 2 meldet ATA<MAC[2:]>01
+                    s.add(c["mac"][2:] + "01")
+        return s
+
+    def ausgeblendet() -> set[str]:
+        return set(db.get("cisco", {}).get("ausgeblendet", []))
+
+    @app.get("/api/cisco/gesehen")
+    def cisco_gesehen():
+        ordner = cisco_dir() / "gesehen"
+        weg = angelegt() | ausgeblendet()
+        aus = []
+        try:
+            dateien = sorted(ordner.glob("*.json"))
+        except OSError:
+            dateien = []
+        for p in dateien:
+            try:
+                mac = cisco_geraete.normal_mac(p.stem)
+                if mac in weg:
+                    continue
+                j = json.loads(p.read_text(encoding="utf-8"))
+                zeit = j.get("zeit") or int(p.stat().st_mtime)
+            except (ValueError, OSError):
+                continue
+            if not isinstance(j, dict):
+                continue
+            aus.append({"mac": mac, "datei": str(j.get("datei", ""))[:80], "adresse": str(j.get("adresse", ""))[:64],
+                        "weg": str(j.get("weg", ""))[:16], "zeit": zeit})
+        return jsonify(aus)
+
+    @app.post("/api/cisco/gesehen/<mac>/ausblenden")
+    def cisco_ausblenden(mac):
+        try:
+            m = cisco_geraete.normal_mac(mac)
+        except ValueError as e:
+            raise AppError(str(e)) from None
+        with sperre:
+            doc = db.get("cisco", {})
+            liste = sorted(set(doc.get("ausgeblendet", [])) | {m})
+            doc["ausgeblendet"] = liste
+            db.put("cisco", doc)
+        return jsonify(ok=True)
+
+    def zaehler() -> dict:
+        ordner = cisco_dir()
+        try:
+            ton = sum(1 for p in ordner.glob("*.raw") if p.is_file())
+            bild = sum(1 for p in (ordner / "Desktops").rglob("*")
+                       if p.is_file() and p.suffix.lower() in (".png", ".jpg")
+                       and not p.stem.lower().endswith("-tn"))
+        except OSError:
+            ton = bild = 0
+        return {"klingeltoene": ton, "hintergruende": bild}
+
+    def uebersicht() -> dict:
+        return {"modul_an": "cisco" not in modul.aus(db), "firmware": firmware(), **zaehler()}
+
+    @app.get("/api/cisco")
+    def cisco_uebersicht():
+        return jsonify(ok=True, **uebersicht())
+
+    @app.post("/api/cisco/dateien")
+    def cisco_dateien():
+        f = request.files.get("datei")
+        if f is None or not f.filename:
+            raise AppError("Keine Datei gewählt.")
+        name = f.filename
+
+        def firmware_merken(fertig: list[str]) -> None:      # unter der Sperre, gleich nach dem Ablegen
+            neu_fw = {}
+            for p in fertig:
+                if p.lower().endswith(".loads") and "/" not in p:
+                    mo = firmware_modell(p)
+                    if mo:
+                        neu_fw[mo] = p[:-len(".loads")]
+            if neu_fw:
+                doc = db.get("cisco", {})
+                doc["firmware"] = {**doc.get("firmware", {}), **neu_fw}
+                db.put("cisco", doc)
+        try:
+            fertig = hochladen(cisco_dir(), name, f.stream, sperre, firmware_merken)
+        except OSError as e:
+            print(f"Cisco: Hochladen gescheitert ({type(e).__name__})", flush=True)
+            raise AppError("Die Datei ließ sich nicht ablegen.") from None
+        print(f"Cisco: {len(fertig)} Datei(en) abgelegt", flush=True)
+        dateien_neu()
+        return jsonify(ok=True, dateien=len(fertig), **uebersicht())
+
+    @app.delete("/api/cisco/firmware/<modell>")
+    def cisco_firmware_weg(modell):
+        if modell not in cisco_geraete.MODELLE:
+            raise AppError("Modell: 8845, 6901 oder ata.")
+        with sperre:
+            doc = db.get("cisco", {})
+            name = doc.get("firmware", {}).pop(modell, None)
+            db.put("cisco", doc)
+            if name and name != Path(name).name:
+                name = None
+            benutzt = {v for k, v in doc.get("firmware", {}).items()}
+            if name and name not in benutzt:
+                for p in cisco_dir().iterdir():          # Namen genau vergleichen, kein Muster
+                    if p.is_file() and p.name.startswith(name + ".") and p.name.lower().endswith(ENDUNGEN):
+                        p.unlink()
+        dateien_neu()
+        return jsonify(ok=True, **uebersicht())
+
+    def schleife() -> None:
+        while True:
+            time.sleep(INTERVALL)
+            try:
+                dateien_neu()
+            except Exception as e:  # noqa: BLE001
+                print(f"Cisco: Abgleich gescheitert ({type(e).__name__})", flush=True)
+
+    def starten() -> None:
+        try:
+            dateien_neu()
+        except Exception as e:  # noqa: BLE001
+            print(f"Cisco: Start gescheitert ({type(e).__name__})", flush=True)
+        threading.Thread(target=schleife, daemon=True, name="cisco-dateien").start()
+
+    return {"dateien_neu": dateien_neu, "starten": starten}

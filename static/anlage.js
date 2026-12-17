@@ -29,9 +29,9 @@ async function api(path, opts = {}) {
     nav.tabs button.active { color: var(--accent); border-bottom-color: var(--accent); }
     .geraet { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 4px 0; }
     #hinweise-card li { display: flex; gap: 10px; align-items: baseline; padding: 4px 0; }
-    :is(#tab-anlage, #tab-einstellungen) details { margin: 4px 0 12px; } :is(#tab-anlage, #tab-einstellungen) summary { cursor: pointer; color: var(--muted); margin-bottom: 10px; }
+    :is(#tab-anlage, #tab-einstellungen, #tab-cisco) details { margin: 4px 0 12px; } :is(#tab-anlage, #tab-einstellungen, #tab-cisco) summary { cursor: pointer; color: var(--muted); margin-bottom: 10px; }
     .zugang td { padding: 4px 12px 4px 0; border: none; }
-    @media (max-width: 600px) { :is(#tab-anlage, #tab-einstellungen) form .row { grid-template-columns: minmax(0, 1fr); } :is(#tab-anlage, #tab-einstellungen) form { max-width: calc(100vw - 84px); } }`;
+    @media (max-width: 600px) { :is(#tab-anlage, #tab-einstellungen, #tab-cisco) form .row { grid-template-columns: minmax(0, 1fr); } :is(#tab-anlage, #tab-einstellungen, #tab-cisco) form { max-width: calc(100vw - 84px); } }`;
   document.head.appendChild(style);
   const panels = [...document.querySelectorAll("section.tab-panel")], nav = $("nav.tabs");
   nav.innerHTML = panels.map(p => `<button type="button" data-tab="${p.id.slice(4)}">${esc(p.dataset.label)}</button>`).join("");
@@ -68,7 +68,7 @@ async function api(path, opts = {}) {
 
 // ---------- Tab „Anlage“ ----------
 (() => {
-  let D = null, APPS = {}, offen = "", kopie = null;   // offen: welche Zeile ein Formular zeigt, z. B. "anschluss/21"; kopie: Werte für „Leitung anlegen“ nach „Kopieren“
+  let D = null, APPS = {}, CISCO = null, GESEHEN = [], hochladend = false, offen = "", kopie = null;   // offen: welche Zeile ein Formular zeigt, z. B. "anschluss/21"; kopie: Werte für „Leitung anlegen“ nach „Kopieren“
   // Standort-Proxy: Zustand je Standort (alle 30 s), frisch erzeugte Kopplungen (der Befehl wird nur einmal herausgegeben) und Agent-Auftrag
   let AGENT = false, ZUSTAND = {}, ZUSTAND_UM = 0, AUFTRAG = null;
   const KOPPLUNG = {}, PMELDUNG = {};       // Standort-ID → {befehl, bis, seit} bzw. {ok, text}
@@ -163,7 +163,7 @@ async function api(path, opts = {}) {
   };
 
   const geraet = (g) => `<div class="geraet"><span class="mono">${esc(g.name)}</span>
-      <span class="muted">${g.art === "telefon" ? "Telefon" : "App"}</span> ${zustand(g.name)}
+      <span class="muted">${g.cisco ? `Cisco ${g.cisco.modell === "ata" ? "ATA" : esc(g.cisco.modell)}` : g.art === "telefon" ? "Telefon" : "App"}</span> ${zustand(g.name)}
       ${g.art === "telefon" ? "" : `<button class="small" data-act="qr" data-name="${esc(g.name)}">QR-Code</button>`}
       <button class="small" data-act="kennwort" data-art="${esc(g.art)}" data-name="${esc(g.name)}">Neues Kennwort</button>
       <button class="small danger" data-act="geraet-weg" data-name="${esc(g.name)}">Entfernen</button></div>`;
@@ -177,11 +177,19 @@ async function api(path, opts = {}) {
           ...D.rufnummern.map(r => [r.e164, `${r.e164} (${leitungName(r.leitung)})`])], a && a.abgehend)}</select>` : ""}</div></div>
       <div class="actions"><button class="primary" type="submit">${a ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
 
+  // Felder für Cisco-Telefone (Anlegen und „Übernehmen“ eines gesehenen Geräts); erscheinen nur bei Art „Cisco-Telefon“
+  const ciscoFelder = (w = {}) => `<div class="row cisco-felder" ${w.sichtbar ? "" : "hidden"}>
+      <div><label>Modell</label><select name="modell">${wahl([["8845", "Cisco 8845"], ["6901", "Cisco 6901"], ["ata", "Cisco ATA 192"]], w.modell || "8845")}</select></div>
+      <div><label>MAC-Adresse (12 Hexziffern)</label><input name="mac" maxlength="17" placeholder="009E1EAC45AF" value="${esc(w.mac || "")}" ${w.mac && !w.hinweis ? "readonly" : ""}></div>
+      <div class="cisco-port" ${w.modell === "ata" ? "" : "hidden"}><label>Port am ATA</label><select name="port">${wahl([["1", "1"], ["2", "2"]], w.port || "1")}</select></div></div>
+      ${w.hinweis ? `<div class="hint">${esc(w.hinweis)}</div>` : ""}`;
+
   const formGeraet = (a) => `<form data-form="geraet" data-key="${esc(a.nummer)}">
       <div class="row"><div><label>Art</label><select name="art">${wahl([["app", "App (iPhone, iPad, Mac, Android, Windows)"],
-          ["telefon", "Telefon (Tischtelefon, DECT-Basis)"]], "app")}</select></div>
+          ["telefon", "Telefon (Tischtelefon, DECT-Basis)"], ...(D.module && D.module.cisco !== false ? [["cisco", "Cisco-Telefon (8845, 6901, ATA)"]] : [])], "app")}</select></div>
         <div><label>Gerätename (ohne Leerzeichen, eindeutig)</label><input name="name" required maxlength="20" pattern="[A-Za-z0-9]{3,20}"
           title="3 bis 20 Buchstaben und Ziffern" placeholder="iPhoneKueche"></div></div>
+      ${D.module && D.module.cisco !== false ? ciscoFelder() : ""}
       <div class="actions"><button class="primary" type="submit">Gerät anlegen</button></div><div class="msg"></div></form>`;
 
   const formGruppe = (g) => `<form data-form="gruppe" data-key="${esc(g ? g.nummer : "")}">
@@ -321,6 +329,7 @@ async function api(path, opts = {}) {
         ${offen === `leitung/${l.id}` ? `<tr><td colspan="6">${formLeitung(l)}</td></tr>` : ""}`).join("")
         || `<tr><td colspan="6" class="empty">Noch keine Leitung.</td></tr>`}</tbody></table>
       ${neu("leitung", "Leitung anlegen", () => kopie ? formLeitung(null, kopie) : formLeitung())}`;
+    renderCisco();
     renderMenues();
     renderKonferenzen();
     $("#rufnummer-card").innerHTML = `<h2>Rufnummern <span class="count">(${D.rufnummern.length})</span></h2>
@@ -351,6 +360,59 @@ async function api(path, opts = {}) {
       const b = $("#standort-proxy-einst");
       if (b && b.querySelector("form")) b.hidden = false;
     });
+  }
+
+  // Karte „Cisco-Telefone“: Geräte, gesehene Geräte, Dateien (Server: cisco_web.py)
+  const FW = [["8845", "8845"], ["6901", "6901"], ["ata", "ATA 192"]];
+  function renderCisco() {
+    const k = $("#cisco-card");
+    if (!CISCO) { k.innerHTML = `<h2>Cisco-Telefone</h2><div class="body muted">Wird geladen …</div>`; return; }
+    if (!CISCO.modul_an) {
+      k.innerHTML = `<h2>Cisco-Telefone</h2><div class="body muted">Modul Cisco-Telefone ist aus – Tab Module</div>`;
+      return;
+    }
+    const geraete = D.anschluesse.flatMap(a => a.geraete.filter(g => g.cisco).map(g => ({ ...g, nummer: a.nummer })));
+    const telefone = D.anschluesse.flatMap(a => a.geraete.filter(g => g.art === "telefon" && !g.cisco).map(g => g.name));
+    const modellName = (m) => m === "ata" ? "Cisco ATA" : `Cisco ${m}`;
+    const gesehen = (g) => {
+      const id = esc(g.mac), vor = g.datei.startsWith("ATA") ? "ata" : "8845";
+      // Port 2 eines ATA fragt ATA<MAC ohne die ersten zwei Ziffern>01 an: echte MAC aus Port 1 (angelegt oder gesehen)
+      let mac = g.mac, port = "1", hinweis = "";
+      if (vor === "ata" && g.mac.endsWith("01")) {
+        const p1 = [...D.anschluesse.flatMap(a => a.geraete.filter(x => x.cisco && x.cisco.modell === "ata").map(x => x.cisco.mac)),
+          ...GESEHEN.filter(x => x.datei.startsWith("ATA") && x.mac !== g.mac).map(x => x.mac)].find(m => m.slice(2) === g.mac.slice(0, 10));
+        if (p1) { mac = p1; port = "2"; hinweis = `Port 2 des ATA ${p1}.`; }
+        else hinweis = "Ist das Port 2 eines ATA? Dann die MAC des ATA (Aufkleber, Port 1) eintragen und Port 2 wählen.";
+      }
+      if (offen === `cisco/${g.mac}`) return `<form data-form="cisco-anlegen" data-key="${id}" class="geraet" style="display:block">
+        <div class="row"><div><label>Als</label><select name="wie"><option value="neu">neues Tischtelefon</option>${telefone.map(t =>
+            `<option value="${esc(t)}">vorhandenes: ${esc(t)}</option>`).join("")}</select></div>
+          <div class="neu-name"><label>Gerätename</label><input name="name" required maxlength="20" pattern="[A-Za-z0-9]{3,20}" title="3 bis 20 Buchstaben und Ziffern"></div>
+          <div class="neu-nr"><label>Nummer</label><select name="nummer">${wahl(D.anschluesse.map(a => [a.nummer, `${a.nummer} ${a.name}`]))}</select></div></div>
+        ${ciscoFelder({ sichtbar: true, modell: vor, mac, port, hinweis })}
+        <div class="actions"><button class="primary" type="submit">Anlegen</button>
+          <button type="button" class="small" data-act="auf" data-id="cisco/${id}">Abbrechen</button></div><div class="msg"></div></form>`;
+      return `<div class="geraet">Neues Gerät gesehen: <span class="mono">${esc(g.mac)}</span>
+        <span class="muted">${esc(g.datei)}${g.adresse ? `, ${esc(g.adresse)}` : ""}, ${esc(zeit(g.zeit))}</span>
+        <button class="small primary" data-act="auf" data-id="cisco/${id}">Anlegen</button>
+        <button class="small" data-act="cisco-ausblenden" data-key="${id}">Ausblenden</button></div>`;
+    };
+    k.innerHTML = `<h2>Cisco-Telefone <span class="count">(${geraete.length})</span></h2>
+      <table><thead><tr><th>Name</th><th>Modell</th><th>MAC</th><th>Nummer</th><th>Zustand</th><th></th></tr></thead><tbody>
+      ${geraete.map(g => `<tr><td class="mono">${esc(g.name)}</td><td>${esc(modellName(g.cisco.modell))}${g.cisco.port ? ` Port ${esc(g.cisco.port)}` : ""}</td>
+        <td class="mono">${esc(g.cisco.mac)}</td><td class="mono">${esc(g.nummer)}</td><td>${zustand(g.name)}</td>
+        <td><button class="small" data-act="cisco-neustart" data-name="${esc(g.name)}" title="Das Telefon lädt seine Einstellungen neu">Neu starten</button></td></tr>`).join("")
+        || `<tr><td colspan="6" class="empty">Noch kein Cisco-Telefon. Unter Anschlüsse mit „+ Gerät“ anlegen.</td></tr>`}</tbody></table>
+      ${GESEHEN.length ? `<div class="body">${GESEHEN.map(gesehen).join("")}</div>` : ""}
+      <div class="body" style="border-top:1px solid var(--line)"><h3>Cisco-Dateien</h3>
+        <div class="hint">DHCP-Option 150 = Adresse dieses Servers setzen.</div>
+        ${FW.map(([m, t]) => `<div class="geraet">Firmware ${esc(t)}: ${CISCO.firmware[m] ? `<span class="mono">${esc(CISCO.firmware[m])}</span>
+          <button class="small danger" data-act="cisco-fw-weg" data-key="${m}">Entfernen</button>` : '<span class="muted">keine hochgeladen</span>'}</div>`).join("")}
+        <div class="geraet">Klingeltöne: ${esc(CISCO.klingeltoene)} Dateien, Hintergründe: ${esc(CISCO.hintergruende)} Dateien</div>
+        <form data-form="cisco-hochladen" class="geraet"><input type="file" name="datei" required accept=".zip,.loads,.sgn,.zz,.raw,.xml,.png,.jpg,.tar">
+          <button class="primary" type="submit">Hochladen</button>
+          <span class="hint" style="margin:0">ZIP oder einzelne Datei (Firmware: <span class="mono">.loads</span> und <span class="mono">.zz.sgn</span>), entpackt höchstens 300 MB.</span>
+          <div class="msg"></div></form></div>`;
   }
 
   // Karte „Ansagemenüs“; der Editor (static/menue.js) lebt in #menue-editor und wird mit jedem Zeichnen wieder geöffnet, solange offen = "menue/…"
@@ -426,6 +488,13 @@ async function api(path, opts = {}) {
     e.style.display = text ? "block" : "none";
   }
 
+  async function ladeCisco() {
+    const ci = await api("/api/cisco");
+    CISCO = ci.ok ? ci : null;
+    const gs = CISCO && CISCO.modul_an ? await api("/api/cisco/gesehen") : [];
+    GESEHEN = Array.isArray(gs) ? gs : [];
+  }
+
   async function load() {
     const beginn = Date.now();
     const [j, sl] = await Promise.all([api("/api/anlage"), api("/api/sharedline")]);
@@ -441,6 +510,7 @@ async function api(path, opts = {}) {
     modulSichtbar(j.module || {});
     APPS = Object.fromEntries((sl.apps || []).map(a => [a.name.toLowerCase(), a]));
     hinweis(j.meldung);
+    if (location.hash === "#cisco") await ladeCisco();       // Daten des Tabs „Cisco-Telefone“ nur, wenn er offen ist
     render();
   }
 
@@ -473,7 +543,7 @@ async function api(path, opts = {}) {
   }
 
   // Karten von anlage.js stehen in den Tabs Anlage und Einstellungen (Standorte)
-  const beide = (typ, f) => ["#tab-anlage", "#tab-einstellungen"].forEach(t => $(t).addEventListener(typ, f));
+  const beide = (typ, f) => ["#tab-anlage", "#tab-einstellungen", "#tab-cisco"].forEach(t => $(t).addEventListener(typ, f));
   beide("click", async (e) => {
     const b = e.target.closest("button[data-act]");
     if (!b) return;
@@ -510,6 +580,14 @@ async function api(path, opts = {}) {
       b.textContent = "Ansage wird erzeugt …";
       r = await api(`/api/anlage/menue/${b.dataset.id}/ansage`, { method: "POST", body: "{}" });
       b.textContent = vorher;
+    } else if (act === "cisco-neustart") {
+      r = await api(`/api/cisco/neustart/${encodeURIComponent(name)}`, { method: "POST", body: "{}" });
+      if (r.ok) alert(r.gesendet ? "Neustart gesendet." : "Neustart ließ sich nicht senden (das Telefon ist nicht angemeldet).");
+    } else if (act === "cisco-ausblenden") {
+      r = await api(`/api/cisco/gesehen/${encodeURIComponent(key)}/ausblenden`, { method: "POST", body: "{}" });
+    } else if (act === "cisco-fw-weg") {
+      if (confirm(`Firmware ${key} entfernen? Telefone dieses Modells laden dann keine neue Firmware mehr.`))
+        r = await api(`/api/cisco/firmware/${encodeURIComponent(key)}`, { method: "DELETE" });
     } else if (act === "qr") await qr(name);
     b.disabled = false;
     if (!r.ok) { alert(r.error || "Fehler"); return; }
@@ -528,6 +606,17 @@ async function api(path, opts = {}) {
       k.art.focus();
       return;
     }
+    if (f && ["geraet", "cisco-anlegen"].includes(f.dataset.form) && ["art", "modell", "wie"].includes(e.target.name)) {
+      const felder = f.querySelector(".cisco-felder");
+      if (f.dataset.form === "geraet" && felder) felder.hidden = f.elements.art.value !== "cisco";
+      if (felder) felder.querySelector(".cisco-port").hidden = f.elements.modell.value !== "ata";
+      if (f.dataset.form === "cisco-anlegen") {       // vorhandenes Tischtelefon: Name und Nummer stehen schon fest
+        const neu = f.elements.wie.value === "neu";
+        f.querySelector(".neu-name").hidden = f.querySelector(".neu-nr").hidden = !neu;
+        f.elements.name.required = neu;
+      }
+      return;
+    }
     if (e.target.id !== "hinweis-ruf") return;
     const r = await api("/api/anlage/einstellungen", { method: "PUT", body: JSON.stringify({ hinweis_ruf: e.target.checked }) });
     if (!r.ok) alert(r.error || "Fehler");
@@ -542,8 +631,31 @@ async function api(path, opts = {}) {
     const key = f.dataset.key || (art === "rufnummer" ? e164(v("nummer")) : v("nummer"));
     let r;
     btn.disabled = true;
-    if (art === "geraet") {
-      r = await api("/api/phoneapp/mobiles", { method: "POST", body: JSON.stringify({ name: v("name"), dn: key, art: v("art") }) });
+    if (art === "cisco-hochladen") {          // Datei oder ZIP: multipart, kein JSON
+      const datei = f.elements.datei.files[0], msg = f.querySelector(".msg");
+      hochladend = true;
+      showMsg(msg, true, "Wird hochgeladen …");
+      try {
+        const x = await fetch("/api/cisco/dateien", { method: "POST", headers: { "X-CME-Request": "1" }, body: (() => { const d = new FormData(); d.append("datei", datei); return d; })() });
+        if (x.status === 401) { location.href = "/login?next=" + encodeURIComponent(location.pathname); return; }
+        r = await x.json().catch(() => ({ ok: false, error: x.status === 413 ? "Die Datei ist zu groß." : `HTTP ${x.status}` }));
+      } catch { r = { ok: false, error: "cme-web ist nicht erreichbar." }; }
+      hochladend = false;
+      btn.disabled = false;
+      if (!r.ok) { showMsg(msg, false, r.error || "Fehler"); return; }
+      await load();
+      showMsg($("#cisco-card form[data-form=cisco-hochladen] .msg"), true, `${r.dateien} Datei${r.dateien === 1 ? "" : "en"} abgelegt.`);
+      return;
+    }
+    if (art === "cisco-anlegen") {
+      const c = { modell: v("modell"), mac: v("mac"), ...(v("modell") === "ata" ? { port: v("port") } : {}) };
+      r = v("wie") === "neu"
+        ? await api("/api/phoneapp/mobiles", { method: "POST", body: JSON.stringify({ name: v("name"), dn: v("nummer"), art: "telefon", cisco: c }) })
+        : await api("/api/cisco/uebernehmen", { method: "POST", body: JSON.stringify({ name: v("wie"), ...c }) });
+    } else if (art === "geraet") {
+      const cisco = v("art") === "cisco";
+      r = await api("/api/phoneapp/mobiles", { method: "POST", body: JSON.stringify({ name: v("name"), dn: key, art: cisco ? "telefon" : v("art"),
+        ...(cisco ? { cisco: { modell: v("modell"), mac: v("mac"), ...(v("modell") === "ata" ? { port: v("port") } : {}) } } : {}) }) });
     } else {
       const b = art === "leitung" ? leitungWerte(f) : { neu: !f.dataset.key, name: f.elements.name ? f.elements.name.value : "" };
       if (art === "anschluss") Object.assign(b, { standort: v("standort"), abgehend: v("abgehend") });
@@ -563,19 +675,23 @@ async function api(path, opts = {}) {
     kopie = null;
     const gname = v("name"), gart = v("art");
     await load();
-    if (art === "geraet") await (gart === "telefon" ? zugang(gname) : qr(gname));
+    if (art === "geraet" && gart !== "cisco") await (gart === "telefon" ? zugang(gname) : qr(gname));
   });
 
   window.anlageLaden = load;
   addEventListener("load", load);   // umgebung.js ist erst danach da (Agent erkennen)
-  addEventListener("hashchange", () => { if (["#anlage", "#einstellungen"].includes(location.hash) && !offen) load(); });
+  addEventListener("hashchange", () => {
+    if (location.hash === "#cisco" && !CISCO) load();         // Tab wird erst jetzt sichtbar: laden, auch wenn anderswo ein Formular offen ist
+    else if (["#anlage", "#einstellungen", "#cisco"].includes(location.hash) && !offen) load();
+  });
   load();
   if (window.domainKarte) window.domainKarte(document.getElementById("domain-card"));
+  if (window.chatKarte) window.chatKarte(document.getElementById("chat-card"), true);
   // Anmeldungen auffrischen, solange niemand ein Formular offen hat. Meldet sich gerade eine Leitung an, öfter.
   let takt = 0;
   setInterval(() => {
     const bald = D && D.leitungen.some(l => l.zustand === "meldet sich an");
     if (++takt % 5 && !bald) return;
-    if (!document.hidden && !offen && !($("#tab-anlage").hidden && $("#tab-einstellungen").hidden)) load();
+    if (!document.hidden && !offen && !hochladend && !(($("#cisco-card input[type=file]") || {}).value) && !($("#tab-anlage").hidden && $("#tab-einstellungen").hidden && $("#tab-cisco").hidden)) load();
   }, 3000);
 })();

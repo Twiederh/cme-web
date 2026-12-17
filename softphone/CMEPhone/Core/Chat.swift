@@ -1,0 +1,310 @@
+import Foundation
+
+/// Chat intern (cme-web /client/v1/chat…): kurze Textnachrichten zwischen internen Anschlüssen.
+/// Gemeinsam für iOS und Mac. Alles gehört zur Anschlussnummer; Änderungen meldet cme-web im Long-Poll
+/// (`type: "chat"`, ohne Text), die App holt dann `seit=<stand>`. Der Text steht nie im Protokoll.
+struct ChatNachricht: Decodable, Identifiable, Equatable {
+    var id: Int
+    var von: String
+    var an: String
+    var text: String
+    var zeit: Double
+    var zugestellt: Double?
+    var gelesen: Double?
+
+    enum CodingKeys: String, CodingKey { case id, von, an, text, zeit, zugestellt, gelesen }
+
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id)
+        von = ChatModell.normal(Self.nummer(c, .von))
+        an = ChatModell.normal(Self.nummer(c, .an))
+        text = (try? c.decode(String.self, forKey: .text)) ?? ""
+        zeit = (try? c.decode(Double.self, forKey: .zeit)) ?? 0
+        zugestellt = try? c.decode(Double.self, forKey: .zugestellt)
+        gelesen = try? c.decode(Double.self, forKey: .gelesen)
+    }
+
+    private static func nummer(_ c: KeyedDecodingContainer<CodingKeys>, _ k: CodingKeys) -> String {
+        if let s = try? c.decode(String.self, forKey: k) { return s }
+        return String((try? c.decode(Int.self, forKey: k)) ?? 0)
+    }
+
+    var datum: Date { Date(timeIntervalSince1970: zeit) }
+}
+
+struct ChatAntwort: Decodable {
+    /// eigene Nummer, wie der Server sie vergleicht (letzte 8 Ziffern); fehlt bei älterem cme-web
+    var ich: String?
+    var stand: Int
+    var nachrichten: [ChatNachricht]
+    var mehr: Bool
+    var namen: [String: String]
+
+    enum CodingKeys: String, CodingKey { case ich, stand, nachrichten, mehr, namen }
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        ich = try? c.decode(String.self, forKey: .ich)
+        stand = try c.decode(Int.self, forKey: .stand)
+        nachrichten = (try? c.decode([ChatNachricht].self, forKey: .nachrichten)) ?? []
+        mehr = (try? c.decode(Bool.self, forKey: .mehr)) ?? false
+        namen = (try? c.decode([String: String].self, forKey: .namen)) ?? [:]
+    }
+}
+
+struct ChatZiel: Decodable, Identifiable, Equatable {
+    /// Kennung wie in den Nachrichten (letzte 8 Ziffern)
+    var nummer: String
+    /// Rufnummer der Anlage zum Anzeigen (älteres cme-web: wie `nummer`)
+    var anzeige: String
+    var name: String
+    var id: String { nummer }
+    var anzeigename: String { name.isEmpty ? anzeige : name }
+
+    enum CodingKeys: String, CodingKey { case nummer, anzeige, name }
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        let roh = try c.decode(String.self, forKey: .nummer)
+        nummer = ChatModell.normal(roh)
+        anzeige = (try? c.decode(String.self, forKey: .anzeige)).flatMap { $0.isEmpty ? nil : $0 } ?? roh
+        name = (try? c.decode(String.self, forKey: .name)) ?? ""
+    }
+}
+
+struct Unterhaltung: Identifiable, Equatable {
+    var nummer: String
+    var name: String
+    /// Rufnummer zum Anzeigen (aus `ziele`, sonst die Kennung)
+    var anzeige: String
+    var letzte: ChatNachricht
+    var ungelesen: Int
+    var id: String { nummer }
+    var anzeigename: String { name.isEmpty ? anzeige : name }
+}
+
+enum ChatStatus { case gesendet, zugestellt, gelesen }
+
+extension ChatNachricht {
+    var status: ChatStatus { gelesen != nil ? .gelesen : (zugestellt != nil ? .zugestellt : .gesendet) }
+}
+
+extension ClientAPI {
+    private struct ChatSendeAntwort: Decodable { var nachricht: ChatNachricht }
+    private struct ChatZieleAntwort: Decodable { var ziele: [ChatZiel] }
+    private struct ChatOk: Decodable { var ok: Bool? }
+
+    static func chat(ext: String, seit: Int) async throws -> ChatAntwort {
+        try await load(try request("/client/v1/chat", query: ["ext": ext, "seit": String(seit)]), as: ChatAntwort.self)
+    }
+
+    static func chatSenden(ext: String, an: String, text: String, device: String) async throws -> ChatNachricht {
+        try await load(try request("/client/v1/chat", method: "POST",
+                                   body: ["ext": ext, "an": an, "text": text, "device": device]),
+                       as: ChatSendeAntwort.self).nachricht
+    }
+
+    static func chatGelesen(ext: String, mit: String, bis: Int) async throws {
+        _ = try await load(try request("/client/v1/chat/gelesen", method: "POST",
+                                       body: ["ext": ext, "mit": mit, "bis": bis]), as: ChatOk.self)
+    }
+
+    static func chatZiele(ext: String) async throws -> [ChatZiel] {
+        try await load(try request("/client/v1/chat/ziele", query: ["ext": ext]), as: ChatZieleAntwort.self).ziele
+    }
+}
+
+@MainActor
+final class ChatModell: ObservableObject {
+    static let shared = ChatModell()
+    static let maxZeichen = 2000
+
+    /// Wie `praesenz.normal` in cme-web: nur Ziffern, davon die letzten 8. Der Server speichert und liefert
+    /// Nummern in dieser Form; mit CME ist die eigene Nummer aber die volle DN (+49…). Verglichen wird deshalb
+    /// immer nur diese Form, auch bei Einsprüngen aus Kollegen, Anrufliste und Mitteilung.
+    nonisolated static func normal(_ nr: String) -> String {
+        String(String(nr.unicodeScalars.filter { ("0"..."9").contains($0) }).suffix(8))
+    }
+
+    /// Modul bei cme-web eingeschaltet (`info.chat`); fehlt das Feld (älteres cme-web): aus
+    @Published private(set) var an = false
+    @Published private(set) var nachrichtenListe: [ChatNachricht] = []
+    @Published private(set) var ziele: [ChatZiel] = []
+    /// Fehler beim Laden der Nachrichten (der Beobachter versucht es danach erneut)
+    @Published private(set) var fehler: String?
+    /// Fehler beim Senden (400/429-Texte des Servers); nur das nächste Senden oder neuer Text löscht ihn
+    @Published private(set) var sendeFehler: String?
+    @Published private(set) var zieleFehler: String?
+    @Published private(set) var sendet = false
+    /// Menü offen: nur dann zählt eine offene Unterhaltung als „gerade gelesen“
+    var aktiv = false
+    /// Nummer der gerade geöffneten Unterhaltung (normalisiert, siehe `normal`)
+    @Published var offen: String?
+
+    /// Unterhaltung öffnen; jede Nummer (auch +49…, 0049…) wird erst normalisiert
+    func oeffnen(_ nr: String) {
+        let n = Self.normal(nr)
+        offen = n.isEmpty ? nil : n
+    }
+
+    private var nachrichtenNachId: [Int: ChatNachricht] = [:]
+    private var namen: [String: String] = [:]
+    private var stand: Int?
+    /// eigene Nummer normalisiert (vom Server `ich`, sonst aus der Einstellung)
+    private var meineNummer = ""
+    /// Rohwert der Einstellung, zu dem die gespeicherten Nachrichten gehören (Wechsel = alles neu)
+    private var meinExt = ""
+    private var laeuft = false
+    private var nochmal = false
+
+    private var ext: String { PhoneSettings.shared.extensionNumber.trimmingCharacters(in: .whitespaces) }
+
+    func setAn(_ neu: Bool) {
+        guard neu != an else { return }
+        an = neu
+        if neu { Task { await aktualisieren(); await zieleLaden() } } else { zuruecksetzen() }
+    }
+
+    private func zuruecksetzen() {
+        nachrichtenNachId = [:]; nachrichtenListe = []; namen = [:]; stand = nil; ziele = []; fehler = nil; sendeFehler = nil; zieleFehler = nil
+    }
+
+    // MARK: Ableitungen
+
+    private func gegenueber(_ m: ChatNachricht) -> String { m.von == meineNummer ? m.an : m.von }
+
+    var unterhaltungen: [Unterhaltung] {
+        var je: [String: [ChatNachricht]] = [:]
+        for m in nachrichtenListe { je[gegenueber(m), default: []].append(m) }
+        return je.compactMap { nr, liste in
+            guard let letzte = liste.max(by: { $0.id < $1.id }) else { return nil }
+            let ungelesen = liste.filter { $0.an == meineNummer && $0.gelesen == nil }.count
+            return Unterhaltung(nummer: nr, name: name(von: nr), anzeige: anzeige(von: nr), letzte: letzte, ungelesen: ungelesen)
+        }.sorted { $0.letzte.id > $1.letzte.id }
+    }
+
+    var ungelesenGesamt: Int { nachrichtenListe.filter { $0.an == meineNummer && $0.gelesen == nil }.count }
+
+    func nachrichten(mit nr: String) -> [ChatNachricht] {
+        let n = Self.normal(nr)
+        return nachrichtenListe.filter { gegenueber($0) == n }
+    }
+
+    func name(von nr: String) -> String {
+        let k = Self.normal(nr)
+        if let n = namen[k], !n.isEmpty { return n }
+        if let z = ziele.first(where: { $0.nummer == k }), !z.name.isEmpty { return z.name }
+        return ""
+    }
+
+    /// Rufnummer zum Anzeigen (aus `ziele`, sonst die Kennung)
+    func anzeige(von nr: String) -> String {
+        let k = Self.normal(nr)
+        return ziele.first(where: { $0.nummer == k })?.anzeige ?? nr
+    }
+
+    func hatZiel(_ nr: String) -> Bool {
+        let n = Self.normal(nr)
+        return an && !n.isEmpty && ziele.contains { $0.nummer == n }
+    }
+
+    /// Einstellung gewechselt: alles Gespeicherte gilt nicht mehr
+    private func nummerPruefen(_ e: String, ich: String? = nil) {
+        if meinExt != e { zuruecksetzen(); meinExt = e; meineNummer = Self.normal(e) }
+        if let ich, !ich.isEmpty { meineNummer = Self.normal(ich) }
+    }
+
+    // MARK: Laden
+
+    /// Holt alles seit dem letzten Stand (seitenweise). Liefert die neu eingegangenen fremden Nachrichten
+    /// (nicht beim ersten Laden). Läuft schon eine Abfrage, wird danach noch einmal gefragt.
+    @discardableResult
+    func aktualisieren() async -> [ChatNachricht] {
+        let e = ext
+        guard an, PhoneSettings.shared.hasCmeWeb, !e.isEmpty else { return [] }
+        if laeuft { nochmal = true; return [] }
+        laeuft = true
+        defer { laeuft = false }
+        nummerPruefen(e)
+        var neu: [ChatNachricht] = []
+        repeat {
+            nochmal = false
+            do {
+                let erstes = stand == nil
+                var seit = stand ?? 0
+                while true {
+                    let a = try await ClientAPI.chat(ext: e, seit: seit)
+                    guard e == ext else { return [] }   // Nummer wurde unterwegs gewechselt
+                    nummerPruefen(e, ich: a.ich)
+                    for m in a.nachrichten {
+                        if !erstes, nachrichtenNachId[m.id] == nil, m.von != meineNummer { neu.append(m) }
+                        nachrichtenNachId[m.id] = m
+                    }
+                    for (k, v) in a.namen { namen[k] = v }
+                    nachrichtenListe = nachrichtenNachId.values.sorted { $0.id < $1.id }
+                    seit = a.stand
+                    stand = a.stand   // erst nach erfolgreichem Laden der Seite
+                    if !a.mehr { break }
+                }
+                fehler = nil
+            } catch {
+                fehler = error.localizedDescription
+                return neu
+            }
+        } while nochmal
+        return neu
+    }
+
+    func sendeFehlerLoeschen() { if sendeFehler != nil { sendeFehler = nil } }
+
+    func zieleLaden() async {
+        let e = ext
+        guard an, PhoneSettings.shared.hasCmeWeb, !e.isEmpty else { return }
+        do { ziele = try await ClientAPI.chatZiele(ext: e); zieleFehler = nil } catch { zieleFehler = error.localizedDescription }
+    }
+
+    // MARK: Senden und Lesen
+
+    /// Textlänge wie der Server: Unicode-Scalars, nicht Zeichenfolgen (Graphem-Cluster)
+    static func laenge(_ text: String) -> Int { text.unicodeScalars.count }
+
+    @discardableResult
+    func senden(an nr: String, text: String) async -> Bool {
+        let e = ext
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard an, !e.isEmpty, !t.isEmpty, Self.laenge(t) <= Self.maxZeichen, !sendet else { return false }
+        sendet = true
+        sendeFehler = nil
+        defer { sendet = false }
+        do {
+            let m = try await ClientAPI.chatSenden(ext: e, an: nr, text: t, device: PhoneSettings.shared.deviceLabel)
+            nummerPruefen(e)
+            nachrichtenNachId[m.id] = m
+            nachrichtenListe = nachrichtenNachId.values.sorted { $0.id < $1.id }
+            return true
+        } catch {
+            sendeFehler = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Alle eingegangenen Nachrichten von `nr` als gelesen melden (gilt für alle Geräte der Nummer)
+    func gelesen(mit nr: String) {
+        let e = ext
+        let nr = Self.normal(nr)
+        let offene = nachrichtenListe.filter { $0.von == nr && $0.an == meineNummer && $0.gelesen == nil }
+        guard an, !e.isEmpty, let bis = offene.map(\.id).max() else { return }
+        // Lokal erst nach Bestätigung des Servers ändern; bei Fehler bleibt die Nachricht ungelesen
+        Task { @MainActor in
+            do { try await ClientAPI.chatGelesen(ext: e, mit: nr, bis: bis) } catch { return }
+            guard e == ext, meinExt == e else { return }
+            let jetzt = Date().timeIntervalSince1970
+            for m in offene {
+                guard var k = nachrichtenNachId[m.id], k.gelesen == nil else { continue }
+                k.gelesen = jetzt
+                if k.zugestellt == nil { k.zugestellt = jetzt }
+                nachrichtenNachId[m.id] = k
+            }
+            nachrichtenListe = nachrichtenNachId.values.sorted { $0.id < $1.id }
+        }
+    }
+}

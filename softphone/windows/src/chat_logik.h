@@ -1,0 +1,394 @@
+// chat_logik.h – Regeln des Chats „Nachrichten“ ohne Windows-Aufrufe (Gegenstück zu Chat.swift/ChatModell):
+// Auswertung der Antworten von /client/v1/chat…, seitenweises Abholen, Unterhaltungen, ungelesen, Status,
+// Textlänge in Unicode-Scalars. Nur die Standardbibliothek und json.h, damit sich die Logik ohne MSVC prüfen lässt.
+// Der Text einer Nachricht darf nie in ein Protokoll (nur Anzahl Zeichen).
+#pragma once
+#include <algorithm>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+#include "json.h"
+
+namespace chat {
+
+constexpr int kMaxZeichen = 2000;
+
+// Wie praesenz.normal in cme-web: nur Ziffern, davon die letzten 8. Der Server speichert und liefert Nummern in
+// dieser Form (Nachrichten, namen, ziele[].nummer, ich); mit CME ist die eigene Nummer aber die volle DN (+49…).
+// Verglichen wird deshalb immer nur diese Form.
+inline std::string Normal(const std::string &nr)
+{
+	std::string z;
+	for (char c : nr)
+		if (c >= '0' && c <= '9')
+			z += c;
+	return z.size() > 8 ? z.substr(z.size() - 8) : z;
+}
+
+struct Nachricht {
+	long long id = 0;
+	std::string von, an, text;
+	double zeit = 0;
+	bool zugestellt = false, gelesen = false;   // Zeitstempel vorhanden
+};
+
+enum class Status { Gesendet, Zugestellt, Gelesen };
+
+inline Status StatusVon(const Nachricht &m)
+{
+	return m.gelesen ? Status::Gelesen : (m.zugestellt ? Status::Zugestellt : Status::Gesendet);
+}
+inline const char *StatusMarke(Status s)   // UTF-8
+{
+	switch (s) {
+	case Status::Gelesen: return "\xE2\x9C\x93\xE2\x9C\x93 gelesen";
+	case Status::Zugestellt: return "\xE2\x9C\x93\xE2\x9C\x93 zugestellt";
+	default: return "\xE2\x9C\x93 gesendet";
+	}
+}
+
+struct Seite {
+	std::string ich;   // eigene Nummer laut Server (normalisiert), leer bei älterem cme-web
+	long long stand = 0;
+	bool mehr = false;
+	std::vector<Nachricht> nachrichten;
+	std::map<std::string, std::string> namen;
+};
+
+struct Ziel {
+	std::string nummer, name;   // nummer = Kennung wie in den Nachrichten (normalisiert)
+	std::string rufnummer;      // zum Anzeigen (Feld „anzeige“ des Servers), leer = nummer
+	const std::string &angezeigteNummer() const { return rufnummer.empty() ? nummer : rufnummer; }
+	std::string anzeige() const { return name.empty() ? angezeigteNummer() : name; }
+};
+
+// Textlänge wie der Server (Python len): Unicode-Scalars, nicht Grapheme. Zählt jedes Byte, das kein
+// Folgebyte (10xxxxxx) ist.
+inline int Laenge(const std::string &utf8)
+{
+	int n = 0;
+	for (unsigned char c : utf8)
+		if ((c & 0xC0) != 0x80)
+			n++;
+	return n;
+}
+
+inline bool IstLeerzeichen(unsigned char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+// Text zum Senden: Leerraum außen weg (wie trimmingCharacters); leer, wenn nichts bleibt
+inline std::string Zuschneiden(const std::string &t)
+{
+	size_t a = 0, b = t.size();
+	while (a < b && IstLeerzeichen((unsigned char)t[a])) a++;
+	while (b > a && IstLeerzeichen((unsigned char)t[b - 1])) b--;
+	return t.substr(a, b - a);
+}
+
+// Zeilenenden wie der Server: \r\n und einzelnes \r werden zu \n (sonst zählt die App zu viel)
+inline std::string Zeilenenden(const std::string &t)
+{
+	std::string o;
+	o.reserve(t.size());
+	for (size_t i = 0; i < t.size(); i++) {
+		if (t[i] == '\r') {
+			o += '\n';
+			if (i + 1 < t.size() && t[i + 1] == '\n')
+				i++;
+		} else {
+			o += t[i];
+		}
+	}
+	return o;
+}
+
+// Enter im Eingabefeld: ohne Strg senden, mit Strg eine neue Zeile (das Feld ist mehrzeilig und schluckt Enter selbst)
+enum class EnterAktion { Senden, NeueZeile };
+inline EnterAktion EnterWirkung(bool strg) { return strg ? EnterAktion::NeueZeile : EnterAktion::Senden; }
+
+inline bool KannSenden(const std::string &zugeschnitten) { return !zugeschnitten.empty() && Laenge(zugeschnitten) <= kMaxZeichen; }
+
+inline Nachricht ParseNachricht(const Json &e)
+{
+	Nachricht m;
+	m.id = e["id"].i(0);
+	m.von = Normal(e["von"].s());
+	m.an = Normal(e["an"].s());
+	m.text = e["text"].s();
+	m.zeit = e["zeit"].type == Json::Number ? e["zeit"].num : 0;
+	m.zugestellt = e["zugestellt"].type == Json::Number;
+	m.gelesen = e["gelesen"].type == Json::Number;
+	return m;
+}
+
+// false, wenn die Antwort keine Chat-Antwort ist (kein Objekt, ohne stand oder nachrichten)
+inline bool ParseSeite(const std::string &text, Seite &out)
+{
+	Json j;
+	if (!Json::parse(text, j) || j.type != Json::Object || !j.has("stand") || j["nachrichten"].type != Json::Array)
+		return false;
+	Seite s;
+	s.ich = Normal(j["ich"].s());
+	s.stand = j["stand"].i(0);
+	s.mehr = j["mehr"].truthy();
+	for (const Json &e : j["nachrichten"].arr) {
+		Nachricht m = ParseNachricht(e);
+		if (m.id > 0 && !m.von.empty() && !m.an.empty())
+			s.nachrichten.push_back(m);
+	}
+	if (j["namen"].type == Json::Object)
+		for (const auto &kv : j["namen"].obj)
+			s.namen[Normal(kv.first)] = kv.second.s();
+	out = s;
+	return true;
+}
+
+inline bool ParseGesendet(const std::string &text, Nachricht &out)
+{
+	Json j;
+	if (!Json::parse(text, j) || j["nachricht"].type != Json::Object)
+		return false;
+	Nachricht m = ParseNachricht(j["nachricht"]);
+	if (m.id <= 0)
+		return false;
+	out = m;
+	return true;
+}
+
+inline bool ParseZiele(const std::string &text, std::vector<Ziel> &out)
+{
+	Json j;
+	if (!Json::parse(text, j) || j["ziele"].type != Json::Array)
+		return false;
+	std::vector<Ziel> z;
+	for (const Json &e : j["ziele"].arr) {
+		Ziel x{ Normal(e["nummer"].s()), e["name"].s(), e["anzeige"].s() };
+		if (!x.nummer.empty())
+			z.push_back(x);
+	}
+	out = z;
+	return true;
+}
+
+inline std::string SendenJson(const std::string &ext, const std::string &an, const std::string &text, const std::string &device)
+{
+	return "{\"ext\":" + JsonEscape(ext) + ",\"an\":" + JsonEscape(an) + ",\"text\":" + JsonEscape(text) +
+	       ",\"device\":" + JsonEscape(device) + "}";
+}
+
+inline std::string GelesenJson(const std::string &ext, const std::string &mit, long long bis)
+{
+	return "{\"ext\":" + JsonEscape(ext) + ",\"mit\":" + JsonEscape(mit) + ",\"bis\":" + std::to_string(bis) + "}";
+}
+
+struct Unterhaltung {
+	std::string nummer, name;
+	std::string rufnummer;   // zum Anzeigen, leer = nummer
+	Nachricht letzte;
+	int ungelesen = 0;
+	std::string anzeige() const { return !name.empty() ? name : (rufnummer.empty() ? nummer : rufnummer); }
+};
+
+struct Ergebnis {   // eines Abrufs einer Seite (vom HTTP-Teil gefüllt)
+	bool ok = false;
+	std::string fehler;
+	Seite seite;
+};
+
+using SeitenHolen = std::function<Ergebnis(long long seit)>;
+
+// Holt Seiten ab `seit`, bis `mehr` falsch ist. Aus jedem Thread nutzbar (keine Modell-Zugriffe). Bei einem
+// Fehler bleiben die bis dahin geholten Seiten in `seiten`. „mehr“ ohne Fortschritt des Stands bricht ab (nie endlos fragen).
+inline bool SeitenAbrufen(const SeitenHolen &holen, long long seit, std::vector<Seite> &seiten, std::string &fehler)
+{
+	for (;;) {
+		Ergebnis r = holen(seit);
+		if (!r.ok) {
+			fehler = r.fehler.empty() ? "Nachrichten konnten nicht geladen werden" : r.fehler;
+			return false;
+		}
+		bool vorwaerts = r.seite.stand > seit;
+		bool mehr = r.seite.mehr;
+		// Stand des Servers übernehmen, auch wenn er kleiner ist (zurückgespielte cme-chat.db), wie Chat.swift
+		seit = r.seite.stand;
+		seiten.push_back(std::move(r.seite));
+		if (!mehr)
+			break;
+		if (!vorwaerts) {
+			fehler = "Antwort von cme-web nicht plausibel";
+			return false;
+		}
+	}
+	fehler.clear();
+	return true;
+}
+
+class Modell {
+public:
+	// Eigene Nummer (Einstellung, auch +49…); gespeichert normalisiert. Bei einem Wechsel gilt alles
+	// Gespeicherte nicht mehr.
+	void SetzeNummer(const std::string &nr)
+	{
+		std::string n = Normal(nr);
+		if (n == meine_)
+			return;
+		Zuruecksetzen();
+		meine_ = n;
+	}
+	void Zuruecksetzen()
+	{
+		nach_.clear();
+		namen_.clear();
+		ziele_.clear();
+		stand_ = -1;
+		initial_ = false;
+	}
+
+	const std::string &nummer() const { return meine_; }
+	long long stand() const { return stand_; }
+	bool geladen() const { return stand_ >= 0; }
+
+	// Erstes vollständiges Laden geschafft? Bis dahin meldet Uebernehmen keine „neuen“ Nachrichten (auch nicht
+	// nach einem Abbruch mitten im ersten Laden: sonst kämen alte Nachrichten der späteren Seiten als neu).
+	bool initial() const { return initial_; }
+	void InitialFertig() { initial_ = true; }
+
+	// Übernimmt eine erfolgreich geholte Seite; der Stand rückt nur hier vor. `erstes` = erster Abruf überhaupt
+	// (dann meldet `neu` nichts). `neu` bekommt die neu eingegangenen fremden Nachrichten.
+	void Uebernehmen(const Seite &s, bool erstes, std::vector<Nachricht> &neu)
+	{
+		for (const Nachricht &m : s.nachrichten) {
+			if (!erstes && nach_.find(m.id) == nach_.end() && m.von != meine_)
+				neu.push_back(m);
+			nach_[m.id] = m;
+		}
+		for (const auto &kv : s.namen)
+			namen_[kv.first] = kv.second;
+		if (!s.ich.empty())
+			meine_ = s.ich;   // eigene Nummer, wie der Server sie vergleicht
+		stand_ = s.stand;   // Stand des Servers, auch kleiner (zurückgespielte Datenbank): dann holt der nächste Abruf ab dort
+	}
+
+	// Holt alles seit dem letzten Stand seitenweise und übernimmt jede erfolgreiche Seite sofort. false bei
+	// Fehler (`fehler` gesetzt); bereits übernommene Seiten bleiben, der Stand steht dann auf der letzten.
+	bool Abholen(const SeitenHolen &holen, std::vector<Nachricht> &neu, std::string &fehler)
+	{
+		bool erstes = !initial_;
+		std::vector<Seite> seiten;
+		bool ok = SeitenAbrufen(holen, stand_ < 0 ? 0 : stand_, seiten, fehler);
+		for (const Seite &s : seiten)
+			Uebernehmen(s, erstes, neu);
+		if (ok)
+			initial_ = true;
+		return ok;
+	}
+
+	// Eigene gesendete Nachricht (Antwort des Servers) einfügen
+	void Gesendet(const Nachricht &m) { nach_[m.id] = m; }
+
+	void SetzeZiele(const std::vector<Ziel> &z) { ziele_ = z; }
+	const std::vector<Ziel> &ziele() const { return ziele_; }
+
+	std::string Name(const std::string &roh) const
+	{
+		std::string nr = Normal(roh);
+		auto it = namen_.find(nr);
+		if (it != namen_.end() && !it->second.empty())
+			return it->second;
+		for (const Ziel &z : ziele_)
+			if (z.nummer == nr && !z.name.empty())
+				return z.name;
+		return "";
+	}
+
+	std::string Gegenueber(const Nachricht &m) const { return m.von == meine_ ? m.an : m.von; }
+	bool Ungelesen(const Nachricht &m) const { return m.an == meine_ && !m.gelesen; }
+
+	int UngelesenGesamt() const
+	{
+		int n = 0;
+		for (const auto &kv : nach_)
+			n += Ungelesen(kv.second) ? 1 : 0;
+		return n;
+	}
+
+	// neueste zuerst
+	std::vector<Unterhaltung> Unterhaltungen() const
+	{
+		std::map<std::string, Unterhaltung> je;
+		for (const auto &kv : nach_) {
+			const Nachricht &m = kv.second;
+			std::string g = Gegenueber(m);
+			Unterhaltung &u = je[g];
+			if (u.nummer.empty()) {
+				u.nummer = g;
+				u.name = Name(g);
+				u.rufnummer = Rufnummer(g);
+			}
+			if (m.id >= u.letzte.id)
+				u.letzte = m;
+			if (Ungelesen(m))
+				u.ungelesen++;
+		}
+		std::vector<Unterhaltung> v;
+		for (auto &kv : je)
+			v.push_back(kv.second);
+		std::sort(v.begin(), v.end(), [](const Unterhaltung &a, const Unterhaltung &b) { return a.letzte.id > b.letzte.id; });
+		return v;
+	}
+
+	// Rufnummer zum Anzeigen (aus den Zielen, sonst die Kennung)
+	std::string Rufnummer(const std::string &roh) const
+	{
+		std::string nr = Normal(roh);
+		for (const Ziel &z : ziele_)
+			if (z.nummer == nr)
+				return z.angezeigteNummer();
+		return nr;
+	}
+
+	// aufsteigend nach id
+	std::vector<Nachricht> Verlauf(const std::string &roh) const
+	{
+		std::string mit = Normal(roh);
+		std::vector<Nachricht> v;
+		for (const auto &kv : nach_)
+			if (Gegenueber(kv.second) == mit)
+				v.push_back(kv.second);
+		return v;
+	}
+
+	// Höchste ungelesene eingegangene id von `mit`, 0 = nichts zu melden
+	long long OffenBis(const std::string &roh) const
+	{
+		std::string mit = Normal(roh);
+		long long bis = 0;
+		for (const auto &kv : nach_)
+			if (kv.second.von == mit && Ungelesen(kv.second))
+				bis = std::max(bis, kv.first);
+		return bis;
+	}
+
+	// Erst nach Bestätigung des Servers aufrufen: alles von `mit` bis `bis` ist gelesen (und damit zugestellt)
+	void GelesenBestaetigt(const std::string &roh, long long bis)
+	{
+		std::string mit = Normal(roh);
+		for (auto &kv : nach_) {
+			Nachricht &m = kv.second;
+			if (m.id <= bis && m.von == mit && m.an == meine_ && !m.gelesen) {
+				m.gelesen = true;
+				m.zugestellt = true;
+			}
+		}
+	}
+
+private:
+	std::string meine_;
+	std::map<long long, Nachricht> nach_;
+	std::map<std::string, std::string> namen_;
+	std::vector<Ziel> ziele_;
+	long long stand_ = -1;
+	bool initial_ = false;
+};
+
+} // namespace chat
