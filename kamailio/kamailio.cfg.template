@@ -527,6 +527,9 @@ route[REGISTER] {
 #!endif
 #!ifdef WITH_ASTERISK
 	$sht(adr=>$(au{s.tolower})) = $var(gadr);
+	# Cisco-Tischtelefone ohne NTP stellen ihre Uhr nach dem Date der Antwort auf REGISTER (wie bei der CME);
+	# ohne die Kopfzeile zeigte das 8845 eine falsche Uhrzeit (17.12.)
+	append_to_reply("Date: $utimef(%a, %d %b %Y %H:%M:%S GMT)\r\n");
 #!endif
 	# RFC 5626 (Mac, baresip sipnat=outbound, reg-id im Contact): libre überwacht die Verbindung (CRLF-Ping,
 	# Kamailio antwortet per tcp_crlf_ping) nur mit "Require: outbound" in der Antwort. Ohne das merkte der Mac

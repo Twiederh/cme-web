@@ -166,3 +166,21 @@ nicht, das ATA lief deshalb mit amerikanischen Tönen. Neu: `tools/cisco/SIP_Ger
   US-Werte 350/440 Hz der Cisco-Datei genau), `t` in ms, `65535` = dauernd, `d` = Zahl der Frequenzen (`d="1"` geht).
 - Am ATA geholt und gehört (17.12.): klingt richtig. Gilt am ATA nur das Gebietsschema von Port 1 (Cisco). Anklopfton
   fehlt (Name im Format unbekannt). Am 8845 noch nicht geprüft.
+
+## 6901 und Uhrzeit (17.12.)
+
+- Zweites 6901 (`SEPE840400D4BEE`, `LAB6901b`, 22, Shared Line mit ATA-Port 1). Fragte nach `SIP6901.9-3-1-SR3-1.loads`
+  und meldete sich ohne die Firmware nicht an. Die drei Dateien (`.loads`, `APP6901SIP…zz.sgn`, `KNL6901SIP…zz.sgn`)
+  liegen auf der CME (`tftp-server … /its/firmware/SIP6901.9-3-1-SR3-1/`), per TFTP geholt und auf den Prüfstand gelegt;
+  danach Firmware-Update und Anmeldung. Die deutsche Sprachdatei `SIP_German_Germany/rtl-sccp.jar` fehlt (ohne Display egal).
+- Das 6901 schickt UDP von Port 1024, hört aber auf 5060 (Via/Contact). Kamailio merkt sich bei der Anmeldung die
+  Absenderadresse und schickte eingehende Anrufe an 1024: kein Klingeln, nur das ATA klingelte. Abhilfe:
+  `<transportLayerProtocol>1</transportLayerProtocol>` (TCP wie das 8845, `2` = UDP). Danach klingeln 6901 und ATA,
+  Ton in beide Richtungen; 6901 → 21 ging schon über UDP.
+- Das 6901 schickt außerhalb eines Dialogs REFER mit der MAC als From (`e840400d4bee`); Kamailio lehnt das mit 403 ab
+  („gehört nicht zu“). Zweck noch nicht untersucht.
+- Uhrzeit: In den cnf steht NTP `0.0.0.0`. Die Telefone stellen die Uhr nach dem `Date` der Antwort auf REGISTER, das
+  die CME schickt, Kamailio bisher nicht (8845 zeigte 2:26). Kamailio setzt `Date` jetzt in `route[REGISTER]` (nur
+  `WITH_ASTERISK`); danach stimmte die Uhr am 8845. NTP gäbe es auf der CME (192.168.11.4), nicht am Gateway.
+- Das erste 6901 (`SEP108CCF75E087`, 23) hat sich noch nicht gemeldet (DHCP-Option 150 zeigte noch auf die CME).
+
