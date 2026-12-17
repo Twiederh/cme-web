@@ -71,3 +71,63 @@ Entstanden im Zweig `besetztanzeige` (ab `main` 3456612); gilt ab dem Merge in `
 
 - Merge: erst Image-Build abwarten, dann „Pull and redeploy“; Portainer baut den Stack neu, laufende Gespräche brechen ab. `app_directed_pickup` steht in `asterisk/etc-anlage/modules.conf` (nur Anlage ohne CME); `icalendar`, `recurring-ical-events` und `tzdata` kommen über `requirements.txt` ins cme-web-Image.
 - Der CME-Stack (`cmeconfig`, `docker-compose.traefik.yml`): Compose-Dateien und Workflows sind nicht geändert; `KALENDER_HTTP_ERLAUBT` steht nur in `tests/anlage/docker-compose.test.yml`.
+
+## Entscheidungen während der Umsetzung (aus dem Ablaufprotokoll)
+
+- Ruling A: liste() liefert schon in T1 das Format aus T4 (bis als HH:MM in TZ, Standard Europe/Berlin) — eine Stelle für das Format — kostet nichts.
+- Ruling B: Administratoren dürfen /api/praesenz/mein/<nr> für jede Nummer ändern (portal.guard lässt Admins ohnehin alles); GET /mein zeigt nur eigene Nummern — so geht P6 ohne Benutzerzuordnung — falls falsch: Admin könnte fremde Kalender setzen (tut er per DB ohnehin).
+- Ruling C: Protokoll-Test mit contextlib.redirect_stdout statt capsys, falls Tests ohne pytest laufen — gleiche Aussage.
+- Ruling D: Gesprächsquellen gelten erst nach quelle_status(q, True) als verfügbar — nie „frei“ aus Unwissen — T6/T8 müssen beim Verbinden True melden (in Briefs mitgeben). tick() zusätzlich (Terminende erhöht stand) — Taktgeber kommt in T4 (register).
+- Ruling E (T4): register startet einen Taktgeber-Thread (tick() alle 30 s, nicht in CME_DEMO) — Terminende muss stand erhöhen — kostet einen Thread.
+- Ruling F (T4): höchstens 5 Kalenderquellen je Nummer → 400 „Höchstens 5 Kalender.“ — Review-Minor T3 — falls zu wenig: Konstante.
+- Ruling G (T4): Fehlertexte bei internen Zielen bleiben (nur angemeldete Benutzer, LAN-Anlage) — Portscan-Orakel geringer Wert — kostet: Benutzer kann interne https-Ziele sondieren.
+- Ruling H (T4 ⚠️): App-Endpunkte schreiben mit gemeinsamem App-Schlüssel für jede ext — gleiches Muster wie events/held, Spec „Client-API wie bisher“ — kostet: ein Gerät kann Auswahl/Unsichtbar fremder Nummern setzen.
+- Ruling J: ami.py meldet CMEVerbindungVerloren — ami.run kannte keinen Verlust — kostet: neues Pseudo-Ereignis für alle Mithörer.
+- Ruling K: kamailio keine GESPRAECHSQUELLE, Gespräche zählen über _kanaele — kostet: ohne ami/cme bleibt unbekannt (gewollt, nie frei ohne Gesprächsquelle).
+- Ruling L: nur zwei Fixtures; klingelt wird mit CME nicht erkannt (zeigt frei bis Annehmen), gehalten zeigt spricht — CME liefert nichts anderes, Plan Step 1 sieht das vor — kostet: kein „klingelt“ mit CME; Abhilfe später nur über dialog-Abos.
+- Ruling M: Antworten/NOTIFYs von anderer Absender-IP als der CME-IP annehmen (Zuordnung über Call-ID/Tags) — sonst gehen alle Abos verloren — kostet: Absenderprüfung nur über Dialog-Kennung.
+- Ruling N: Fix (a) — gespraech(...,'unbekannt') als Kanalwert in praesenz.py — Spec verlangt unbekannt je Nummer — kostet kleine Erweiterung im Kern.
+- Ruling O: Step 3 (Handtest docker01) erst nach Ausrollen durch den Nutzer — Branch nicht gepusht — kostet: Mac-UI nur gebaut, nicht gegen echten Server geprüft.
+- Ruling P: nur kompilieren, iPhone-Installation und Handtest durch den Nutzer nach dem Ausrollen — kostet: iOS-Tab ungetestet auf Gerät.
+- Ruling Q: Windows-Build steht aus (kein Windows-Rechner/MSVC erreichbar), Prüfung nur per Review — kostet: Kompilierfehler fallen erst beim Nutzer auf.
+- Ruling: I1 — Contact der presence-Abos wie in der Sonde (geprüfter Weg) plus eigener Schalter PRAESENZ_CME (Standard an, 0 = keine Abos an die CME) — erster Deploy trotzdem beobachten — kostet: falls auch der Sonden-Contact die Shared Line stört, bleibt nur Abschalten per Umgebung
+- Ruling G
+- Ruling: N1 (Port 5074 statt 5099 der Sonde) und N4 (Doku „außer Kamailio“) per kleiner Doku-Korrektur durch den Controller statt zweiter Fix-Welle — reine Textänderung — kostet nichts
+- Ruling: N2 (erstes Lesen der Anschlussliste synchron unter _lock beim Start) und N3 (Zugangsdaten bei Portwechsel gleicher Host) geparkt — einmalig beim Start bzw. selten — kostet: nach Start mit gestörtem SSH einmal verzögerte NOTIFYs
+- Ruling: Restliche Minors M2, M4–M7, M9 der Gesamtprüfung bleiben (Begründung in final-review.md)
+
+## Zurückgestellte Kleinigkeiten
+
+- Task 1: einstellungen() gibt kalender-Objekt ohne Kopie zurück
+- Task 1: setze_unsichtbar/auswahl erhöhen stand nur bei sichtbarer Änderung — T4 darf eigene Liste nicht allein an stand hängen
+- Task 1: gespraech() prüft Quellnamen nicht
+- Task 1: Tests ohne Persistenz-Fall und ohne gemischten Quellenausfall
+- Task 1: nummern()-Warnung ohne Drosselung bei Dauerfehler
+- Task 1: _tz() fällt bei ungültiger TZ still auf Europe/Berlin zurück
+- Task 2: kalender.py:146 einzelner fehlerhafter Termin wird still verworfen (→ frei statt termin)
+- Task 2: Test Teilnehmer-Mail tautologisch kleingeschrieben; ATTENDEE-Liste, RRULE+DURATION ungetestet
+- Task 2: Importe lokal in intervalle() → ImportError statt KalenderFehler
+- Task 3: kalender_lauf ruft Quellen gelöschter Nummern ab
+- Task 3: kein Limit Quellen je Nummer; Fehlertexte als Portscan-Orakel für interne Ziele → T4 (API) prüfen
+- Task 3: setze_schlagworte-Faelligkeit von laufendem Abruf überschrieben; Rennen kalender_weg/intervalle
+- Task 3: urllib3 DEBUG-Log nennt Host/Pfad; d=None überflüssig; test_parallel zeitabhängig
+- Task 4: PUT /mein nicht atomar (Schlagworte gespeichert, dann 409)
+- Task 4: App-auswahl/unsichtbar legt Einträge für nicht existierende Nummern an (Wachstum) → gegen anschluesse() prüfen
+- Task 4: 5-Quellen-Grenze nicht atomar; Quellen-POST blockiert Waitress-Thread bis 15 s
+- Task 4: Taktgeber je register neu, stop-Variable tot; zirkulärer Import phoneapp/praesenz_web
+- Task 5: Fax-Poll (5 s) zeichnet Besetztanzeige neu, Eingaben gehen verloren; Neuzeichnen nach Unsichtbar-Änderung; Submit ohne try/catch; Admin-Fehler ohne Kartenstil
+- Task 6: anschluss_nummern() hält Praesenz._lock beim Neulesen der Anschlussliste; gehaltene Gespräche nach Wiederverbindung als spricht
+- Task 7: KeyError-Race in sharedline.gespraeche_abraeumen (pop ohne Default, keine Sperre); xnr bleibt bei abgelehnten Anrufen 12 h; test_sharedline monkeypatch-Tests laufen weiter nicht
+- Task 8: beobachten start/stop seriell (bis 6 s je DN/min bei toter CME); ok in _presence_notify tot; presence_status zeigt beendet bis Erneuerung; NOTIFY-Quelle ungeprüft (Call-ID zufällig)
+- Task 8: späte unbekannt-Callbacks nach terminated außerhalb plock können eine frische NOTIFY überschreiben (selten)
+- Task 8: DN, deren echtes Gespräch beim Quellenausfall gelöscht wurde, zeigt nach Rückkehr frei bis zur nächsten NOTIFY
+- Task 9: neue Anschlüsse erst nach bis zu 60 s in der Liste (Zwischenspeicher)
+- Task 9: praesenz_ami Newchannel(4) ordnet per CallerIDNum zu — Trunk-/Local-Kanal mit eigener Nummer als Anrufer setzt sie bis Hangup auf spricht (Abhilfe: Kanalname PJSIP/<anschluss>-); Unit-Test ohne Newchannel(4)→Newstate 6 und uid in weg; P4 unsichtbar-Prüfung schwach; P5 ohne Ausschluss draußen/Menü
+- Task 10: Kollegen.swift Rollback/laden() bei parallelen Änderungen; firstIndex(of:) vergleicht ganze Struct (Verschieben/Ausblenden wirkungslos bei Zustandswechsel) → nach nummer suchen; numerische Nummer → "0"; alter Poll ohne praesenz läuft beim Öffnen bis 25 s weiter; .yellow schwach lesbar; keine Tests
+- Task 10: laden() mit guard !laedt überspringt Nachladen, pStand trotzdem hoch → Liste bis zur nächsten Änderung veraltet; 2-s-Pause verzögert Ereignisse bei offenem Fenster um bis zu 2 s
+- Task 11: /me ohne Gateway-Ausweichen (von unterwegs nicht erreichbar, über SIP_GW_NAME 403) → Hinweis „nur im Heimnetz/VPN“; .refreshable kehrt sofort zurück; TelefonView.onAppear bei jeder Rückkehr
+- Task 11: Übernehmen-Karte bei gewähltem Tab Kollegen erst nach Wechsel sichtbar (Badge am Telefon-Tab als Option); Einstellungs-Sheet deckt Gesprächskarte bis „Fertig“
+- Task 12: sip.cpp since bleibt 0 bei last==0 (Mac: max(last,1)) → 2-s-Takt statt Long-Poll bis zum ersten Ereignis; Aktiv-Wechsel erst nach laufendem 25-s-Poll; optimistische Anzeige kann kurz flackern; Fehlertext bleibt bis Standwechsel; /W3-Warnung switch(DWORD), ● evtl. Kästchen
+- Task 13: CLAUDE.md „praesenz_ami.py hört mit (Mithoerer)“ ungenau (Mithoerer in anlage_asterisk.py ruft PraesenzAmi.handle); CLAUDE.md „Nicht geprüft“ ohne Webex-/Adressanruf mit CME und „Pickup nicht mit Tischtelefonen“; Bericht „53 Dateien“ veraltet; Platzhalter zweiter Lauf
+
+Nach dem Merge mit main (17.12.): Abläufe der Besetztanzeige heißen B1–B7; voller Lauf auf dem zusammengeführten Stand 132/132 einschließlich P0–P16 des Standort-Proxys, `OHNE_EXT=1` und `OHNE_STANDORTE=1` grün, rc 0; `tests/run.sh` 56/56.
