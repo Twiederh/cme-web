@@ -1,4 +1,4 @@
-// Karte „Anmeldung und Zugriff“ im Tab Anlage (Server: zugriff.py, nur mit Anmeldung per eigenem Passwort;
+// Karte „Anmeldung und Zugriff“ im Tab Einstellungen (Server: zugriff.py, nur mit Anmeldung per eigenem Passwort;
 // sonst gibt es die API nicht und die Karte bleibt weg): zweiter Faktor (TOTP) und „Verwaltung von außen“.
 (() => {
   const karte = $("#zugriff-card");

@@ -1,5 +1,5 @@
 // Startseite im Betrieb ohne CME (ANLAGE=asterisk, static/anlage.html): Helfer für die übrigen Karten, Reiter und
-// der Tab „Anlage“ mit Anschlüssen, Geräten, Gruppen, Leitungen, Rufnummern und Standorten. Server: anlage_asterisk.py, Geräte phoneapp.py
+// der Tab „Anlage“ mit Anschlüssen, Geräten, Gruppen, Leitungen, Rufnummern, im Tab „Einstellungen“ die Standorte. Server: anlage_asterisk.py, Geräte phoneapp.py
 const META = { anlage: "asterisk" };
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -29,9 +29,9 @@ async function api(path, opts = {}) {
     nav.tabs button.active { color: var(--accent); border-bottom-color: var(--accent); }
     .geraet { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 4px 0; }
     #hinweise-card li { display: flex; gap: 10px; align-items: baseline; padding: 4px 0; }
-    #tab-anlage details { margin: 4px 0 12px; } #tab-anlage summary { cursor: pointer; color: var(--muted); margin-bottom: 10px; }
+    :is(#tab-anlage, #tab-einstellungen) details { margin: 4px 0 12px; } :is(#tab-anlage, #tab-einstellungen) summary { cursor: pointer; color: var(--muted); margin-bottom: 10px; }
     .zugang td { padding: 4px 12px 4px 0; border: none; }
-    @media (max-width: 600px) { #tab-anlage form .row { grid-template-columns: minmax(0, 1fr); } #tab-anlage form { max-width: calc(100vw - 84px); } }`;
+    @media (max-width: 600px) { :is(#tab-anlage, #tab-einstellungen) form .row { grid-template-columns: minmax(0, 1fr); } :is(#tab-anlage, #tab-einstellungen) form { max-width: calc(100vw - 84px); } }`;
   document.head.appendChild(style);
   const panels = [...document.querySelectorAll("section.tab-panel")], nav = $("nav.tabs");
   nav.innerHTML = panels.map(p => `<button type="button" data-tab="${p.id.slice(4)}">${esc(p.dataset.label)}</button>`).join("");
@@ -374,7 +374,9 @@ async function api(path, opts = {}) {
     if (r.ok) showOnboarding(r); else alert(r.error || "Fehler");
   }
 
-  $("#tab-anlage").addEventListener("click", async (e) => {
+  // Karten von anlage.js stehen in den Tabs Anlage und Einstellungen (Standorte)
+  const beide = (typ, f) => ["#tab-anlage", "#tab-einstellungen"].forEach(t => $(t).addEventListener(typ, f));
+  beide("click", async (e) => {
     const b = e.target.closest("button[data-act]");
     if (!b) return;
     const { act, name, art, key } = b.dataset;
@@ -407,7 +409,7 @@ async function api(path, opts = {}) {
     if (act === "weg" && r.warnung) hinweis(r.warnung);      // z. B. Nachrichten ließen sich nicht löschen
   });
 
-  $("#tab-anlage").addEventListener("change", async (e) => {
+  beide("change", async (e) => {
     const f = e.target.form;
     if (e.target.name === "art" && f && f.dataset.form === "leitung") {      // Vorgaben der Art einsetzen, Eingetipptes bleibt
       const l = D.leitungen.find(x => String(x.id) === f.dataset.key), w = leitungWerte(f);
@@ -424,7 +426,7 @@ async function api(path, opts = {}) {
     load();
   });
 
-  $("#tab-anlage").addEventListener("submit", async (e) => {
+  beide("submit", async (e) => {
     e.preventDefault();
     if (!e.target.dataset.form) return;      // Formulare des Menü-Editors (static/menue.js) behandelt dieser selbst
     const f = e.target, art = f.dataset.form, btn = f.querySelector("button[type=submit]"), v = (n) => f[n] ? f[n].value.trim() : "";
@@ -455,7 +457,7 @@ async function api(path, opts = {}) {
   });
 
   window.anlageLaden = load;
-  addEventListener("hashchange", () => { if (location.hash === "#anlage" && !offen) load(); });
+  addEventListener("hashchange", () => { if (["#anlage", "#einstellungen"].includes(location.hash) && !offen) load(); });
   load();
   if (window.domainKarte) window.domainKarte(document.getElementById("domain-card"));
   // Anmeldungen auffrischen, solange niemand ein Formular offen hat. Meldet sich gerade eine Leitung an, öfter.
@@ -463,6 +465,6 @@ async function api(path, opts = {}) {
   setInterval(() => {
     const bald = D && D.leitungen.some(l => l.zustand === "meldet sich an");
     if (++takt % 5 && !bald) return;
-    if (!document.hidden && !offen && !$("#tab-anlage").hidden) load();
+    if (!document.hidden && !offen && !($("#tab-anlage").hidden && $("#tab-einstellungen").hidden)) load();
   }, 3000);
 })();

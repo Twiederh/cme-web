@@ -1,5 +1,5 @@
 // Einstellungen der Installation (Server: umgebung.py, nur mit AGENT_URL; sonst 404 und die Karten bleiben verborgen).
-// Karten „Server und Netz“ und „E-Mail-Versand“ im Tab Anlage; andere Karten bauen einzelne Felder ein:
+// Karten „Server und Netz“ und „E-Mail-Versand“ im Tab Einstellungen; andere Karten bauen einzelne Felder ein:
 // <div data-umgebung="SCHLUESSEL[,SCHLUESSEL]"></div> und danach window.UMGEBUNG.einbauen(karte).
 // Speichern: PUT /api/umgebung; 409 = Rückfrage (confirm), 202 = Auftrag des Agenten, verfolgt über
 // /api/dienste/auftrag/<id> (cme-web startet dabei neu, Fehler in der Zeit sind erwartet).
