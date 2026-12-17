@@ -241,13 +241,34 @@ async function api(path, opts = {}) {
     const bereits = D.leitungen.length > 0;
     el.innerHTML = `<div class="hint">Die Anlage braucht eine Verbindung nach draußen: zu einem Provider, einer Fritz!Box oder einer anderen TK-Anlage.
         Ohne sie sind keine Anrufe nach draußen möglich, auch nicht 110 und 112.</div>
-      <div id="leitungen"></div><div id="leitung-form"></div>`;
+      <div id="leitungen"></div><div id="gegenstelle"></div><div id="leitung-form"></div>`;
+    const tk = D.leitungen.find(l => l.art === "trunk");
+    if (tk) $("#gegenstelle", el).innerHTML = gegenstelle(D, tk);
     leitungenZeigen(el, D, (l) => leitungForm(el, g, D, l));
     if (bereits) { pruefenLeitungen(el, g, (l) => leitungForm(el, g, D, l)); return; }
     leitungForm(el, g, D, null);
     if (S.stand.anbindung === "intern") {
       $("#leitungen", el).insertAdjacentHTML("beforebegin", `<div class="msg bad">Nur intern: Es gibt keinen Notruf (110, 112) und keine Anrufe nach draußen.</div>`);
     }
+  }
+
+  // Was die andere TK-Anlage eintragen muss: Asterisk nimmt Leitungen nur auf UDP 5080 an (installation/docker-compose.yml)
+  // und erkennt sie an der Adresse (identify), Codecs und DTMF wie waehlplan.pjsip
+  function gegenstelle(D, l) {
+    const ip = D.host_ip || "<IP dieser Anlage>";
+    const nummern = l ? D.rufnummern.filter(r => r.leitung === l.id).map(r => r.e164) : [];
+    const beispiel = (nummern.length ? nummern : ["+49…"]).map((n, i) =>
+      `dial-peer voice ${100 + i} voip\n destination-pattern ${n}\n session protocol sipv2\n session target ipv4:${ip}:5080\n` +
+      ` session transport udp\n codec g711alaw\n dtmf-relay rtp-nte\n no vad`).join("\n!\n");
+    return `<div class="hint"><b>Auf der anderen TK-Anlage eintragen</b>
+      <ul style="margin:6px 0 6px 18px;padding:0">
+        <li>Gegenstelle <b>${esc(ip)}</b>, Port <b>5080</b>, <b>UDP</b>, ohne Anmeldung. Diese Anlage erkennt die andere an ihrer Adresse${l ? ` (${esc(l.host)})` : ""}.</li>
+        <li>Anrufe hierher an ${nummern.length ? nummern.map(n => `<b>${esc(n)}</b>`).join(", ") : "die Rufnummern dieser Anlage"}, die Nummer in der Zieladresse (Request-URI), am besten mit Landesvorwahl.${nummern.length ? "" : " Die Rufnummern legen Sie im nächsten Schritt an."}</li>
+        <li>Anrufe von hier kommen von ${esc(ip)} und gehen an Server und Port oben; die andere Anlage muss sie annehmen.</li>
+        <li>Codecs G.722, G.711 (a-law, µ-law); Tasten (DTMF) nach RFC 2833.</li>
+      </ul>
+      Bei der Cisco CME zum Beispiel (der Dial-Peer macht die Adresse zugleich vertrauenswürdig):
+      <pre style="margin:6px 0 0;white-space:pre-wrap">${esc(beispiel)}</pre></div>`;
   }
 
   // Formular für eine neue (l = null) oder vorhandene Leitung; Kennwort leer = unverändert
@@ -277,6 +298,8 @@ async function api(path, opts = {}) {
         ? "In der Fritz!Box ein Telefoniegerät „Telefon (mit und ohne Anrufbeantworter)“ mit Anschluss „LAN/WLAN“ anlegen. Dessen Benutzername und Kennwort gehören hierher."
         : art() === "trunk" ? "Die andere TK-Anlage muss diese Anlage als Gegenstelle eintragen; es wird keine Anmeldung nötig."
         : "Server, Benutzername und Kennwort stehen in den Zugangsdaten Ihres Providers.";
+      // Bei einer neuen TK-Anlage steht über dem Formular, was drüben einzutragen ist
+      if (!l) $("#gegenstelle", el).innerHTML = art() === "trunk" ? gegenstelle(D, null) : "";
     };
     f.elements.art.addEventListener("change", () => {       // andere Art: Vorgaben für Name und Port
       f.elements.name.value = NAMEN[art()]; f.elements.port.value = (D.vorgaben[art()] || D.vorgaben.provider).port; hinweis(); });

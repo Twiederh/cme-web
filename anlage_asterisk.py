@@ -114,8 +114,8 @@ def leitungen_kaputt(d: waehlplan.Daten, zustand: dict) -> dict:
             kaputt[i] = "abgelehnt. Die Gegenstelle nimmt die Anmeldung nicht an, bitte Benutzername und Kennwort prüfen."
         elif zustand.get(i) == "nicht erreichbar":
             kaputt[i] = "nicht erreichbar. Bitte Server, Port und Transport prüfen." + (
-                " Eine TK-Anlage muss diese Anlage außerdem als Gegenstelle zulassen (bei der Cisco CME: ip address trusted list),"
-                " sonst antwortet sie nicht." if l.get("art") == "trunk" else "")
+                " Eine TK-Anlage muss diese Anlage außerdem als Gegenstelle eintragen (bei der Cisco CME: Dial-Peer mit"
+                " session target auf diese Anlage, Port 5080, oder ip address trusted list), sonst antwortet sie nicht." if l.get("art") == "trunk" else "")
     return kaputt
 
 
@@ -1013,7 +1013,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         return jsonify(ok=True, standorte=d.standorte, gruppen=d.gruppen, rufnummern=d.rufnummern,
                        leitungen=[{**l, "zustand": zustand.get(l["id"], ""),
                                    "verbraucht": verbraucht.get(l["id"], 0)} for l in d.leitungen],
-                       hinweise=hinweise(d, zustand, verbraucht), vorgaben=LEITUNG_ARTEN,
+                       hinweise=hinweise(d, zustand, verbraucht), vorgaben=LEITUNG_ARTEN, host_ip=an.host_ip,
                        einstellungen=an.einstellungen(), module={k: k not in weg for k in modul.MODULE}, aufzeichnung={"immer": waehlplan.aufnahme_modus(d) == "always"}, meldung=" ".join([an.meldung, *db.problems()]).strip(),
                        postfaecher=an.postfaecher(d), konferenzen=an.konferenzen_aussen(d), menues=[menue_aussen(m, unbekannt.get(m["id"], [])) for m in d.menues],
                        sprache={**an.sprache.info(), "erkennung": erkennung}, mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),
