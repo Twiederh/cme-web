@@ -111,7 +111,7 @@ def zu_token(conn, token: str) -> int | None:
     return gefunden
 
 
-def daten(conn, standort_id: int, d) -> dict:
+def daten(standort_id: int, d) -> dict:
     """Antwort des Abrufs. d = Anlagendaten mit Klartext-Kennwörtern (AsteriskAnlage.daten(klartext=True))."""
     ort = next((s for s in d.standorte if s["id"] == standort_id), None)
     if ort is None:
@@ -222,4 +222,4 @@ def register(app, an) -> None:
         if sid is None:
             return jsonify(ok=False, error="Token fehlt oder ist falsch."), 401
         c.execute("UPDATE standort SET zuletzt = ? WHERE id = ?", (_jetzt(), sid))
-        return jsonify(ok=True, **daten(c, sid, an.daten(klartext=True))), 200, {"Cache-Control": "no-store"}
+        return jsonify(ok=True, **daten(sid, an.daten(klartext=True))), 200, {"Cache-Control": "no-store"}

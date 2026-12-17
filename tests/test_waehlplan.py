@@ -202,6 +202,8 @@ check(x[("leitung-2", "endpoint")]["transport"] == x[("leitung-2", "registration
       "TCP-Leitung am Proxy: Weg zu Kamailio über UDP")
 check(x[("leitung-2", "registration")]["server_uri"].endswith(";transport=tcp") and x[("leitung-2", "aor")]["contact"].endswith(";transport=tcp"),
       "…ins LAN bleibt TCP")
+check(("transport-tcp", "transport") not in x and ("transport-tls", "transport") not in x,
+      "Leitungen nur am Proxy: kein eigener Transport TCP/TLS (alles über transport-udp zu Kamailio)")
 check(("leitung-2", "identify") not in x, "am Proxy keine Erkennung an der Adresse")
 check(x[("leitung-2", "registration")]["line"] == "yes", "am Proxy Zuordnung über line")
 check(not any(n in ("leitung-3", "leitung-4") for n, _ in x), "TLS und ohne Anmeldung am Proxy: nicht erzeugt")

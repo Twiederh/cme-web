@@ -1059,9 +1059,9 @@ route[GERAET_HDR] {
 # Gerät an seiner Adresse erkennt (adr, halt, xo, pc_keep, SELBST, Hinweis-Ruf), nimmt diese Werte. Ohne Standorte
 # immer $si:$sp. Hinter einem Standort-Proxy mit Standort davor ("st<id>/ip:port", "st<id>/ip"): Die LANs zweier
 # Standorte haben oft dieselben Adressen (Fritz!Box 192.168.178.x). $var(qadr)/$var(qip) = Adresse ohne Standort
-# (received der Anmeldung, Bereinigung in REGISTER, X-CME-Source). Asterisk erkennt Leitungen am line-Parameter der R-URI (Registrierung mit line=yes):
-# von Geräten (und jedem außer einer Leitung am Standort) nie durchlassen, sonst käme ein Gerät mit dem Token in den
-# Kontext der Leitung.
+# (received der Anmeldung, Bereinigung in REGISTER, X-CME-Source). Asterisk erkennt Leitungen am line-Parameter der
+# Registrierung (line=yes), zuerst im To, dann in der R-URI: von Geräten (und jedem außer einer Leitung am Standort) nie
+# durchlassen, sonst käme ein Gerät mit dem Kürzel in den Kontext der Leitung. Aus der R-URI entfernt, im To abgelehnt.
 route[GERAET_ADR] {
 	$var(gadr) = $si + ":" + $sp;
 	$var(gip) = $si;
@@ -1125,6 +1125,14 @@ route[GERAET_ADR] {
 			exit;
 		}
 		xlog("L_INFO", "Parameter line aus der R-URI entfernt: $rm von $si:$sp\n");
+	}
+	# Den To umzuschreiben ist im Dialog heikel, und kein Gerät braucht line darin: neue Anfragen ablehnen. Folgeanfragen
+	# ordnet Asterisk dem Dialog zu (die Fritz!Box am Standort wiederholt dort ihr Kürzel), Asterisk selbst ist ausgenommen.
+	if ($var(leitung) == "" && !has_totag() && !($si == "${CME_IP}" && $sp == ${CME_PORT})
+	    && $(tu{s.unescape.param}{s.tolower}) =~ ";line(=|;|[?]|$)") {
+		xlog("L_WARN", "$rm mit Parameter line im To abgelehnt: $si:$sp\n");
+		sl_send_reply("403", "Parameter line nicht erlaubt");
+		exit;
 	}
 }
 

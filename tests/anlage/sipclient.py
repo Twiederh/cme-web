@@ -385,11 +385,11 @@ class Phone:
         return r.status if r else 408
 
     def call(self, number: str, replaces: str | None = None, extra: tuple[str, ...] = (), call_id: str = "",
-             von: str = "") -> Dialog:
-        """von: andere Nummer im From (Fälschung)"""
+             von: str = "", an: str = "") -> Dialog:
+        """von: andere Nummer im From (Fälschung), an: anderer To als die R-URI (sip:… ohne <>, Fälschung)"""
         d = Dialog(self, call_id or secrets.token_hex(12))
         ziel = number if "@" in number else f"{number}@{self.domain}"     # Adresse (name@domain) oder Nummer
-        d.remote_uri = f"<sip:{ziel}>"
+        d.remote_uri = f"<{an}>" if an else f"<sip:{ziel}>"
         d.local_uri = f"<sip:{von or self.number}@{self.domain}>"
         d.target = f"sip:{ziel}"
         self.dialogs[d.call_id] = d

@@ -101,7 +101,7 @@ x3.execute("DROP TABLE postfach")
 x3.execute("PRAGMA user_version = 3")
 x3 = db.Db(alt).anlage()
 check(x3.execute("PRAGMA user_version").fetchone()[0] == 7 and x3.execute("SELECT count(*) FROM postfach").fetchone()[0] == 0
-      and x3.execute("SELECT name FROM anschluss").fetchone()[0] == "Flur", "Stand 3 → 6: Postfächer dazu, Daten bleiben")
+      and x3.execute("SELECT name FROM anschluss").fetchone()[0] == "Flur", "Stand 3 → 7: Postfächer dazu, Daten bleiben")
 x3.execute("INSERT INTO postfach (nummer, pin) VALUES ('21', '0471')")
 check(tuple(x3.execute("SELECT * FROM postfach").fetchone()) == ("21", 1, "0471", 25, ""), "Vorgaben eines Postfachs")
 # Stand 4 (vor den Ansagemenüs): Tabelle menue kommt dazu, Daten bleiben
@@ -111,7 +111,7 @@ x3.execute("PRAGMA user_version = 4")
 x4 = db.Db(alt).anlage()
 check(x4.execute("PRAGMA user_version").fetchone()[0] == 7 and x4.execute("SELECT count(*) FROM menue").fetchone()[0] == 0
       and x4.execute("SELECT pin FROM postfach").fetchone()[0] == "0471" and x4.execute("SELECT name FROM anschluss").fetchone()[0] == "Flur",
-      "Stand 4 → 6: Menüs dazu, Daten bleiben")
+      "Stand 4 → 7: Menüs dazu, Daten bleiben")
 x4.execute("INSERT INTO menue (nummer, name, inhalt) VALUES ('200', 'Haupt', '{}')")
 try:
     x4.execute("INSERT INTO menue (nummer, name, inhalt) VALUES ('200', 'Doppelt', '{}')")
@@ -124,13 +124,13 @@ check(x4.execute("SELECT id FROM menue").fetchone()[0] == 2, "ID eines gelöscht
 
 # Stand 5 (vor den Konferenzräumen): Tabelle konferenz kommt dazu, Daten bleiben
 check(x4.execute("PRAGMA user_version").fetchone()[0] == 7 and x4.execute("SELECT count(*) FROM konferenz").fetchone()[0] == 0,
-      "frische Anlage: Stand 6 mit Tabelle konferenz")
+      "frische Anlage: Stand 7 mit Tabelle konferenz")
 x4.execute("DROP TABLE konferenz")
 ohne_proxy(x4)
 x4.execute("PRAGMA user_version = 5")
 x5 = db.Db(alt).anlage()
 check(x5.execute("PRAGMA user_version").fetchone()[0] == 7 and x5.execute("SELECT count(*) FROM konferenz").fetchone()[0] == 0
-      and x5.execute("SELECT nummer FROM menue").fetchone()[0] == "201", "Stand 5 → 6: Räume dazu, Daten bleiben")
+      and x5.execute("SELECT nummer FROM menue").fetchone()[0] == "201", "Stand 5 → 7: Räume dazu, Daten bleiben")
 x5.execute("INSERT INTO konferenz (nummer, name, inhalt) VALUES ('300', 'Team', '{}')")
 try:
     x5.execute("INSERT INTO konferenz (nummer, name, inhalt) VALUES ('300', 'Doppelt', '{}')")

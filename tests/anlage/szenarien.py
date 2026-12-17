@@ -1501,6 +1501,62 @@ def a15_nummern_ohne_plus(lab):
         leitung(1, format="e164")
 
 
+def line_kuerzel(aor: str) -> str:
+    """line-Wert aus „pjsip show aor <name>“ (Feld contact, ungekürzt; „pjsip show contacts“ kürzt die Spalte, der Wert
+    dort passt zu keiner Registrierung)"""
+    m = re.search(r"\bcontact\s*:\s*sip:\S*?;line=([A-Za-z0-9]+)", aor)
+    return m[1] if m else ""
+
+
+def leitungskanal(lid: int) -> str:
+    """Kanal der Leitung lid in Asterisk (PJSIP/leitung-<lid>-…) oder """""
+    return next((z.removeprefix("Output: ").split("!")[0] for z in anlage_befehl("core show channels concise").splitlines()
+                 if z.removeprefix("Output: ").startswith(f"PJSIP/leitung-{lid}-")), "")
+
+
+def line_im_to(p: Phone, nummer: str, an: str, lid: int, ziel: Phone, text: str) -> None:
+    """p ruft nummer (R-URI ohne line), im To das Kürzel der Leitung lid: Kamailio lehnt mit 403 ab, Asterisk sieht den
+    Anruf nicht. Sonst erkennt Asterisk die Leitung am To und der Anruf läuft im Kontext von-leitung-<lid> zu ziel
+    (dessen Anschluss die Rufnummer gehört); der Kanal hieße dann PJSIP/leitung-<lid>-…, solange ziel klingelt."""
+    d = p.call(nummer, an=an)
+    r = ziel.wait_incoming(4)
+    kanal = leitungskanal(lid)
+    leitung = ami("Getvar", Channel=kanal, Variable="LEITUNG").get("Value", "") if kanal else ""
+    if r:
+        r.reject(486, "Besetzt")
+    check(not kanal, f"{text}: Kanal {kanal} (LEITUNG={leitung!r}): Gerät im Kontext von-leitung-{lid}")
+    check(not r, f"{text}: {ziel.device} klingelt")
+    check(d.wait_state("ended", 8), f"{text}: nicht abgelehnt ({d.state})")
+    check(d.status == 403, f"{text}: Status {d.status} statt 403 ({d.antwort})")
+
+
+@amtslauf
+def a16_line_im_to(lab):
+    """Gerät (LABc) ruft die eigene Rufnummer NR1 mit dem line-Kürzel der Leitung 1 nur im To (R-URI ohne): 403 von
+    Kamailio, kein Kanal der Leitung (sonst Anruf „von draußen“ mit frei gewählter Nummer). Auch Groß- und
+    %-Schreibweise. Folgeanfrage mit erfundenem To-Tag: Asterisk kennt den Dialog nicht, kein Kanal der Leitung."""
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    warten(lambda: line_kuerzel(amt_befehl("pjsip show aor konto1")), "Amt kennt kein line-Kürzel von konto1", 30)
+    k = line_kuerzel(amt_befehl("pjsip show aor konto1"))
+    asterisk = os.environ["ASTERISK"]
+    for param in ("line", "LINE", "%6cine"):
+        line_im_to(c, NR1, f"sip:{NR1}@{asterisk}:5080;{param}={k}", 1, a, f"To mit ;{param}=")
+    f = Dialog(c, f"line-dialog-{time.time_ns()}")
+    f.remote_tag, f.target = "erfunden", f"sip:{NR1}@{asterisk}:5080"
+    f.local_uri, f.remote_uri = f"<sip:22@{DOMAIN}>", f"<sip:{NR1}@{asterisk}:5080;line={k}>"
+    f.routes = [f"<sip:{HOST_IP}:5062;lr>"]
+    r = c.in_dialog(f, "INVITE", body=f.sdp())
+    klingelt = a.wait_incoming(3)
+    kanal = leitungskanal(1)
+    if klingelt:
+        klingelt.reject(486, "Besetzt")
+    f._set("ended")
+    check(not kanal and not klingelt and not r.start.startswith("SIP/2.0 2"),
+          f"Folgeanfrage mit erfundenem To-Tag: {r.start}, Kanal {kanal!r}, LABa klingelt: {bool(klingelt)}")
+    check(gesehen() == [], f"beim Amt angekommen: {gesehen()}")
+    return f"ok, Folgeanfrage: {r.start}"
+
+
 # ---------- Ansagemenüs (Rufnummer NR1 → Menü 200) ----------
 
 def menue_anlegen(**w) -> int:
@@ -3519,12 +3575,12 @@ def p10_faelschungen(lab):
     check(ra.wait_state("ended"), "LABa klingelt nach dem Abbruch weiter")
     # line-Kürzel der Fritz!Box (aus der Anmeldung bei der Attrappe) mit Route zum Standort
     # (nach P7 meldet sich Asterisk erst bei der nächsten Auffrischung wieder an)
-    warten(lambda: re.search(r"line=([A-Za-z0-9]+)", fritz("Action: Command\r\nCommand: pjsip show contacts")),
-           "Attrappe kennt kein line-Kürzel", 130)
-    m = re.search(r"line=([A-Za-z0-9]+)", fritz("Action: Command\r\nCommand: pjsip show contacts"))
+    aor = "Action: Command\r\nCommand: pjsip show aor fritz1"
+    warten(lambda: line_kuerzel(fritz(aor)), "Attrappe kennt kein line-Kürzel", 130)
+    kuerzel = line_kuerzel(fritz(aor))
     vorher_f, vorher_log = len(fritz_gesehen()), len(zentrale_log("Parameter line"))
     for ziel in ("x", "0301234567"):
-        d = c.call(f"{ziel}@{HOST_IP}:5080;line={m[1]}",
+        d = c.call(f"{ziel}@{HOST_IP}:5080;line={kuerzel}",
                    extra=(f"Route: <sip:{HOST_IP}:5062;lr;cme-st={einr.STANDORT_ID};cme-ln={lid}>",))
         ende = time.time() + 8
         while d.state not in ("ended", "up") and time.time() < ende:
@@ -3711,6 +3767,33 @@ def p14_abgebrochene_anrufe(lab):
     zuletzt = rtp_standort()
     check(zuletzt["offen"] == "0", f"nach den Gesprächen hält rtpengine des Standorts {zuletzt['offen']} Sitzungen")
     return f"ok, {angelegt} angelegt, {freigegeben} freigegeben, offen {zuletzt['offen']}"
+
+
+@scenario
+def p15_line_im_to(lab):
+    """line-Kürzel der Fritz!Box-Leitung nur im To (R-URI ohne line, an FRITZ_NR): Kamailio der Zentrale lehnt mit 403
+    ab, von einem Gerät an der Zentrale (LABc) und von einem Gerät am Standort über den Proxy (LABs3); kein Kanal der
+    Leitung (sonst liefe der Anruf im Kontext von-leitung-<id> zu 41). Ein echter Anruf der Fritz!Box (To mit Kürzel)
+    geht danach weiter."""
+    leitungen_anlegen()
+    lid = einr.fritz_leitung(einr.STANDORT_ID)
+    warten(lambda: zustand(lid) == "angemeldet", f"Fritz!Box-Leitung: {zustand(lid)}", 60)
+    aor = "Action: Command\r\nCommand: pjsip show aor fritz1"
+    warten(lambda: line_kuerzel(fritz(aor)), "Attrappe kennt kein line-Kürzel", 130)
+    k = line_kuerzel(fritz(aor))
+    s1, s3, c = lab.phone("LABs1"), lab.phone("LABs3"), lab.phone("LABc")
+    vorher = len(zentrale_log("Parameter line im To"))
+    for p in (c, s3):
+        line_im_to(p, einr.FRITZ_NR, f"sip:fritz1@{PROXY[0]}:5060;line={k}", lid, s1, p.device)
+    check(len(zentrale_log("Parameter line im To")) >= vorher + 2, "Zentrale meldet die Ablehnung nicht")
+    fritz(f"Action: Originate\r\nChannel: PJSIP/fritz1@fritz1\r\nApplication: Echo\r\nAsync: true\r\n"
+          "Timeout: 20000\r\nCallerID: <01701234567>")
+    r = s1.wait_incoming(10)
+    check(r, "Anruf von der Fritz!Box klingelt nicht an 41")
+    check(leitungskanal(lid), f"Anruf der Fritz!Box ohne Kanal der Leitung {lid}")
+    r.answer()
+    echo(r, "Fritz!Box herein: ")
+    r.hangup()
 
 
 def anrufen(number: str, dauer: float = 600) -> None:

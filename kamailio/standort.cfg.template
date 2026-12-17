@@ -124,6 +124,9 @@ modparam("htable", "htable", "ruf=>size=8;autoexpire=14400;initval=0;")   # init
 # /run/kamailio/notruf_st (0600, nicht im Volume; notruf_st im Datenordner ist nur ein Verweis) und lädt per
 # htable.reload; das Kennwort steht so nie in einer Befehlszeile
 modparam("htable", "htable", "notruf=>size=4;dbtable=notruf_st;")
+# Geheimnis für den Prüfwert cme-nb (Schlüssel nb): entrypoint.sh schreibt es aus db/nb_geheim nach
+# /run/kamailio/geheim_st (0600), nie in eine Befehlszeile oder in diese Datei
+modparam("htable", "htable", "geheim=>size=1;dbtable=geheim_st;")
 
 ####### Routing ##########
 request_route {
@@ -230,8 +233,8 @@ route[WITHINDLG] {
 	# Nur mit dem Prüfwert dieser Call-ID; eine gefälschte Route (ohne bzw. mit falschem Wert) geht wie jede Anfrage
 	# aus dem LAN zur Zentrale.
 	$var(nbr) = "";
-	if ($var(vonz) == 0 && $(hdr(Route){s.tolower}) =~ ";cme-nb=[0-9a-f]+") {
-		$var(nbr) = $(hdr(Route){s.tolower}{re.subst,/^.*;cme-nb=([0-9a-f]+).*$/\1/});
+	if ($var(vonz) == 0 && $(hdr(Route)[*]{s.tolower}) =~ ";cme-nb=[0-9a-f]+") {
+		$var(nbr) = $(hdr(Route)[*]{s.tolower}{re.subst,/^.*;cme-nb=([0-9a-f]+).*$/\1/});
 		route(NB_PRUEFWERT);
 	}
 	if ($var(nbr) != "" && $var(nbr) == $var(nbw)) {
@@ -776,9 +779,9 @@ route[NB_NOTRUF] {
 }
 
 # Prüfwert für cme-nb ($var(nbw)): aus Call-ID und Geheimnis des Proxys (entrypoint.sh, im Datenordner, bleibt über
-# Neustarts, damit laufende Gespräche des Notbetriebs ihn überstehen)
+# Neustarts, damit laufende Gespräche des Notbetriebs ihn überstehen; htable geheim)
 route[NB_PRUEFWERT] {
-	$var(nbx) = "${NB_GEHEIM}:" + $ci;
+	$var(nbx) = $sht(geheim=>nb) + ":" + $ci;
 	$var(nbw) = $(var(nbx){s.md5}{s.substr,0,16});
 }
 

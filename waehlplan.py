@@ -222,7 +222,8 @@ def extensions(d: Daten) -> str:
     for a in d.anschluesse:
         ort = orte[a["standort"]]
         eigene = nummern[a["abgehend"]]["leitung"] if a["abgehend"] else None
-        if eigene is not None and eigene not in da and any(l["id"] == eigene for l in d.leitungen):       # Leitung ohne PJSIP-Abschnitte (Standort mit Proxy): nicht wählbar
+        # Leitung ohne PJSIP-Abschnitte (Standort mit Proxy): nicht wählbar
+        if eigene is not None and eigene not in da and any(l["id"] == eigene for l in d.leitungen):
             eigene = None
         # Notruf: Notrufleitung des Standorts, eigene Leitung, Leitungen am Standort, alle übrigen
         reihe = [ort["notruf_leitung"], eigene, *(l["id"] for l in d.leitungen if l["standort"] == ort["id"]),
@@ -292,7 +293,8 @@ def pjsip(d: Daten, host_ip: str) -> str:
     """Leitungen nach draußen. kennwort ist hier Klartext oder None. UDP läuft über transport-udp aus
     etc-anlage/pjsip.conf (Port 5080)."""
     out = [KOPF]
-    for t in sorted({l["transport"] for l in d.leitungen} - {"udp"}):
+    # Leitungen am Standort mit Proxy gehen immer über transport-udp (zu Kamailio), brauchen also keinen eigenen
+    for t in sorted({l["transport"] for l in d.leitungen if not am_proxy(d, l)} - {"udp"}):
         # nur für Verbindungen, die Asterisk selbst aufbaut, die Ports sind nicht veröffentlicht
         out.append(_abschnitt(
             f"transport-{t}", type="transport", protocol=t, bind="0.0.0.0:5080" if t == "tcp" else "0.0.0.0:5081",

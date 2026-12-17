@@ -42,7 +42,7 @@ def put(art, key, /, **w):
 
 
 def heute(sid):
-    return standort_proxy.daten(conn, sid, an.daten(klartext=True))
+    return standort_proxy.daten(sid, an.daten(klartext=True))
 
 
 # --- Migration: neue Spalten, Vorgabe 0 ---

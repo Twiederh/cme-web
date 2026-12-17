@@ -19,11 +19,12 @@ erzeugte `kamailio.cfg` Zeichen für Zeichen gleich (`tests/test_kamailio_cfg.py
 - Kamailio der Zentrale (`WITH_STANDORTE`): `listen=tcp:${WG_NETZ}.1:5060`, Path (`path_mode 2`), Geräteadresse aus
   `X-CME-Quelle` mit Standort-Präfix (`st<id>/ip:port`, keine Verwechslung gleicher LAN-Adressen an zwei Standorten),
   Weg zu Leitungen am Standort (`ZU_STANDORT`, Route-Parameter `cme-st`/`cme-ln` von Asterisk), Anrufe von Leitungen
-  am Standort zu Asterisk (`VON_STANDORT_LEITUNG`). `line` wird im ganzen Asterisk-Betrieb aus R-URIs von Geräten
-  entfernt. OPTIONS ohne Benutzer aus dem Tunnel bekommen sofort 200 (Prüfung des Proxys).
+  am Standort zu Asterisk (`VON_STANDORT_LEITUNG`). Im ganzen Asterisk-Betrieb entfernt Kamailio `line` aus
+  R-URIs von Geräten und lehnt neue Anfragen mit `line` im To mit 403 ab (siehe „Schlussprüfung“, I1). OPTIONS ohne Benutzer aus dem Tunnel bekommen sofort 200 (Prüfung des Proxys).
 - rtpengine der Zentrale: Schnittstelle `tunnel/${WG_NETZ}.1`.
 - Asterisk: Leitungen am Proxy-Standort mit `outbound_proxy=sip:<HOST_IP>:5064;lr;cme-st=…;cme-ln=…`,
-  `endpoint_identifier_order=line,ip`; TLS-Leitungen und Leitungen ohne Anmeldung am Proxy-Standort werden nicht
+  `endpoint_identifier_order=ip` (wie vor dem Branch; die Erkennung am `line` läuft in Asterisk 20.6 ohnehin immer
+  zuerst, siehe I1); TLS-Leitungen und Leitungen ohne Anmeldung am Proxy-Standort werden nicht
   erzeugt (Hinweis im Tab Anlage).
 
 **Standort** (`installation/docker-compose.standort.yml`, Projekt `cme-standort`, alles im Host-Netz)
@@ -71,8 +72,44 @@ erzeugte `kamailio.cfg` Zeichen für Zeichen gleich (`tests/test_kamailio_cfg.py
 6. P10 wartet jetzt bis 130 s, bis Asterisk wieder bei der Attrappe angemeldet ist (P7 löscht die Anmeldung; einzeln
    nach P7 fehlte das line-Kürzel).
 
+## Nachbesserungen aus der Schlussprüfung (17.12.)
+
+- **I1 `line` im To:** Asterisk 20.6 erkennt Leitungen an `line` zuerst im To, dann in der R-URI, ohne die Quelle zu
+  prüfen. Kamailio entfernte `line` nur aus der R-URI. Ein angemeldetes Gerät, das das Kürzel kennt (am Standort steht
+  es im Klartext in jeder Anfrage der Fritz!Box), kam mit `To: <…;line=<Kürzel>>` in den Kontext `von-leitung-<id>`
+  (Anrufernummer frei wählbar, keine Geräteregeln). Das galt auch ohne Standorte und auch schon in `main`.
+  `endpoint_identifier_order` hilft nicht: Der Erkenner für `line` ist ohne Namen registriert und steht in Asterisk
+  20.6 immer vor der Liste (`pjsip show identifiers`: „name not specified“ zuerst). Die Einstellung steht deshalb
+  wieder auf `ip` wie vor dem Branch, mit erklärendem Kommentar. **Behebung:** `route[GERAET_ADR]` lehnt neue Anfragen
+  (ohne To-Tag) mit `line` im To mit `403 Parameter line nicht erlaubt` ab (Groß-/Kleinschreibung und `%xx` egal),
+  außer bei Leitungen am Standort (`$var(leitung)`) und Anfragen von Asterisk selbst. Folgeanfragen ordnet Asterisk
+  dem Dialog zu (die Fritz!Box wiederholt dort ihr Kürzel); ein gefälschtes Re-INVITE mit erfundenem To-Tag ergibt
+  keinen Kanal (Asterisk: 481). Mit CME ist `kamailio.cfg` unverändert (`WITH_ASTERISK`).
+  - Neue Abläufe: **A16** (ohne Standort): LABc ruft eine eigene Rufnummer mit `line`, `LINE` und `%6cine` im To,
+    R-URI ohne; Ziel LABa darf nicht klingeln, kein Kanal `PJSIP/leitung-…`, Antwort 403; dazu das gefälschte
+    Re-INVITE. **P15** (Standort): LABc (Zentrale) und LABs3 (über den Proxy) mit dem Kürzel der Fritz!Box im To →
+    403, LABs1 klingelt nicht; danach klingelt ein echter Anruf der Fritz!Box-Attrappe weiter bei LABs1 (Echo).
+    Kanäle über AMI (Kanal und Variable `LEITUNG`), das Kürzel ungekürzt aus `pjsip show aor` (die Spalte in
+    `pjsip show contacts` ist gekürzt, beim Amt `line=yts` statt sieben Zeichen; P10 liest jetzt ebenfalls dort).
+  - RED (Kamailio ohne die Prüfung, `endpoint_identifier_order=ip`): A16 „Kanal PJSIP/leitung-1-00000000
+    (LEITUNG='1'): Gerät im Kontext von-leitung-1“, ebenso mit `OHNE_STANDORTE=1`; P15 „LABc: Kanal
+    PJSIP/leitung-3-00000002 (LEITUNG='3'): Gerät im Kontext von-leitung-3“. GREEN: siehe „Tests“.
+- **M2 Prüfwert-Geheimnis nicht in argv:** `NB_GEHEIM` wird nicht mehr per sed eingesetzt. Der Entrypoint schreibt
+  `/run/kamailio/geheim_st` (umask 077, nur Hex-Zeichen aus `db/nb_geheim`, ohne Befehlszeile: `tr` liest die Datei
+  über die Umleitung), Kamailio lädt es als htable `geheim` (db_text, wie `notruf_st`).
+- **M3 `cme-nb` in allen Route-Köpfen:** `NB_DIALOG` prüft `$(hdr(Route)[*])` statt nur den ersten Kopf. Kein eigener
+  Ablauf mit doppeltem Record-Route (TCP-Notrufleitung); P7/P10 decken den bisherigen Weg ab.
+- **M9:** Meldungen in `tests/test_db.py` nennen Stand 7; `standort_proxy.daten()` ohne unbenutzte Verbindung;
+  `transport-tcp`/`-tls` entstehen nicht mehr nur für Leitungen am Proxy (Test in `tests/test_waehlplan.py`), lange
+  Zeile in `waehlplan.py` geteilt.
+
 ## Tests
 
+- Nach der Schlussprüfung (17.12.): `tests/run.sh` 50/50 ok, rc 0 (auch `test_kamailio_cfg`: CME-Ausgabe gleich).
+  `los.sh P0 … P15 A1 A2 A6 A14 A15 A16 S1 S4 S12 E2 D1 D7` 28/28 ok, rc 0; dieselbe Auswahl ohne P mit
+  `OHNE_STANDORTE=1` 12/12 ok, rc 0. A16: gefälschtes Re-INVITE → 481. Im laufenden Proxy geprüft: htable `geheim`
+  enthält den Wert aus `db/nb_geheim`, er steht weder in `kamailio.cfg` noch in einer Befehlszeile (`/proc/*/cmdline`).
+  Kein voller Lauf nach diesen Änderungen.
 - `tests/run.sh`: 50/50 ok, rc 0.
 - Gezielt nach den Nachbesserungen: `los.sh P6 P7 P8 P9 P10 P14` → alle ok, rc 0 (P6 Notbetrieb nach 11 s,
   P7 From 06181900, P9 nach 30 s wieder an der Zentrale, P14 „36 angelegt, 38 freigegeben, offen 0“).
@@ -132,6 +169,18 @@ erzeugte `kamailio.cfg` Zeichen für Zeichen gleich (`tests/test_kamailio_cfg.py
   Start) erreicht die Zentrale ihn nicht.
 
 ## Offen für T2/T3
+
+- Aus der Schlussprüfung, nicht behoben: **M1** Leitung nicht an den Standort gebunden (Zentrale prüft nicht, ob
+  `X-CME-Leitung`/Kürzel zu diesem Standort gehört; htable Leitung → Standort). **M4** `wg` löscht `cme-wg` beim
+  Anhalten: jedes Neuerzeugen des Dienstes schickt alle Standorte für 10–70 s in den Notbetrieb. **M5** kein
+  Forwarding-Verbot zwischen `cme-wg` und dem LAN an beiden Enden (siehe auch T2 unten). **M6** `standort_abruf.py`
+  erzwingt kein HTTPS (Token und Kennwort der Notrufleitung bei `http://` im Klartext). **M7** Dienst `wg` sieht das
+  ganze Volume `softphone` (`flexisip-passwd`, `tls/`, `zentrale/`). **M8** kein Limit für 401 am Abruf (Token 256
+  Bit, Ratenbegrenzung nur über Traefik).
+- Alte Lücke (auch `main`, nicht über Kamailio): Wer Asterisk direkt auf `HOST_IP:5080` erreicht und ein Kürzel
+  kennt, wird an `line` als Leitung erkannt (in der Testanlage von `fremd` aus geprüft: 180 statt 401). Kamailio kann
+  das nicht abfangen; Abhilfe wäre eine Prüfung der Quelle in Asterisk (z. B. `acl` je Endpunkt der Leitung) oder
+  Asterisk nur im Docker-Netz.
 
 - Nebenbefund (auch in main, nicht Teil von T1): Bei Anrufen von draußen (`FROM_EXT`, `rtpengine_offer` in der
   Anfrage) schickt `onreply_route[MANAGE]` beim 200 ein zweites `offer` statt `answer` an rtpengine
