@@ -422,6 +422,37 @@ class Agent:
         if self.on_app_reg:
             self.on_app_reg(name, expires > 0)
 
+    def neustart(self, geraet: str) -> bool:
+        """Tischtelefon neu starten lassen (NOTIFY service-control über Kamailio, das ihn am Gerät zustellt).
+        True bei 200, False bei 480, anderem Fehler oder Zeitablauf (2 s)."""
+        nummer = str((self.credentials(geraet) or {}).get("number", "")).strip()
+        if not nummer or ":" not in self.flexisip:
+            return False
+        ziel, _, zport = self.flexisip.rpartition(":")
+        call_id, stamp = f"{_rnd(16)}@cme-web", "{00000000-0000-0000-0000-000000000000}"
+        body = ("action=restart\r\nRegisterCallId={}\r\n" + "".join(
+            f"{k}VersionStamp={stamp}\r\n" for k in ("Config", "Dialplan", "Softkey", "FeatureControl", "Headset")))
+        msg = "\r\n".join([
+            f"NOTIFY sip:{nummer}@{self.realm} SIP/2.0",
+            f"Via: SIP/2.0/UDP {self.host}:{self.port};branch=z9hG4bK{_rnd()};rport",
+            f"From: <sip:cme-web@{self.realm}>;tag={_rnd(8)}",
+            f"To: <sip:{nummer}@{self.realm}>",
+            f"Call-ID: {call_id}", "CSeq: 1 NOTIFY", "Max-Forwards: 70",
+            "Event: service-control", "Subscription-State: active",
+            f"Contact: <sip:cme-web@{self.host}:{self.port}>",
+            f"X-CME-Geraet: {geraet}", "Content-Type: text/plain",
+            f"Content-Length: {len(body)}", "", body])
+        ev, box = threading.Event(), []
+        self.waiting[(call_id, 1)] = (ev, box)
+        try:
+            self.sock.sendto(msg.encode(), (ziel, int(zport)))
+            ev.wait(2)
+        except (OSError, ValueError):
+            return False
+        finally:
+            self.waiting.pop((call_id, 1), None)
+        return bool(box) and box[0].split()[1] == "200"
+
     def _gespraech(self, msg: str) -> None:
         """Beginn oder Ende eines Gesprächs einer App an eine Adresse (X-CME-Number/-Call/-Zustand)."""
         number = _header(msg, "X-CME-Number").strip()
@@ -725,6 +756,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     flexisip = f"{os.environ.get('VM_HOST_IP', '').strip()}:{mob_port}" if os.environ.get("VM_HOST_IP", "").strip() else ""
     realm = os.environ.get("SIP_DOMAIN", "").strip() or "cme-web"
     info = {"agent": None, "error": "", "last": 0.0, "candidates": []}
+    if ohne_cme:
+        app.config["SHAREDLINE_AGENT"] = lambda: info["agent"]   # cisco_web: Neustart der Tischtelefone
 
     def mobile_cfg() -> dict:
         return app.config.get("PHONEAPP_MOBILE") or {}

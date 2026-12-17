@@ -1,0 +1,224 @@
+"""Cisco-Telefone ohne CME: Geräte anlegen, übernehmen, Neustart, gesehene Geräte (cisco_web.py).
+Start: tests/run.sh test_cisco_web"""
+import contextlib, io, json, os, socket, sys, tempfile, threading
+from pathlib import Path
+d = tempfile.mkdtemp()
+os.environ.update(ANLAGE="asterisk", CME_ANMELDUNG="offen", CME_DEMO="", VM_CONFIG_DIR=d + "/cfg", PHONEAPP_DATA_DIR=d + "/push",
+                  VM_SPOOL_DIR=d + "/spool", VM_HOST_IP="192.168.1.110", SIP_DOMAIN="anlage.test", VM_AMI_SECRET="probe",
+                  SIP_GW_NAME="", CISCO_DIR=d + "/cisco", TZ="Europe/Berlin")
+os.environ.pop("CME_HOST", None)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import anlage_asterisk
+import cisco_web
+import cme_web
+import sharedline
+
+cisco_web.ASYNC = False
+
+
+def check(cond, msg):
+    print("✓" if cond else "✗", msg)
+    assert cond, msg
+
+
+class Ami:
+    def command(self, cmd):
+        return ""
+
+
+anlage_asterisk.ami_verbindung = lambda: Ami()
+anlage_asterisk.Halten.start = lambda self: None
+
+
+class Router(anlage_asterisk.KeineCme):
+    pass
+
+
+class Attrappe:
+    """Agent-Attrappe: merkt sich die Neustarts"""
+    def __init__(self):
+        self.neustarts, self.antwort = [], True
+
+    def neustart(self, geraet):
+        self.neustarts.append(geraet)
+        return self.antwort
+
+
+att = Attrappe()
+log = io.StringIO()
+with contextlib.redirect_stdout(log):
+    app = cme_web.create_app(Router())
+app.config["SHAREDLINE_AGENT"] = lambda: att
+c = app.test_client()
+an = app.config["ANLAGE"]
+CD = Path(d) / "cisco"
+PW_TEXT = []
+
+
+def api(methode, url, **kw):
+    with contextlib.redirect_stdout(log):
+        r = getattr(c, methode)(url, **kw)
+    return r.status_code, r.get_json()
+
+
+for nr, name in (("21", "Thomas"), ("22", "Küche")):
+    s, j = api("put", f"/api/anlage/anschluss/{nr}", json={"neu": True, "name": name, "standort": 1})
+    check(s == 200, f"Anschluss {nr}")
+
+# --- Anlegen ---
+s, j = api("post", "/api/phoneapp/mobiles", json={"name": "LAB6901", "dn": "21", "art": "telefon",
+                                                    "cisco": {"modell": "6901", "mac": "e8:40:40:0d:4b:ee"}})
+check(s == 200 and j["ok"], f"Cisco 6901 angelegt {j}")
+datei = CD / "SEPE840400D4BEE.cnf.xml"
+check(datei.exists(), "Telefondatei da")
+check(oct(datei.stat().st_mode)[-3:] == "640", "Datei 0640")
+s, j = api("get", "/api/phoneapp/mobiles")
+g = next(x for x in j["devices"] if x["name"] == "LAB6901")
+check(g["cisco"]["mac"] == "E840400D4BEE" and g["cisco"]["modell"] == "6901"
+      and g["cisco"]["leitungen"] == [{"nummer": "21"}], f"Liste zeigt cisco {g['cisco']}")
+check("password" not in json.dumps(j), "Liste ohne Kennwort")
+pw = app.config["PHONEAPP_MOBILE"]["mobiles"]()["LAB6901"]["password"]
+check(pw in datei.read_text(), "Kennwort steht in der Datei")
+check(att.neustarts == ["LAB6901"], f"Neustart beim Anlegen {att.neustarts}")
+att.neustarts.clear()
+
+# --- Fehler ---
+s, j = api("post", "/api/phoneapp/mobiles", json={"name": "LAB6901x", "dn": "21", "art": "telefon",
+                                                    "cisco": {"modell": "6901", "mac": "E8-40-40-0D-4B-EE"}})
+check(s == 400 and j["error"] == "Diese MAC gibt es schon.", f"gleiche MAC abgelehnt: {j}")
+check("LAB6901x" not in app.config["PHONEAPP_MOBILE"]["mobiles"](), "Gerät nicht angelegt")
+s, j = api("post", "/api/phoneapp/mobiles", json={"name": "LABkurz", "dn": "21", "art": "telefon",
+                                                    "cisco": {"modell": "6901", "mac": "E840400D4BE"}})
+check(s == 400 and j["error"] == "MAC: 12 Hex-Ziffern", f"11 Ziffern abgelehnt: {j}")
+s, j = api("post", "/api/phoneapp/mobiles", json={"name": "LABapp", "dn": "21", "art": "app",
+                                                    "cisco": {"modell": "6901", "mac": "E840400D4B01"}})
+check(s == 400, f"cisco mit art=app abgelehnt: {j}")
+s, j = api("post", "/api/phoneapp/mobiles", json={"name": "LABmod", "dn": "21", "art": "telefon",
+                                                    "cisco": {"modell": "9999", "mac": "E840400D4B02"}})
+check(s == 400, "unbekanntes Modell abgelehnt")
+
+# --- ATA: gleiche MAC, anderer Port ---
+for port, ok_ in ((1, 200), (2, 200), (2, 400)):
+    s, j = api("post", "/api/phoneapp/mobiles", json={"name": f"ATA{port}{ok_}", "dn": "22", "art": "telefon",
+                                                        "cisco": {"modell": "ata", "mac": "AABBCCDDEEFF", "port": port}})
+    check(s == ok_, f"ATA Port {port} -> {s}")
+check((CD / "ATAAABBCCDDEEFF.cnf.xml").exists() and (CD / "ATABBCCDDEEFF01.cnf.xml").exists(), "ATA-Dateien beider Ports")
+att.neustarts.clear()
+
+# --- Nummer und Kennwort ändern ---
+s, j = api("post", "/api/phoneapp/mobiles/LAB6901/number", json={"dn": "22"})
+check(s == 200, "Nummer geändert")
+check(">22<" in datei.read_text() or "22" in datei.read_text(), "Datei mit neuer Nummer")
+check(app.config["PHONEAPP_MOBILE"]["mobiles"]()["LAB6901"]["cisco"]["leitungen"][0]["nummer"] == "22",
+      "leitungen[0] folgt number")
+check(att.neustarts == ["LAB6901"], f"Neustart einmal nach Nummernänderung {att.neustarts}")
+att.neustarts.clear()
+alt = app.config["PHONEAPP_MOBILE"]["mobiles"]()["LAB6901"]["password"]
+s, j = api("post", "/api/phoneapp/mobiles/LAB6901/password")
+neu_pw = app.config["PHONEAPP_MOBILE"]["mobiles"]()["LAB6901"]["password"]
+check(s == 200 and neu_pw != alt and neu_pw in datei.read_text() and alt not in datei.read_text(), "neues Kennwort in der Datei")
+check(att.neustarts == ["LAB6901"], "Neustart einmal nach neuem Kennwort")
+att.neustarts.clear()
+
+# --- Neustart-Route ---
+s, j = api("post", "/api/cisco/neustart/LAB6901")
+check(s == 200 and j == {"ok": True, "gesendet": True} and att.neustarts == ["LAB6901"], f"neustart {j}")
+att.antwort = False
+s, j = api("post", "/api/cisco/neustart/LAB6901")
+check(s == 200 and j["gesendet"] is False, "gesendet=false bei 480/Zeitablauf")
+att.antwort = True
+s, j = api("post", "/api/cisco/neustart/gibtsnicht")
+check(s == 400, "unbekanntes Gerät")
+api("post", "/api/phoneapp/mobiles", json={"name": "PLAIN", "dn": "22", "art": "telefon"})
+s, j = api("post", "/api/cisco/neustart/PLAIN")
+check(s == 400, "Telefon ohne cisco: kein Neustart")
+att.neustarts.clear()
+
+# --- Übernehmen ---
+api("post", "/api/phoneapp/mobiles", json={"name": "LAB6901b", "dn": "21", "art": "telefon"})
+vorher = app.config["PHONEAPP_MOBILE"]["mobiles"]()["LAB6901b"]["password"]
+s, j = api("post", "/api/cisco/uebernehmen", json={"name": "LAB6901b", "modell": "8845", "mac": "00:11:22:33:44:55"})
+check(s == 200, f"übernommen {j}")
+e = app.config["PHONEAPP_MOBILE"]["mobiles"]()["LAB6901b"]
+check(e["password"] == vorher and e["cisco"]["mac"] == "001122334455", "Kennwort bleibt, cisco da")
+check((CD / "SEP001122334455.cnf.xml").exists(), "Datei für das 8845")
+s, j = api("post", "/api/cisco/uebernehmen", json={"name": "LAB6901b", "modell": "8845", "mac": "E840400D4BEE"})
+check(s == 400 and j["error"] == "Diese MAC gibt es schon.", "Übernehmen mit belegter MAC")
+s, j = api("post", "/api/phoneapp/mobiles", json={"name": "MOBapp", "dn": "21"})
+s, j = api("post", "/api/cisco/uebernehmen", json={"name": "MOBapp", "modell": "8845", "mac": "001122334466"})
+check(s == 400, "Übernehmen nur bei Tischtelefonen")
+
+# --- Gesehene Geräte ---
+(CD / "gesehen").mkdir(exist_ok=True)
+(CD / "gesehen" / "E840400D4BEE.json").write_text(json.dumps({"datei": "SEPE840400D4BEE.cnf.xml", "adresse": "192.168.1.5",
+                                                               "weg": "tftp", "zeit": 1000}))
+(CD / "gesehen" / "112233445566.json").write_text(json.dumps({"datei": "SEP112233445566.cnf.xml", "adresse": "192.168.1.6",
+                                                              "weg": "http", "zeit": 2000}))
+(CD / "gesehen" / "kaputt.json").write_text("{")
+s, j = api("get", "/api/cisco/gesehen")
+check([x["mac"] for x in j] == ["112233445566"], f"gesehen ohne angelegte: {j}")
+check(set(j[0]) == {"mac", "datei", "adresse", "weg", "zeit"}, "Felder")
+s, _ = api("post", "/api/cisco/gesehen/11:22:33:44:55:66/ausblenden", json={})
+check(s == 200, "ausgeblendet")
+s, j = api("get", "/api/cisco/gesehen")
+check(j == [], "nach Ausblenden weg")
+check(app.config["ANLAGE"].db.get("cisco", {})["ausgeblendet"] == ["112233445566"], "im Dokument cisco")
+(CD / "gesehen" / "665544332211.json").write_text(json.dumps({"datei": "x", "adresse": "a", "weg": "tftp", "zeit": 1}))
+s, j = api("get", "/api/cisco/gesehen")
+check([x["mac"] for x in j] == ["665544332211"], "neues Gerät erscheint")
+api("post", "/api/phoneapp/mobiles", json={"name": "LABneu", "dn": "21", "art": "telefon",
+                                              "cisco": {"modell": "8845", "mac": "665544332211"}})
+s, j = api("get", "/api/cisco/gesehen")
+check(j == [], "angelegte MAC nicht mehr in der Liste")
+
+# --- Löschen ---
+s, j = api("delete", "/api/phoneapp/mobiles/LAB6901")
+check(s == 200 and not datei.exists(), "Löschen entfernt die Datei")
+
+# --- Periodischer Abgleich: Umbenennen eines Anschlusses ---
+s, j = api("put", "/api/anlage/anschluss/21", json={"name": "Chef", "standort": 1})
+check(s == 200, f"umbenannt {j}")
+app.config["CISCO"]["dateien_neu"]()
+check("Chef" in (CD / "SEP001122334455.cnf.xml").read_text(), "dateien_neu übernimmt den neuen Namen")
+
+# --- Protokoll ohne Kennwörter ---
+alle = [v["password"] for v in app.config["PHONEAPP_MOBILE"]["mobiles"]().values()] + [pw, neu_pw, alt, vorher]
+check(not any(p in log.getvalue() for p in alle), "Protokoll enthält nie ein Kennwort")
+
+# --- ANLAGE=cme: Haken fehlen, cisco abgelehnt ---
+check(app.config.get("CISCO_NEU") is not None, "Haken gesetzt (asterisk)")
+
+# --- Agent.neustart gegen einen Kamailio-Ersatz ---
+srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+srv.bind(("127.0.0.1", 0))
+srv.settimeout(5)
+empfangen, codes = [], ["200 OK", "480 Temporarily Unavailable"]
+
+
+def kamailio():
+    for code in codes:
+        data, addr = srv.recvfrom(65535)
+        msg = data.decode()
+        empfangen.append(msg)
+        keep = [l for l in msg.split("\r\n") if l.split(":")[0] in ("Via", "From", "To", "Call-ID", "CSeq")]
+        srv.sendto("\r\n".join(["SIP/2.0 " + code] + keep + ["Content-Length: 0", "", ""]).encode(), addr)
+
+
+t = threading.Thread(target=kamailio, daemon=True)
+t.start()
+ag = sharedline.Agent("", "127.0.0.1", 0, flexisip="127.0.0.1:%d" % srv.getsockname()[1],
+                      credentials=lambda n: {"number": "21", "password": "x"} if n == "TEL" else {}, realm="anlage.test")
+ag.sock.close()
+ag.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+ag.sock.bind(("127.0.0.1", 0))
+ag.port = ag.sock.getsockname()[1]
+threading.Thread(target=ag._recv_loop, daemon=True).start()
+check(ag.neustart("TEL") is True, "Agent.neustart: 200 -> True")
+m = empfangen[0]
+check(m.startswith("NOTIFY sip:21@anlage.test SIP/2.0") and "Event: service-control" in m
+      and "X-CME-Geraet: TEL" in m and "Subscription-State: active" in m and "action=restart" in m
+      and "ConfigVersionStamp={00000000-0000-0000-0000-000000000000}" in m, "NOTIFY im Format der CME")
+check(ag.neustart("TEL") is False, "Agent.neustart: 480 -> False")
+check(ag.neustart("unbekannt") is False, "Agent.neustart: unbekanntes Gerät -> False")
+t.join(2)
+print("alle Prüfungen bestanden")

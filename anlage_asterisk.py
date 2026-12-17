@@ -970,6 +970,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     mobil["app_registered"] = gemeldet
     sharedline.register(app, router, demo, cfgdir)
     standort_proxy.register(app, an)
+    import cisco_web                     # Cisco-Telefone: Gerätedaten, Telefondateien, Neustart
+    cisco_web.register(app, an)["starten"]()
 
     @app.errorhandler(404)
     def nicht_da(_e):
