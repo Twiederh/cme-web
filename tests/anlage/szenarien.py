@@ -16,6 +16,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+import einrichten as einr
 from einrichten import HOST_IP, WEB, einrichten, ruf
 from sipclient import Phone, replaces
 
@@ -24,7 +25,12 @@ DEVICES: dict = {}
 KEY = ""
 AMT, FREMD = os.environ.get("AMT", ""), os.environ.get("FREMD", "")
 TON_AMT = 0x77                  # Ansage des simulierten Amts (amt/start.sh)
-TONES = {"LABa": 0x11, "LABb": 0x22, "LABc": 0x33, "LABd": 0x44, "LABgig": 0x66}
+TONES = {"LABa": 0x11, "LABb": 0x22, "LABc": 0x33, "LABd": 0x44, "LABgig": 0x66, "LABs1": 0x1A, "LABs2": 0x2A,
+         "LABs3": 0x3A}
+# Telefone am zweiten Standort (LABs…): binden im LAN des Standorts und melden sich am Proxy an (.2:5060)
+STANDORT_NETZ = os.environ.get("STANDORT_NETZ", "")
+PROXY = (f"{STANDORT_NETZ}.2", 5060)
+PROXY_DA: list = []             # schon einmal über den Proxy angemeldet
 SCENARIOS = {}
 
 
@@ -46,14 +52,31 @@ class Lab:
     def __init__(self):
         self.phones = []
 
-    def phone(self, name: str, app: str = "") -> Phone:
+    def phone(self, name: str, app: str = "", **w) -> Phone:
         number, password = DEVICES[name]
-        p = Phone(name, number, password, (HOST_IP, 5062), DOMAIN, HOST_IP, 0, TONES[name])
-        p.app = app
+        kontakt_extra = w.pop("kontakt_extra", "")
+        if name.startswith("LABs"):              # jede Anfrage an sie muss vom Proxy kommen
+            p = Phone(name, number, password, PROXY, DOMAIN, f"{STANDORT_NETZ}.20", w.pop("port", 0), TONES[name],
+                      nur_von=PROXY[0], **w)
+        else:
+            p = Phone(name, number, password, (HOST_IP, 5062), DOMAIN, w.pop("local_ip", HOST_IP), w.pop("port", 0),
+                      TONES[name], **w)
+        p.app, p.kontakt_extra = app, kontakt_extra
         self.phones.append(p)
         status = p.register()
+        if name.startswith("LABs") and not PROXY_DA:
+            ende = time.time() + 120             # der Proxy startet erst mit standort.json und Tunneladresse
+            while status != 200 and time.time() < ende:
+                time.sleep(2)
+                status = p.register()
+            PROXY_DA.append(status == 200)
         check(status == 200, f"{name} nicht angemeldet ({status})")
         return p
+
+    def pruefen(self) -> None:
+        """Telefone am Standort: alles kam vom Proxy"""
+        for p in self.phones:
+            check(not p.fremd, f"{p.device} bekam Pakete an dem Proxy vorbei: {sorted(set(p.fremd))}")
 
     def close(self):
         for p in self.phones:
@@ -3024,6 +3047,250 @@ def p0_tunnel(lab):
     return f"ok, Handshake {time.time() - int(t['handshake']):.0f} s alt"
 
 
+def zentrale_log(muster: str) -> list[str]:
+    """Zeilen des Protokolls der Zentrale-Kamailio mit muster (los.sh legt sie im Volume von standort-wg ab)"""
+    datei = STANDORT_WG / "zentrale.log"
+    datei.unlink(missing_ok=True)
+    print("KAMAILIOLOG", flush=True)
+    warten(datei.exists, "los.sh beantwortet KAMAILIOLOG nicht", 15)
+    return [z for z in datei.read_text(errors="replace").splitlines() if muster in z]
+
+
+def proxy_von(d, text: str) -> None:
+    """Medien eines Telefons am Standort laufen über den Proxy (rtpengine des Standorts)"""
+    check(d.remote_rtp and d.remote_rtp[0] == PROXY[0], f"{text}: RTP von {d.remote_rtp}, nicht vom Proxy")
+
+
+def zentrale_von(d, text: str) -> None:
+    check(d.remote_rtp and d.remote_rtp[0] == HOST_IP, f"{text}: RTP von {d.remote_rtp}, nicht von der Zentrale")
+
+
+@scenario
+def p1_anmelden_ueber_proxy(lab):
+    """Anmeldung über den Proxy: die Zentrale prüft das Kennwort, cme-web sieht die echte Adresse"""
+    lab.phone("LABs2")                           # wartet, bis der Proxy da ist
+    nr, pw = DEVICES["LABs1"]
+    falsch = Phone("LABs1", nr, "x" + pw, PROXY, DOMAIN, f"{STANDORT_NETZ}.20", 0, 0, nur_von=PROXY[0])
+    lab.phones.append(falsch)
+    status = falsch.register()
+    check(status == 401, f"falsches Kennwort: {status} statt 401")
+    check(falsch.letzte.header("server") == "CME-Kamailio", f"401 nicht von der Zentrale ({falsch.letzte.header('server')!r})")
+    falsch.close()
+    lab.phones.remove(falsch)
+    p = lab.phone("LABs1")
+    check(p.letzte.header("server") == "CME-Kamailio", f"200 nicht von der Zentrale ({p.letzte.header('server')!r})")
+    check(any(f"@{p.local_ip}:{p.port}" in c for c in p.letzte.all("contact")), f"Contact fehlt: {p.letzte.all('contact')}")
+
+    def gemeldet():
+        return next((x for x in ruf("GET", "/api/sharedline")["apps"] if x["name"] == "LABs1" and x["expires"]), None)
+    warten(gemeldet, "cme-web kennt die Anmeldung von LABs1 nicht", 10)
+    check(gemeldet()["ip"] == p.local_ip, f"cme-web zeigt {gemeldet()['ip']!r} statt {p.local_ip}")
+
+
+@scenario
+def p2_gespraech_ueber_proxy(lab):
+    """LABs1 <-> LABc in beiden Richtungen, Ton beidseitig, Medien über beide rtpengine"""
+    s1, c = lab.phone("LABs1"), lab.phone("LABc")
+    for anrufer, angerufener in ((c, s1), (s1, c)):
+        d1, d2 = connect(anrufer, angerufener)
+        ds, dc = (d2, d1) if anrufer is c else (d1, d2)
+        hoeren_sich(dc, ds, f"{anrufer.device} ruft an: ")
+        proxy_von(ds, "LABs1")
+        zentrale_von(dc, "LABc")
+        dc.hangup()
+        check(ds.wait_state("ended"), "LABs1 spricht nach dem Auflegen weiter")
+
+
+@scenario
+def p3_halten_holen_uebernehmen(lab):
+    """Halten an LABs3 (21), *8 an LABa holt es; Übernehmen per Replaces von LABa; zurück mit *8 an LABs3"""
+    s3, a, c = lab.phone("LABs3"), lab.phone("LABa"), lab.phone("LABc")
+    dc = c.call("21")
+    ds, ra = s3.wait_incoming(), a.wait_incoming()
+    check(ds and ra, "nicht beide Geräte der 21 klingeln")
+    ds.answer()
+    check(dc.wait_state("up"), f"nicht verbunden ({dc.state}, {dc.status})")
+    check(ra.wait_state("ended", 2), "LABa klingelt nach dem Annehmen weiter")
+    hoeren_sich(dc, ds)
+    halten(ds)
+    check(dc.hears(1) == set(), "LABc hört LABs3 trotz Halten")
+    da = a.call("*8")
+    uebernommen(da, ds, dc)
+    halten(da)                                   # zurück an den Standort
+    ds = s3.call("*8")
+    uebernommen(ds, da, dc)
+    proxy_von(ds, "LABs3 nach *8")
+    dc.hangup()
+    ds, dc = connect(s3, c)
+    hoeren_sich(ds, dc)
+    halten(ds)
+    da = a.call("22", replaces(ds, "rfc"))
+    uebernommen(da, ds, dc)
+    dc.hangup()
+
+
+@scenario
+def p4_zwei_telefone_ein_anschluss(lab):
+    """LABs1 und LABs2 (beide 41, gleiche Tunneladresse): beide klingeln, LABs2 nimmt an, LABs1 hört auf;
+    Abmelden von LABs1 lässt LABs2 angemeldet"""
+    s1, s2, c = lab.phone("LABs1"), lab.phone("LABs2"), lab.phone("LABc")
+    dc = c.call("41")
+    r1, r2 = s1.wait_incoming(), s2.wait_incoming()
+    check(r1 and r2, f"nicht beide klingeln (LABs1 {bool(r1)}, LABs2 {bool(r2)})")
+    r2.answer()
+    check(dc.wait_state("up"), f"nicht verbunden ({dc.state}, {dc.status})")
+    check(r1.wait_state("ended", 2), "LABs1 klingelt nach dem Annehmen weiter")
+    hoeren_sich(dc, r2)
+    dc.hangup()
+    check(r2.wait_state("ended"), "LABs2 spricht nach dem Auflegen weiter")
+    check(s1.register(0) == 200, "LABs1 lässt sich nicht abmelden")
+    dc = c.call("41")
+    r2 = s2.wait_incoming()
+    check(r2, "LABs2 klingelt nach dem Abmelden von LABs1 nicht mehr")
+    check(not s1.wait_incoming(1), "LABs1 klingelt trotz Abmeldung")
+    dc.hangup()
+    check(r2.wait_state("ended"), "LABs2 klingelt nach dem Auflegen weiter")
+
+
+def fritz(*aktionen: str) -> str:
+    """AMI-Aktionen an die Fritz!Box-Attrappe am Standort"""
+    with socket.create_connection((os.environ["FRITZ"], 5038), 5) as s:
+        s.sendall("".join(a + "\r\n\r\n" for a in (
+            f"Action: Login\r\nUsername: fritz\r\nSecret: {os.environ['AMT_KENNWORT']}\r\nEvents: off", *aktionen,
+            "Action: Logoff")).encode())
+        out = b""
+        while data := s.recv(65536):
+            out += data
+    return out.decode("utf-8", "replace")
+
+
+def fritz_gesehen() -> list[list[str]]:
+    """Anrufe, die bei der Attrappe ankamen: [gerufene Nummer, From, PAI, Konto]"""
+    out = fritz("Action: Command\r\nCommand: database show fritz")
+    zeilen = [z.partition("/fritz/")[2] for z in out.splitlines() if "/fritz/" in z]
+    return [w.split("|") for _, w in sorted((int(k), w.strip()) for k, _, w in (z.partition(":") for z in zeilen if z))]
+
+
+@scenario
+def p5_fritzbox(lab):
+    """Fritz!Box-Leitung am Standort über den Proxy: Anmeldung, Anruf herein (Kontext von-leitung-<id>), hinaus,
+    herein nach einem Neustart des Proxys (Leitungskürzel aus der Datei)"""
+    leitungen_anlegen()                          # Leitungen 1 und 2 zuerst: die Abläufe A rechnen mit diesen IDs
+    lid = einr.fritz_leitung(einr.STANDORT_ID)
+    warten(lambda: zustand(lid) == "angemeldet", f"Fritz!Box-Leitung: {zustand(lid)}", 60)
+    s1 = lab.phone("LABs1")
+    fritz(f"Action: Originate\r\nChannel: PJSIP/fritz1@fritz1\r\nApplication: Echo\r\nAsync: true\r\n"
+          "Timeout: 20000\r\nCallerID: <01701234567>")
+    r = s1.wait_incoming(10)
+    check(r, "Anruf von der Fritz!Box klingelt nicht an 41")
+    kanal = next((z.removeprefix("Output: ").split("!")[0] for z in anlage_befehl("core show channels concise").splitlines()
+                  if z.removeprefix("Output: ").startswith(f"PJSIP/leitung-{lid}-")), "")
+    check(kanal, f"kein Kanal der Leitung {lid} in Asterisk")
+    gerufen = ami("Getvar", Channel=kanal, Variable="GERUFEN").get("Value", "")
+    check(gerufen == einr.FRITZ_NR, f"Kanal nicht über von-leitung-{lid} (GERUFEN={gerufen!r})")
+    check("sip:+491701234567@" in r.invite.header("from"), f"Anrufer: {r.invite.header('from')}")   # E.164 wie A-Abläufe
+    r.answer()
+    echo(r, "herein: ")
+    proxy_von(r, "herein")
+    r.hangup()
+    d = waehlen(s1, "0301234567")
+    g = fritz_gesehen()[-1]
+    check(g[0] == "0301234567" and g[3] == "fritz1", f"die Fritz!Box sieht {g}")
+    echo(d, "hinaus: ")
+    proxy_von(d, "hinaus")
+    d.hangup()
+    # Proxy startet neu: die Zuordnung Kürzel -> Leitung kommt aus der Datei, Anrufe der Fritz!Box gehen weiter
+    print("PROXYNEU", flush=True)
+    time.sleep(2)
+    warten(lambda: s1.register() == 200, "LABs1 nach dem Neustart des Proxys nicht angemeldet", 60)
+    fritz(f"Action: Originate\r\nChannel: PJSIP/fritz1@fritz1\r\nApplication: Echo\r\nAsync: true\r\n"
+          "Timeout: 20000\r\nCallerID: <01701234567>")
+    r = s1.wait_incoming(10)
+    check(r, "nach dem Neustart des Proxys klingelt der Anruf von der Fritz!Box nicht")
+    r.answer()
+    echo(r, "herein nach dem Neustart: ")
+    r.hangup()
+
+
+@scenario
+def p11_neustart_zentrale(lab):
+    """Kamailio der Zentrale startet neu, die Anmeldungen über den Proxy (Path) bleiben: LABc -> LABs1 klingelt"""
+    s1, c = lab.phone("LABs1"), lab.phone("LABc")
+    vorher = kamailio_rpc("core.uptime")["uptime"]
+    print("KAMAILIONEU", flush=True)
+
+    def neu():
+        try:
+            return kamailio_rpc("core.uptime")["uptime"] < vorher
+        except OSError:
+            return False
+    warten(neu, "Kamailio der Zentrale startet nicht neu", 60)
+    time.sleep(1)
+    d1, d2 = connect(c, s1)
+    hoeren_sich(d1, d2, "nach dem Neustart: ")
+    d1.hangup()
+
+
+@scenario
+def p12_gleiche_adresse_zwei_standorte(lab):
+    """Gleiche ip:port an zwei Standorten (LABa direkt an der Zentrale, LABs3 über den Proxy, beide 21): keine
+    Verwechslung bei Gruppenruf, Hinweis-Ruf, Abbruch-Push und Bereinigung"""
+    prid = "cd" * 32
+    port = 15060
+    s3 = lab.phone("LABs3", port=port, teilen=True, verbinden=PROXY)
+    a = lab.phone("LABa", app=f";cme-srtp=1;pn-provider=apns;pn-prid={prid}:voip;pn-param=TEAM.app.voip",
+                  local_ip=f"{STANDORT_NETZ}.20", port=port, teilen=True, verbinden=(HOST_IP, 5062))
+    c = lab.phone("LABc")
+    check(s3.register() == 200, "LABs3 nach der Anmeldung von LABa nicht mehr anmeldbar")
+    # Gruppe 30 (21, 22) von LABa: LABs3 klingelt (SELBST trifft nur LABa)
+    d = a.call("30")
+    r = s3.wait_incoming()
+    check(r, "LABs3 klingelt beim Gruppenruf von LABa nicht")
+    check(not a.wait_incoming(0.5), "LABa klingelt beim eigenen Gruppenruf")
+    d.hangup()
+    check(r.wait_state("ended"), "LABs3 klingelt weiter")
+    while not c.incoming.empty():           # LABc (22) gehört zur Gruppe 30 und hat mitgeklingelt
+        c.incoming.get()
+    # Bereinigung: neue Anmeldung je einer Seite löscht die andere nicht
+    for wer in (a, s3, a):
+        check(wer.register() == 200, f"{wer.device} nicht angemeldet")
+    # LABc ruft 21: beide klingeln, LABs3 nimmt an -> Abbruch-Push an LABa
+    dc = c.call("21")
+    r, ra = s3.wait_incoming(), a.wait_incoming()
+    check(r and ra, f"nach erneuter Anmeldung klingeln nicht beide (LABs3 {bool(r)}, LABa {bool(ra)})")
+    r.answer()
+    check(dc.wait_state("up"), f"nicht verbunden ({dc.state}, {dc.status})")
+    check(ra.wait_state("ended", 2), "LABa klingelt weiter")
+    hoeren_sich(dc, r)
+    warten(lambda: zentrale_log(f"Abbruch-Push an {prid[:12]}"), "kein Abbruch-Push an LABa", 10)
+    dc.hangup()
+    # LABc ruft 21, LABa nimmt an und hält: LABs3 (Tischtelefon) bekommt den Hinweis-Ruf
+    dc = c.call("21")
+    r, ra = s3.wait_incoming(), a.wait_incoming()
+    check(r and ra, "beim zweiten Anruf klingeln nicht beide")
+    ra.answer()
+    check(r.wait_state("ended", 2), "LABs3 klingelt nach dem Annehmen weiter")
+    halten(ra)
+    h = s3.wait_incoming(6)
+    check(h and "Gehalten" in h.invite.header("from"), "LABs3 bekommt keinen Hinweis-Ruf")
+    check(a.incoming.empty(), "LABa bekommt den Hinweis-Ruf selbst")
+    h.answer()
+    uebernommen(h, ra, dc)
+    dc.hangup()
+
+
+@scenario
+def p13_tunnel_ohne_quelle(lab):
+    """Neue Anfrage aus dem Tunnel ohne X-CME-Quelle: 403 von der Zentrale"""
+    datei = STANDORT_WG / "anfrage"
+    datei.unlink(missing_ok=True)
+    print("TUNNELANFRAGE", flush=True)
+    warten(datei.exists, "los.sh beantwortet TUNNELANFRAGE nicht", 20)
+    antwort = datei.read_text().strip()
+    check(antwort.startswith("SIP/2.0 403"), f"Antwort: {antwort!r}")
+    return f"ok, {antwort}"
+
+
 def anrufen(number: str, dauer: float = 600) -> None:
     lab = Lab()
     try:
@@ -3076,7 +3343,8 @@ def bereit() -> None:
         for versuch in range(45):
             try:
                 for name in DEVICES:
-                    lab.phone(name)
+                    if not name.startswith("LABs"):
+                        lab.phone(name)
                 return
             except Fehler:
                 if versuch == 44:
@@ -3110,7 +3378,9 @@ def main(args: list[str]) -> int:
             continue
         lab, f = Lab(), SCENARIOS[name]
         try:
-            print(f"{name} {f(lab) or 'ok'}", flush=True)
+            ergebnis = f(lab)
+            lab.pruefen()
+            print(f"{name} {ergebnis or 'ok'}", flush=True)
         except Fehler as e:
             failed += 1
             print(f"{name} FEHLER {e}", flush=True)

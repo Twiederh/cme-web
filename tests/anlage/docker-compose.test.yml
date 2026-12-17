@@ -129,6 +129,32 @@ services:
     volumes:
       - standort-wg:/data/wg
     depends_on: [anlage-kamailio, standort-netz]
+  standort-kamailio:            # Standort-Proxy (KAMAILIO_ROLLE=standort): Telefone und Fritz!Box über den Tunnel
+    image: ${PROJEKT:-anlagetest}-kamailio
+    network_mode: service:standort-netz
+    environment:
+      KAMAILIO_ROLLE: standort
+      LAN_IP: ${STANDORT_NETZ:-172.30.81}.2
+      WG_DATA: /data/wg
+      RTPENGINE_NG_PORT: "2224"
+      TZ: Europe/Berlin
+    volumes:
+      - standort-wg:/data/wg:ro
+      - standort-kamailio:/data/kamailio
+    depends_on: [standort-wg, standort-rtpengine]
+  standort-rtpengine:
+    image: ${PROJEKT:-anlagetest}-rtpengine
+    network_mode: service:standort-netz
+    environment:
+      RTPENGINE_ROLLE: standort
+      LAN_IP: ${STANDORT_NETZ:-172.30.81}.2
+      WG_DATA: /data/wg
+      RTPENGINE_NG_PORT: "2224"
+      RTP_PORTS: 41000-41099
+      TZ: Europe/Berlin
+    volumes:
+      - standort-wg:/data/wg:ro
+    depends_on: [standort-wg]
   fritz:                        # Fritz!Box-Attrappe im LAN des Standorts (Konto fritz1, Digest für REGISTER und INVITE)
     image: ${PROJEKT:-anlagetest}-asterisk
     entrypoint: ["sh", "/fritz/start.sh"]
@@ -189,3 +215,4 @@ networks:
 
 volumes:
   standort-wg:
+  standort-kamailio:

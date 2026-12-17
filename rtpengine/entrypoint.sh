@@ -4,10 +4,53 @@
 # (Anrufe aus dem Internet, Portweiterleitung UDP RTP_PORTS am Router). Kamailio wählt sie mit direction=ext.
 set -eu
 
-: "${HOST_IP:?HOST_IP = LAN-IP des Docker-Hosts setzen}"
 PORTS="${RTP_PORTS:-40000-40199}"
 NG_PORT="${RTPENGINE_NG_PORT:-2223}"
 LOG_LEVEL="${RTPENGINE_LOG_LEVEL:-6}"
+
+# Standort-Proxy (RTPENGINE_ROLLE=standort): Schnittstellen "lan" (LAN_IP) und "tunnel" (wg_ip aus standort.json in
+# WG_DATA); Kamailio am Standort wählt sie mit direction=lan/tunnel. Wartet auf Kopplung und Tunneladresse, beendet
+# sich, wenn sich wg_ip ändert (Docker startet neu).
+if [ "${RTPENGINE_ROLLE:-}" = standort ]; then
+  : "${LAN_IP:?LAN_IP = Adresse des Proxys im LAN des Standorts setzen}"
+  WG_DATA="${WG_DATA:-/data/wg}"
+  IP_RE='^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$'
+  printf '%s\n' "$LAN_IP" | grep -Eq "$IP_RE" || { echo "rtpengine: LAN_IP=$LAN_IP ungültig" >&2; exit 1; }
+  # wg_ip aus standort.json (kein Python im Image), nichts bei fehlender Datei oder ungültiger Adresse
+  wg_ip() {
+    sed -n 's/.*"wg_ip": *"\([0-9.]*\)".*/\1/p' "$WG_DATA/standort.json" 2>/dev/null | head -1 | grep -E "$IP_RE" || true
+  }
+  da() { hostname -I 2>/dev/null | tr ' ' '\n' | grep -qx "$1"; }
+  i=0
+  until W=$(wg_ip) && [ -n "$W" ] && da "$W"; do
+    [ $((i % 30)) = 0 ] && echo "rtpengine: Standort-Proxy wartet auf die Kopplung ($WG_DATA/standort.json) und den Tunnel"
+    i=$((i + 1))
+    sleep 2
+  done
+  echo "rtpengine: Standort-Proxy, LAN ${LAN_IP}, Tunnel ${W}, RTP ${PORTS}, Steuerung 127.0.0.1:${NG_PORT}"
+  rtpengine --foreground --log-stderr --table=-1 \
+    --interface="lan/${LAN_IP}" --interface="tunnel/${W}" \
+    --listen-ng="127.0.0.1:${NG_PORT}" \
+    --port-min="${PORTS%-*}" --port-max="${PORTS#*-}" \
+    --log-level="${LOG_LEVEL}" \
+    --timeout=60 --silent-timeout=21600 --final-timeout=43200 \
+    --delete-delay=5 &
+  RPID=$!
+  trap 'kill -TERM $RPID 2>/dev/null; wait $RPID; exit 0' TERM INT
+  while kill -0 $RPID 2>/dev/null; do
+    sleep 20 &
+    wait $! || true
+    if [ "$(wg_ip)" != "$W" ]; then
+      echo "rtpengine: Tunneladresse geändert ($WG_DATA/standort.json) - Neustart"
+      kill -TERM $RPID 2>/dev/null; wait $RPID || true
+      exit 1
+    fi
+  done
+  wait $RPID || true
+  exit 1
+fi
+
+: "${HOST_IP:?HOST_IP = LAN-IP des Docker-Hosts setzen}"
 
 # Öffentliche Adresse: fest (SIP_PUBLIC_IP) oder SIP_GW_NAME über einen öffentlichen DNS-Server
 # (intern zeigt der Name auf den Docker-Host)

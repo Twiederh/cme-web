@@ -275,10 +275,16 @@ class Dialog:
 
 class Phone:
     def __init__(self, device: str, number: str, password: str, server: tuple[str, int], domain: str, local_ip: str,
-                 port: int, tone: int):
+                 port: int, tone: int, nur_von: str = "", teilen: bool = False, verbinden: tuple[str, int] | None = None):
+        """nur_von: Anfragen und Antworten nur von dieser Adresse erwartet (Telefone hinter dem Standort-Proxy), andere
+        landen in fremd. teilen/verbinden: Port mit einem zweiten Telefon teilen (SO_REUSEADDR), Pakete nur von
+        verbinden annehmen (connect)."""
         self.device, self.number, self.password, self.server = device, number, password, server
         self.domain, self.local_ip, self.port, self.tone = domain, local_ip, port, tone
         self.app = ""                                 # Parameter im Contact, mit denen sich die Apps zu erkennen geben
+        self.kontakt_extra = ""                       # Parameter hinter <…> im Contact, z. B. +sip.instance
+        self.nur_von, self.fremd = nur_von, []        # Absender, die nicht nur_von sind
+        self.letzte: Message | None = None            # letzte endgültige Antwort auf REGISTER
         self.texte: list[str] = []                    # empfangene SIP-Nachrichten (MESSAGE)
         self.notifies: list[Message] = []             # Nachrichtenanzeige (Event: message-summary)
         self.hz = 0                                   # > 0: hörbarer Ton für Menschen statt des festen Werts
@@ -288,7 +294,11 @@ class Phone:
         self.answered: dict[str, bytes] = {}       # Branch -> letzte Antwort (Wiederholungen)
         self.reg_call_id, self.reg_cseq = secrets.token_hex(8), 0
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        if teilen:
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind((local_ip, port))
+        if verbinden:
+            self.sock.connect(verbinden)
         self.port = self.sock.getsockname()[1]
         self.running = True
         threading.Thread(target=self._receive, daemon=True).start()
@@ -296,7 +306,7 @@ class Phone:
     # ---- Nachrichten bauen ----
     @property
     def contact(self) -> str:
-        return f"<sip:{self.number}@{self.local_ip}:{self.port}{self.app}>"
+        return f"<sip:{self.number}@{self.local_ip}:{self.port}{self.app}>{self.kontakt_extra}"
 
     def _build(self, method, uri, frm, to, call_id, cseq, extra=(), body="", branch=None) -> tuple[bytes, str]:
         branch = branch or "z9hG4bK" + secrets.token_hex(8)
@@ -365,6 +375,7 @@ class Phone:
             if r is None or r.status != 401:
                 break
             extra = [f"Expires: {expires}", self._auth(r, "REGISTER", uri)]
+        self.letzte = r
         return r.status if r else 408
 
     def call(self, number: str, replaces: str | None = None, extra: tuple[str, ...] = (), call_id: str = "") -> Dialog:
@@ -447,7 +458,10 @@ class Phone:
     def close(self) -> None:
         for d in list(self.dialogs.values()):
             d.hangup()
-        self.register(0)
+        try:
+            self.register(0)
+        except OSError:         # Ziel nicht erreichbar (ICMP von einem früheren Paket): nur noch schließen
+            pass
         self.running = False
         self.sock.close()
 
@@ -460,6 +474,8 @@ class Phone:
                 return
             if len(raw) < 10:
                 continue
+            if self.nur_von and addr[0] != self.nur_von:
+                self.fremd.append(addr)
             m = parse_message(raw)
             if m.status:
                 self._on_response(m)

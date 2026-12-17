@@ -252,4 +252,18 @@ check("docker.sock" not in str(zs), "zentrale: kein Docker-Zugriff")
 # Container ohne Namen des CME-Stacks
 for d, s in neu["services"].items():
     check(s["container_name"] == f"cme-anlage-{d}", f"{d}: Containername")
+
+# Stack des Standort-Proxys (installation/docker-compose.standort.yml)
+st = lesen(os.path.join(ROOT, "installation", "docker-compose.standort.yml"))
+check(st["name"] == "cme-standort", "Standort: Projekt cme-standort")
+check(set(st["services"]) == {"wg", "kamailio", "rtpengine"}, "Standort: nur wg, kamailio, rtpengine")
+for d, s in st["services"].items():
+    check(s["container_name"] == f"cme-standort-{d}", f"Standort {d}: Containername")
+    check(s["network_mode"] == "host" and "ports" not in s, f"Standort {d}: Host-Netz")
+    check(s["environment"]["WG_DATA"] == "/data/wg" and s["volumes"][0].startswith("wg:/data/wg"), f"Standort {d}: Kopplung im Volume wg")
+check(st["services"]["wg"]["entrypoint"] == ["/usr/local/bin/wg.sh", "standort"], "Standort wg: wg.sh standort")
+check(st["services"]["kamailio"]["environment"]["KAMAILIO_ROLLE"] == "standort", "Standort kamailio: Rolle standort")
+check(st["services"]["rtpengine"]["environment"]["RTPENGINE_ROLLE"] == "standort", "Standort rtpengine: Rolle standort")
+check(all(k in ("KAMAILIO_ROLLE", "RTPENGINE_ROLLE", "LAN_IP", "WG_DATA", "TZ")
+          for s in st["services"].values() for k in s["environment"]), "Standort: keine weiteren Einstellungen über .env")
 print("alle Prüfungen bestanden")

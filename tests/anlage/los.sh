@@ -54,6 +54,17 @@ kamailio_pruefen() {
     fi
   done
   done
+  # Vorlage des Standort-Proxys (KAMAILIO_ROLLE=standort): LAN- und Tunneladresse an lo, Kopplung als Attrappe
+  if aus=$(docker run --rm --network none --cap-add NET_ADMIN --entrypoint sh "$PROJEKT-kamailio" -c '
+      ip addr add 192.168.77.2/32 dev lo && ip addr add 10.99.0.2/32 dev lo || exit 1
+      mkdir -p /data/wg && printf "{\"wg_ip\": \"10.99.0.2\", \"zentrale_wg_ip\": \"10.99.0.1\"}" > /data/wg/standort.json
+      KAMAILIO_ROLLE=standort LAN_IP=192.168.77.2 WG_DATA=/data/wg /usr/local/bin/kamailio-entrypoint check' 2>&1); then
+    echo "Kamailio-Vorlage Standort-Proxy: kamailio -c ok"
+  else
+    printf '%s\n' "$aus" | grep -E "ERROR|CRITICAL|error|kamailio:" | head -8
+    echo "Kamailio-Vorlage Standort-Proxy: kamailio -c FEHLER"
+    return 1
+  fi
 }
 weg() { dc --profile test down -v --remove-orphans >/dev/null 2>&1; }
 
@@ -74,6 +85,42 @@ tunnel_pruefen() {
   dc exec -T standort-wg sh -c '{ if ping -c1 -W2 10.99.0.1 >/dev/null 2>&1; then echo ping=ok; else echo ping=fehler; fi
     echo "handshake=$(wg show cme-wg latest-handshakes | awk "{print \$2}")"; } >/data/wg/.pruefung.tmp && mv /data/wg/.pruefung.tmp /data/wg/pruefung'
 }
+# Anfrage aus dem Tunnel ohne X-CME-Quelle (Ablauf P13): neues INVITE über TCP an die Zentrale, erste endgültige Antwort
+tunnel_anfrage() {
+  dc exec -T standort-wg python3 -c '
+import json, re, socket, secrets
+k = json.load(open("/data/wg/standort.json"))
+s = socket.create_connection((k["zentrale_wg_ip"], 5060), 5)
+ich = s.getsockname()
+s.sendall(("INVITE sip:22@%s SIP/2.0\r\nVia: SIP/2.0/TCP %s:%d;branch=z9hG4bK%s\r\nMax-Forwards: 70\r\n"
+           "From: <sip:24@%s>;tag=%s\r\nTo: <sip:22@%s>\r\nCall-ID: %s\r\nCSeq: 1 INVITE\r\n"
+           "Contact: <sip:24@%s:%d;transport=tcp>\r\nContent-Length: 0\r\n\r\n" % (
+           k["sip_domain"], ich[0], ich[1], secrets.token_hex(6), k["sip_domain"], secrets.token_hex(4),
+           k["sip_domain"], secrets.token_hex(8), ich[0], ich[1])).encode())
+puffer, antwort = b"", ""
+while not antwort:
+    teil = s.recv(65536)
+    if not teil:
+        break
+    puffer += teil
+    for z in puffer.decode(errors="replace").split("\r\n"):
+        if re.match(r"SIP/2.0 [2-6]", z):
+            antwort = z
+            break
+open("/data/wg/.anfrage", "w").write(antwort or "keine Antwort")
+' && dc exec -T standort-wg mv /data/wg/.anfrage /data/wg/anfrage
+}
+# Protokoll der Zentrale-Kamailio für die Abläufe (Abbruch-Push in P12) in das Volume, das der Test liest
+kamailio_log() {
+  dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep -a -E "Push an|F2B|Quelle" |
+    dc exec -T standort-wg sh -c 'cat >/data/wg/.zentrale.log && mv /data/wg/.zentrale.log /data/wg/zentrale.log'
+}
+# Der Netzwerkraum des Standorts erreicht die Zentrale nur durch den Tunnel (UDP 51820) und den Abruf über HTTP
+# (zentrale_url, Port 8080). Sonst fiele eine falsche Richtung in rtpengine nicht auf: Medien gingen am Tunnel vorbei.
+if [ -z "${OHNE_STANDORTE:-}" ]; then
+  printf 'table inet cme-trennung {\n chain aus { type filter hook output priority 0; ip daddr %s.0/24 udp dport 51820 accept; ip daddr %s tcp dport 8080 accept; ip daddr %s.0/24 drop; }\n}\n' \
+    "$NETZ" "$HOST_IP" "$NETZ" | dc exec -T standort-wg nft -f - || { echo "Netzwerkraum des Standorts nicht abgetrennt"; exit 1; }
+fi
 rcdatei=$(mktemp)
 # ohne Standorte: nichts koppeln (die Zentrale hat keinen Tunnel), Abläufe P fallen weg
 if [ "${OHNE_STANDORTE:-}" ]; then STANDORT_PUB=""; fi
@@ -92,6 +139,9 @@ if [ "${OHNE_STANDORTE:-}" ]; then STANDORT_PUB=""; fi
     TUNNELAN) dc exec -T standort-wg nft delete table inet cme-test ;;
     TUNNELPRUEFEN) tunnel_pruefen ;;
     KAMAILIONEU) dc restart anlage-kamailio ;;
+    PROXYNEU) dc restart standort-kamailio ;;
+    KAMAILIOLOG) kamailio_log ;;
+    TUNNELANFRAGE) tunnel_anfrage ;;
     *) echo "$zeile" >&3 ;;
   esac >/dev/null 2>&1 </dev/null
 done 3>&1

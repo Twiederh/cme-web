@@ -11,6 +11,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 COPY kamailio.cfg.template /usr/local/share/kamailio/kamailio.cfg.template
+COPY standort.cfg.template /usr/local/share/kamailio/standort.cfg.template
 COPY passwd2htable.py /usr/local/bin/passwd2htable.py
 COPY acme2pem.py /usr/local/bin/acme2pem.py
 COPY entrypoint.sh /usr/local/bin/kamailio-entrypoint

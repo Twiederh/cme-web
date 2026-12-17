@@ -2,6 +2,89 @@
 # Kamailio für CME Phone: Konfiguration aus der Vorlage, Passwörter der Apps aus cme-web, dann starten.
 set -eu
 
+# Standort-Proxy (KAMAILIO_ROLLE=standort, Stack installation/docker-compose.standort.yml): eigene Vorlage
+# standort.cfg.template. LAN_IP = Adresse des Proxys im LAN des Standorts; Tunneladressen aus standort.json (Kopplung,
+# WG_DATA, schreibt T2 bzw. die Testanlage). Kein Registrar, keine Kennwörter. Ohne Kopplung oder Tunneladresse wartet
+# der Proxy; ändern sich die Adressen in standort.json, beendet er sich (Docker startet ihn neu).
+if [ "${KAMAILIO_ROLLE:-}" = standort ]; then
+  : "${LAN_IP:?LAN_IP = Adresse des Proxys im LAN des Standorts setzen}"
+  IP_RE='^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$'
+  printf '%s\n' "$LAN_IP" | grep -Eq "$IP_RE" || { echo "kamailio: LAN_IP=$LAN_IP ungültig" >&2; exit 1; }
+  WG_DATA="${WG_DATA:-/data/wg}"
+  DATA="${KAMAILIO_DATA:-/data/kamailio}"
+  DBDIR="$DATA/db"
+  LOG_LEVEL="${KAMAILIO_LOG_LEVEL:-2}"
+  RTPENGINE_NG_PORT="${RTPENGINE_NG_PORT:-2223}"
+  VORLAGE="${KAMAILIO_VORLAGE:-/usr/local/share/kamailio/standort.cfg.template}"
+  CTL=unix:/run/kamailio/kamailio_ctl
+  # "<wg_ip> <zentrale_wg_ip>" aus standort.json, nichts bei fehlender oder ungültiger Datei
+  kopplung() {
+    python3 - "$WG_DATA/standort.json" <<'PY' 2>/dev/null
+import ipaddress, json, sys
+try:
+    k = json.load(open(sys.argv[1], encoding="utf-8"))
+    a, z = (str(ipaddress.IPv4Address(k[f])) for f in ("wg_ip", "zentrale_wg_ip"))
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+print(a, z)
+PY
+  }
+  adresse_da() { ip -4 -o addr show 2>/dev/null | grep -q " inet $1/"; }
+  i=0
+  until K=$(kopplung) && adresse_da "${K%% *}"; do
+    [ "${1:-}" = check ] || [ "${1:-}" = erzeugen ] && { echo "kamailio: standort.json in $WG_DATA fehlt oder Tunneladresse fehlt" >&2; exit 1; }
+    [ $((i % 30)) = 0 ] && echo "kamailio: Standort-Proxy wartet auf die Kopplung ($WG_DATA/standort.json) und den Tunnel"
+    i=$((i + 1))
+    sleep 2
+  done
+  WG_IP=${K%% *}
+  ZENTRALE=${K##* }
+  LAN_NETZ_RE=$(printf '%s.' "${LAN_IP%.*}" | sed 's/\./\\\\./g')
+  mkdir -p /run/kamailio "$DBDIR"
+  # expires darf leer sein (Einträge ohne eigene Gültigkeit), sonst schreibt htable.store nichts
+  for t in leitung_st lokal_st; do
+    [ -f "$DBDIR/$t" ] || printf 'key_name(str) key_type(int) value_type(int) key_value(str) expires(int,null)\n' > "$DBDIR/$t"
+  done
+  SERVER_ID=$(( $(od -An -N4 -tu4 /dev/urandom) % 2000000000 + 1 ))
+  sed -e "s|\${LAN_IP}|${LAN_IP}|g" -e "s|\${LAN_NETZ_RE}|${LAN_NETZ_RE}|g" -e "s|\${WG_IP}|${WG_IP}|g" \
+      -e "s|\${ZENTRALE}|${ZENTRALE}|g" -e "s|\${DBDIR}|${DBDIR}|g" -e "s|\${LOG_LEVEL}|${LOG_LEVEL}|g" \
+      -e "s|\${RTPENGINE_NG_PORT}|${RTPENGINE_NG_PORT}|g" -e "s|\${SERVER_ID}|${SERVER_ID}|g" "$VORLAGE" > /run/kamailio/kamailio.cfg
+  if grep -n '\${' /run/kamailio/kamailio.cfg; then
+    echo "kamailio: Platzhalter nicht ersetzt (siehe oben)" >&2
+    exit 1
+  fi
+  echo "kamailio: Standort-Proxy im LAN ${LAN_IP} (UDP/TCP 5060), Zentrale ${ZENTRALE} über den Tunnel ${WG_IP}"
+  [ "${1:-}" = check ] && exec kamailio -c -f /run/kamailio/kamailio.cfg
+  [ "${1:-}" = erzeugen ] && exit 0
+  kamailio -DD -E -f /run/kamailio/kamailio.cfg &
+  KPID=$!
+  ablegen() {
+    for t in leitung lokal; do kamcmd -s "$CTL" htable.store "$t" >/dev/null 2>&1 || true; done
+    kamcmd -s "$CTL" db_text.dump >/dev/null 2>&1 || true      # db_text hält die Tabellen sonst nur im Speicher
+  }
+  stop() {
+    ablegen
+    kill -TERM $KPID 2>/dev/null || true
+    wait $KPID || true
+    exit 0
+  }
+  trap stop TERM INT
+  while kill -0 $KPID 2>/dev/null; do
+    sleep 20 &
+    wait $! || true
+    ablegen
+    if [ "$(kopplung || true)" != "$K" ]; then
+      echo "kamailio: Kopplung geändert ($WG_DATA/standort.json) - Neustart"
+      ablegen
+      kill -TERM $KPID 2>/dev/null || true
+      wait $KPID || true
+      exit 1
+    fi
+  done
+  wait $KPID || true
+  exit 1
+fi
+
 : "${HOST_IP:?HOST_IP = LAN-IP des Docker-Hosts setzen}"
 : "${CME_IP:?CME_IP (CME_HOST im Stack) = IP der Anlage setzen}"
 # ANLAGE=asterisk: Betrieb ohne CME, CME_IP ist dann die feste IP von Asterisk

@@ -20,6 +20,11 @@ ADRESSEN = {"anna@anlage.test": "21", "notruf@anlage.test": "110"}
 STANDORT_NAME = "Außenstelle"
 STANDORT_WG = Path("/standort-wg")
 STANDORT_ID = 0
+# Am zweiten Standort (hinter dem Proxy): Anschluss 41 mit zwei Telefonen, ein Telefon der 21 (Abläufe P)
+STANDORT_ANSCHLUESSE = {"41": "Außenstelle"}
+STANDORT_TELEFONE = {"LABs1": "41", "LABs2": "41", "LABs3": "21"}
+# Fritz!Box-Leitung am zweiten Standort (Attrappe fritz/, Konto fritz1): Rufnummer und Ziel von draußen
+FRITZ_LEITUNG, FRITZ_NR = "Fritz Außenstelle", "+496181900"
 
 
 def ruf(methode: str, pfad: str, daten=None, schluessel: str = "") -> dict:
@@ -62,15 +67,24 @@ def einrichten() -> tuple[str, dict[str, tuple[str, str]]]:
         time.sleep(1)
     else:
         raise RuntimeError(ruf("GET", "/api/anlage")["meldung"])
+    telefone = dict(TELEFONE)
     if os.environ.get("STANDORT_PUB"):
         global STANDORT_ID
         STANDORT_ID = standort_koppeln()
+        da = ruf("GET", "/api/anlage")
+        for nr, name in STANDORT_ANSCHLUESSE.items():
+            if nr not in {a["nummer"] for a in da["anschluesse"]}:
+                ruf("PUT", f"/api/anlage/anschluss/{nr}", {"neu": True, "name": name, "standort": STANDORT_ID})
+        for name, nr in STANDORT_TELEFONE.items():
+            if name not in haben:
+                ruf("POST", "/api/phoneapp/mobiles", {"name": name, "dn": nr, "art": "telefon"})
+        telefone.update(STANDORT_TELEFONE)
     key = ruf("GET", "/api/phoneapp")["token"]
     kennwort = {}
     for name, nr in GERAETE.items():
         i = ruf("GET", f"/client/v1/info?ext={nr}&device={name}", schluessel=key)
         kennwort[name] = (nr, i["mobile_auth"]["password"])
-    for name, nr in TELEFONE.items():
+    for name, nr in telefone.items():
         if name in haben:                     # das Kennwort eines Telefons gibt es nur einmal zu sehen
             ruf("POST", f"/api/phoneapp/mobiles/{name}/password", {})
         kennwort[name] = (nr, ruf("GET", f"/api/phoneapp/mobiles/{name}/zugang")["password"])
@@ -101,3 +115,20 @@ def standort_koppeln() -> int:
         json.dump(kopplung, f)
     tmp.replace(STANDORT_WG / "standort.json")
     return sid
+
+
+def fritz_leitung(sid: int) -> int:
+    """Fritz!Box-Leitung am Standort sid anlegen (mehrfach aufrufbar), Rufnummer FRITZ_NR -> 41, 41 wählt über sie
+    hinaus. Nicht in einrichten(): die Abläufe A rechnen mit den Leitungen 1 und 2 (leitungen_anlegen), deshalb erst
+    danach. Gibt die ID zurück."""
+    def lid():
+        return next((x["id"] for x in ruf("GET", "/api/anlage")["leitungen"] if x["name"] == FRITZ_LEITUNG), None)
+    if lid() is None:
+        ruf("PUT", "/api/anlage/leitung/neu", {"name": FRITZ_LEITUNG, "art": "fritzbox", "standort": sid,
+                                               "host": os.environ["FRITZ"], "benutzer": "fritz1",
+                                               "kennwort": os.environ["AMT_KENNWORT"]})
+    nr = lid()
+    if FRITZ_NR not in {x["e164"] for x in ruf("GET", "/api/anlage")["rufnummern"]}:
+        ruf("PUT", f"/api/anlage/rufnummer/{FRITZ_NR}", {"neu": True, "leitung": nr, "ziel": "41"})
+    ruf("PUT", "/api/anlage/anschluss/41", {"name": STANDORT_ANSCHLUESSE["41"], "standort": sid, "abgehend": FRITZ_NR})
+    return nr

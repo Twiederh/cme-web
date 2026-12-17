@@ -1,0 +1,399 @@
+#!KAMAILIO
+#
+# Kamailio als Standort-Proxy (KAMAILIO_ROLLE=standort). Die Platzhalter (Dollar, Name in geschweiften Klammern)
+# füllt entrypoint.sh aus LAN_IP und standort.json (Kopplung mit der Zentrale).
+#
+# Aufbau:
+#   Telefone, Fritz!Box  --UDP/TCP ${LAN_IP}:5060-->  Proxy  --TCP ${WG_IP} -> ${ZENTRALE}:5060 (Tunnel cme-wg)-->  Zentrale
+#
+# - Kein Registrar, keine Kennwörter: Anmeldungen gehen mit Path (received = Adresse des Geräts) an die Zentrale, sie
+#   prüft den Digest. Jede neue Anfrage eines Geräts trägt X-CME-Quelle (ip:port im LAN), die Zentrale nimmt aus dem
+#   Tunnel nur Anfragen mit Quelle an (außer Leitungen, Folgeanfragen, ACK/CANCEL, OPTIONS ohne Benutzer).
+# - Anfragen der Zentrale an ein Gerät kommen mit der Path-Route; loose_route nimmt das Ziel aus received.
+# - Leitungen am Standort (Fritz!Box): Asterisk meldet sich über die Zentrale an (X-CME-Leitung = ID der Leitung). Der
+#   Proxy setzt seinen eigenen Contact mit dem Kürzel (line=<Kürzel>, = line-Wert von Asterisk) ein und merkt sich
+#   Kürzel -> Leitung, Adresse der Fritz!Box, Contact von Asterisk (htable leitung, bleibt über Neustarts). Anrufe der
+#   Fritz!Box an das Kürzel gehen mit der R-URI von Asterisk (line) und X-CME-Leitung an die Zentrale.
+# - Medien: rtpengine am Standort zwischen den Schnittstellen lan (${LAN_IP}) und tunnel (${WG_IP}).
+# - Angenommen wird nur aus dem LAN des Proxys (/24) und von der Zentrale im Tunnel, alles andere: 403.
+
+####### Global ##########
+debug=${LOG_LEVEL}
+log_stderror=yes
+memdbg=5
+memlog=5
+log_prefix="{$mt $hdr(CSeq) $ci} "
+fork=yes
+children=4
+tcp_children=4
+auto_aliases=no
+# Zwei Schnittstellen (LAN, Tunnel): Kamailio wählt den Socket nach der Route des Ziels, Record-Route doppelt
+mhomed=1
+# Bei jedem Start neu (entrypoint.sh): rtpengine erkennt Befehle am Cookie "<server_id>_<pid>_<Zähler>" als
+# Wiederholung. Nach einem Neustart im Container wiederholen sich pid und Zähler, rtpengine gab dann die
+# gespeicherte Antwort eines alten Befehls zurück (kein answer, Gespräch ohne Ton).
+server_id=${SERVER_ID}
+server_header="Server: CME-Standort"
+user_agent_header="User-Agent: CME-Standort"
+
+listen=udp:${LAN_IP}:5060
+listen=tcp:${LAN_IP}:5060
+listen=tcp:${WG_IP}:5060
+
+tcp_connection_lifetime=86400
+tcp_accept_no_cl=yes
+tcp_keepalive=yes
+tcp_keepidle=60
+
+####### Module ##########
+loadmodule "kex.so"
+loadmodule "corex.so"
+loadmodule "tm.so"
+loadmodule "tmx.so"
+loadmodule "sl.so"
+loadmodule "rr.so"
+loadmodule "pv.so"
+loadmodule "maxfwd.so"
+loadmodule "textops.so"
+loadmodule "siputils.so"
+loadmodule "xlog.so"
+loadmodule "sanity.so"
+loadmodule "ctl.so"
+loadmodule "db_text.so"
+loadmodule "htable.so"
+loadmodule "path.so"
+loadmodule "rtpengine.so"
+
+modparam("ctl", "binrpc", "unix:/run/kamailio/kamailio_ctl")
+
+modparam("tm", "fr_timer", 5000)
+# Klingeln bis 180 s: die Zentrale (bzw. Asterisk) beendet früher
+modparam("tm", "fr_inv_timer", 180000)
+modparam("rr", "enable_full_lr", 1)
+# Anfragen der Zentrale an ein Gerät: Ziel aus dem received-Parameter der Path-Route
+modparam("path", "use_received", 1)
+
+modparam("rtpengine", "rtpengine_sock", "udp:127.0.0.1:${RTPENGINE_NG_PORT}")
+
+modparam("db_text", "db_mode", 1)
+modparam("htable", "db_url", "text://${DBDIR}")
+# Gültigkeit mitschreiben: nach einem Neustart laufen die Einträge weiter ab statt neu
+modparam("htable", "db_expires", 1)
+# Leitungen (Fritz!Box): Kürzel im Contact -> "<Leitung>|<Adresse der Fritz!Box>|<Contact von Asterisk>",
+# entrypoint.sh schreibt die Tabelle alle 20 s und beim Beenden auf die Platte
+modparam("htable", "htable", "leitung=>size=4;autoexpire=604800;dbtable=leitung_st;dbmode=1;")
+# Anmeldungen der Geräte (für den Notbetrieb, Task 6): "<Nummer>|<ip:port>" -> "<Contact>|<Transport>"
+modparam("htable", "htable", "lokal=>size=8;autoexpire=604800;dbtable=lokal_st;dbmode=1;")
+
+####### Routing ##########
+request_route {
+	if (!mf_process_maxfwd_header("10")) {
+		sl_send_reply("483", "Too Many Hops");
+		exit;
+	}
+	if (!sanity_check()) {
+		xlog("L_WARN", "kaputte Anfrage von $si:$sp\n");
+		exit;
+	}
+	route(QUELLE);
+	# Prüfung des Proxys (OPTIONS ohne Benutzer an ihn selbst): beantworten
+	if (is_method("OPTIONS") && ($rU == $null || $rU == "") && ($rd == "${LAN_IP}" || $rd == "${WG_IP}")) {
+		sl_send_reply("200", "OK");
+		exit;
+	}
+	route(WITHINDLG);
+	if (is_method("CANCEL")) {
+		if (t_check_trans()) {
+			t_relay();
+		}
+		exit;
+	}
+	if (!is_method("ACK")) {
+		t_check_trans();
+	}
+	if ($var(vonz) == 1) {
+		route(VON_ZENTRALE);
+	}
+	route(VOM_LAN);
+}
+
+# Woher kommt die Anfrage? $var(vonz) = 1: Zentrale im Tunnel, 0: Gerät oder Leitung im LAN
+route[QUELLE] {
+	$var(vonz) = 0;
+	if ($Ri == "${WG_IP}") {
+		if ($si != "${ZENTRALE}") {
+			xlog("L_WARN", "Anfrage im Tunnel nicht von der Zentrale: $si\n");
+			sl_send_reply("403", "Nur von der Zentrale");
+			exit;
+		}
+		$var(vonz) = 1;
+		return;
+	}
+	if (!($si =~ "^${LAN_NETZ_RE}[0-9]+$") || $si == "${LAN_IP}") {
+		xlog("L_WARN", "Anfrage nicht aus dem LAN des Standorts: $si\n");
+		sl_send_reply("403", "Nur aus dem LAN");
+		exit;
+	}
+	# Hinweise an die Zentrale setzt nur der Proxy selbst
+	remove_hf("X-CME-Quelle");
+	remove_hf("X-CME-Leitung");
+}
+
+# Socket zur Zentrale (TCP im Tunnel) und Ziel ${ZENTRALE}:5060, egal was R-URI oder Route nennen
+route[ZUR_ZENTRALE] {
+	$du = "sip:${ZENTRALE}:5060;transport=tcp";
+	force_send_socket(tcp:${WG_IP}:5060);
+}
+
+# Socket ins LAN passend zum Transport des nächsten Hops; Ziel muss im LAN liegen (nie zurück in den Tunnel)
+route[INS_LAN] {
+	if (!($nh(d) =~ "^${LAN_NETZ_RE}[0-9]+$") || $nh(d) == "${LAN_IP}") {
+		xlog("L_WARN", "$rm der Zentrale an $nh(d): nicht im LAN\n");
+		sl_send_reply("403", "Ziel nicht im LAN");
+		exit;
+	}
+	if ($(nh(P){s.tolower}) == "tcp") {
+		force_send_socket(tcp:${LAN_IP}:5060);
+	} else {
+		force_send_socket(udp:${LAN_IP}:5060);
+	}
+}
+
+# SDP in Anfragen: Richtung nach Herkunft (LAN -> Tunnel oder Tunnel -> LAN)
+route[MEDIEN] {
+	if (!has_body("application/sdp")) return;
+	if ($var(vonz) == 1) {
+		rtpengine_manage("replace-origin replace-session-connection ICE=remove direction=tunnel direction=lan");
+	} else {
+		rtpengine_manage("replace-origin replace-session-connection ICE=remove direction=lan direction=tunnel");
+	}
+}
+
+route[WITHINDLG] {
+	if (!has_totag()) return;
+	if (!loose_route()) {
+		if (is_method("ACK")) {
+			if (t_check_trans()) {
+				t_relay();
+			}
+			exit;
+		}
+		sl_send_reply("404", "Not here");
+		exit;
+	}
+	if ($var(vonz) == 1) {
+		route(INS_LAN);
+	} else {
+		# Ziel nach der Route ist die Zentrale (ihr Record-Route bzw. ihr Contact): immer durch den Tunnel
+		append_hf("X-CME-Quelle: $si:$sp\r\n");
+		route(ZUR_ZENTRALE);
+	}
+	if (is_method("BYE")) {
+		rtpengine_delete();
+	} else if (is_method("ACK") && has_body("application/sdp")) {
+		rtpengine_manage("replace-origin replace-session-connection ICE=remove");
+	} else {
+		route(MEDIEN);
+	}
+	t_on_reply("ANTWORT");
+	if (!t_relay()) {
+		sl_reply_error();
+	}
+	exit;
+}
+
+# Neue Anfrage aus dem LAN: Gerät -> Zentrale, Anmeldung mit Path, Anruf einer Leitung
+route[VOM_LAN] {
+	if (is_method("REGISTER")) {
+		route(REGISTER_LAN);
+	}
+	if ($rd == "${LAN_IP}" && $(ru{uri.param,line}) != "") {
+		route(VON_LEITUNG);
+	}
+	remove_hf("Route");
+	append_hf("X-CME-Quelle: $si:$sp\r\n");
+	if (is_method("INVITE|SUBSCRIBE|REFER")) {
+		record_route();
+	}
+	if (is_method("INVITE")) {
+		route(MEDIEN);
+	}
+	route(ZUR_ZENTRALE);
+	t_on_reply("ANTWORT");
+	if (!t_relay()) {
+		sl_reply_error();
+	}
+	exit;
+}
+
+# Anmeldung eines Geräts: Path mit received (die Zentrale erreicht das Gerät über den Proxy), Quelle für die Zentrale
+route[REGISTER_LAN] {
+	remove_hf("Path");
+	remove_hf("Route");
+	append_hf("Supported: path\r\n");
+	append_hf("X-CME-Quelle: $si:$sp\r\n");
+	route(ZUR_ZENTRALE);
+	# Path nennt die Adresse des Sockets, über den die Anfrage hinausgeht (Tunnel, TCP)
+	if (!add_path_received()) {
+		sl_send_reply("500", "Path nicht gesetzt");
+		exit;
+	}
+	# für die lokale Ablage im onreply (Notbetrieb)
+	$avp(lk) = $tU + "|" + $si + ":" + $sp;
+	$avp(lp) = $proto;
+	if ($ct != $null && $ct != "*") {
+		$avp(lc) = $(ct{nameaddr.uri});
+		# Gültigkeit aus dem Contact (Regex: tobody.params scheitert an +u.sip!…-Parametern), sonst Expires
+		if ($ct =~ ">.*;expires=[0-9]+") {
+			$avp(le) = $(ct{re.subst,/^.*>.*;expires=([0-9]+).*$/\1/});
+		} else {
+			$avp(le) = $(hdr(Expires){s.trim});
+		}
+	}
+	t_on_reply("REGISTER");
+	if (!t_relay()) {
+		sl_reply_error();
+	}
+	exit;
+}
+
+# Angenommene Anmeldung lokal merken (Notbetrieb, Task 6): nur das Gerät dieser Anfrage, nicht die übrigen Kontakte
+# der Nummer aus der Antwort der Zentrale (dort stehen auch Geräte an der Zentrale)
+onreply_route[REGISTER] {
+	if ($rs != 200 || $avp(lc) == $null) return;
+	if ($avp(le) == "0") {
+		$sht(lokal=>$avp(lk)) = $null;
+		return;
+	}
+	$sht(lokal=>$avp(lk)) = $avp(lc) + "|" + $avp(lp);
+	if ($avp(le) =~ "^[0-9]+$") {
+		$shtex(lokal=>$avp(lk)) = $(avp(le){s.int});
+	}
+}
+
+# Anfrage der Fritz!Box an das Kürzel im Contact der Anmeldung: mit der R-URI von Asterisk an die Zentrale
+route[VON_LEITUNG] {
+	$var(tok) = $(ru{uri.param,line});
+	$var(w) = $sht(leitung=>$var(tok));
+	if ($var(w) == $null) {
+		xlog("L_WARN", "$rm an unbekanntes Leitungskürzel von $si:$sp\n");
+		sl_send_reply("404", "Leitung unbekannt");
+		exit;
+	}
+	if ($si != $(var(w){s.select,1,|})) {
+		xlog("L_WARN", "$rm an Leitung $(var(w){s.select,0,|}) nicht von ihrer Fritz!Box: $si\n");
+		sl_send_reply("403", "Nicht von der Leitung");
+		exit;
+	}
+	$var(ac) = $(var(w){s.select,2,|});
+	$ru = "sip:" + $rU + "@" + $(var(ac){uri.host}) + ":" + $(var(ac){uri.port}) + ";line=" + $(var(ac){uri.param,line});
+	remove_hf("Route");
+	append_hf("X-CME-Leitung: $(var(w){s.select,0,|})\r\n");
+	if (is_method("INVITE|SUBSCRIBE|REFER")) {
+		record_route();
+	}
+	if (is_method("INVITE")) {
+		route(MEDIEN);
+	}
+	xlog("L_INFO", "$rm von Leitung $(var(w){s.select,0,|}) an die Zentrale\n");
+	route(ZUR_ZENTRALE);
+	t_on_reply("ANTWORT");
+	if (!t_relay()) {
+		sl_reply_error();
+	}
+	exit;
+}
+
+# Neue Anfrage der Zentrale: an ein Gerät (Path-Route mit received) oder an eine Leitung im LAN (R-URI)
+route[VON_ZENTRALE] {
+	$var(ln) = "";
+	if (is_present_hf("X-CME-Leitung")) {
+		$var(ln) = $(hdr(X-CME-Leitung){s.trim});
+		remove_hf("X-CME-Leitung");
+	}
+	remove_hf("X-CME-Quelle");
+	if (is_present_hf("Route")) {
+		# Path der Anmeldung (vorgeladene Route auf den Proxy): Ziel aus received
+		if (!loose_route_preloaded()) {
+			xlog("L_WARN", "$rm der Zentrale mit fremder Route $hdr(Route) an $ru\n");
+			sl_send_reply("403", "Route nicht erlaubt");
+			exit;
+		}
+	} else if (is_method("REGISTER")) {
+		route(LEITUNG_REGISTER);
+	}
+	route(INS_LAN);
+	if (is_method("INVITE|SUBSCRIBE|REFER")) {
+		record_route();
+	}
+	if (is_method("INVITE")) {
+		route(MEDIEN);
+		xlog("L_INFO", "INVITE der Zentrale an $ru über $nh(d):$nh(p)\n");
+	}
+	t_on_reply("ANTWORT");
+	if (!t_relay()) {
+		sl_reply_error();
+	}
+	exit;
+}
+
+# Anmeldung von Asterisk an der Fritz!Box: Contact = Proxy mit Kürzel, Zuordnung merken
+route[LEITUNG_REGISTER] {
+	if (!($var(ln) =~ "^[0-9]{1,9}$")) {
+		xlog("L_WARN", "REGISTER der Zentrale ohne Leitung an $ru\n");
+		sl_send_reply("403", "Leitung fehlt");
+		exit;
+	}
+	if ($ct == $null || $ct == "*") return;
+	$var(c) = $(ct{nameaddr.uri});
+	# Kürzel = line-Wert von Asterisk: Asterisk erkennt die Leitung zuerst am line im To, und den setzt die Fritz!Box
+	# aus dem angemeldeten Contact (ein eigenes Kürzel müsste der Proxy in jedem To zurückschreiben)
+	$var(tok) = $(var(c){uri.param,line});
+	if (!($var(tok) =~ "^[A-Za-z0-9]{1,64}$")) {
+		sl_send_reply("403", "Contact ohne line");
+		exit;
+	}
+	$var(alt) = $sht(leitung=>$var(tok));
+	$var(fb) = $rd;
+	if ($var(alt) != $null) {
+		$var(fb) = $(var(alt){s.select,1,|});   # Adresse aus der letzten Antwort der Fritz!Box
+	}
+	$sht(leitung=>$var(tok)) = $var(ln) + "|" + $var(fb) + "|" + $var(c);
+	$var(cp) = $(ct{re.subst,/^[^>]*>//});
+	remove_hf("Contact");
+	append_hf("Contact: <sip:$(var(c){uri.user})@${LAN_IP}:5060;line=$var(tok)>$var(cp)\r\n");
+	$avp(lt) = $var(tok);
+	$avp(lo) = $var(c);
+	xlog("L_INFO", "REGISTER der Leitung $var(ln) an $rd (Kürzel $var(tok))\n");
+	t_on_reply("LEITUNG_REGISTER");
+	route(INS_LAN);
+	if (!t_relay()) {
+		sl_reply_error();
+	}
+	exit;
+}
+
+# Antwort der Fritz!Box: Contact von Asterisk wieder einsetzen (PJSIP erkennt die Anmeldung an ihm), Adresse merken
+onreply_route[LEITUNG_REGISTER] {
+	if ($rs != 200 || $avp(lt) == $null) return;
+	$var(w) = $sht(leitung=>$avp(lt));
+	if ($var(w) != $null) {
+		$sht(leitung=>$avp(lt)) = $(var(w){s.select,0,|}) + "|" + $si + "|" + $(var(w){s.select,2,|});
+	}
+	if (is_present_hf("Contact") && $ct =~ "line=") {
+		$var(cp) = $(ct{re.subst,/^[^>]*>//});
+		remove_hf("Contact");
+		append_hf("Contact: <$avp(lo)>$var(cp)\r\n");
+	}
+}
+
+# Antworten: Quelle des Geräts für die Zentrale (Annehmen, Abbruch-Pushes), Medien
+onreply_route[ANTWORT] {
+	remove_hf("X-CME-Quelle");
+	if ($Ri == "${LAN_IP}") {
+		append_hf("X-CME-Quelle: $si:$sp\r\n");
+	}
+	if (has_body("application/sdp")) {
+		rtpengine_manage("replace-origin replace-session-connection ICE=remove");
+	}
+}
