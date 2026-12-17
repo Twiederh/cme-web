@@ -27,15 +27,23 @@ struct ContentView: View {
             }
         }
         // Nachrichten: Einsprung aus Kollegen, Anrufliste und Mitteilung; Badge beim Wechsel in den Vordergrund aktuell
-        .onChange(of: chatNav.anforderungen) { _, _ in reiter = .nachrichten }
+        .onChange(of: chatNav.anforderungen) { _, _ in wechselZuNachrichten() }
+        .onChange(of: chat.an) { _, _ in wechselZuNachrichten() }
         .onChange(of: scenePhase) { _, p in if p == .active { Task { await chat.aktualisieren() } } }
         // Gesprächssteuerung (Karte, Video-Vollbild) hängt nur im Tab Telefon: bei jedem Gespräch dorthin wechseln,
         // auch wenn die App schon mit laufendem Gespräch startet (CallKit-Annehmen)
         .onChange(of: sip.calls.first?.id) { _, id in if id != nil { reiter = .telefon } }
         .onAppear {
-            if chatNav.anforderungen > 0 { reiter = .nachrichten }
+            wechselZuNachrichten()
             if sip.calls.first != nil { reiter = .telefon }
         }
+    }
+
+    /// Offene Anforderung (Tippen auf Mitteilung, Knopf „Nachricht“) erst ausführen, wenn der Tab existiert
+    private func wechselZuNachrichten() {
+        guard chatNav.ausstehend != nil, chat.an else { return }
+        reiter = .nachrichten
+        chatNav.erledigt()
     }
 }
 

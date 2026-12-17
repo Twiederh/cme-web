@@ -7,11 +7,17 @@ final class ChatNavigation: ObservableObject {
     static let shared = ChatNavigation()
     /// zählt jede Anforderung, damit ContentView auch beim erneuten Öffnen derselben Nummer wechselt
     @Published private(set) var anforderungen = 0
+    /// Unterhaltung, die geöffnet werden soll, aber deren Tab noch fehlt (Kaltstart: `chat.an` wird erst nach
+    /// /client/v1/info wahr). ContentView löscht sie, sobald auf den Tab gewechselt wurde.
+    @Published private(set) var ausstehend: String?
 
     func oeffnen(_ nummer: String) {
         ChatModell.shared.offen = nummer
+        ausstehend = nummer
         anforderungen += 1
     }
+
+    func erledigt() { ausstehend = nil }
 }
 
 /// Tab „Nachrichten“: Unterhaltungen der Anschlussnummer (cme-web /client/v1/chat).

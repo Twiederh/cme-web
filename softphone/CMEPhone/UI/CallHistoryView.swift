@@ -18,7 +18,7 @@ struct CallHistoryView: View {
                     ForEach(history.entries) { e in
                         // Zeile und „Nachricht“ liegen nebeneinander, nie ein Knopf im Label des anderen
                         HStack(spacing: 8) {
-                            Button { onCall(e.number) } label: { row(e) }
+                            Button { onCall(e.number) } label: { row(e).contentShape(Rectangle()) }
                                 .buttonStyle(.borderless)
                             if chat.hatZiel(DialInput.digits(e.number)) {
                                 Button { ChatNavigation.shared.oeffnen(DialInput.digits(e.number)) } label: {
