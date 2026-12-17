@@ -1,5 +1,5 @@
 """Test der Statusseite (setupstatus.py) ohne Router und Netz. Start: python3 tests/test_setupstatus.py"""
-import os, sys
+import os, sys, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import setupstatus as S
 
@@ -154,6 +154,25 @@ if not ohne_flask:
     check(list(r) == ["einrichtung", "cert", "dns", "ports", "leitung", "notruf", "push", "smtp", "agent", "platz"], "Reihenfolge")
     check(all(x["state"] in ("ok", "off") for x in r.values()) and r["ports"]["state"] == "off", "alles in Ordnung")
     check(r["agent"]["detail"] == "Version 0123456", "Agent: Version")
+    check(not [i for i in r if i.startswith("standort_")], "ohne standorte_status keine Standort-Zeile")
+    J = 1_800_000_000.0
+    def sz(**kw):
+        z = dict(id=2, name="Lager", tunnel="ok", handshake=20.0, abruf="ok", zuletzt=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(J - 12)),
+                 geraete=3, notruf=True, seit=None)
+        z.update(kw)
+        return ea(standorte_status=[z], jetzt=J)["standort_2"]
+    x = sz()
+    check(x["state"] == "ok" and x["area"] == "Standorte" and x["title"] == "Standort Lager" and x["tab"] == "einstellungen"
+          and x["detail"] == "Tunnel steht, Abruf vor 12 s, 3 Geräte angemeldet.", "Standort OK")
+    x = sz(notruf=False)
+    check(x["state"] == "warn" and "Bei Internetausfall kein Notruf: keine Notrufleitung am Standort." in x["detail"]
+          and x["detail"].startswith("Tunnel steht"), "Standort ohne Notrufleitung -> WARN")
+    check(sz(tunnel="weg", seit=J - 599)["state"] == "warn", "Tunnel weg 599 s -> WARN")
+    check(sz(tunnel="weg", seit=J - 600)["state"] == "bad", "Tunnel weg 600 s -> BAD")
+    x = sz(tunnel="unbekannt")
+    check(x["state"] == "bad" and "Dienst wg meldet keinen Stand." in x["detail"] and "Tunnel steht" not in x["detail"], "wg unbekannt -> BAD, nie „Tunnel steht“")
+    check(sz(abruf="nie", zuletzt=None)["state"] == "warn", "Tunnel ok, nie abgerufen -> WARN")
+    check("Geräte unbekannt" in sz(geraete=None)["detail"], "Geräte unbekannt")
     x = ea(abgeschlossen=False)["einrichtung"]
     check(x["state"] == "info" and x["link"] == "/einrichtung", "Einrichtung offen -> INFO mit Link")
     check("link" not in r["einrichtung"], "kein Link, wenn abgeschlossen")

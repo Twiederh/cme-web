@@ -971,6 +971,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     mobil["app_registered"] = gemeldet
     sharedline.register(app, router, demo, cfgdir)
     standort_proxy.register(app, an)
+    import standort_status               # T2: Zustand je Standort, Mail bei Tunnelausfall
+    standort_status.register(app, an, open_db(cfgdir), Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push")), demo)
 
     @app.errorhandler(404)
     def nicht_da(_e):

@@ -574,14 +574,38 @@ def register(app, router, apply, demo: bool, cfgdir: Path) -> None:
 GIB = 1024 ** 3
 
 
+def standort_zeile(zeile, st: dict, jetzt: float) -> None:
+    """Zeile „Standort <Name>“ aus standort_status.bewerten"""
+    import standort_status
+    kopf = ("standort_%s" % st["id"], "Standorte", f"Standort {st['name']}")
+    kein_notruf = "" if st.get("notruf") else " Bei Internetausfall kein Notruf: keine Notrufleitung am Standort."
+    if st["tunnel"] == "unbekannt":
+        zeile(*kopf, BAD, "Dienst wg meldet keinen Stand." + kein_notruf, tab="einstellungen")
+    elif st["tunnel"] == "weg":
+        seit = st.get("seit")
+        lang = isinstance(seit, (int, float)) and jetzt - seit >= standort_status.AUSFALL_MELDEN
+        zeile(*kopf, BAD if lang else WARN, "Tunnel unterbrochen, die Telefone dort laufen im Notbetrieb." + kein_notruf,
+              tab="einstellungen")
+    else:
+        a = standort_status.alter(st.get("zuletzt"), jetzt)
+        n = st.get("geraete")
+        geraete = "Geräte unbekannt" if n is None else f"{n} Geräte angemeldet"
+        if st["abruf"] == "ok":
+            text = f"Tunnel steht, Abruf vor {int(a)} s, {geraete}."
+        else:
+            text = f"Tunnel steht, aber der Proxy ruft nicht ab ({'noch nie' if a is None else f'zuletzt vor {int(a)} s'}), {geraete}."
+        zeile(*kopf, OK if st["abruf"] == "ok" and not kein_notruf else WARN, text + kein_notruf, tab="einstellungen")
+
+
 def evaluate_anlage(env: dict, cert: dict | None, name: str, dns: tuple[str, str] | None, leitungen: list[dict],
                     zustand: dict[int, str], standorte: list[dict], intern: bool, apns: bool, agent: dict | None,
                     agent_fehler: str, frei: int | None, abgeschlossen: bool, zentrale: dict | None = None,
-                    jetzt: float | None = None) -> list[dict]:
+                    jetzt: float | None = None, standorte_status: list[dict] | None = None) -> list[dict]:
     """Statusseite ohne CME. Reine Funktion, die Daten holt register_anlage.
     dns: (Warnung, Hinweis) von acme.a_pruefung oder None (nicht geprüft). zustand: Leitung -> Zustand wie
     AsteriskAnlage.zustand. agent: Antwort von /status, None ohne Agent. zentrale: push_zentrale.Wache.zustand(),
-    None ohne Schlüssel für den zentralen Push-Dienst."""
+    None ohne Schlüssel für den zentralen Push-Dienst. standorte_status: standort_status.bewerten (mit „seit“ =
+    Beginn eines Tunnelausfalls), None = keine Zeilen für Standort-Proxys."""
     if jetzt is None:
         jetzt = time.time()
     rows: list[dict] = []
@@ -692,6 +716,8 @@ def evaluate_anlage(env: dict, cert: dict | None, name: str, dns: tuple[str, str
             was = fehler if fehler == "Schlüssel ungültig oder gesperrt" else f"nicht erreichbar: {fehler}"
             zeile("push_zentrale", "Dienste", "Zentraler Push-Dienst", WARN if jetzt - seit < 600 else BAD,
                   f"Seit {time.strftime('%H:%M', time.localtime(seit))} {was}", tab="softphone")
+    for st in standorte_status or []:
+        standort_zeile(zeile, st, jetzt)
     mail = bool(env.get("VM_SMTP_HOST", "").strip() and env.get("VM_SMTP_USER", "").strip())
     zeile("smtp", "Dienste", "E-Mail-Versand (Voicemail, Aufzeichnung)", OK if mail else INFO,
           "Mailserver eingetragen." if mail else "Kein Mailserver eingetragen: Voicemails und Aufnahmen kommen nicht per Mail.")
@@ -766,6 +792,18 @@ def register_anlage(app, an, cfgdir: Path) -> None:
             return None
         return wache.zustand()
 
+    def standorte_status() -> list[dict]:
+        """Zustand der Standort-Proxys; Fehler beim Sammeln dürfen die Statusseite nicht stören"""
+        import standort_status
+        try:
+            zeilen = standort_status.zustand(an, data, time.time())
+        except Exception:  # noqa: BLE001
+            return []
+        wache = app.config.get("STANDORT_WACHE")
+        for z in zeilen:
+            z["seit"] = wache.ausfall_seit(z["id"]) if wache else None
+        return zeilen
+
     @app.get("/static/setup.js")
     def setup_js():
         return send_from_directory(base / "static", "setup.js", mimetype="text/javascript", max_age=0)
@@ -786,5 +824,5 @@ def register_anlage(app, an, cfgdir: Path) -> None:
         rows = evaluate_anlage(dict(os.environ), cert(), n, dns(n, request.args.get("dns") == "1"), d.leitungen,
                                an.zustand(d.leitungen), d.standorte, doc.get("anbindung") == "intern",
                                einrichtung.apns_da(data), ag, fehler, frei, bool(doc.get("abgeschlossen")),
-                               zentrale(), time.time())
+                               zentrale(), time.time(), standorte_status())
         return jsonify(ok=True, rows=rows, ts=time.time())
