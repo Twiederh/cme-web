@@ -21,6 +21,9 @@ from zoneinfo import ZoneInfo
 
 ZUSTAENDE = ("frei", "klingelt", "spricht", "gehalten", "termin", "unbekannt")
 GESPRAECHSZUSTAENDE = ("klingelt", "spricht", "gehalten")
+# Kanalwert „unbekannt“: die Quelle ist da, kann für diese Nummer aber nichts sagen (Abo gescheitert o. ä.);
+# gilt unter jedem echten Gespräch, vor frei (nie frei) und zeigt einen laufenden Termin als termin
+KANALZUSTAENDE = GESPRAECHSZUSTAENDE + ("unbekannt",)
 # Quellen, die über Gespräche Auskunft geben (kamailio liefert nur Ergänzungen)
 GESPRAECHSQUELLEN = ("ami", "cme")
 VORRANG = {"spricht": 3, "gehalten": 2, "klingelt": 1}
@@ -141,13 +144,18 @@ class Praesenz:
         if not self._da:
             return ("termin", bis) if bis is not None else ("unbekannt", None)
         best = None
+        unklar = False
         for (_q, _k), (nr, z) in self._kanaele.items():
-            if nr == n and z in VORRANG and (best is None or VORRANG[z] > VORRANG[best]):
+            if nr == n and z == "unbekannt":
+                unklar = True
+            elif nr == n and z in VORRANG and (best is None or VORRANG[z] > VORRANG[best]):
                 best = z
         if best:
             return best, None
         if bis is not None:
             return "termin", bis
+        if unklar:
+            return "unbekannt", None
         return "frei", None
 
     def zustand(self, nummer: str) -> tuple[str, float | None]:
@@ -194,7 +202,7 @@ class Praesenz:
             if zustand is None:
                 self._kanaele.pop((quelle, kennung), None)
             else:
-                if zustand not in GESPRAECHSZUSTAENDE:
+                if zustand not in KANALZUSTAENDE:
                     raise ValueError(f"Unbekannter Zustand: {zustand}")
                 self._kanaele[(quelle, kennung)] = (n, zustand)
             g = self._pruefen()

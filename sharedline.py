@@ -87,7 +87,7 @@ PIDF_RPID = "urn:ietf:params:xml:ns:pidf:status:rpid"
 
 
 def parse_presence(body: str) -> str | None:
-    """presence-NOTIFY der CME (PIDF) -> "spricht" (on-the-phone) | "frei" | None (nicht lesbar).
+    """presence-NOTIFY der CME (PIDF) -> "spricht" (on-the-phone) | "frei" (Open) | None (nicht lesbar oder Closed).
 
     Die CME liefert nur diese zwei Zustände (Klingeln und Halten sind nicht zu erkennen, Halten bleibt "spricht").
     Die Activities werden über den Namensraum gesucht, das Präfix wechselt.
@@ -98,11 +98,12 @@ def parse_presence(body: str) -> str | None:
         return None
     if not root.tag.endswith("}presence"):
         return None
+    basic = [(e.text or "").strip().lower() for e in root.iter() if e.tag.endswith("}basic")]
+    if not basic or any(b != "open" for b in basic):
+        return None                     # Closed: Telefon nicht angemeldet -> nichts bekannt
     if any(e.tag == f"{{{PIDF_RPID}}}on-the-phone" for e in root.iter()):
         return "spricht"
-    if any(e.tag.endswith("}basic") for e in root.iter()):
-        return "frei"
-    return None
+    return "frei"
 
 
 def _headers(msg: str, name: str) -> list[str]:
@@ -217,7 +218,7 @@ class Agent:
         # des Abonnierens im Empfangsthread ausgewertet werden
         self.pres: dict[str, Sub] = {}
         self.plock = threading.Lock()
-        self.on_cme_gespraech = None   # (nummer, "spricht" | None)
+        self.on_cme_gespraech = None   # (nummer, "spricht" | "frei" | "unbekannt" | None = Abo entfernt)
         self.on_cme_quelle = None      # (bool): mindestens ein Abo liefert einen Zustand
         self._cme_quelle = None
         self.missing: dict[tuple[str, str], int] = {}
@@ -586,17 +587,18 @@ class Agent:
                 return                      # anderer Dialog
             nummer = s.number
             if re.match(r"\s*terminated", _header(msg, "Subscription-State"), re.I):
-                s.zustand, s.state = None, "beendet"
-                z, ok = None, True
+                # Abo von der CME beendet (z. B. Neustart): sofort beim nächsten check() neu abonnieren
+                s.zustand, s.state, s.next = None, "beendet", 0.0
+                s.call_id, s.tag, s.to_tag, s.target = _rnd(16), _rnd(9), "", ""
+                z = "unbekannt"
             else:
                 z = parse_presence(body)
                 if z is None:
-                    print(f"sharedline: presence-NOTIFY für {nummer} nicht lesbar", flush=True)
-                    return
-                s.zustand = z
-                ok = True
-        if ok and self.on_cme_gespraech:
-            self.on_cme_gespraech(nummer, "spricht" if z == "spricht" else None)
+                    print(f"sharedline: presence-NOTIFY für {nummer} nicht lesbar oder Closed", flush=True)
+                    z = "unbekannt"
+                s.zustand = None if z == "unbekannt" else z
+        if self.on_cme_gespraech:
+            self.on_cme_gespraech(nummer, z)
         self._quelle_pruefen()
 
     def _quelle_pruefen(self) -> None:
@@ -613,13 +615,18 @@ class Agent:
         with self.plock:
             weg = [n for n in self.pres if n not in nummern]
             alt = [self.pres.pop(n) for n in weg]
+            neu = []
             for n in sorted(nummern):
                 if n not in self.pres:
                     s = Sub(n, self.host, "presence")
+                    neu.append(n)
                     s.von = f"sip:cme-web@{self.host}"
                     s.event, s.accept = "presence", "application/pidf+xml"
                     self.pres[n] = s
             faellig = [s for s in self.pres.values() if now >= s.next]
+        for n in neu:                       # bis zur ersten NOTIFY nichts bekannt (nie frei)
+            if self.on_cme_gespraech:
+                self.on_cme_gespraech(n, "unbekannt")
         for s in alt:
             self.stop(s)
             if self.on_cme_gespraech:
@@ -629,7 +636,7 @@ class Agent:
             if s.state != "aktiv":
                 s.zustand = None
                 if self.on_cme_gespraech:
-                    self.on_cme_gespraech(s.number, None)    # kein Kanal
+                    self.on_cme_gespraech(s.number, "unbekannt")
         self._quelle_pruefen()
 
     def presence_status(self) -> list[dict]:
@@ -710,10 +717,10 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
             pz.gespraech("kamailio", nummer, call_id, zustand)
 
     def cme_gespraech(nummer: str, zustand) -> None:
-        """Gesprächszustand einer DN von der CME (presence): spricht oder kein Kanal (= frei)."""
+        """Gesprächszustand einer DN von der CME (presence): spricht, unbekannt oder kein Kanal (= frei)."""
         pz = app.config.get("PRAESENZ")
         if pz:
-            pz.gespraech("cme", nummer, nummer, zustand)
+            pz.gespraech("cme", nummer, nummer, zustand if zustand in ("spricht", "unbekannt") else None)
 
     def cme_quelle(da: bool) -> None:
         pz = app.config.get("PRAESENZ")

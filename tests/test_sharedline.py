@@ -125,7 +125,11 @@ def test_app_register_checks_mobile_pool_password():
     ok = reg(good)
     assert ok.startswith("SIP/2.0 200"), ok
     assert "Expires: 3600" in ok and "expires=3600" in ok
-    st = agent.app_status()
+    for _ in range(100):        # die Antwort geht vor der Auswertung hinaus
+        st = agent.app_status()
+        if st:
+            break
+        time.sleep(0.02)
     assert len(st) == 1 and st[0]["name"] == "MOBIphone" and st[0]["state"] == "angemeldet" \
         and st[0]["ip"] == "10.0.0.5" and st[0]["number"] == "+4961874191283", st
 
@@ -373,8 +377,10 @@ def test_presence_abo_202_notify_gespraech_andere_absenderadresse(monkeypatch):
                                     (frei, "active;expires=580")])
     agent, ereignisse, quelle = _pres_agent(monkeypatch, cme)
     agent.beobachten({"+4961874191283"})
-    assert _warte(lambda: len(ereignisse) >= 3), ereignisse
-    assert ereignisse[:3] == [("+4961874191283", None), ("+4961874191283", "spricht"), ("+4961874191283", None)]
+    assert _warte(lambda: len(ereignisse) >= 4), ereignisse
+    n = "+4961874191283"
+    # erst unbekannt (noch keine NOTIFY), dann frei, spricht, frei
+    assert ereignisse[:4] == [(n, "unbekannt"), (n, "frei"), (n, "spricht"), (n, "frei")]
     assert quelle in ([True], [False, True]), quelle
     st = agent.presence_status()
     assert st[0]["state"] == "aktiv" and st[0]["zustand"] == "frei"
@@ -394,6 +400,7 @@ def test_presence_notify_fremder_dialog_wird_ignoriert(monkeypatch):
     agent, ereignisse, _quelle = _pres_agent(monkeypatch, cme)
     agent.beobachten({"+49"})
     sub = agent.pres["+49"]
+    ereignisse.clear()          # das „unbekannt“ beim Anlegen zählt hier nicht
     body = (_PRES / "spricht.xml").read_text()
     for cid, tag in (("andere-call-id", sub.to_tag), (sub.call_id, "falsch")):
         agent._presence_notify(f"NOTIFY sip:x SIP/2.0\r\nFrom: <sip:x>;tag={tag}\r\nCall-ID: {cid}\r\n"
@@ -407,7 +414,7 @@ def test_presence_403_ist_kein_zustand(monkeypatch):
     agent.beobachten({"+4961874191283"})
     st = agent.presence_status()[0]
     assert st["state"] == "Fehler" and "403" in st["error"] and st["zustand"] is None
-    assert ereignisse == [("+4961874191283", None)]       # kein Kanal, kein "spricht"
+    assert ereignisse == [("+4961874191283", "unbekannt")] * 2   # beim Anlegen und nach dem Fehler, nie frei
     assert quelle in ([], [False]) and agent._cme_quelle is not True
 
 
@@ -427,18 +434,34 @@ def test_presence_keine_antwort_nach_drei_versuchen(monkeypatch):
     assert len(gesendet) == 3
     st = agent.presence_status()[0]
     assert st["state"] == "Fehler" and st["error"] == "Zeitüberschreitung" and st["zustand"] is None
-    assert ereignisse == [("+49", None)]
+    assert ereignisse == [("+49", "unbekannt")] * 2
     assert agent.pres["+49"].next > time.time()           # erst in einer Minute wieder
 
 
-def test_presence_beendet_durch_cme(monkeypatch):
+def test_presence_beendet_durch_cme_ist_unbekannt_und_wird_neu_abonniert(monkeypatch):
     spricht = (_PRES / "spricht.xml").read_text()
     cme = _PresCme("200 OK", [(spricht, "active;expires=600"), ("", "terminated;reason=timeout")])
     agent, ereignisse, quelle = _pres_agent(monkeypatch, cme)
     agent.beobachten({"+49"})
-    assert _warte(lambda: len(ereignisse) >= 2), ereignisse
-    assert ereignisse == [("+49", "spricht"), ("+49", None)]
+    assert _warte(lambda: len(ereignisse) >= 3), ereignisse
+    assert ereignisse == [("+49", "unbekannt"), ("+49", "spricht"), ("+49", "unbekannt")]
     assert quelle[-1] is False
+    s = agent.pres["+49"]
+    assert s.next == 0.0 and s.to_tag == "", "sofort neu abonnieren, neuer Dialog"
+    cme.bodies = []
+    agent.beobachten({"+49"})                              # nächster check()
+    assert len(cme.subscribe) == 2 and s.state == "aktiv"
+
+
+def test_presence_closed_ist_unbekannt_nicht_frei(monkeypatch):
+    frei = (_PRES / "frei.xml").read_text()
+    closed = frei.replace("<basic>Open</basic>", "<basic>Closed</basic>")
+    assert sharedline.parse_presence(closed) is None
+    cme = _PresCme("200 OK", [(closed, "active;expires=600")])
+    agent, ereignisse, _q = _pres_agent(monkeypatch, cme)
+    agent.beobachten({"+49"})
+    assert _warte(lambda: len(ereignisse) >= 2), ereignisse
+    assert ereignisse == [("+49", "unbekannt"), ("+49", "unbekannt")]
 
 
 class _Monkey:

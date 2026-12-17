@@ -70,6 +70,30 @@ def test_mehrere_kanaele():
     check(p.zustand("21")[0] == "frei", "alle weg = frei")
 
 
+def test_kanal_unbekannt():
+    p, _, _ = neu()
+    p.gespraech("cme", "22", "22", "unbekannt")
+    check(p.zustand("22") == ("unbekannt", None), "Kanal unbekannt: nie frei")
+    check(p.zustand("21")[0] == "frei", "andere Nummer unberührt")
+    p.kalender_intervalle("22", "q", [(T0 - 60, T0 + 600)])
+    check(p.zustand("22") == ("termin", T0 + 600), "Termin läuft: termin")
+    p.gespraech("ami", "22", "k", "klingelt")
+    check(p.zustand("22")[0] == "klingelt", "echtes Gespräch gewinnt gegen unbekannt und Termin")
+    p.gespraech("kamailio", "22", "k2", "spricht")
+    check(p.zustand("22")[0] == "spricht", "spricht von Kamailio gewinnt")
+    p.gespraech("ami", "22", "k", None)
+    p.gespraech("kamailio", "22", "k2", None)
+    p.kalender_intervalle("22", "q", [])
+    check(p.zustand("22")[0] == "unbekannt", "nach dem Gespräch wieder unbekannt")
+    p.gespraech("cme", "22", "22", None)
+    check(p.zustand("22")[0] == "frei", "Kanal weg: frei")
+    try:
+        p.gespraech("cme", "22", "x", "quatsch")
+        check(False, "unbekannter Wert abgelehnt")
+    except ValueError:
+        check(True, "unbekannter Wert abgelehnt")
+
+
 def test_quelle_weg():
     p, _, _ = neu()
     p.gespraech("ami", "22", "a", "spricht")
