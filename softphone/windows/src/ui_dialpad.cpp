@@ -12,6 +12,7 @@
 #include "features.h"
 #include "settings.h"
 #include "sip.h"
+#include "kollegen.h"
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <algorithm>
@@ -33,7 +34,7 @@ const COLORREF kAccent = RGB(40, 132, 220), kAccentHover = RGB(28, 110, 192), kA
                kRed = RGB(196, 49, 75), kRedHover = RGB(170, 38, 62), kLine = RGB(209, 209, 209);
 
 // Bereiche (Client-Koordinaten), bei jeder Größen-/DPI-Änderung neu
-enum Hit { H_NONE = 0, H_TAB_PHONE, H_TAB_HISTORY, H_TAB_MEDIA, H_BACK, H_CALL, H_MENU, H_VOICEMAIL, H_KEY0 = 100 };
+enum Hit { H_NONE = 0, H_TAB_PHONE, H_TAB_HISTORY, H_TAB_MEDIA, H_TAB_KOLLEGEN, H_BACK, H_CALL, H_MENU, H_VOICEMAIL, H_KEY0 = 100 };
 struct Area { int id; RECT rc; };
 std::vector<Area> g_areas;
 RECT g_editLine{};
@@ -115,6 +116,20 @@ CallBtn CallButtonState()
 	return RedialNumber().empty() ? CallBtn::Disabled : CallBtn::Redial;
 }
 
+std::wstring TabLabel(int id)
+{
+	switch (id) {
+	case H_TAB_PHONE: return L"Telefon";
+	case H_TAB_HISTORY: return L"Anrufliste";
+	case H_TAB_MEDIA: {
+		int n = MediaNewVoicemails();
+		return n ? L"Nachrichten (" + std::to_wstring(n) + L")" : L"Nachrichten";
+	}
+	case H_TAB_KOLLEGEN: return L"Kollegen";
+	}
+	return L"";
+}
+
 int CW()
 {
 	RECT rc;
@@ -126,10 +141,28 @@ void Layout()
 {
 	g_areas.clear();
 	int w = CW(), pad = Scale(16);
-	// Reiter
-	g_areas.push_back({ H_TAB_PHONE, { Scale(58), Scale(14), Scale(122), Scale(44) } });
-	g_areas.push_back({ H_TAB_HISTORY, { Scale(128), Scale(14), Scale(212), Scale(44) } });
-	g_areas.push_back({ H_TAB_MEDIA, { Scale(218), Scale(14), w - Scale(8), Scale(44) } });
+	// Reiter: Breite nach Text, Abstand so groß, wie der Platz bis zum rechten Rand erlaubt
+	{
+		const int ids[] = { H_TAB_PHONE, H_TAB_HISTORY, H_TAB_MEDIA, H_TAB_KOLLEGEN };
+		int tw[4], sum = 0;
+		HDC dc = GetDC(g_pad);
+		HGDIOBJ of = SelectObject(dc, g_fTab);
+		for (int i = 0; i < 4; i++) {
+			std::wstring l = TabLabel(ids[i]);
+			SIZE sz{};
+			GetTextExtentPoint32W(dc, l.c_str(), (int)l.size(), &sz);
+			tw[i] = sz.cx;
+			sum += sz.cx;
+		}
+		SelectObject(dc, of);
+		ReleaseDC(g_pad, dc);
+		int x = Scale(52), avail = w - Scale(4) - x;
+		int gap = std::clamp((avail - sum) / 4, Scale(2), Scale(14));
+		for (int i = 0; i < 4; i++) {
+			g_areas.push_back({ ids[i], { x, Scale(14), x + tw[i] + gap, Scale(44) } });
+			x += tw[i] + gap;
+		}
+	}
 	// Eingabe
 	int ey = Scale(70);
 	SetWindowPos(g_edit, nullptr, pad, ey, w - 2 * pad - Scale(36), Scale(30), SWP_NOZORDER | SWP_NOACTIVATE);
@@ -215,17 +248,19 @@ void Paint(HWND h)
 	Fill(dc, ic, kAccent, Scale(8));
 	DrawIconEx(dc, ic.left + Scale(4), ic.top + Scale(4), g_app.iconSmall, Scale(20), Scale(20), 0, nullptr, DI_NORMAL);
 	if (const RECT *t = AreaRect(H_TAB_PHONE)) {
-		Text(dc, L"Telefon", *t, g_fTab, kText, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+		Text(dc, TabLabel(H_TAB_PHONE), *t, g_fTab, kText, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
 		RECT u = { t->left + Scale(4), t->bottom - Scale(3), t->right - Scale(4), t->bottom };
 		Fill(dc, u, kAccent, Scale(3));
 	}
 	if (const RECT *t = AreaRect(H_TAB_HISTORY)) {
-		Text(dc, L"Anrufliste", *t, g_fTab, g_hover == H_TAB_HISTORY ? kText : kSub, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+		Text(dc, TabLabel(H_TAB_HISTORY), *t, g_fTab, g_hover == H_TAB_HISTORY ? kText : kSub, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
 	}
 	if (const RECT *t = AreaRect(H_TAB_MEDIA)) {
 		int n = MediaNewVoicemails();
-		std::wstring label = n ? L"Nachrichten (" + std::to_wstring(n) + L")" : L"Nachrichten";
-		Text(dc, label, *t, g_fTab, n ? kAccent : g_hover == H_TAB_MEDIA ? kText : kSub, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+		Text(dc, TabLabel(H_TAB_MEDIA), *t, g_fTab, n ? kAccent : g_hover == H_TAB_MEDIA ? kText : kSub, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+	}
+	if (const RECT *t = AreaRect(H_TAB_KOLLEGEN)) {
+		Text(dc, TabLabel(H_TAB_KOLLEGEN), *t, g_fTab, g_hover == H_TAB_KOLLEGEN ? kText : kSub, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
 	}
 
 	// Eingabe: Akzentlinie, Löschen-Taste
@@ -396,6 +431,7 @@ void Click(int id)
 	switch (id) {
 	case H_TAB_HISTORY: ShowHistory(); break;
 	case H_TAB_MEDIA: ShowMedia(); break;
+	case H_TAB_KOLLEGEN: ShowKollegen(); break;
 	case H_BACK: Backspace(); break;
 	case H_CALL: if (CallButtonState() != CallBtn::Disabled) CallOrHangup(); break;
 	case H_MENU: if (CallButtonState() == CallBtn::Call) Dial(true); break;   // Videoanruf
@@ -407,7 +443,7 @@ void Click(int id)
 		if (id >= H_KEY0 && id < H_KEY0 + 12)
 			Key(kKeys[id - H_KEY0]);
 	}
-	if (id != H_TAB_HISTORY && id != H_TAB_MEDIA)
+	if (id != H_TAB_HISTORY && id != H_TAB_MEDIA && id != H_TAB_KOLLEGEN)
 		SetFocus(g_edit);
 	Refresh();
 }
