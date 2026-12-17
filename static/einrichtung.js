@@ -287,6 +287,12 @@ async function api(path, opts = {}) {
       const b = { art: art(), name: f.elements.name.value, host: f.elements.host.value.trim(),
         benutzer: f.elements.benutzer.value.trim(), kennwort: f.elements.kennwort.value, port: f.elements.port.value };
       if (!l || art() !== l.art) b.transport = v.transport;   // beim Ändern bleibt der Transport, sonst Vorgabe der Art
+      // TK-Anlage ohne Anmeldung (Formular ohne Zugang): Anmeldung aus. Stand sie noch an (früher von der Fritz!Box
+      // übernommen), passen auch Format, gerufene Nummer und Absender nicht: dann die Vorgaben der TK-Anlage.
+      if (art() === "trunk" && !v.anmelden) {
+        b.anmelden = 0;
+        if (l && l.anmelden) for (const k of ["format", "gerufen", "absender"]) b[k] = v[k];
+      }
       if (!l) b.standort = D.standorte[0].id;
       const r = await senden(`/api/anlage/leitung/${l ? l.id : "neu"}`, "PUT", b);
       if (!r.ok) { meldung(m, false, r.error || "Fehler"); return; }

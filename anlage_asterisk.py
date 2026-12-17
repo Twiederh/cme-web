@@ -113,7 +113,9 @@ def leitungen_kaputt(d: waehlplan.Daten, zustand: dict) -> dict:
         elif zustand.get(i) == "abgelehnt":
             kaputt[i] = "abgelehnt. Die Gegenstelle nimmt die Anmeldung nicht an, bitte Benutzername und Kennwort prüfen."
         elif zustand.get(i) == "nicht erreichbar":
-            kaputt[i] = "nicht erreichbar. Bitte Server, Port und Transport prüfen."
+            kaputt[i] = "nicht erreichbar. Bitte Server, Port und Transport prüfen." + (
+                " Eine TK-Anlage muss diese Anlage außerdem als Gegenstelle zulassen (bei der Cisco CME: ip address trusted list),"
+                " sonst antwortet sie nicht." if l.get("art") == "trunk" else "")
     return kaputt
 
 
