@@ -4003,10 +4003,10 @@ def a19_leitung_nur_ueber_kamailio(lab):
         s = fremd_ruft(port, f"{NR1}@{host};line={k}", 1)
         check(s in (401, 403, 408), f"direkt an {host}: Status {s}")
         stati[host] = s
-    vorher_log = len(zentrale_log("Leitung 1 unbekannt"))
+    vorher_log = len(zentrale_log("Leitung 1 angemeldet über"))
     s = fremd_ruft(5097, f"{NR1}@{HOST_IP}:5080;line={k}", 1)
     check(s == 403, f"an Kamailio mit Kürzel von fremder Adresse: Status {s} statt 403")
-    zeilen = zentrale_log("Leitung 1 unbekannt")
+    zeilen = zentrale_log("Leitung 1 angemeldet über")
     check(len(zeilen) > vorher_log and f"von {FREMD}:" in zeilen[-1], f"Protokoll: {zeilen[-1:]}")
     check(all(k not in z for z in zentrale_log("")), "Kürzel im Protokoll von Kamailio")
     s = fremd_ruft(5097, f"{NR1}@{HOST_IP}:5080", 1)
@@ -4021,6 +4021,64 @@ def a19_leitung_nur_ueber_kamailio(lab):
     echo(r, "Amt herein: ")
     r.hangup()
     return f"ok, direkt {stati}, Kamailio 403"
+
+
+@amtslauf
+def a21_leitung_anmeldung_dauer_und_ohne_kuerzel(lab):
+    """Leitung 1 ist beim Amt für 900 s angemeldet (mehr als die alten 600 s in Kamailio). Kamailio startet neu: das
+    Kürzel gilt weiter (htable auf der Platte), der Anruf des Amts klingelt an 21, ohne neue Anmeldung. Anruf ohne
+    line von der Adresse der Anmeldung: Beide Leitungen sind am selben Amt angemeldet, also mehrdeutig -> 403 ohne
+    fail2ban. Leitung 2 zieht weg (Markierung gelöscht wie nach Ablauf): derselbe Anruf ohne line klingelt an 21"""
+    a = lab.phone("LABa")
+
+    def ablauf_amt():
+        """Ablauf der Anmeldung von konto1 beim Amt (Registrar in der AstDB)"""
+        x = re.search(r'contact/konto1;.*"expiration_time":"(\d+)"', amt_befehl("database show registrar/contact"))
+        return x[1] if x else ""
+
+    ablauf = re.search(r"(\d+)", ablauf_amt())
+    rest = int(ablauf[1]) - int(time.time()) if ablauf else 0
+    check(rest > 600, f"Amt gewährt nicht mehr als 600 s (noch {rest} s)")
+    vorher = kamailio_rpc("core.uptime")["uptime"]
+    print("KAMAILIONEU", flush=True)
+
+    def neu():
+        try:
+            return kamailio_rpc("core.uptime")["uptime"] < vorher
+        except OSError:
+            return False
+    warten(neu, "Kamailio startet nicht neu", 60)
+    time.sleep(1)
+    amt_ruft()
+    r = a.wait_incoming(10)
+    check(r, "nach dem Neustart von Kamailio klingelt der Anruf des Amts nicht (Kürzel vergessen)")
+    r.answer()
+    echo(r, "nach Neustart: ")
+    r.hangup()
+    check(ablauf_amt() == ablauf[1], "Asterisk hat sich zwischendurch neu angemeldet, Test ohne Aussage")
+    warten(lambda: amt_gespraeche() == 0, "beim Amt läuft noch ein Gespräch")
+    # ohne line von der Adresse der Anmeldungen: zwei Leitungen dort -> mehrdeutig
+    vorher_log = len(zentrale_log("mehreren Leitungen"))
+    amt_ruft(konto="trunk")
+    check(not a.wait_incoming(3), "LABa klingelt beim mehrdeutigen Anruf ohne line")
+    zeilen = zentrale_log("mehreren Leitungen")
+    check(len(zeilen) > vorher_log and f"von {AMT}:" in zeilen[-1], f"Protokoll: {zeilen[-1:]}")
+    check(not any("F2B" in z and AMT in z for z in zentrale_log("")), "fail2ban zählt gegen das Amt")
+    warten(lambda: amt_gespraeche() == 0, "beim Amt läuft noch ein Gespräch")
+    try:
+        leitung(2, host=FREMD)
+        warten(lambda: zustand(2) != "angemeldet", "Leitung 2 bleibt angemeldet", 30)
+        kamailio_rpc("htable.delete", "lr", f"m={AMT}")
+        amt_ruft(konto="trunk")
+        r = a.wait_incoming(10)
+        check(r, "Anruf ohne line von der Adresse der Anmeldung klingelt nicht an 21")
+        check("sip:+491701234567@" in r.invite.header("from"), f"Anrufer: {r.invite.header('from')}")
+        r.answer()
+        echo(r, "ohne line: ")
+        r.hangup()
+    finally:
+        leitung(2, host=AMT)
+    return f"ok, Amt gewährt noch {rest} s, Neustart, ohne line"
 
 
 @amtslauf

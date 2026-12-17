@@ -152,9 +152,12 @@ modparam("htable", "htable", "fertig=>size=8;autoexpire=120;")
 modparam("htable", "htable", "halt=>size=8;autoexpire=120;")
 # Hinweis-Anruf „Gehalten: …“ nur an Tischtelefone: Call-ID -> Adresse des haltenden Geräts oder "-"
 modparam("htable", "htable", "hinweis=>size=8;autoexpire=120;")
-# Leitungen mit Anmeldung (route ZU_LEITUNG, Anmeldung alle 120 s): k=<line-Kürzel> -> Leitung, q=<Leitung> -> Adresse,
-# die die Anmeldung bestätigt hat, a=<Adresse> -> Leitung; r=<Call-ID> -> "<Leitung> <Kürzel>" bis zur Antwort
-modparam("htable", "htable", "lr=>size=6;autoexpire=600;")
+# Leitungen mit Anmeldung (route ZU_LEITUNG): k=<line-Kürzel> -> Leitung, q=<Leitung> -> Adresse, die die Anmeldung
+# bestätigt hat, a=<Adresse> -> Leitung, m=<Adresse>: dort sind mehrere Leitungen angemeldet. Gültig für die gewährte Anmeldedauer plus Reserve
+# ($shtex in LEITUNG_REG), auf der Platte (übersteht Neustarts, wie leitung_st am Proxy)
+modparam("htable", "htable", "lr=>size=6;autoexpire=604800;dbtable=leitung_lr;dbmode=1;")
+# r: Call-ID des REGISTER -> "<Leitung> <Kürzel>" bis zur Antwort
+modparam("htable", "htable", "lrr=>size=4;autoexpire=120;")
 # Leitungen ohne Anmeldung (cme-web: leitungen): ip=<Adresse> -> Leitung
 modparam("htable", "htable", "lip=>size=6;dbtable=leitung_ip;")
 #!ifdef WITH_STANDORTE
@@ -1141,7 +1144,7 @@ route[ZU_LEITUNG] {
 		# Kürzel aus dem Contact (line=...) merken; erst die 200 des Anbieters macht es gültig (onreply LEITUNG_REG)
 		$var(lk) = $(ct{nameaddr.uri}{uri.param,line});
 		if ($var(lk) =~ "^[a-z0-9]{1,32}$") {
-			$sht(lr=>r=$ci) = $var(ln) + " " + $var(lk);
+			$sht(lrr=>$ci) = $var(ln) + " " + $var(lk);
 			t_on_reply("LEITUNG_REG");
 		}
 	} else {
@@ -1159,19 +1162,67 @@ route[LEITUNG_SOCKET] {
 	}
 }
 
-# Anmeldung einer Leitung bestätigt: Kürzel und Adresse des Anbieters gelten (route VON_LEITUNG)
+# Anmeldung einer Leitung bestätigt: Kürzel und Adresse des Anbieters gelten (route VON_LEITUNG) für die gewährte
+# Dauer (Parameter expires im Contact, sonst Kopfzeile Expires), mindestens 1 h, dazu 10 min Reserve. Asterisk meldet
+# sich erst kurz vor Ablauf der gewährten Dauer neu an.
 onreply_route[LEITUNG_REG] {
-	if ($rs != 200 || $sht(lr=>r=$ci) == $null) return;
-	$var(lv) = $sht(lr=>r=$ci);
+	if ($rs != 200 || $sht(lrr=>$ci) == $null) return;
+	$var(lv) = $sht(lrr=>$ci);
 	$var(ln) = $(var(lv){s.select,0, });
 	$var(lk) = $(var(lv){s.select,1, });
+	$var(ex) = 0;
+	$var(ch) = $(hdr(Contact){s.tolower});
+	if ($var(ch) =~ "expires=[0-9]+") {
+		$var(ex) = $(var(ch){re.subst,/.*expires=([0-9]+).*/\1/}{s.int});
+	} else if ($(hdr(Expires){s.trim}) =~ "^[0-9]+$") {
+		$var(ex) = $(hdr(Expires){s.trim}{s.int});
+	} else if (!is_present_hf("Contact")) {
+		return;                       # Antwort auf eine Abmeldung: nichts ändern
+	}
+	$var(ttl) = $var(ex) + 600;
+	if ($var(ttl) < 3600) {
+		$var(ttl) = 3600;
+	}
+	if ($var(ttl) > 604800) {
+		$var(ttl) = 604800;
+	}
 	$sht(lr=>k=$var(lk)) = $var(ln);
+	$shtex(lr=>k=$var(lk)) = $var(ttl);
 	$sht(lr=>q=$var(ln)) = $si;
+	$shtex(lr=>q=$var(ln)) = $var(ttl);
+	# eine Adresse, mehrere Leitungen: Anfragen ohne line wären mehrdeutig. Die Markierung verfällt, sobald die andere
+	# Leitung dort nicht mehr angemeldet ist (dann frischt sie niemand mehr auf)
+	$var(alt) = $sht(lr=>a=$si);
+	if ($var(alt) != $null && $var(alt) != $var(ln) && $sht(lr=>q=$var(alt)) == $si) {
+		$sht(lr=>m=$si) = 1;
+		$shtex(lr=>m=$si) = $var(ttl);
+	}
 	$sht(lr=>a=$si) = $var(ln);
+	$shtex(lr=>a=$si) = $var(ttl);
 }
 
-# Anbieter -> Asterisk: alles, was auf HOST_IP:5080 ankommt. Neue Anfragen nur mit dem line-Kürzel einer
-# angemeldeten Leitung von der Adresse, die deren Anmeldung bestätigt hat, oder ohne Kürzel von der Adresse einer
+# Richtlinie (einzige Stelle): Ein gültiges line-Kürzel gilt nur von der Adresse, die die Anmeldung der Leitung
+# bestätigt hat. Soll es von jeder Adresse gelten, hier nur "return 1;" stehen lassen.
+route[LEITUNG_QUELLE] {
+	if ($sht(lr=>q=$var(ln)) != $si) return -1;
+	return 1;
+}
+
+# Ablehnen mit 403: $var(lgrund) ins Protokoll (nie das Kürzel), fail2ban nur bei $var(lf2b) = 1 und nie gegen
+# bekannte Adressen der Anbieter (sonst sperrte ein abgewiesener Anruf die Leitung samt Anmeldung)
+route[LEITUNG_ABLEHNEN] {
+	if ($sht(lr=>a=$si) != $null || $sht(lip=>ip=$si) != $null) {
+		$var(lf2b) = 0;
+	}
+	xlog("L_WARN", "$rm von $si:$sp: $var(lgrund), abgelehnt\n");
+	if ($var(lf2b) == 1) {
+		$var(f2b) = "Leitung unbekannt";
+		route(F2B);
+	}
+	sl_send_reply("403", "Leitung unbekannt");
+	exit;
+}
+
 # Leitung ohne Anmeldung (htable lip, dann X-CME-Amt-Leitung für Asterisk). Das Kürzel nie ins Protokoll.
 route[VON_LEITUNG] {
 	if ($Ri != "${HOST_IP}" || $Rp != ${LEITUNG_PORT}) return;
@@ -1215,35 +1266,44 @@ route[VON_LEITUNG] {
 		exit;
 	}
 	$var(lk) = $(ru{uri.param,line});
+	$var(tk) = $(tu{uri.param,line});
 	if ($var(lk) == "") {
-		$var(lk) = $(tu{uri.param,line});
+		$var(lk) = $var(tk);
 	}
 	if ($var(lk) != "") {
+		# Asterisk erkennt die Leitung zuerst am To: dort darf kein anderes Kürzel stehen als das geprüfte
+		if ($var(tk) != "" && $var(tk) != $var(lk)) {
+			$var(lgrund) = "line in To und R-URI verschieden";
+			$var(lf2b) = 1;
+			route(LEITUNG_ABLEHNEN);
+		}
 		if ($sht(lr=>k=$var(lk)) == $null) {
-			xlog("L_WARN", "$rm von $si:$sp: Leitung unbekannt\n");
-			$var(f2b) = "Leitung unbekannt";
-			route(F2B);
-			sl_send_reply("403", "Leitung unbekannt");
-			exit;
+			$var(lgrund) = "Leitung unbekannt";
+			$var(lf2b) = 1;
+			route(LEITUNG_ABLEHNEN);
 		}
 		$var(ln) = $sht(lr=>k=$var(lk));
-		if ($sht(lr=>q=$var(ln)) != $si) {
-			xlog("L_WARN", "$rm von $si:$sp: Leitung $var(ln) unbekannt (angemeldet über $sht(lr=>q=$var(ln)))\n");
-			$var(f2b) = "Leitung unbekannt";
-			route(F2B);
-			sl_send_reply("403", "Leitung unbekannt");
-			exit;
+		if (!route(LEITUNG_QUELLE)) {
+			$var(lgrund) = "Leitung " + $var(ln) + " angemeldet über " + $sht(lr=>q=$var(ln));
+			$var(lf2b) = 0;
+			route(LEITUNG_ABLEHNEN);
 		}
-	} else {
-		if ($sht(lip=>ip=$si) == $null) {
-			xlog("L_WARN", "$rm von $si:$sp ohne Leitung: Leitung unbekannt\n");
-			$var(f2b) = "Leitung unbekannt";
-			route(F2B);
-			sl_send_reply("403", "Leitung unbekannt");
-			exit;
-		}
+	} else if ($sht(lip=>ip=$si) != $null) {
 		$var(ln) = $sht(lip=>ip=$si);
-		append_hf("X-CME-Amt-Leitung: $sht(lip=>ip=$si)\r\n");
+		append_hf("X-CME-Amt-Leitung: $var(ln)\r\n");
+	} else if ($sht(lr=>a=$si) != $null) {
+		# ohne line von der Adresse einer Anmeldung (Anbieter, die die R-URI neu bilden)
+		if ($sht(lr=>m=$si) != $null) {
+			$var(lgrund) = "ohne Kürzel, Adresse gehört zu mehreren Leitungen";
+			$var(lf2b) = 0;
+			route(LEITUNG_ABLEHNEN);
+		}
+		$var(ln) = $sht(lr=>a=$si);
+		append_hf("X-CME-Amt-Leitung: $var(ln)\r\n");
+	} else {
+		$var(lgrund) = "ohne Leitung";
+		$var(lf2b) = 1;
+		route(LEITUNG_ABLEHNEN);
 	}
 	record_route();                  # topos braucht es für jede neue Anfrage
 	xlog("L_INFO", "$rm von Leitung $var(ln) ($si) an Asterisk\n");

@@ -376,8 +376,9 @@ def pjsip(d: Daten, host_ip: str, medien_ip: str | None = None) -> str:
         out.append(_abschnitt(n, type="aor", contact=server, qualify_frequency=None if l["anmelden"] else 60))
         if not proxy:     # TLS: an der Adresse erkannt
             out.append(_abschnitt(n, type="identify", endpoint=n, match=l["host"]))
-        elif not l["anmelden"] and not am_proxy(d, l):
-            # ohne Anmeldung kein line-Parameter: Kamailio nennt die Leitung (nur bei Anfragen von ihren Adressen)
+        elif not am_proxy(d, l):
+            # Anfragen ohne line-Parameter: Kamailio nennt die Leitung, ohne Anmeldung nur von ihren Adressen (Datei
+            # leitungen), mit Anmeldung nur von der Adresse, die die Anmeldung bestätigt hat (wie früher match=host)
             out.append(_abschnitt(n, type="identify", endpoint=n, match_header=f"X-CME-Amt-Leitung: {l['id']}"))
         if auth:
             out.append(_abschnitt(n, type="auth", auth_type="userpass", username=l["benutzer"], password=l["kennwort"]))

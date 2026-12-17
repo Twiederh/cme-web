@@ -197,7 +197,9 @@ for i, tp in ((1, ""), (2, "\\;cme-tp=tcp"), (4, "")):
 for i in (1, 2):
     check(x[(f"leitung-{i}", "registration")]["outbound_proxy"] == x[(f"leitung-{i}", "endpoint")]["outbound_proxy"]
           and x[(f"leitung-{i}", "registration")]["transport"] == "transport-leitung", f"Anmeldung {i} über Kamailio")
-    check((f"leitung-{i}", "identify") not in x, f"Leitung {i} mit Anmeldung: Erkennung nur am line-Parameter")
+    # Anfragen ohne line von der Adresse der Anmeldung: Kamailio nennt die Leitung in der Kopfzeile (wie vor 6b an der IP)
+    check(x[(f"leitung-{i}", "identify")] == {"type": "identify", "endpoint": f"leitung-{i}",
+                                              "match_header": f"X-CME-Amt-Leitung: {i}"}, f"Leitung {i}: Kopfzeile")
 check(x[("leitung-2", "registration")]["server_uri"] == "sip:sip2.example.net:5060;transport=tcp"
       and x[("leitung-2", "aor")]["contact"] == "sip:sip2.example.net:5060;transport=tcp", "TCP: server_uri und Contact mit transport=tcp")
 i4 = x[("leitung-4", "identify")]
@@ -258,7 +260,8 @@ check(("transport-tcp", "transport") not in x and ("transport-tls", "transport")
 check(("leitung-2", "identify") not in x, "am Proxy keine Erkennung an der Adresse")
 check(x[("leitung-2", "registration")]["line"] == "yes", "am Proxy Zuordnung über line")
 check(not any(n in ("leitung-3", "leitung-4") for n, _ in x), "TLS und ohne Anmeldung am Proxy: nicht erzeugt")
-check(x[("leitung-1", "endpoint")]["outbound_proxy"] == f"sip:{HOST}:5064;lr;cme-ln=1" and ("leitung-1", "identify") not in x,
+check(x[("leitung-1", "endpoint")]["outbound_proxy"] == f"sip:{HOST}:5064;lr;cme-ln=1"
+      and x[("leitung-1", "identify")].get("match_header") == "X-CME-Amt-Leitung: 1",
       "Standort ohne Proxy: über Kamailio, ohne cme-st")
 check(x[("leitung-2", "endpoint")].get("deny") == "0.0.0.0/0.0.0.0" and x[("leitung-2", "endpoint")].get("permit") == f"{HOST}/255.255.255.255",
       "Leitung am Proxy: nur Kamailio (HOST_IP) darf zum Endpunkt")

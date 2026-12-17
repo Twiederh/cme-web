@@ -381,7 +381,9 @@ for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}, {"WITH_ASTERIS
     zeilen = auswerten(NEU, gesetzt)
     text, r = "\n".join(zeilen), routen(zeilen)
     assert "listen=udp:${HOST_IP}:${LEITUNG_PORT}" in zeilen and "listen=tcp:${HOST_IP}:${LEITUNG_PORT}" in zeilen
-    assert 'modparam("htable", "htable", "lr=>size=6;autoexpire=600;")' in text
+    # Kürzel und Adressen der Anmeldungen überstehen Neustarts (wie leitung_st am Proxy, C1)
+    assert 'modparam("htable", "htable", "lr=>size=6;autoexpire=604800;dbtable=leitung_lr;dbmode=1;")' in text
+    assert 'modparam("htable", "htable", "lrr=>size=4;autoexpire=120;")' in text
     assert 'modparam("htable", "htable", "lip=>size=6;dbtable=leitung_ip;")' in text
     haupt = r["request_route"]
     # Kopfzeile der Leitungen ohne Anmeldung: aus jeder Anfrage entfernt, bevor irgendetwas sie weiterleitet
@@ -393,12 +395,23 @@ for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}, {"WITH_ASTERIS
     assert "force_send_socket(udp:${HOST_IP}:${LEITUNG_PORT});" in zl and "force_send_socket(tcp:${HOST_IP}:${LEITUNG_PORT});" in zl
     assert "rtpengine" not in zl
     vl = "\n".join(r["route[VON_LEITUNG]"])
-    assert '$Rp != ${LEITUNG_PORT}' in vl and 'sl_send_reply("403", "Leitung unbekannt");' in vl
-    assert 'append_hf("X-CME-Amt-Leitung: $sht(lip=>' in vl
+    la = "\n".join(r["route[LEITUNG_ABLEHNEN]"])
+    assert '$Rp != ${LEITUNG_PORT}' in vl and "route(LEITUNG_ABLEHNEN);" in vl and 'sl_send_reply("403", "Leitung unbekannt");' in la
+    # keine Sperre gegen bekannte Adressen der Anbieter (I1), Prüfung der Adresse an einer Stelle (LEITUNG_QUELLE)
+    assert "$sht(lr=>a=$si) != $null || $sht(lip=>ip=$si) != $null" in la and "route(F2B);" in la
+    assert "route(F2B)" not in vl and "if (!route(LEITUNG_QUELLE))" in vl and "route[LEITUNG_QUELLE]" in r
+    # ohne line von der Adresse einer Anmeldung (I2), mehrdeutig (m=) abgelehnt; To-Kürzel = R-URI-Kürzel (M1)
+    assert 'append_hf("X-CME-Amt-Leitung: $var(ln)\\r\\n");' in vl and '$sht(lr=>m=$si) != $null' in vl
+    assert '$var(tk) != "" && $var(tk) != $var(lk)' in vl
+    lg = "\n".join(r["onreply_route[LEITUNG_REG]"])
+    assert "$shtex(lr=>k=$var(lk)) = $var(ttl);" in lg and "$shtex(lr=>a=$si) = $var(ttl);" in lg
+    assert 'hdr(Expires)' in lg and "expires=" in lg and "$shtex(lr=>m=$si) = $var(ttl);" in lg
+    assert "$var(ln) = $sht(lip=>ip=$si);" in vl
     assert '$du = "sip:${CME_IP}:5082;transport=udp";' in vl and "force_send_socket(udp:${HOST_IP}:${CME_SIDE_PORT});" in vl
     assert "rtpengine" not in vl and 'remove_hf("X-CME-Geraet");' in vl and 'remove_hf("X-CME-Ziel");' in vl
     # Kürzel nie ins Protokoll: in keiner xlog-Zeile der beiden Routen
-    assert not any("xlog" in z and ("lk" in z or "line" in z) for z in r["route[VON_LEITUNG]"] + r["route[ZU_LEITUNG]"])
+    assert not any("xlog" in z and ("lk" in z or "line" in z) for z in r["route[VON_LEITUNG]"] + r["route[ZU_LEITUNG]"]
+                   + r["route[LEITUNG_ABLEHNEN]"] + r["onreply_route[LEITUNG_REG]"])
     assert any("$sht(lr=>q=" in z for z in r["onreply_route[LEITUNG_REG]"])
 
 leit = erzeugen(ANLAGE="asterisk", ADRESSE_DA="1")

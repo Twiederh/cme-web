@@ -295,6 +295,9 @@ fi
 
 python3 /usr/local/bin/passwd2htable.py --aliases "$ALIASES" "$DBDIR" >/dev/null || true
 python3 /usr/local/bin/passwd2htable.py --conf "$CONFERENCES" "$DBDIR" >/dev/null || true
+# Anmeldungen der Leitungen (htable lr, dbmode=1): bleiben über Neustarts; expires darf leer sein, sonst schreibt
+# htable.store nichts
+[ "$ANLAGE" = asterisk ] && [ ! -f "$DBDIR/leitung_lr" ] && printf 'key_name(str) key_type(int) value_type(int) key_value(str) expires(int,null)\n' > "$DBDIR/leitung_lr" || true
 python3 /usr/local/bin/passwd2htable.py --leitungen "$LEITUNGEN_DATEI" "$DBDIR" >/dev/null || \
   { [ -f "$DBDIR/leitung_ip" ] || printf 'key_name(str) key_type(int) value_type(int) key_value(str) expires(int)\n' > "$DBDIR/leitung_ip"; }
 python3 /usr/local/bin/passwd2htable.py --standorte "$STANDORTE_DATEI" "$DBDIR" >/dev/null || \
@@ -490,7 +493,10 @@ kamailio -DD -E -f /run/kamailio/kamailio.cfg > "$LOGPIPE" 2>&1 &
 KPID=$!
 # Anmeldungen (usrloc) und topos auf die Platte: db_text schreibt Änderungen sonst nicht von selbst zurück, nach
 # einem Neustart fehlten Apps und bekamen auch keinen Push mehr
-db_dump() { kamcmd -s unix:/run/kamailio/kamailio_ctl db_text.dump >/dev/null 2>&1 || true; }
+db_dump() {
+  [ "$ANLAGE" = asterisk ] && { kamcmd -s unix:/run/kamailio/kamailio_ctl htable.store lr >/dev/null 2>&1 || true; }
+  kamcmd -s unix:/run/kamailio/kamailio_ctl db_text.dump >/dev/null 2>&1 || true
+}
 stop() {
   db_dump
   kill -TERM $KPID 2>/dev/null || true
