@@ -38,7 +38,11 @@ final class LobbyWatcher: NSObject {
                 try? await Task.sleep(for: .seconds(30)); continue
             }
             do {
-                let r = try await ClientAPI.events(ext: ext, since: since, wait: since == 0 ? 0 : 25)
+                // Präsenz nur bei geöffnetem Menüfenster mitfragen, sonst wie bisher
+                let kollegen = KollegenModell.shared
+                let r = try await ClientAPI.events(ext: ext, since: since, wait: since == 0 ? 0 : 25,
+                                                   praesenz: kollegen.aktiv ? (kollegen.stand ?? -1) : nil)
+                if kollegen.aktiv, let p = r.praesenz, p != kollegen.stand { kollegen.laden() }
                 if since == 0 { SIPManager.shared.log("Lobby: warte auf Mitteilungen für \(ext)") }
                 // cme-web bewahrt Ereignisse 10 min auf. Nach einer längeren Lücke (Ruhezustand) kann ein "heldEnd"
                 // fehlen, der Toast bliebe sonst stehen.

@@ -74,6 +74,12 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     func close() { popover.performClose(nil) }
+
+    func popoverDidShow(_ notification: Notification) {
+        KollegenModell.shared.aktiv = true
+        if UserDefaults.standard.string(forKey: "menuPanelList") == "kollegen" { KollegenModell.shared.laden() }
+    }
+    func popoverDidClose(_ notification: Notification) { KollegenModell.shared.aktiv = false }
 }
 
 struct MenuPanel: View {
@@ -125,13 +131,16 @@ struct MenuPanel: View {
                 Text("Anrufe").tag("history")
                 Text(media.newVoicemails > 0 ? "Voicemail (\(media.newVoicemails))" : "Voicemail").tag("voicemail")
                 Text("Aufnahmen").tag("recordings")
+                Text("Kollegen").tag("kollegen")
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             .padding(.horizontal, 14)
             .onAppear { media.refresh() }
 
-            if list != "history" {
+            if list == "kollegen" {
+                KollegenListe()
+            } else if list != "history" {
                 MediaListView(source: list == "voicemail" ? .voicemail : .recordings) { number in
                     StatusBarController.shared.close()
                     URLRouter.dial(number)
@@ -221,5 +230,92 @@ private struct HistoryRow: View {
         if Calendar.current.isDateInToday(d) { return d.formatted(date: .omitted, time: .shortened) }
         if Calendar.current.isDateInYesterday(d) { return "gestern" }
         return d.formatted(.dateTime.day().month(.twoDigits))
+    }
+}
+
+/// Reiter „Kollegen“: Besetztanzeige der internen Anschlüsse
+private struct KollegenListe: View {
+    @ObservedObject private var modell = KollegenModell.shared
+    @State private var bearbeiten = false
+
+    private var sichtbar: [Kollege] { bearbeiten ? modell.kollegen : modell.kollegen.filter { !$0.ausgeblendet } }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack {
+                Toggle("Unsichtbar", isOn: Binding(get: { modell.unsichtbar }, set: { modell.setUnsichtbar($0) }))
+                    .toggleStyle(.switch).controlSize(.small)
+                    .disabled(modell.unsichtbarFest)
+                    .help(modell.unsichtbarFest ? "Vom Administrator festgelegt" : "Andere sehen „Status unbekannt“")
+                Spacer()
+                Button(bearbeiten ? "Fertig" : "Bearbeiten") { bearbeiten.toggle() }
+                    .buttonStyle(.borderless).font(.caption)
+            }
+            .padding(.horizontal, 14)
+            if let f = modell.fehler {
+                Text(f).font(.caption).foregroundStyle(.red).lineLimit(2).padding(.horizontal, 14)
+            }
+            if sichtbar.isEmpty {
+                Text(modell.fehler == nil ? "Keine Kollegen" : "").font(.callout).foregroundStyle(.secondary)
+                    .frame(height: 60)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(sichtbar) { k in
+                            KollegeZeile(kollege: k, bearbeiten: bearbeiten, heranholen: modell.heranholen)
+                        }
+                    }
+                }
+                .frame(height: 220)
+            }
+        }
+        .padding(.bottom, 8)
+        .onAppear { modell.laden() }
+    }
+}
+
+private struct KollegeZeile: View {
+    let kollege: Kollege
+    let bearbeiten: Bool
+    let heranholen: Bool
+    @State private var hover = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Circle().fill(kollege.zustand.farbe).frame(width: 9, height: 9)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(kollege.anzeigename).lineLimit(1)
+                    .foregroundStyle(kollege.ausgeblendet ? .secondary : .primary)
+                Text("\(kollege.nummer) · \(kollege.zustand.text(bis: kollege.bis))")
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            if bearbeiten {
+                Button { KollegenModell.shared.verschiebe(kollege, -1) } label: { Image(systemName: "chevron.up") }
+                    .buttonStyle(.borderless)
+                Button { KollegenModell.shared.verschiebe(kollege, 1) } label: { Image(systemName: "chevron.down") }
+                    .buttonStyle(.borderless)
+                Button { KollegenModell.shared.setAusgeblendet(kollege, !kollege.ausgeblendet) } label: {
+                    Image(systemName: kollege.ausgeblendet ? "eye.slash" : "eye")
+                }
+                .buttonStyle(.borderless).help(kollege.ausgeblendet ? "Einblenden" : "Ausblenden")
+            } else {
+                if heranholen && kollege.zustand == .klingelt {
+                    Button("Heranholen") { wählen("**" + kollege.nummer) }
+                        .buttonStyle(.borderless).font(.caption)
+                }
+                Button("Anrufen") { wählen(kollege.nummer) }
+                    .buttonStyle(.borderless).font(.caption)
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 40)
+        .background(hover ? Color.primary.opacity(0.06) : .clear)
+        .onHover { hover = $0 }
+    }
+
+    private func wählen(_ nummer: String) {
+        StatusBarController.shared.close()
+        URLRouter.dial(nummer)
     }
 }
