@@ -143,8 +143,8 @@ Diensten und Sprachen.
     dem Angebot, den er kann (Angebot der Anlage `9 8 0` → PCMA). `preferredCodec` in der Datei und „Preferred Codec“
     in seiner Weboberfläche ändern daran nichts. Abhilfe: Asterisk bietet den Geräten `g722,ulaw,alaw` an
     (`asterisk/etc-anlage/pjsip.conf`); danach Ton in beide Richtungen.
-  - `*43` kommt als `INVITE sip:x-cisco-serviceuri-abbrdial-43@…` (Cisco-Kurzwahl) → 404. Offen: Kamailio übersetzt
-    `x-cisco-serviceuri-abbrdial-<Ziffern>` von Tischtelefonen zurück in `*<Ziffern>`.
+  - `*43` kommt als `INVITE sip:x-cisco-serviceuri-abbrdial-43@…` (Cisco-Kurzwahl) → 404. Kamailio (`FROM_APP`, nur
+    `WITH_ASTERISK`) übersetzt das bei INVITEs angemeldeter Geräte zurück in `*<Ziffern>`; `*43` am ATA geht (17.12.).
 - 6901: Datei liegt bereit (`LAB6901`, 23, Shared Line mit ATA-Port 2). Ohne Display nur per DHCP-Option 150 umzustellen,
   noch nicht gemacht.
 - Testaufbau: Der Prüfstand läuft auf dem Rechner der Testanlage nur als TFTP/HTTP-Server (`~/cisco`, als root wegen
