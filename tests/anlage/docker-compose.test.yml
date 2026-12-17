@@ -129,6 +129,7 @@ services:
     cap_add: [NET_ADMIN]
     environment:
       WG_DATA: /data/wg
+      STANDORT_HTTP_ERLAUBT: "1"   # nur Testanlage: Abruf über HTTP (Port 8080 der Zentrale)
       RTP_PORTS: 41000-41099      # wie standort-rtpengine: nur diese UDP-Ports nimmt der Tunnel an
       TZ: Europe/Berlin
     volumes:

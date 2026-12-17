@@ -9,6 +9,7 @@ Der Token und die Zugangsdaten der Notrufleitung erscheinen nie im Protokoll. Nu
 import http.client
 import json
 import os
+import ssl
 import sys
 import time
 import urllib.error
@@ -18,6 +19,14 @@ from pathlib import Path
 WG_DATA = Path(os.environ.get("WG_DATA", "/data/wg"))
 TAKT = 60
 ZEITLIMIT = 15
+PAUSE_MAX = 300                        # längste Pause nach HTTP 429 (Retry-After)
+
+
+class Gedrosselt(RuntimeError):
+    """HTTP 429 der Zentrale: der nächste Versuch kommt erst nach `pause` Sekunden"""
+    def __init__(self, text: str, pause: int):
+        super().__init__(text)
+        self.pause = pause
 
 
 class _KeineUmleitung(urllib.request.HTTPRedirectHandler):
@@ -27,6 +36,15 @@ class _KeineUmleitung(urllib.request.HTTPRedirectHandler):
 
 
 _OEFFNER = urllib.request.build_opener(_KeineUmleitung)
+
+
+def _oeffner():
+    """Mit CA_DATEI (nur Installationstest, z. B. Pebble) ein eigener Vertrauensanker, sonst die Standardprüfung"""
+    ca = os.environ.get("CA_DATEI", "").strip()
+    if not ca:
+        return _OEFFNER
+    return urllib.request.build_opener(_KeineUmleitung, urllib.request.HTTPSHandler(
+        context=ssl.create_default_context(cafile=ca)))
 
 
 def _schreiben(pfad: Path, inhalt: bytes, rechte: int) -> None:
@@ -47,11 +65,19 @@ def abrufen() -> None:
         url, token = kopplung["zentrale_url"].rstrip("/"), kopplung["token"]
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
         raise RuntimeError("standort.json fehlt oder ist unvollständig") from None
+    if not url.startswith("https://") and os.environ.get("STANDORT_HTTP_ERLAUBT") != "1":
+        raise RuntimeError("Zentrale nur über HTTPS erreichbar (nur HTTPS erlaubt)")
     anfrage = urllib.request.Request(url + "/client/v1/standort/daten", headers={"Authorization": f"Bearer {token}"})
     try:
-        with _OEFFNER.open(anfrage, timeout=ZEITLIMIT) as antwort:
+        with _oeffner().open(anfrage, timeout=ZEITLIMIT) as antwort:
             koerper = antwort.read(1024 * 1024)
     except urllib.error.HTTPError as e:
+        if e.code == 429:
+            try:
+                pause = int(e.headers.get("Retry-After", ""))
+            except (TypeError, ValueError):
+                pause = TAKT
+            raise Gedrosselt(f"{url}: HTTP 429", max(1, min(pause, PAUSE_MAX))) from None
         raise RuntimeError(f"{url}: HTTP {e.code}") from None
     except (OSError, ValueError, http.client.HTTPException) as e:   # HTTPException: abgebrochene Antwort u. Ä.
         raise RuntimeError(f"{url}: {type(e).__name__} {getattr(e, 'reason', '')}".rstrip()) from None
@@ -68,9 +94,13 @@ def abrufen() -> None:
 def main() -> int:
     letzter = None                     # Wechsel ins Protokoll, nicht jeden Fehlversuch
     while True:
+        pause = TAKT
         try:
             abrufen()
             meldung = "Abruf ok"
+        except Gedrosselt as e:
+            meldung = f"Abruf fehlgeschlagen: {e}"
+            pause = e.pause
         except RuntimeError as e:
             meldung = f"Abruf fehlgeschlagen: {e}"
         except Exception as e:         # nie den Abruf beenden; nur der Typ, der Text könnte Geheimnisse enthalten
@@ -78,7 +108,7 @@ def main() -> int:
         if meldung != letzter:
             print(f"standort_abruf: {meldung}", flush=True)
             letzter = meldung
-        time.sleep(TAKT)
+        time.sleep(pause)
 
 
 if __name__ == "__main__":

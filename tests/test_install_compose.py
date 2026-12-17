@@ -265,13 +265,19 @@ check(set(st["services"]) == {"wg", "kamailio", "rtpengine"}, "Standort: nur wg,
 for d, s in st["services"].items():
     check(s["container_name"] == f"cme-standort-{d}", f"Standort {d}: Containername")
     check(s["network_mode"] == "host" and "ports" not in s, f"Standort {d}: Host-Netz")
-    check(s["environment"]["WG_DATA"] == "/data/wg" and s["volumes"][0].startswith("wg:/data/wg"), f"Standort {d}: Kopplung im Volume wg")
+    check(s["environment"]["WG_DATA"] == "/data/wg" and s["volumes"][0].startswith("./wg:/data/wg"), f"Standort {d}: Kopplung im Ordner ./wg")
 check(st["services"]["wg"]["entrypoint"] == ["/usr/local/bin/wg.sh", "standort"], "Standort wg: wg.sh standort")
 check(st["services"]["kamailio"]["environment"]["KAMAILIO_ROLLE"] == "standort", "Standort kamailio: Rolle standort")
 check(st["services"]["rtpengine"]["environment"]["RTPENGINE_ROLLE"] == "standort", "Standort rtpengine: Rolle standort")
 # LAN_IP nur als Überschreibung: ohne .env leer, dann ermitteln Kamailio und rtpengine das LAN selbst
 check(all(st["services"][d]["environment"]["LAN_IP"] == "${LAN_IP:-}" for d in ("kamailio", "rtpengine")),
       "Standort: LAN_IP nicht Pflicht")
-check(all(k in ("KAMAILIO_ROLLE", "RTPENGINE_ROLLE", "LAN_IP", "WG_DATA", "TZ")
+check("volumes" not in st or "wg" not in st["volumes"], "Standort: kein Volume wg")
+check(all(v.startswith("./wg:/data/wg") for d in ("kamailio", "rtpengine") for v in st["services"][d]["volumes"] if "/data/wg" in v)
+      and st["services"]["wg"]["volumes"] == ["./wg:/data/wg"], "Standort: ./wg (kamailio, rtpengine nur lesend)")
+check(all(v.endswith(":ro") for d in ("kamailio", "rtpengine") for v in st["services"][d]["volumes"] if "/data/wg" in v),
+      "Standort: ./wg nur lesend bei kamailio und rtpengine")
+check(st["services"]["wg"]["environment"]["CA_DATEI"] == "${CA_DATEI:-}", "Standort wg: CA_DATEI")
+check(all(k in ("KAMAILIO_ROLLE", "RTPENGINE_ROLLE", "LAN_IP", "WG_DATA", "TZ", "CA_DATEI")
           for s in st["services"].values() for k in s["environment"]), "Standort: keine weiteren Einstellungen über .env")
 print("alle Prüfungen bestanden")

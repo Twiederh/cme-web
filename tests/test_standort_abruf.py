@@ -6,6 +6,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 d = Path(tempfile.mkdtemp())
 os.environ["WG_DATA"] = str(d)
+os.environ.pop("STANDORT_HTTP_ERLAUBT", None)
+os.environ.pop("CA_DATEI", None)
 spec = importlib.util.spec_from_file_location("standort_abruf", ROOT / "kamailio" / "standort_abruf.py")
 abruf = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(abruf)
@@ -54,8 +56,16 @@ def fehler() -> str:
     return ""
 
 
+(d / "standort.json").unlink(missing_ok=True)
 check(fehler() == "standort.json fehlt oder ist unvollständig", "ohne Kopplung: Fehler, keine Datei")
 check(not (d / "notruf.json").exists(), "ohne Kopplung: keine notruf.json")
+
+# M6: ohne https:// kein Netzzugriff, außer mit der Ausnahme der Testanlage
+kopplung(basis)
+e = fehler()
+check("nur HTTPS" in e and TOKEN not in e and not gesehen, f"http ohne Ausnahme abgelehnt, kein Netzzugriff ({e})")
+check(not (d / "notruf.json").exists(), "http abgelehnt: keine notruf.json")
+os.environ["STANDORT_HTTP_ERLAUBT"] = "1"
 
 kopplung(basis + "/")
 abruf.abrufen()
@@ -146,6 +156,51 @@ with contextlib.redirect_stdout(puffer):
         pass
 check("unerwarteter Fehler ZeroDivisionError" in puffer.getvalue() and "Abruf ok" in puffer.getvalue()
       and GEHEIM not in puffer.getvalue(), f"unerwarteter Fehler: weiter, ohne Geheimnis ({puffer.getvalue()!r})")
+
+# HTTP 429: nächster Versuch nach Retry-After, höchstens 300 s, ohne Angabe der normale Takt
+class H429(BaseHTTPRequestHandler):
+    wert = "120"
+
+    def do_GET(self):
+        self.send_response(429)
+        if self.wert is not None:
+            self.send_header("Retry-After", self.wert)
+        self.end_headers()
+
+    def log_message(self, *a):
+        pass
+
+
+srv429 = ThreadingHTTPServer(("127.0.0.1", 0), H429)
+threading.Thread(target=srv429.serve_forever, daemon=True).start()
+kopplung(f"http://127.0.0.1:{srv429.server_port}")
+abruf.abrufen = echt
+abruf.TAKT = 60
+for wert, soll in (("120", 120), ("9999", 300), (None, 60), ("morgen", 60)):
+    H429.wert = wert
+    pausen = []
+    abruf.time.sleep = lambda sek: (pausen.append(sek), (_ for _ in ()).throw(KeyboardInterrupt))[0]
+    with contextlib.redirect_stdout(io.StringIO()) as aus:
+        try:
+            abruf.main()
+        except KeyboardInterrupt:
+            pass
+    check(pausen == [soll] and "HTTP 429" in aus.getvalue() and TOKEN not in aus.getvalue(),
+          f"429 mit Retry-After {wert}: Pause {pausen}")
+srv429.shutdown()
+
+# CA_DATEI: eigener Vertrauensanker für https (nur Installationstest)
+import ssl
+gegeben = []
+echt_ctx = ssl.create_default_context
+ssl.create_default_context = lambda *a, **k: gegeben.append(k) or echt_ctx()
+os.environ["CA_DATEI"] = "/pfad/ca.pem"
+abruf._oeffner()
+os.environ.pop("CA_DATEI")
+abruf._oeffner()
+ssl.create_default_context = echt_ctx
+check(gegeben == [{"cafile": "/pfad/ca.pem"}], f"CA_DATEI geht als cafile an den Kontext ({gegeben})")
+check(abruf._oeffner() is abruf._OEFFNER, "ohne CA_DATEI: Standardprüfung")
 
 # flush und fsync vor dem Umbenennen
 aufrufe_fsync = []
