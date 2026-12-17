@@ -47,7 +47,7 @@ RECT g_editLine{};
 int g_hover = H_NONE, g_down = H_NONE;
 bool g_longDone = false;        // langes Drücken hat „+“ geschrieben
 
-HFONT g_fTitle, g_fTab, g_fDigit, g_fLetters, g_fEdit, g_fSmall, g_fButton, g_fIcon;
+HFONT g_fTitle, g_fTab, g_fDigit, g_fLetters, g_fEdit, g_fSmall, g_fButton, g_fIcon, g_fTabKlein, g_fTabIcon, g_fBadge;
 std::wstring g_iconFace;
 
 // Reiter und Bereich (Kindfenster des Moduls; beim Reiter „Telefon“ keiner)
@@ -60,7 +60,7 @@ bool IsTab(int id) { return id >= H_TAB_PHONE && id <= H_TAB_LOG; }
 // Größe je Reiter: Client-Fläche samt Reiterleiste in 96-dpi-Punkten; min = Standard heißt feste Größe
 struct Groesse { int w, h, minW, minH; };
 const Groesse kGroesse[7] = {
-	{ 420, 520, 420, 520 },   // Telefon (fest)
+	{ 352, 520, 352, 520 },   // Telefon (fest, schmal wie vor den Reitern)
 	{ 560, 500, 400, 300 },   // Anrufliste
 	{ 760, 580, 640, 420 },   // Voicemail (Knopfreihe braucht 640)
 	{ 520, 540, 460, 300 },   // Kollegen
@@ -73,7 +73,7 @@ const wchar_t *kFensterKey = L"Software\\CME Phone\\Fenster";
 
 int Scale(int v) { return MulDiv(v, g_pad ? (int)GetDpiForWindow(g_pad) : (int)GetDpiForSystem(), 96); }
 int Unscale(int v) { return MulDiv(v, 96, g_pad ? (int)GetDpiForWindow(g_pad) : (int)GetDpiForSystem()); }
-int KopfH() { return Scale(52); }   // Höhe der Reiterleiste
+int KopfH() { return Scale(58); }   // Höhe der Reiterleiste
 
 bool Fest(Reiter r) { const Groesse &g = kGroesse[(int)r]; return g.w == g.minW && g.h == g.minH; }
 
@@ -187,7 +187,8 @@ HFONT MakeFont(int pt, int weight, const wchar_t *face = L"Segoe UI")
 
 void MakeFonts()
 {
-	for (HFONT *f : { &g_fTitle, &g_fTab, &g_fDigit, &g_fLetters, &g_fEdit, &g_fSmall, &g_fButton, &g_fIcon })
+	for (HFONT *f : { &g_fTitle, &g_fTab, &g_fDigit, &g_fLetters, &g_fEdit, &g_fSmall, &g_fButton, &g_fIcon, &g_fTabKlein,
+	                  &g_fTabIcon, &g_fBadge })
 		if (*f) { DeleteObject(*f); *f = nullptr; }
 	if (g_iconFace.empty())   // Windows 11: Segoe Fluent Icons, Windows 10: Segoe MDL2 Assets
 		g_iconFace = FontExists(L"Segoe Fluent Icons") ? L"Segoe Fluent Icons" : L"Segoe MDL2 Assets";
@@ -199,6 +200,9 @@ void MakeFonts()
 	g_fSmall = MakeFont(9, FW_NORMAL);
 	g_fButton = MakeFont(10, FW_SEMIBOLD);
 	g_fIcon = MakeFont(11, FW_NORMAL, g_iconFace.c_str());
+	g_fTabKlein = MakeFont(8, FW_NORMAL);
+	g_fTabIcon = MakeFont(12, FW_NORMAL, g_iconFace.c_str());
+	g_fBadge = MakeFont(7, FW_BOLD);
 }
 
 bool InCall()
@@ -234,29 +238,40 @@ CallBtn CallButtonState()
 	return RedialNumber().empty() ? CallBtn::Disabled : CallBtn::Redial;
 }
 
-int g_tabShort = 0;   // zu eng für alle Reiter: 1 = „Nachr.“ wie am Mac, 2 = zusätzlich „Anrufe“
-
+// Reiterleiste wie die Tab-Leiste am iPhone: Symbol, darunter der Name in kleiner Schrift; neue Voicemails und
+// ungelesene Nachrichten als Zahl am Symbol. Einstellungen und Protokoll sind nur Symbole rechts.
 // „Nachrichten“ ist der Chat (wie am Mac), Voicemail und Aufnahmen stehen unter „Voicemail“.
-// Einstellungen und Protokoll sind Symbole rechts in der Reiterleiste.
+bool g_tabShort = false;   // zu eng: „Anrufe“ und „Nachr.“
+
+const wchar_t *TabGlyph(int id)
+{
+	switch (id) {
+	case H_TAB_PHONE: return L"\xE717";      // Telefon
+	case H_TAB_HISTORY: return L"\xE81C";    // Verlauf
+	case H_TAB_MEDIA: return L"\xE715";      // Umschlag (Voicemail)
+	case H_TAB_KOLLEGEN: return L"\xE716";   // Personen
+	case H_TAB_CHAT: return L"\xE8F2";       // Sprechblasen
+	case H_TAB_SETTINGS: return L"\xE713";   // Zahnrad
+	case H_TAB_LOG: return L"\xE8A5";        // Dokument
+	}
+	return L"";
+}
+
 std::wstring TabLabel(int id)
 {
 	switch (id) {
 	case H_TAB_PHONE: return L"Telefon";
-	case H_TAB_HISTORY: return g_tabShort >= 2 ? L"Anrufe" : L"Anrufliste";
-	case H_TAB_SETTINGS: return L"\xE713";   // Zahnrad
-	case H_TAB_LOG: return L"\xE8A5";        // Dokument
-	case H_TAB_MEDIA: {
-		int n = MediaNewVoicemails();
-		return n ? L"Voicemail (" + std::to_wstring(n) + L")" : L"Voicemail";
-	}
+	case H_TAB_HISTORY: return g_tabShort ? L"Anrufe" : L"Anrufliste";
+	case H_TAB_MEDIA: return L"Voicemail";
 	case H_TAB_KOLLEGEN: return L"Kollegen";
-	case H_TAB_CHAT: {
-		int n = ChatUngelesen();
-		std::wstring l = g_tabShort >= 1 ? L"Nachr." : L"Nachrichten";
-		return n > 0 ? l + L" (" + std::to_wstring(n) + L")" : l;
-	}
+	case H_TAB_CHAT: return g_tabShort ? L"Nachr." : L"Nachrichten";
 	}
 	return L"";
+}
+
+int TabZahl(int id)
+{
+	return id == H_TAB_MEDIA ? MediaNewVoicemails() : id == H_TAB_CHAT ? ChatUngelesen() : 0;
 }
 
 int CW()
@@ -270,38 +285,33 @@ void Layout()
 {
 	g_areas.clear();
 	int w = CW(), pad = Scale(16);
-	// Reiter: Breite nach Text, Abstand so groß, wie der Platz bis zu den Symbolen rechts erlaubt
+	// Reiter: gleich breite Felder (Symbol über dem Namen), rechts Einstellungen und Protokoll als Symbole
 	{
-		int iw = Scale(30), right = w - Scale(8);
-		g_areas.push_back({ H_TAB_LOG, { right - iw, Scale(14), right, Scale(44) } });
-		g_areas.push_back({ H_TAB_SETTINGS, { right - 2 * iw, Scale(14), right - iw, Scale(44) } });
+		int top = Scale(6), bottom = KopfH() - Scale(4);
+		int iw = Scale(30), right = w - Scale(6);
+		g_areas.push_back({ H_TAB_LOG, { right - iw, top, right, bottom } });
+		g_areas.push_back({ H_TAB_SETTINGS, { right - 2 * iw, top, right - iw, bottom } });
 		std::vector<int> ids = { H_TAB_PHONE, H_TAB_HISTORY, H_TAB_MEDIA, H_TAB_KOLLEGEN };
 		if (ChatAn())   // Chat bei cme-web eingeschaltet (info.chat)
 			ids.push_back(H_TAB_CHAT);
-		int n = (int)ids.size(), x = Scale(50), avail = right - 2 * iw - Scale(6) - x;
-		std::vector<int> tw(n);
-		int sum = 0;
+		int n = (int)ids.size(), x = Scale(6), avail = right - 2 * iw - Scale(8) - x;
+		int cell = std::min(avail / n, Scale(92));
+		// Kurze Namen, wenn ein Name nicht ins Feld passt
 		HDC dc = GetDC(g_pad);
-		HGDIOBJ of = SelectObject(dc, g_fTab);
-		for (int pass = 0; pass < 3; pass++) {
-			g_tabShort = pass;
-			sum = 0;
-			for (int i = 0; i < n; i++) {
-				std::wstring l = TabLabel(ids[i]);
-				SIZE sz{};
-				GetTextExtentPoint32W(dc, l.c_str(), (int)l.size(), &sz);
-				tw[i] = sz.cx;
-				sum += sz.cx;
-			}
-			if (sum + n * Scale(4) <= avail)
-				break;
+		HGDIOBJ of = SelectObject(dc, g_fTabKlein);
+		g_tabShort = false;
+		for (int id : ids) {
+			std::wstring l = TabLabel(id);
+			SIZE sz{};
+			GetTextExtentPoint32W(dc, l.c_str(), (int)l.size(), &sz);
+			if (sz.cx > cell - Scale(4))
+				g_tabShort = true;
 		}
 		SelectObject(dc, of);
 		ReleaseDC(g_pad, dc);
-		int gap = std::clamp((avail - sum) / n, Scale(2), Scale(14));
 		for (int i = 0; i < n; i++) {
-			g_areas.push_back({ ids[i], { x, Scale(14), x + tw[i] + gap, Scale(44) } });
-			x += tw[i] + gap;
+			g_areas.push_back({ ids[i], { x, top, x + cell, bottom } });
+			x += cell;
 		}
 	}
 	if (g_reiter != Reiter::Telefon)
@@ -386,23 +396,33 @@ void Paint(HWND h)
 	SetBkMode(dc, TRANSPARENT);
 	int pad = Scale(16);
 
-	// Kopf: Symbol, Reiter
-	RECT ic = { pad, Scale(16), pad + Scale(28), Scale(44) };
-	Fill(dc, ic, kAccent, Scale(8));
-	DrawIconEx(dc, ic.left + Scale(4), ic.top + Scale(4), g_app.iconSmall, Scale(20), Scale(20), 0, nullptr, DI_NORMAL);
+	// Kopf: Reiter mit Symbol und Namen; gewählter Reiter in Akzentfarbe, Zahl Neuer als roter Punkt am Symbol
 	for (int id = H_TAB_PHONE; id <= H_TAB_LOG; id++) {
 		const RECT *t = AreaRect(id);
 		if (!t)
 			continue;
-		bool sel = id == TabId(g_reiter), icon = id == H_TAB_SETTINGS || id == H_TAB_LOG;
-		bool neu = (id == H_TAB_MEDIA && MediaNewVoicemails() > 0) || (id == H_TAB_CHAT && ChatUngelesen() > 0);
-		if (icon && g_hover == id && !sel)
-			Fill(dc, { t->left + Scale(2), t->top + Scale(2), t->right - Scale(2), t->bottom - Scale(4) }, kKeyHover, Scale(6));
-		COLORREF c = neu && !sel ? kAccent : sel || g_hover == id ? kText : kSub;
-		Text(dc, TabLabel(id), *t, icon ? g_fIcon : g_fTab, c, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
-		if (sel) {
-			RECT u = { t->left + Scale(4), t->bottom - Scale(3), t->right - Scale(4), t->bottom };
-			Fill(dc, u, kAccent, Scale(3));
+		bool sel = id == TabId(g_reiter);
+		if (g_hover == id && !sel)
+			Fill(dc, { t->left + Scale(2), t->top, t->right - Scale(2), t->bottom }, kKeyHover, Scale(8));
+		COLORREF c = sel ? kAccent : g_hover == id ? kText : kSub;
+		RECT g = { t->left, t->top + Scale(4), t->right, t->top + Scale(28) };
+		std::wstring label = TabLabel(id);
+		if (label.empty())   // nur Symbol (Einstellungen, Protokoll): mittig
+			g = *t;
+		Text(dc, TabGlyph(id), g, g_fTabIcon, c, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+		if (!label.empty())
+			Text(dc, label, { t->left, t->top + Scale(28), t->right, t->bottom - Scale(2) }, g_fTabKlein, c,
+			     DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+		if (int n = TabZahl(id); n > 0) {
+			std::wstring z = n > 99 ? L"99+" : std::to_wstring(n);
+			SelectObject(dc, g_fBadge);
+			SIZE zs{};
+			GetTextExtentPoint32W(dc, z.c_str(), (int)z.size(), &zs);
+			int bh = Scale(14), bw = std::max<int>(bh, zs.cx + Scale(8));
+			int bx = (t->left + t->right) / 2 + Scale(6), by = g.top - Scale(1);
+			RECT b = { bx, by, bx + bw, by + bh };
+			Fill(dc, b, kRed, bh);
+			Text(dc, z, b, g_fBadge, RGB(255, 255, 255), DT_SINGLELINE | DT_VCENTER | DT_CENTER);
 		}
 	}
 	if (g_reiter != Reiter::Telefon) {   // Rest zeichnet der Bereich; hier nur eine Linie unter der Leiste
