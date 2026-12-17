@@ -94,6 +94,21 @@ def test_kanal_unbekannt():
         check(True, "unbekannter Wert abgelehnt")
 
 
+def test_unbekannt_bleibt_nach_rueckkehr_der_quelle():
+    p, _, _ = neu()
+    p.quelle_status("ami", False)
+    p.gespraech("cme", "21", "21", "spricht")        # A liefert
+    p.gespraech("cme", "22", "22", "unbekannt")      # B: Abo 403
+    p.quelle_status("cme", True)
+    p.quelle_status("cme", False)                    # Ausfall (terminated, Neustart)
+    check(p.zustand("21")[0] == "unbekannt", "A: Quelle weg = unbekannt")
+    p.quelle_status("cme", True)                     # nur A liefert wieder
+    check(p.zustand("22") == ("unbekannt", None), "B bleibt unbekannt, nicht frei")
+    check(p.zustand("21")[0] == "frei", "A: altes Gespräch ist weg")
+    p.gespraech("cme", "22", "22", None)             # B liefert später doch
+    check(p.zustand("22")[0] == "frei", "B nach Abo: frei")
+
+
 def test_quelle_weg():
     p, _, _ = neu()
     p.gespraech("ami", "22", "a", "spricht")

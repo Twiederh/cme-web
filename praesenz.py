@@ -215,7 +215,9 @@ class Praesenz:
                     self._da.add(quelle)
             else:
                 self._da.discard(quelle)
-                for k in [k for k in self._kanaele if k[0] == quelle]:
+                # echte Gespräche sind nach einem Ausfall veraltet; „unbekannt“ (Abo einer Nummer ohne Zustand) bleibt,
+                # sonst zeigt die Nummer nach der Rückkehr der Quelle frei
+                for k in [k for k in self._kanaele if k[0] == quelle and self._kanaele[k][1] != "unbekannt"]:
                     del self._kanaele[k]
             g = self._pruefen()
         self._melden(g)
