@@ -52,7 +52,7 @@ Entstanden im Zweig `besetztanzeige` (ab `main` 3456612); gilt ab dem Merge in `
 
 ## Schalter und Korrekturen aus der Gesamtprüfung
 
-- **`PRAESENZ_CME`** (Umgebung von cme-web, Standard an): `0` (auch `nein`, `aus`) = keine presence-Abos an die CME; Kollegen mit CME zeigen dann `unbekannt` (außer Kamailio- und Kalenderquellen). In den Compose-Dateien nicht eingetragen (dort stehen keine vergleichbaren Schalter); bei Bedarf in der Umgebung des Stacks setzen. Die presence-Abos hängen zusätzlich am Schalter „enabled“ der Shared Line: Ist die Shared Line aus, gibt es keine Abos und mit CME überall `unbekannt`.
+- **`PRAESENZ_CME`** (Umgebung von cme-web, Standard an): `0` (auch `nein`, `aus`) = keine presence-Abos an die CME; Kollegen mit CME zeigen dann `unbekannt` (außer Terminen; Kamailio zählt nicht als Gesprächsquelle). In den Compose-Dateien nicht eingetragen (dort stehen keine vergleichbaren Schalter); bei Bedarf in der Umgebung des Stacks setzen. Die presence-Abos hängen zusätzlich am Schalter „enabled“ der Shared Line: Ist die Shared Line aus, gibt es keine Abos und mit CME überall `unbekannt`.
 - Die Anschlussliste (`Praesenz._nummern`) liest nach Ablauf von 60 s in einem Hintergrundfaden neu, nie unter dem globalen Lock und nie im Empfangsfaden der Shared Line; bis dahin gilt der alte Stand. Der Zeitstempel wird beim Anstoßen gesetzt, ein Fehler wird frühestens nach 60 s wiederholt (eine Warnung je Intervall). Nur das allererste Lesen läuft gleich.
 - Kalender-Umleitungen werden nicht automatisch befolgt: höchstens 3, jede Station mit der Prüfung der Start-URL (Schema, Host; `http` nur mit `KALENDER_HTTP_ERLAUBT=1`), nie von https auf http; beim Wechsel auf einen anderen Host gehen die Zugangsdaten nicht mit.
 
