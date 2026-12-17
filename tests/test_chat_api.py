@@ -257,6 +257,11 @@ def test_aufbewahrung():
     c.put("/api/chat", json={"tage": 90})
 
 
+def test_chat_js():
+    r = c.get("/static/chat.js")
+    check(r.status_code == 200 and "javascript" in r.mimetype and b"chatKarte" in r.data, "chat.js ausgeliefert")
+
+
 if __name__ == "__main__":
     for n, f in list(globals().items()):
         if n.startswith("test_"):

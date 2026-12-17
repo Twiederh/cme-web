@@ -485,6 +485,7 @@ async function api(path, opts = {}) {
   addEventListener("hashchange", () => { if (["#anlage", "#einstellungen"].includes(location.hash) && !offen) load(); });
   load();
   if (window.domainKarte) window.domainKarte(document.getElementById("domain-card"));
+  if (window.chatKarte) window.chatKarte(document.getElementById("chat-card"), true);
   // Anmeldungen auffrischen, solange niemand ein Formular offen hat. Meldet sich gerade eine Leitung an, öfter.
   let takt = 0;
   setInterval(() => {

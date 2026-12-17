@@ -208,6 +208,11 @@ def register(app, db, cfgdir: Path, data: Path, notify_event, queue_push, mobile
         return jsonify(ok=True, ziele=sorted(ziele, key=lambda z: z["nummer"]))
 
     # ---- Verwaltung (Administrator, wie /api/domains) ----
+    @app.get("/static/chat.js")
+    def chat_js():
+        from flask import send_file
+        return send_file(Path(__file__).parent / "static" / "chat.js", mimetype="text/javascript", max_age=0)
+
     @app.get("/api/chat")
     def chat_verwaltung_lesen():
         return jsonify(ok=True, tage=tage(), modul_an=chat_an())
