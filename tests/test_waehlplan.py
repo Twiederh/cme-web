@@ -357,6 +357,9 @@ fest = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../asteris
 def fester(name):
     m = re.search(r"^\[" + name + r"\]\n(.*?)(?=^\[|\Z)", fest, re.M | re.S)
     return m.group(1)
+# Minuten je Tag: Asterisk zählt den Ortstag wie cme-web (anlage_asterisk.verbraucht, time.strftime), nicht UTC
+minuten_tage = re.findall(r"minuten/\$\{LEITUNG\}/\$\{STRFTIME\(\$\{(?:EPOCH|BEGINN)\},(.*?),%Y%m%d\)\}", fest)
+check(minuten_tage == ["${ENV(TZ)}"] * 2, f"Minuten im Ortstag: {minuten_tage}")
 check("aufzeichnen" not in fester("notruf") and "aufnahme" not in fester("notruf").lower(), "notruf zeichnet nie auf")
 check("Gosub(aufzeichnen,s,1(out))" in fester("amt-kanal"), "amt-kanal ruft aufzeichnen mit out")
 her = fester("herein")
