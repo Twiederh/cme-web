@@ -11,6 +11,7 @@
 #   PROJEKT=anlagetest-st NETZ=172.30.82 STANDORT_NETZ=172.30.83 tests/anlage/los.sh P0
 #                                  zweiter Lauf neben einem anderen: eigenes Compose-Projekt, eigene Images,
 #                                  eigene Netze und Protokolle (Standard anlagetest, 172.30.78, 172.30.81)
+# Abläufe C (Chat intern): C1 Nachricht und Ereignis, C2 gelesen, C3 Grenzen, C4 Modul aus/an und kein Text im Protokoll
 # Abläufe P (Standort-Proxy, zweiter Standort im Netz STANDORT_NETZ mit Proxy, Tunnel und Fritz!Box-Attrappe):
 #   P0 Tunnel und Abruf, P1 Anmeldung über den Proxy, P2 Gespräch, P3 Halten/*8/Übernehmen, P4 zwei Telefone einer
 #   Nummer, P5 Fritz!Box-Leitung, P6 Notbetrieb intern, P7 Notruf vor Ort (NOTRUF_TEST, nie 110/112), P8 Grenzen im
@@ -146,6 +147,11 @@ kamailio_log() {
   dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep -a -E "Push an|F2B|Quelle|Parameter line" |
     dc exec -T standort-wg sh -c 'cat >/data/wg/.zentrale.log && mv /data/wg/.zentrale.log /data/wg/zentrale.log'
 }
+# Protokoll von cme-web (Ablauf C4: der Text einer Chat-Nachricht darf nicht darin stehen)
+web_log() {
+  dc logs --no-color --no-log-prefix anlage-web 2>&1 |
+    dc exec -T standort-wg sh -c 'cat >/data/wg/.web.log && mv /data/wg/.web.log /data/wg/web.log'
+}
 # Anmeldungen, die sich der Proxy für den Notbetrieb merkt (htable lokal, Abläufe P6–P10): Tabelle samt Ablaufzeit
 lokal_dump() {
   dc exec -T standort-kamailio sh -c 'kamcmd -s unix:/run/kamailio/kamailio_ctl htable.store lokal >/dev/null &&
@@ -193,6 +199,7 @@ if [ "${OHNE_STANDORTE:-}" ]; then STANDORT_PUB=""; fi
     KAMAILIONEU) dc restart anlage-kamailio ;;
     PROXYNEU) dc restart standort-kamailio ;;
     KAMAILIOLOG) kamailio_log ;;
+    WEBLOG) web_log ;;
     TUNNELANFRAGE) tunnel_anfrage ;;
     RTPZAEHLER) rtp_zaehler ;;
     LOKAL) lokal_dump ;;

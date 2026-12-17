@@ -4073,6 +4073,125 @@ def b7_adresse(lab):
     pz_ist("21", "frei")
 
 
+# ---------- Chat intern (Abläufe C): Nachrichten zwischen Anschlüssen über /client/v1/chat ----------
+
+CHAT_TEXT = "Kunde wartet auf Rückruf 😀"
+
+
+def chat(methode: str, pfad: str, daten=None) -> dict:
+    return ruf(methode, "/client/v1/chat" + pfad, daten, schluessel=KEY)
+
+
+def chat_ereignis(ext: str, seit: int, wait: int = 15) -> tuple[bool, float]:
+    """Long-Poll von ext: (kam ein Ereignis type chat, Dauer)"""
+    t0 = time.time()
+    r = ruf("GET", f"/client/v1/events?ext={ext}&since={seit}&wait={wait}", schluessel=KEY)
+    return any(e.get("type") == "chat" for e in r["events"]), time.time() - t0
+
+
+def chat_warten(ext: str, seit: int, ergebnis: dict, name: str) -> threading.Thread:
+    t = threading.Thread(target=lambda: ergebnis.__setitem__(name, chat_ereignis(ext, seit)))
+    t.start()
+    time.sleep(0.7)
+    return t
+
+
+def chat_fehler(methode: str, pfad: str, daten, status: int, text: str = "") -> str:
+    try:
+        chat(methode, pfad, daten)
+    except RuntimeError as e:
+        check(f" {status} " in str(e) and text in str(e), f"statt {status} {text!r}: {e}")
+        return str(e)
+    raise Fehler(f"{pfad} {daten}: keine Ablehnung ({status} erwartet)")
+
+
+@scenario
+def c1_nachricht(lab):
+    """21 schreibt an 22: der Long-Poll von 22 endet vor Ablauf mit type chat, 22 holt den Text (zugestellt), 21 sieht
+    zugestellt"""
+    last = events(0, 0)["last"]
+    erg: dict = {}
+    t = chat_warten("22", last, erg, "c")
+    m = chat("POST", "", {"ext": "21", "an": "22", "text": CHAT_TEXT, "device": "LABa"})["nachricht"]
+    t.join(20)
+    ok, dauer = erg["c"]
+    check(ok and dauer < 8, f"Long-Poll von 22: Ereignis {ok} nach {dauer:.1f} s")
+    a = chat("GET", "?ext=22&seit=0")
+    mm = [x for x in a["nachrichten"] if x["id"] == m["id"]]
+    check(len(mm) == 1 and mm[0]["text"] == CHAT_TEXT, f"22 holt die Nachricht nicht: {a['nachrichten']}")
+    check(mm[0]["von"] == "21" and mm[0]["an"] == "22", f"von/an falsch: {mm[0]}")
+    warten(lambda: [x for x in chat("GET", "?ext=21&seit=0")["nachrichten"] if x["id"] == m["id"]][0]["zugestellt"],
+           "21 sieht nicht zugestellt", 10)
+    return "ok"
+
+
+@scenario
+def c2_gelesen(lab):
+    """22 markiert gelesen: Ereignis bei 21, 21 sieht gelesen"""
+    m = chat("POST", "", {"ext": "21", "an": "22", "text": "Zweite Nachricht", "device": "LABa"})["nachricht"]
+    chat("GET", "?ext=22&seit=0")
+    last = events(0, 0)["last"]
+    erg: dict = {}
+    t = chat_warten("21", last, erg, "a")
+    chat("POST", "/gelesen", {"ext": "22", "mit": "21", "bis": m["id"]})
+    t.join(20)
+    ok, dauer = erg["a"]
+    check(ok and dauer < 8, f"Long-Poll von 21: Ereignis {ok} nach {dauer:.1f} s")
+    st = [x["gelesen"] for x in chat("GET", "?ext=21&seit=0")["nachrichten"] if x["id"] == m["id"]]
+    check(len(st) == 1 and st[0], f"21 sieht {st} statt gelesen")
+
+
+@scenario
+def c3_grenzen(lab):
+    """Anschluss ohne App, externe Nummer, 2001 Zeichen, 31. Nachricht je Minute und Gerät"""
+    ruf("PUT", "/api/anlage/anschluss/29", {"neu": True, "name": "Ohne App", "standort": 1})
+    try:
+        warten(lambda: any(z["nummer"] == "29" for z in ruf("GET", "/api/anlage")["anschluesse"]), "29 fehlt", 10)
+        chat_fehler("POST", "", {"ext": "21", "an": "29", "text": "x"}, 400, "Dieser Anschluss hat keine App")
+    finally:
+        ruf("DELETE", "/api/anlage/anschluss/29")
+    chat_fehler("POST", "", {"ext": "21", "an": "+4930123456", "text": "x"}, 400)
+    chat_fehler("POST", "", {"ext": "21", "an": "22", "text": "x" * 2001}, 400)
+    ok = chat("POST", "", {"ext": "21", "an": "22", "text": "😀" * 2000, "device": "LABb"})
+    check(len(ok["nachricht"]["text"]) == 2000, "2000 Zeichen nicht angenommen")
+    # LABa hat noch nichts in dieser Minute verbraucht, wenn der Ablauf allein läuft; sonst zählen frühere mit
+    n = 0
+    try:
+        for n in range(1, 40):
+            chat("POST", "", {"ext": "21", "an": "22", "text": f"Flut {n}", "device": "LABa-limit"})
+    except RuntimeError as e:
+        check(" 429 " in str(e), f"statt 429: {e}")
+    else:
+        raise Fehler("keine Begrenzung nach 39 Nachrichten")
+    check(n == 31, f"Begrenzung bei Nachricht {n} statt 31")
+    return "ok, 429 bei der 31."
+
+
+@scenario
+def c4_modul_und_protokoll(lab):
+    """Modul Chat aus: 404 und info chat false; wieder an: Nachricht aus C1 noch da; der Text steht nicht im Protokoll
+    von cme-web"""
+    check(chat("GET", "?ext=22&seit=0")["nachrichten"], "keine Nachrichten (läuft C1 vor C4?)")
+    texte = [x["text"] for x in chat("GET", "?ext=22&seit=0")["nachrichten"]]
+    ruf("PUT", "/api/module/chat", {"an": False})
+    try:
+        chat_fehler("GET", "?ext=22&seit=0", None, 404, "Das Modul Chat ist ausgeschaltet.")
+        i = ruf("GET", "/client/v1/info?ext=21&device=LABa", schluessel=KEY)
+        check(i.get("chat") is False, f"info chat: {i.get('chat')!r}")
+    finally:
+        ruf("PUT", "/api/module/chat", {"an": True})
+    check(ruf("GET", "/client/v1/info?ext=21&device=LABa", schluessel=KEY).get("chat") is True, "info chat nicht wieder true")
+    check(texte == [x["text"] for x in chat("GET", "?ext=22&seit=0")["nachrichten"]], "Nachrichten nach dem Wiedereinschalten weg")
+    datei = STANDORT_WG / "web.log"
+    datei.unlink(missing_ok=True)
+    print("WEBLOG", flush=True)
+    warten(datei.exists, "los.sh beantwortet WEBLOG nicht", 15)
+    log = datei.read_text(errors="replace")
+    check("Chat: 21 -> 22" in log, "Protokoll hat keine Chat-Zeile")
+    for t in ("Kunde wartet", "Zweite Nachricht", "Flut"):
+        check(t not in log, f"{t!r} steht im Protokoll von cme-web")
+
+
 def anrufen(number: str, dauer: float = 600) -> None:
     lab = Lab()
     try:
