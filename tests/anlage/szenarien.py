@@ -3224,6 +3224,286 @@ def p5_fritzbox(lab):
     r.hangup()
 
 
+# --- Notbetrieb am Standort (Abläufe P6–P10): Tunnel weg, der Proxy vermittelt intern und den Notruf selbst ---
+NOTRUF_TEST = "9110"            # NOTRUF_TEST von anlage-web (docker-compose.test.yml); nie echte 110/112
+
+
+def proxy_log(muster: str) -> list[str]:
+    """Zeilen aus dem Protokoll von Proxy und rtpengine des Standorts mit muster (los.sh, mit Zeitstempel)"""
+    datei = STANDORT_WG / "proxy.log"
+    datei.unlink(missing_ok=True)
+    print("PROXYLOG", flush=True)
+    warten(datei.exists, "los.sh beantwortet PROXYLOG nicht", 15)
+    return [z for z in datei.read_text(errors="replace").splitlines() if muster in z]
+
+
+def proxy_zustand() -> str:
+    """notbetrieb oder normal: letzter Wechsel im Protokoll des Proxys"""
+    z = proxy_log("Standort: Zentrale")
+    return "notbetrieb" if z and "Notbetrieb" in z[-1] else "normal"
+
+
+class notbetrieb:
+    """Tunnel weg (TUNNELAUS), bis der Proxy im Notbetrieb ist (höchstens 15 s); am Ende immer TUNNELAN und warten,
+    bis die Zentrale wieder erreichbar ist"""
+    def __enter__(self) -> float:
+        print("TUNNELAUS", flush=True)
+        start = time.time()
+        try:
+            warten(lambda: proxy_zustand() == "notbetrieb", "kein Notbetrieb 15 s nach dem Abschalten des Tunnels", 15)
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return time.time() - start
+
+    def __exit__(self, typ, wert, tb) -> bool:
+        print("TUNNELAN", flush=True)
+        try:
+            warten(lambda: proxy_zustand() == "normal", "Zentrale 60 s nach dem Einschalten des Tunnels nicht erreichbar", 60)
+        except Fehler:
+            if typ is None:
+                raise
+        return False
+
+
+def lokal() -> dict[str, tuple[str, int]]:
+    """htable lokal des Proxys: "<Nummer>|<ip:port>" -> (Wert, Ablaufzeit in Unix-Sekunden)"""
+    datei = STANDORT_WG / "lokal"
+    datei.unlink(missing_ok=True)
+    print("LOKAL", flush=True)
+    warten(datei.exists, "los.sh beantwortet LOKAL nicht", 15)
+    out = {}
+    for z in datei.read_text().splitlines()[1:]:
+        # db_text: Spalten mit ":" getrennt, ":" in Werten als "\:"
+        teile = [t.replace("\\:", ":").replace("\\\\", "\\") for t in re.split(r"(?<!\\):", z)]
+        if len(teile) == 5:
+            out[teile[0]] = (teile[3], int(teile[4] or 0))
+    return out
+
+
+def gewaehrt(p: Phone) -> int:
+    """Gültigkeit, die die letzte Antwort auf REGISTER dem eigenen Contact gab"""
+    for c in ",".join(p.letzte.all("contact")).split(","):
+        if f"@{p.local_ip}:{p.port}" in c and (m := re.search(r";expires=([0-9]+)", c)):
+            return int(m[1])
+    return 0
+
+
+def lokal_passt(p: Phone, text: str) -> int:
+    """Der Proxy hat die Anmeldung von p mit der gewährten Gültigkeit gemerkt; Ergebnis: die Gültigkeit"""
+    soll = gewaehrt(p)
+    check(soll > 0, f"{text}: kein expires am eigenen Contact ({p.letzte.all('contact')})")
+    e = lokal().get(f"{p.number}|{p.local_ip}:{p.port}")
+    check(e, f"{text}: {p.device} fehlt in lokal")
+    wert, ablauf = e
+    check(wert.lower().startswith(f"sip:{p.number}@{p.local_ip}:{p.port}"), f"{text}: lokal {wert!r}")
+    rest = ablauf - time.time()
+    check(soll - 15 <= rest <= soll + 2, f"{text}: lokal läuft in {rest:.0f} s ab, gewährt {soll} s")
+    return soll
+
+
+def fritz_format(lid: int, nr: str) -> str:
+    """Schreibweise der Leitung (waehlplan.format_nummer)"""
+    f = next(x for x in ruf("GET", "/api/anlage")["leitungen"] if x["id"] == lid).get("format", "e164")
+    if f == "ohneplus":
+        return nr[1:]
+    if f == "national":
+        return "0" + nr[3:] if nr.startswith("+49") else "00" + nr[1:]
+    return nr
+
+
+@scenario
+def p6_notbetrieb_intern(lab):
+    """Tunnel weg: binnen 15 s Notbetrieb; LABs1 (41) ruft LABs3 (21) am Standort: klingelt, Ton direkt im LAN, LABa
+    (21, an der Zentrale) klingelt nicht; Anmeldung im Notbetrieb lokal mit höchstens 60 s"""
+    s1, s3, a = lab.phone("LABs1"), lab.phone("LABs3"), lab.phone("LABa")
+    for p in (s1, s3):
+        lokal_passt(p, f"{p.device} vor dem Notbetrieb")
+    # Contact ohne spitze Klammern: die Zentrale antwortet mit <…>, der Proxy merkt ihn trotzdem
+    s2 = lab.phone("LABs2", ohne_klammern=True)
+    lokal_passt(s2, "LABs2 (Contact ohne Klammern)")
+    with notbetrieb() as dauer:
+        d1, d3 = connect(s1, s3)
+        check(not a.wait_incoming(1), "LABa an der Zentrale klingelt im Notbetrieb")
+        hoeren_sich(d1, d3, "Notbetrieb: ")
+        check(d3.remote_rtp and d3.remote_rtp[0] == s1.local_ip, f"Medien nicht direkt im LAN: {d3.remote_rtp}")
+        d1.hangup()
+        check(d3.wait_state("ended"), "LABs3 spricht nach dem Auflegen weiter")
+        # erneute Anmeldung im Notbetrieb: beantwortet der Proxy, höchstens 60 s
+        check(s1.register() == 200, f"LABs1 im Notbetrieb nicht angemeldet ({s1.letzte.start if s1.letzte else ''})")
+        check(s1.letzte.header("server") == "CME-Standort", f"200 nicht vom Proxy ({s1.letzte.header('server')!r})")
+        g = lokal_passt(s1, "LABs1 im Notbetrieb")
+        check(g <= 60, f"im Notbetrieb {g} s gewährt")
+        # angemeldet bleibt angemeldet: LABs3 ruft LABs1 (41), beide Geräte der 41 klingeln
+        d3 = s3.call("41")
+        r1, r2 = s1.wait_incoming(), s2.wait_incoming()
+        check(r1 and r2, f"nicht beide Geräte der 41 klingeln (LABs1 {bool(r1)}, LABs2 {bool(r2)})")
+        r2.answer()
+        check(d3.wait_state("up"), f"nicht verbunden ({d3.state}, {d3.status})")
+        check(r1.wait_state("ended", 2), "LABs1 klingelt nach dem Annehmen weiter")
+        hoeren_sich(d3, r2, "LABs3 -> 41: ")
+        d3.hangup()
+        check(r2.wait_state("ended"), "LABs2 spricht nach dem Auflegen weiter")
+    return f"ok, Notbetrieb nach {dauer:.0f} s"
+
+
+@scenario
+def p7_notruf_vor_ort(lab):
+    """Notbetrieb: LABs3 (21) wählt NOTRUF_TEST, die Fritz!Box-Attrappe bekommt das INVITE mit Digest (Konto fritz1),
+    From = Nummer der Notrufleitung im Format der Leitung, Ton beidseitig; ebenso ohne Anmeldung von Asterisk"""
+    leitungen_anlegen()
+    lid = einr.fritz_leitung(einr.STANDORT_ID)
+    ruf("PUT", f"/api/anlage/standort/{einr.STANDORT_ID}",
+        {"name": einr.STANDORT_NAME, "vorwahl": "6181", "notruf_leitung": lid})
+
+    def geladen():
+        z = proxy_log("Notrufweg")
+        return z and "Notrufweg über" in z[-1] and NOTRUF_TEST in z[-1]
+    warten(geladen, "Proxy kennt den Notrufweg 100 s nach dem Setzen der Notrufleitung nicht", 100)
+    s3 = lab.phone("LABs3")
+    absender = fritz_format(lid, einr.FRITZ_NR)
+    with notbetrieb():
+        for runde in ("", "ohne Anmeldung von Asterisk: "):
+            if runde:
+                fritz("Action: Command\r\nCommand: database deltree registrar/contact")
+                kontakte = fritz("Action: Command\r\nCommand: pjsip show contacts")
+                check("fritz1/sip" not in kontakte, f"Attrappe hat noch eine Anmeldung: {kontakte[-300:]!r}")
+            vorher = len(fritz_gesehen())
+            digest = len(proxy_log("mit Digest wiederholt"))
+            d = waehlen(s3, NOTRUF_TEST)
+            g = fritz_gesehen()
+            check(len(g) == vorher + 1, f"{runde}Attrappe sah {len(g) - vorher} Anrufe")
+            # Die Attrappe nimmt nur mit Digest an: erst 401, dann der wiederholte INVITE (gleiche CSeq) angenommen
+            check(len(proxy_log("mit Digest wiederholt")) == digest + 1, f"{runde}kein INVITE mit Digest")
+            check(g[-1][0] == NOTRUF_TEST and g[-1][1] == absender and g[-1][3] == "fritz1",
+                  f"{runde}Attrappe sieht {g[-1]} (erwartet {NOTRUF_TEST}, From {absender}, Konto fritz1)")
+            echo(d, f"{runde}Notruf: ")
+            check(d.remote_rtp and d.remote_rtp[0] == os.environ["FRITZ"], f"{runde}Medien nicht direkt: {d.remote_rtp}")
+            d.hangup()
+            warten(lambda: "fritz1" not in fritz("Action: Command\r\nCommand: core show channels concise"),
+                   f"{runde}Attrappe hält das Gespräch nach dem Auflegen", 5)
+    return f"ok, From {absender}"
+
+
+@scenario
+def p8_notbetrieb_grenzen(lab):
+    """Notbetrieb: nach draußen 503, an 22 (nur an der Zentrale) 503, unbekannte Quelle 503 (Anruf und Anmeldung),
+    From einer fremden Nummer 403; Standardroute kurz weg: Proxy und rtpengine starten nicht neu"""
+    s3, s1 = lab.phone("LABs3"), lab.phone("LABs1")
+    unbekannt = Phone("LABs3", "21", "x", PROXY, DOMAIN, f"{STANDORT_NETZ}.20", 0, TONES["LABs3"], nur_von=PROXY[0])
+    lab.phones.append(unbekannt)
+
+    def abgelehnt_proxy(d, status: int, text: str) -> None:
+        check(d.wait_state("ended", 8), f"{text}: nicht abgelehnt ({d.state})")
+        check(d.status == status, f"{text}: Status {d.status} statt {status} ({d.antwort})")
+
+    with notbetrieb():
+        vorher = len(fritz_gesehen())
+        abgelehnt_proxy(s3.call("06111234567"), 503, "nach draußen")
+        abgelehnt_proxy(s3.call("22"), 503, "an 22 (nur an der Zentrale)")
+        abgelehnt_proxy(unbekannt.call("41"), 503, "unbekannte Quelle")
+        abgelehnt_proxy(s3.call("41", von="41"), 403, "From einer fremden Nummer")
+        check(not s1.wait_incoming(1), "LABs1 klingelt trotz Ablehnung")
+        check(len(fritz_gesehen()) == vorher, "ein Anruf kam bei der Fritz!Box an")
+        check(unbekannt.register() == 503, f"Anmeldung unbekannter Quelle: {unbekannt.letzte.start if unbekannt.letzte else ''}")
+        check(f"21|{unbekannt.local_ip}:{unbekannt.port}" not in lokal(), "unbekannte Quelle steht in lokal")
+    neustarts = len(proxy_log("Neustart"))
+    datei = STANDORT_WG / "route"
+    datei.unlink(missing_ok=True)
+    print("ROUTEPAUSE", flush=True)
+    warten(datei.exists, "los.sh beantwortet ROUTEPAUSE nicht", 60)
+    time.sleep(1)
+    check(len(proxy_log("Neustart")) == neustarts, f"Neustart ohne Standardroute: {proxy_log('Neustart')[-2:]}")
+    check(proxy_log("Standardroute fehlt"), "keine Meldung über die fehlende Standardroute")
+    check(s1.register() == 200 and s1.letzte.header("server") == "CME-Kamailio", "LABs1 nach der Routenpause nicht angemeldet")
+
+
+@scenario
+def p9_zurueck_aus_dem_notbetrieb(lab):
+    """Tunnel wieder da: LABs1 (meldet sich nach der halben Gültigkeit neu an) ist binnen 70 s wieder über den Proxy
+    an der Zentrale angemeldet, LABc -> LABs1 klingelt"""
+    s1, c = lab.phone("LABs1"), lab.phone("LABc")
+    print("TUNNELAUS", flush=True)
+    try:
+        warten(lambda: proxy_zustand() == "notbetrieb", "kein Notbetrieb 15 s nach dem Abschalten des Tunnels", 15)
+        check(s1.register() == 200 and s1.letzte.header("server") == "CME-Standort", "Anmeldung im Notbetrieb")
+        g = lokal_passt(s1, "im Notbetrieb")
+        angemeldet = time.time()
+    finally:
+        print("TUNNELAN", flush=True)
+    start = time.time()
+    naechste = angemeldet + g / 2
+    while True:
+        time.sleep(max(0.0, naechste - time.time()))
+        st = s1.register()
+        if st == 200 and s1.letzte.header("server") == "CME-Kamailio":
+            break
+        check(time.time() - start < 70, f"LABs1 70 s nach dem Tunnel nicht an der Zentrale ({st}, "
+                                        f"{s1.letzte.header('server') if s1.letzte else ''})")
+        naechste = time.time() + (gewaehrt(s1) / 2 if st == 200 else 5)
+    dauer = time.time() - start
+    kontakte = json.dumps(kamailio_rpc("ul.lookup", "location", "41"))
+    check(f"@{s1.local_ip}:{s1.port}" in kontakte and "path" in kontakte.lower(),
+          f"Zentrale kennt LABs1 nicht über den Proxy: {kontakte[:400]}")
+    lokal_passt(s1, "nach dem Notbetrieb")
+    d1, d2 = connect(c, s1)
+    hoeren_sich(d1, d2, "nach dem Notbetrieb: ")
+    proxy_von(d2, "LABs1")
+    d1.hangup()
+    check(d2.wait_state("ended"), "LABs1 spricht nach dem Auflegen weiter")
+    return f"ok, nach {dauer:.0f} s wieder an der Zentrale"
+
+
+@scenario
+def p10_faelschungen(lab):
+    """Gerät an der Zentrale (LABc) fälscht Hinweise des Proxys: Path (403), X-CME-Quelle (wirkt nicht), line-Kürzel der
+    Fritz!Box-Leitung mit Route-Parameter cme-st/cme-ln (nicht von-leitung, nicht zur Attrappe); line einer Leitung an
+    der Zentrale (Amt) geht weiter"""
+    leitungen_anlegen()
+    lid = einr.fritz_leitung(einr.STANDORT_ID)
+    warten(lambda: zustand(lid) == "angemeldet", f"Fritz!Box-Leitung: {zustand(lid)}", 60)
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    pfad = f"Path: <sip:10.99.0.2;lr;received=sip:{STANDORT_NETZ}.20:5060>"
+    st = c.register(zusatz=(pfad,))
+    check(st == 403, f"REGISTER mit Path: {st} ({c.letzte.start if c.letzte else ''})")
+    check(c.register() == 200, "LABc danach nicht angemeldet")
+    # X-CME-Quelle mit der Adresse von LABa: die Zentrale nimmt trotzdem die echte (LABc ruft die Gruppe 30, LABa klingelt)
+    d = c.call("30", extra=(f"X-CME-Quelle: {a.local_ip}:{a.port}",))
+    ra = a.wait_incoming()
+    check(ra, "LABa klingelt nicht: X-CME-Quelle hat gewirkt")
+    check(not c.wait_incoming(1), "LABc klingelt beim eigenen Gruppenruf: X-CME-Quelle hat gewirkt")
+    c.cancel(d)
+    check(ra.wait_state("ended"), "LABa klingelt nach dem Abbruch weiter")
+    # line-Kürzel der Fritz!Box (aus der Anmeldung bei der Attrappe) mit Route zum Standort
+    m = re.search(r"line=([A-Za-z0-9]+)", fritz("Action: Command\r\nCommand: pjsip show contacts"))
+    check(m, "Attrappe kennt kein line-Kürzel")
+    vorher_f, vorher_log = len(fritz_gesehen()), len(zentrale_log("Parameter line"))
+    for ziel in ("x", "0301234567"):
+        d = c.call(f"{ziel}@{HOST_IP}:5080;line={m[1]}",
+                   extra=(f"Route: <sip:{HOST_IP}:5062;lr;cme-st={einr.STANDORT_ID};cme-ln={lid}>",))
+        ende = time.time() + 8
+        while d.state not in ("ended", "up") and time.time() < ende:
+            kanaele = anlage_befehl("core show channels concise")
+            check(f"PJSIP/leitung-{lid}-" not in kanaele, f"{ziel}: Kanal der Fritz!Box-Leitung in Asterisk")
+            time.sleep(0.2)
+        if d.state == "up":
+            d.hangup()
+        check(d.state in ("ended", "up") or d.wait_state("ended", 2), f"{ziel}: keine Antwort ({d.state})")
+    check(len(fritz_gesehen()) == vorher_f, "gefälschter Anruf kam bei der Attrappe an")
+    check(len(zentrale_log("Parameter line")) >= vorher_log + 2, "Zentrale hat den line-Parameter nicht entfernt")
+    # Leitung an der Zentrale (Amt, ohne Proxy): ihr Anruf mit line landet weiter im Kontext von-leitung-1
+    amt_ruft(NR1)
+    r = a.wait_incoming(10)
+    check(r, "Anruf vom Amt klingelt nicht an 21")
+    kanal = next((z.removeprefix("Output: ").split("!")[0] for z in anlage_befehl("core show channels concise").splitlines()
+                  if z.removeprefix("Output: ").startswith("PJSIP/leitung-1-")), "")
+    check(kanal, "kein Kanal der Leitung 1 in Asterisk")
+    check(ami("Getvar", Channel=kanal, Variable="LEITUNG").get("Value", "") == "1", "Amt nicht über von-leitung-1")
+    r.answer()
+    echo(r, "Amt: ")
+    r.hangup()
+
+
 @scenario
 def p11_neustart_zentrale(lab):
     """Kamailio der Zentrale startet neu, die Anmeldungen über den Proxy (Path) bleiben: LABc -> LABs1 klingelt"""

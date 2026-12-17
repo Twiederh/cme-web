@@ -137,8 +137,29 @@ print("offen=%d ids=%s" % (len(ids), ",".join(ids)) if "2:ok" in a else "offen=f
 }
 # Protokoll der Zentrale-Kamailio für die Abläufe (Abbruch-Push in P12) in das Volume, das der Test liest
 kamailio_log() {
-  dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep -a -E "Push an|F2B|Quelle" |
+  dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep -a -E "Push an|F2B|Quelle|Parameter line" |
     dc exec -T standort-wg sh -c 'cat >/data/wg/.zentrale.log && mv /data/wg/.zentrale.log /data/wg/zentrale.log'
+}
+# Anmeldungen, die sich der Proxy für den Notbetrieb merkt (htable lokal, Abläufe P6–P10): Tabelle samt Ablaufzeit
+lokal_dump() {
+  dc exec -T standort-kamailio sh -c 'kamcmd -s unix:/run/kamailio/kamailio_ctl htable.store lokal >/dev/null &&
+      kamcmd -s unix:/run/kamailio/kamailio_ctl db_text.dump >/dev/null && cat /data/kamailio/db/lokal_st' |
+    dc exec -T standort-wg sh -c 'cat >/data/wg/.lokal && mv /data/wg/.lokal /data/wg/lokal'
+}
+# Protokoll von Proxy und rtpengine des Standorts (Notbetrieb, Neustarts)
+proxy_log() {
+  dc logs --no-color --no-log-prefix -t standort-kamailio standort-rtpengine 2>&1 |
+    grep -a -E "Standort:|Notbetrieb|Notruf|kamailio:|rtpengine:" |
+    dc exec -T standort-wg sh -c 'cat >/data/wg/.proxy.log && mv /data/wg/.proxy.log /data/wg/proxy.log'
+}
+# Standardroute im Netzwerkraum des Standorts 25 s weg (DHCP-Erneuerung): Proxy und rtpengine dürfen nicht neu starten
+route_pause() {
+  r=$(dc exec -T standort-wg ip -4 route show default | head -1)
+  [ -n "$r" ] || return 1
+  dc exec -T standort-wg ip -4 route del default
+  sleep 25
+  dc exec -T standort-wg sh -c "ip -4 route add $r"
+  dc exec -T standort-wg sh -c 'date +%s >/data/wg/.route && mv /data/wg/.route /data/wg/route'
 }
 # Der Netzwerkraum des Standorts erreicht die Zentrale nur durch den Tunnel (UDP 51820) und den Abruf über HTTP
 # (zentrale_url, Port 8080). Sonst fiele eine falsche Richtung in rtpengine nicht auf: Medien gingen am Tunnel vorbei.
@@ -168,6 +189,9 @@ if [ "${OHNE_STANDORTE:-}" ]; then STANDORT_PUB=""; fi
     KAMAILIOLOG) kamailio_log ;;
     TUNNELANFRAGE) tunnel_anfrage ;;
     RTPZAEHLER) rtp_zaehler ;;
+    LOKAL) lokal_dump ;;
+    PROXYLOG) proxy_log ;;
+    ROUTEPAUSE) route_pause ;;
     *) echo "$zeile" >&3 ;;
   esac >/dev/null 2>&1 </dev/null
 done 3>&1

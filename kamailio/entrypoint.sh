@@ -6,7 +6,9 @@ set -eu
 # standort.cfg.template. LAN: Adresse und Präfix der Schnittstelle der Standardroute (ip -4 route get), LAN_IP nur als
 # Überschreibung für Rechner mit mehreren Netzen. Tunneladressen aus standort.json (Kopplung, WG_DATA, schreibt T2 bzw.
 # die Testanlage). Kein Registrar, keine Kennwörter. Ohne Kopplung, Tunneladresse oder LAN wartet der Proxy; ändern
-# sich die Adressen in standort.json oder im LAN, beendet er sich (Docker startet ihn neu).
+# sich die Adressen in standort.json oder im LAN, beendet er sich (Docker startet ihn neu). Fehlt die Standardroute
+# nur kurz (DHCP), läuft er weiter. Notrufleitung für den Notbetrieb: notruf.json (Abruf) per RPC in die htable notruf,
+# bei jeder Änderung neu; das Kennwort steht nur dort im Speicher.
 if [ "${KAMAILIO_ROLLE:-}" = standort ]; then
   IP_RE='^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$'
   if [ -n "${LAN_IP:-}" ]; then
@@ -56,6 +58,12 @@ PY
     [ -f "$DBDIR/$t" ] || printf 'key_name(str) key_type(int) value_type(int) key_value(str) expires(int,null)\n' > "$DBDIR/$t"
   done
   SERVER_ID=$(( $(od -An -N4 -tu4 /dev/urandom) % 2000000000 + 1 ))
+  # Zentrale für dispatcher (Notbetrieb): Satz 1, über den Socket im Tunnel
+  printf '1 sip:%s:5060;transport=tcp 0 0 socket=tcp:%s:5060\n' "$ZENTRALE" "$WG_IP" > /run/kamailio/dispatcher.list
+  # Notrufleitung: Tabelle nur unter /run (0600), im Datenordner nur der Verweis; leer bis notruf_laden
+  rm -f /run/kamailio/notruf.stand
+  (umask 077; printf 'key_name(str) key_type(int) value_type(int) key_value(str) expires(int,null)\n' > /run/kamailio/notruf_st)
+  ln -sf /run/kamailio/notruf_st "$DBDIR/notruf_st"
   sed -e "s|\${LAN_IP}|${LAN_ADR}|g" -e "s|\${LAN_NETZ}|${LAN_NETZ}|g" -e "s|\${WG_IP}|${WG_IP}|g" \
       -e "s|\${ZENTRALE}|${ZENTRALE}|g" -e "s|\${DBDIR}|${DBDIR}|g" -e "s|\${LOG_LEVEL}|${LOG_LEVEL}|g" \
       -e "s|\${RTPENGINE_NG_PORT}|${RTPENGINE_NG_PORT}|g" -e "s|\${SERVER_ID}|${SERVER_ID}|g" "$VORLAGE" > /run/kamailio/kamailio.cfg
@@ -72,6 +80,72 @@ PY
     for t in leitung lokal; do kamcmd -s "$CTL" htable.store "$t" >/dev/null 2>&1 || true; done
     kamcmd -s "$CTL" db_text.dump >/dev/null 2>&1 || true      # db_text hält die Tabellen sonst nur im Speicher
   }
+  # notruf.json -> /run/kamailio/notruf_st (db_text, 0600) -> htable.reload notruf, nur bei Änderung (Prüfsumme).
+  # Kennwort und Benutzer nie im Protokoll und nie in einer Befehlszeile. Ungültige Angaben: kein Notrufweg.
+  notruf_laden() {
+    python3 - "$WG_DATA/notruf.json" "$CTL" <<'PY' || true
+import hashlib, json, os, re, subprocess, sys, time
+from pathlib import Path
+datei, ctl = Path(sys.argv[1]), sys.argv[2]
+stand, tabelle = Path("/run/kamailio/notruf.stand"), Path("/run/kamailio/notruf_st")
+try:
+    roh = datei.read_bytes()
+except OSError:
+    roh = b""
+pruefsumme = hashlib.sha256(roh).hexdigest()
+if stand.exists() and stand.read_text() == pruefsumme:
+    sys.exit(0)
+werte, grund = {}, "notruf.json ohne Notrufleitung"
+try:
+    d = json.loads(roh) if roh else {}
+    n = d.get("notruf")
+    if n:
+        ziele = {str(k): str(v) for k, v in (n.get("ziele") or {}).items()}
+        absender = {str(k): str(v) for k, v in (d.get("absender") or {}).items()}
+        werte = {"host": str(n["host"]), "port": str(int(n["port"])), "transport": str(n["transport"]),
+                 "benutzer": str(n["benutzer"]), "kennwort": str(n.get("kennwort") or ""),
+                 "standard": str(n.get("standard") or "")}
+        ok = (re.fullmatch(r"[A-Za-z0-9.-]{1,253}", werte["host"]) and werte["transport"] in ("udp", "tcp")
+              and 0 < int(werte["port"]) < 65536 and werte["benutzer"]
+              and not any(c in werte["kennwort"] + werte["benutzer"] for c in "\r\n\0")
+              and all(re.fullmatch(r"[0-9*#+]{1,32}", x) for x in [*ziele, *ziele.values()])
+              and all(re.fullmatch(r"[0-9]{1,32}", k) and re.fullmatch(r"\+?[0-9]{0,32}", v) for k, v in absender.items())
+              and re.fullmatch(r"\+?[0-9]{0,32}", werte["standard"]))
+        if not ok:
+            werte, grund = {}, "notruf.json mit ungültigen Angaben"
+        else:
+            werte.update({f"z:{k}": v for k, v in ziele.items()})
+            werte.update({f"a:{k}": v for k, v in absender.items()})
+except (ValueError, AttributeError, TypeError, KeyError):
+    werte, grund = {}, "notruf.json ungültig"
+def esc(t):        # Maskierung von db_text
+    return t.replace("\\", "\\\\").replace(":", "\\:").replace("\t", "\\t")
+zeilen = ["key_name(str) key_type(int) value_type(int) key_value(str) expires(int,null)"]
+zeilen += [f"{esc(k)}:0:0:{esc(v)}:" for k, v in werte.items()]
+neu = tabelle.with_suffix(".neu")
+fd = os.open(neu, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    f.write("\n".join(zeilen) + "\n")
+# db_text liest die Datei nur bei neuerer Änderungszeit (Sekunden) neu: sonst bliebe ein Wechsel in derselben Sekunde
+# (Anlegen beim Start, gleich danach notruf.json) unbemerkt
+try:
+    alt = int(tabelle.stat().st_mtime)
+except OSError:
+    alt = 0
+zeit = max(int(time.time()), alt + 1)
+os.utime(neu, (zeit, zeit))
+os.replace(neu, tabelle)
+if subprocess.run(["kamcmd", "-s", ctl, "htable.reload", "notruf"], capture_output=True).returncode != 0:
+    print("kamailio: Notrufweg nicht geladen (htable.reload gescheitert), neuer Versuch in 20 s", flush=True)
+    sys.exit(0)
+stand.write_text(pruefsumme)
+if werte:
+    ziele = ", ".join(sorted(k[2:] for k in werte if k.startswith("z:")))
+    print(f"kamailio: Notrufweg über {werte['host']}:{werte['port']} ({werte['transport']}) geladen, Ziele {ziele}", flush=True)
+else:
+    print(f"kamailio: kein Notrufweg ({grund})", flush=True)
+PY
+  }
   stop() {
     ablegen
     kill -TERM $KPID 2>/dev/null || true
@@ -79,11 +153,25 @@ PY
     exit 0
   }
   trap stop TERM INT
+  i=0
+  until kamcmd -s "$CTL" core.uptime >/dev/null 2>&1 || [ "$i" -ge 30 ]; do sleep 1; i=$((i + 1)); done
+  notruf_laden
+  ROUTE_WEG=0
   while kill -0 $KPID 2>/dev/null; do
     sleep 20 &
     wait $! || true
     ablegen
-    if [ "$(kopplung || true)" != "$K" ] || [ "$(lan || true)" != "$L" ]; then
+    notruf_laden
+    # Standardroute kurz weg (DHCP-Erneuerung): weiterlaufen, nur eine geänderte Adresse zählt
+    NEU_L=$(lan || true)
+    if [ -z "$NEU_L" ]; then
+      [ "$ROUTE_WEG" = 1 ] || echo "kamailio: Standardroute fehlt - LAN unverändert ${L%% *}, läuft weiter"
+      ROUTE_WEG=1
+      NEU_L=$L
+    else
+      ROUTE_WEG=0
+    fi
+    if [ "$(kopplung || true)" != "$K" ] || [ "$NEU_L" != "$L" ]; then
       echo "kamailio: Kopplung ($WG_DATA/standort.json) oder LAN geändert - Neustart"
       ablegen
       kill -TERM $KPID 2>/dev/null || true

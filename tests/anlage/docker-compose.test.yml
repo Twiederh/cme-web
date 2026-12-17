@@ -32,6 +32,7 @@ services:
       SIP_GW_NAME: sip.anlage.test
       MENUE_SPRACHE_ERSATZ: "6"   # kein Internet für die Stimmen: 6 s Stille statt Piper (Sätze 1 s), Sprechen
                                   # während der Ansage bricht sie hörbar früher ab (Ablauf M10)
+      NOTRUF_TEST: "9110"         # Notrufziel für den Notbetrieb am Standort (Abläufe P7): nie echte 110/112 wählen
   anlage-asterisk:
     build: ./asterisk
     image: ${PROJEKT:-anlagetest}-asterisk

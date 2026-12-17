@@ -275,7 +275,8 @@ class Dialog:
 
 class Phone:
     def __init__(self, device: str, number: str, password: str, server: tuple[str, int], domain: str, local_ip: str,
-                 port: int, tone: int, nur_von: str = "", teilen: bool = False, verbinden: tuple[str, int] | None = None):
+                 port: int, tone: int, nur_von: str = "", teilen: bool = False, verbinden: tuple[str, int] | None = None,
+                 ohne_klammern: bool = False):
         """nur_von: Anfragen und Antworten nur von dieser Adresse erwartet (Telefone hinter dem Standort-Proxy), andere
         landen in fremd. teilen/verbinden: Port mit einem zweiten Telefon teilen (SO_REUSEADDR), Pakete nur von
         verbinden annehmen (connect)."""
@@ -283,6 +284,7 @@ class Phone:
         self.domain, self.local_ip, self.port, self.tone = domain, local_ip, port, tone
         self.app = ""                                 # Parameter im Contact, mit denen sich die Apps zu erkennen geben
         self.kontakt_extra = ""                       # Parameter hinter <…> im Contact, z. B. +sip.instance
+        self.ohne_klammern = ohne_klammern            # Contact "sip:…;transport=udp" ohne <…> (Parameter der Kopfzeile)
         self.nur_von, self.fremd = nur_von, []        # Absender, die nicht nur_von sind
         self.letzte: Message | None = None            # letzte endgültige Antwort auf REGISTER
         self.texte: list[str] = []                    # empfangene SIP-Nachrichten (MESSAGE)
@@ -306,6 +308,8 @@ class Phone:
     # ---- Nachrichten bauen ----
     @property
     def contact(self) -> str:
+        if self.ohne_klammern:
+            return f"sip:{self.number}@{self.local_ip}:{self.port};transport=udp"
         return f"<sip:{self.number}@{self.local_ip}:{self.port}{self.app}>{self.kontakt_extra}"
 
     def _build(self, method, uri, frm, to, call_id, cseq, extra=(), body="", branch=None) -> tuple[bytes, str]:
@@ -365,24 +369,27 @@ class Phone:
                 on_provisional(r)
         return None
 
-    def register(self, expires: int = 600) -> int:
+    def register(self, expires: int = 600, zusatz: tuple[str, ...] = ()) -> int:
+        """zusatz: weitere Kopfzeilen (z. B. ein gefälschter Path)"""
         uri, me = f"sip:{self.domain}", f"<sip:{self.number}@{self.domain}>"
-        extra, r = [f"Expires: {expires}"], None
+        extra, r = [f"Expires: {expires}", *zusatz], None
         for _ in range(2):
             self.reg_cseq += 1
             raw, br = self._build("REGISTER", uri, f"{me};tag={self.reg_call_id[:8]}", me, self.reg_call_id, self.reg_cseq, extra)
             r = self._transact(raw, br, self.server)
             if r is None or r.status != 401:
                 break
-            extra = [f"Expires: {expires}", self._auth(r, "REGISTER", uri)]
+            extra = [f"Expires: {expires}", *zusatz, self._auth(r, "REGISTER", uri)]
         self.letzte = r
         return r.status if r else 408
 
-    def call(self, number: str, replaces: str | None = None, extra: tuple[str, ...] = (), call_id: str = "") -> Dialog:
+    def call(self, number: str, replaces: str | None = None, extra: tuple[str, ...] = (), call_id: str = "",
+             von: str = "") -> Dialog:
+        """von: andere Nummer im From (Fälschung)"""
         d = Dialog(self, call_id or secrets.token_hex(12))
         ziel = number if "@" in number else f"{number}@{self.domain}"     # Adresse (name@domain) oder Nummer
         d.remote_uri = f"<sip:{ziel}>"
-        d.local_uri = f"<sip:{self.number}@{self.domain}>"
+        d.local_uri = f"<sip:{von or self.number}@{self.domain}>"
         d.target = f"sip:{ziel}"
         self.dialogs[d.call_id] = d
         threading.Thread(target=self._call, args=(d, [*extra, *([f"Replaces: {replaces}"] if replaces else [])]), daemon=True).start()

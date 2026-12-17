@@ -19,6 +19,12 @@
 #   im Tunnel, alles andere: 403.
 # - rtpengine: Sitzungen erster INVITEs, die niemand annimmt (abgelehnt, besetzt, abgebrochen), gibt failure_route[FEHLER]
 #   frei; rtpengine löscht ein Angebot ohne Antwort nie selbst, die Ports liefen sonst voll.
+# - Notbetrieb: dispatcher prüft die Zentrale alle 5 s mit OPTIONS (Satz 1, Liste von entrypoint.sh), nach 2 Fehlschlägen
+#   gilt sie als tot, nach der ersten Antwort wieder als erreichbar. Ohne Zentrale vermittelt der Proxy selbst, nur für
+#   Geräte, deren Anmeldung über die Zentrale er sich gemerkt hat (htable lokal, Quelle und Nummer): Anmeldungen mit
+#   höchstens 60 s, Anrufe an Nummern mit Geräten am Standort (alle zugleich, Medien direkt im LAN, ohne rtpengine) und
+#   Notrufe über die Notrufleitung vor Ort (htable notruf aus notruf.json, entrypoint.sh lädt sie über RPC, Kennwort nur im
+#   Speicher). Alles andere: 503. Gespräche des Notbetriebs tragen cme-nb im Record-Route und bleiben im LAN.
 
 ####### Global ##########
 debug=${LOG_LEVEL}
@@ -67,10 +73,14 @@ loadmodule "htable.so"
 loadmodule "path.so"
 loadmodule "rtpengine.so"
 loadmodule "ipops.so"
+loadmodule "dispatcher.so"
+loadmodule "uac.so"
 
 modparam("ctl", "binrpc", "unix:/run/kamailio/kamailio_ctl")
 
-modparam("tm", "fr_timer", 5000)
+# 3 s ohne Antwort: Prüfung der Zentrale gescheitert (Notbetrieb nach höchstens 5 + 5 + 3 s); im LAN und im Tunnel
+# antworten Geräte und Zentrale in Millisekunden
+modparam("tm", "fr_timer", 3000)
 # Klingeln bis 180 s: die Zentrale (bzw. Asterisk) beendet früher
 modparam("tm", "fr_inv_timer", 180000)
 modparam("rr", "enable_full_lr", 1)
@@ -78,6 +88,21 @@ modparam("rr", "enable_full_lr", 1)
 modparam("path", "use_received", 1)
 
 modparam("rtpengine", "rtpengine_sock", "udp:127.0.0.1:${RTPENGINE_NG_PORT}")
+
+# Zentrale (Satz 1, entrypoint.sh schreibt die Liste mit socket=tcp:${WG_IP}:5060): OPTIONS alle 5 s, auch wenn sie
+# erreichbar ist (probing_mode 1); tot nach 2 Fehlschlägen, erreichbar nach der ersten Antwort
+modparam("dispatcher", "list_file", "/run/kamailio/dispatcher.list")
+modparam("dispatcher", "ds_ping_method", "OPTIONS")
+modparam("dispatcher", "ds_ping_from", "sip:standort@${WG_IP}")
+modparam("dispatcher", "ds_ping_interval", 5)
+modparam("dispatcher", "ds_probing_mode", 1)
+modparam("dispatcher", "ds_probing_threshold", 2)
+modparam("dispatcher", "ds_inactive_threshold", 1)
+
+# Notruf im Notbetrieb: Digest mit dem Konto der Notrufleitung (Werte setzt failure_route[NOTRUF_AUTH])
+modparam("uac", "auth_username_avp", "$avp(nb_u)")
+modparam("uac", "auth_password_avp", "$avp(nb_p)")
+modparam("uac", "auth_realm_avp", "$avp(nb_r)")
 
 modparam("db_text", "db_mode", 1)
 modparam("htable", "db_url", "text://${DBDIR}")
@@ -92,6 +117,11 @@ modparam("htable", "htable", "lokal=>size=8;autoexpire=604800;dbtable=lokal_st;d
 # Die Zentrale ruft mehrere Geräte am Standort mit derselben Call-ID: freigegeben wird erst, wenn kein Zweig mehr
 # offen ist und keiner angenommen hat (sonst löschte der abgebrochene Zweig die Medien des Gesprächs).
 modparam("htable", "htable", "ruf=>size=8;autoexpire=14400;initval=0;")   # initval: $shtinc legt an, fehlt = 0
+# Notrufleitung vor Ort: host, port, transport, benutzer, kennwort, standard (Absender ohne eigenen Eintrag),
+# z:<gewählt> -> Ziel, a:<Anschluss> -> Absender im Format der Leitung. entrypoint.sh schreibt sie aus notruf.json nach
+# /run/kamailio/notruf_st (0600, nicht im Volume; notruf_st im Datenordner ist nur ein Verweis) und lädt per
+# htable.reload; das Kennwort steht so nie in einer Befehlszeile
+modparam("htable", "htable", "notruf=>size=4;dbtable=notruf_st;")
 
 ####### Routing ##########
 request_route {
@@ -194,6 +224,14 @@ route[WITHINDLG] {
 		sl_send_reply("404", "Not here");
 		exit;
 	}
+	# Gespräch des Notbetriebs (Record-Route mit cme-nb): bleibt im LAN, ohne rtpengine, auch wenn die Zentrale zurück ist
+	if (check_route_param("cme-nb=1")) {
+		route(INS_LAN);
+		if (!t_relay()) {
+			sl_reply_error();
+		}
+		exit;
+	}
 	if ($var(vonz) == 1) {
 		route(INS_LAN);
 	} else {
@@ -218,6 +256,9 @@ route[WITHINDLG] {
 
 # Neue Anfrage aus dem LAN: Gerät -> Zentrale, Anmeldung mit Path, Anruf einer Leitung
 route[VOM_LAN] {
+	if (!ds_is_active("1")) {
+		route(NOTBETRIEB);
+	}
 	if (is_method("REGISTER")) {
 		route(REGISTER_LAN);
 	}
@@ -236,6 +277,7 @@ route[VOM_LAN] {
 	route(ZUR_ZENTRALE);
 	t_on_reply("ANTWORT");
 	if (!t_relay()) {
+		route(RUF_ZURUECK);
 		sl_reply_error();
 	}
 	exit;
@@ -279,6 +321,11 @@ onreply_route[REGISTER] {
 	}
 	# Von der Zentrale gewährte Gültigkeit: expires am eigenen Contact in der Antwort (dort stehen alle Kontakte der
 	# Nummer, je Kopfzeile auch mehrere mit Komma). Fehlt er (abgemeldet oder abgelaufen): Eintrag löschen.
+	# Verglichen wird nur Benutzer@Host:Port ohne Groß-/Kleinschreibung: Die Zentrale schreibt den Contact mit <…> und
+	# eigener Reihenfolge der Parameter zurück, ohne Klammern gehören Parameter des Geräts zur Kopfzeile.
+	$var(cu) = $avp(lc);
+	route(CONTACT_KEY);
+	$var(soll) = $var(ck);
 	$var(le) = "";
 	$var(i) = 0;
 	while ($var(i) < $hdrc(Contact) && $var(le) == "") {
@@ -287,8 +334,16 @@ onreply_route[REGISTER] {
 		$var(j) = 0;
 		while ($var(j) <= $var(n) && $var(le) == "") {
 			$var(c) = $(var(h){s.select,$var(j),,}{s.trim});
-			if ($(var(c){nameaddr.uri}) == $avp(lc) && $var(c) =~ ">.*;expires=[0-9]+") {
-				$var(le) = $(var(c){re.subst,/^.*>.*;expires=([0-9]+).*$/\1/});
+			$var(cu) = $(var(c){nameaddr.uri});
+			route(CONTACT_KEY);
+			# Parameter der Kopfzeile: hinter ">", ohne Klammern alles ab dem ersten ";"
+			if ($var(c) =~ ">") {
+				$var(pa) = $(var(c){re.subst,/^[^>]*>//});
+			} else {
+				$var(pa) = $(var(c){re.subst,/^[^;]*//});
+			}
+			if ($var(ck) == $var(soll) && $(var(pa){s.tolower}) =~ ";expires=[0-9]+") {
+				$var(le) = $(var(pa){s.tolower}{re.subst,/^.*;expires=([0-9]+).*$/\1/});
 			}
 			$var(j) = $var(j) + 1;
 		}
@@ -334,6 +389,7 @@ route[VON_LEITUNG] {
 	route(ZUR_ZENTRALE);
 	t_on_reply("ANTWORT");
 	if (!t_relay()) {
+		route(RUF_ZURUECK);
 		sl_reply_error();
 	}
 	exit;
@@ -368,6 +424,7 @@ route[VON_ZENTRALE] {
 	}
 	t_on_reply("ANTWORT");
 	if (!t_relay()) {
+		route(RUF_ZURUECK);
 		sl_reply_error();
 	}
 	exit;
@@ -447,6 +504,13 @@ onreply_route[ANTWORT] {
 	}
 }
 
+# Vergleichsschlüssel eines Contacts $var(cu): $var(ck) = benutzer@host:port in Kleinbuchstaben (Port fehlt = 5060)
+route[CONTACT_KEY] {
+	$var(cport) = $(var(cu){uri.port});
+	if ($var(cport) == "") $var(cport) = "5060";
+	$var(ck) = $(var(cu){uri.user}{s.tolower}) + "@" + $(var(cu){uri.host}{s.tolower}) + ":" + $var(cport);
+}
+
 # Parameter hinter der Adresse im ersten Contact ($var(cp)): mit spitzen Klammern alles nach ">", ohne alles ab dem
 # ersten ";" (ohne Klammern gehören die Parameter zur Kopfzeile)
 route[CONTACT_PARAMS] {
@@ -475,6 +539,18 @@ route[RUF_WEG] {
 # Zweig ohne Annahme beendet (abgelehnt, besetzt, abgebrochen, Zeitablauf): letzter offener Zweig und niemand hat
 # angenommen -> Sitzung bei rtpengine freigeben
 failure_route[FEHLER] {
+	route(ZWEIG_ENDE);
+}
+
+# Weiterleiten eines gezählten ersten INVITEs gescheitert (t_relay): Zweig wieder abziehen, sonst bliebe o:<ci> erhöht
+# und die Sitzung bei rtpengine offen
+route[RUF_ZURUECK] {
+	if (!is_method("INVITE") || has_totag()) return;
+	xlog("L_WARN", "INVITE an $ru nicht weitergeleitet\n");
+	route(ZWEIG_ENDE);
+}
+
+route[ZWEIG_ENDE] {
 	$var(n) = $shtdec(ruf=>o:$ci);
 	if ($var(n) > 0 || $sht(ruf=>a:$ci) == 1) return;
 	if ($sht(ruf=>m:$ci) == 1) {
@@ -482,4 +558,204 @@ failure_route[FEHLER] {
 		rtpengine_delete();
 	}
 	route(RUF_WEG);
+}
+
+# ---------------- Notbetrieb (Zentrale nicht erreichbar) ----------------
+event_route[dispatcher:dst-down] {
+	xlog("L_NOTICE", "Standort: Zentrale nicht erreichbar – Notbetrieb\n");
+}
+
+event_route[dispatcher:dst-up] {
+	xlog("L_NOTICE", "Standort: Zentrale wieder erreichbar\n");
+}
+
+# Neue Anfrage aus dem LAN ohne Zentrale. Bekannt ist ein Gerät, dessen Anmeldung über die Zentrale (oder im
+# Notbetrieb) der Proxy gemerkt hat: Schlüssel "<Nummer>|<Quelle>". Nur Anmeldungen und INVITE, sonst 503.
+route[NOTBETRIEB] {
+	remove_hf("X-CME-Quelle");
+	remove_hf("X-CME-Leitung");
+	if (is_method("REGISTER")) {
+		route(NB_REGISTER);
+	}
+	if (!is_method("INVITE")) {
+		sl_send_reply("503", "Zentrale nicht erreichbar");
+		exit;
+	}
+	$var(qa) = $si + ":" + $sp;
+	$var(qk) = $fU + "|" + $var(qa);
+	if ($sht(lokal=>$var(qk)) == $null) {
+		# Quelle bekannt, aber unter anderer Nummer: gefälschter Absender
+		$var(bekannt) = 0;
+		sht_iterator_start("nb", "lokal");
+		while (sht_iterator_next("nb")) {
+			if ($(shtitkey(nb){s.select,1,|}) == $var(qa)) {
+				$var(bekannt) = 1;
+			}
+		}
+		sht_iterator_end("nb");
+		if ($var(bekannt) == 1) {
+			xlog("L_WARN", "Notbetrieb: INVITE von $var(qa) mit fremder Nummer $fU an $rU\n");
+			sl_send_reply("403", "Nummer passt nicht zum Gerät");
+		} else {
+			xlog("L_WARN", "Notbetrieb: INVITE von unbekanntem Gerät $var(qa) an $rU\n");
+			sl_send_reply("503", "Zentrale nicht erreichbar");
+		}
+		exit;
+	}
+	remove_hf("Route");
+	if ($rU != $null && $sht(notruf=>z:$rU) != $null) {
+		route(NB_NOTRUF);
+	}
+	route(NB_INTERN);
+}
+
+# Anmeldung im Notbetrieb: nur bekannte Geräte, gemerkt mit höchstens 60 s (Telefone kommen bald wieder, dann über
+# die Zentrale); Abmeldung löscht den Eintrag
+route[NB_REGISTER] {
+	$var(k) = $tU + "|" + $si + ":" + $sp;
+	if ($sht(lokal=>$var(k)) == $null) {
+		xlog("L_WARN", "Notbetrieb: Anmeldung von unbekanntem Gerät $tU an $si:$sp\n");
+		sl_send_reply("503", "Zentrale nicht erreichbar");
+		exit;
+	}
+	$var(ex) = 3600;
+	if ($hdr(Expires) != $null) {
+		$var(ex) = $(hdr(Expires){s.trim}{s.int});
+	}
+	$var(cl) = $(ct{s.tolower});
+	if ($var(cl) =~ ";expires=[0-9]+") {
+		$var(ex) = $(var(cl){re.subst,/^.*;expires=([0-9]+).*$/\1/}{s.int});
+	}
+	if ($ct == "*" || $var(ex) == 0) {
+		$sht(lokal=>$var(k)) = $null;
+		xlog("L_INFO", "Notbetrieb: $tU an $si:$sp abgemeldet\n");
+		sl_send_reply("200", "OK");
+		exit;
+	}
+	if ($ct == $null) {
+		sl_send_reply("200", "OK");
+		exit;
+	}
+	if ($var(ex) > 60) {
+		$var(ex) = 60;
+	}
+	$var(u) = $(ct{nameaddr.uri});
+	$sht(lokal=>$var(k)) = $var(u) + "|" + $proto;
+	$shtex(lokal=>$var(k)) = $var(ex);
+	append_to_reply("Contact: <$var(u)>;expires=$var(ex)\r\n");
+	sl_send_reply("200", "OK");
+	exit;
+}
+
+# Anruf an eine Nummer mit Geräten am Standort: an alle zugleich (außer dem Anrufer selbst), Ziel = gemerkte Quelle
+route[NB_INTERN] {
+	# Schlüssel sammeln, Gültigkeit erst nach dem Iterator prüfen ($sht beachtet sie, der Iterator nicht)
+	$var(an) = $rU + "|";
+	sht_iterator_start("nb", "lokal");
+	while (sht_iterator_next("nb")) {
+		if ($(shtitkey(nb){s.select,0,|}) == $rU && $shtitkey(nb) != $var(qk)) {
+			$avp(nb_k) = $shtitkey(nb);
+		}
+	}
+	sht_iterator_end("nb");
+	$var(erste) = "";
+	$var(i) = 0;
+	while ($(avp(nb_k)[$var(i)]) != $null) {
+		$var(k) = $(avp(nb_k)[$var(i)]);
+		$var(adr) = $(var(k){s.select,1,|});
+		# abgelaufen: $sht liefert $null (in $var: 0)
+		$var(v) = "";
+		if ($sht(lokal=>$var(k)) != $null) $var(v) = $sht(lokal=>$var(k));
+		if ($var(v) != "" && is_in_subnet("$(var(adr){s.select,0,:})", "${LAN_NETZ}")) {
+			$ru = $(var(v){s.select,0,|});
+			$du = "sip:" + $var(adr) + ";transport=" + $(var(v){s.select,1,|});
+			if ($var(erste) == "") {
+				$var(erste) = $ru;
+				$var(edu) = $du;
+			} else {
+				append_branch();
+			}
+		}
+		$var(i) = $var(i) + 1;
+	}
+	if ($var(erste) == "") {
+		xlog("L_INFO", "Notbetrieb: $rU hat kein Gerät am Standort (von $fU)\n");
+		sl_send_reply("503", "Zentrale nicht erreichbar");
+		exit;
+	}
+	$ru = $var(erste);
+	$du = $var(edu);
+	add_rr_param(";cme-nb=1");
+	record_route();
+	xlog("L_NOTICE", "Notbetrieb: $fU ruft $rU am Standort\n");
+	if (!t_relay()) {
+		sl_reply_error();
+	}
+	exit;
+}
+
+# Notruf über die Notrufleitung vor Ort: R-URI = Ziel an der Fritz!Box, From = Absender des Anschlusses im Format der
+# Leitung, Digest mit dem Konto der Leitung (failure_route[NOTRUF_AUTH])
+route[NB_NOTRUF] {
+	if ($sht(notruf=>host) == $null || $sht(notruf=>host) == "") {
+		xlog("L_WARN", "Notbetrieb: Notruf $rU von $fU, aber keine Notrufleitung am Standort\n");
+		sl_send_reply("503", "Kein Notrufweg");
+		exit;
+	}
+	$var(h) = $sht(notruf=>host);
+	$var(ziel) = $sht(notruf=>z:$rU);
+	# $null in $var ergibt 0: deshalb die htable selbst prüfen
+	if ($sht(notruf=>a:$fU) != $null && $sht(notruf=>a:$fU) != "") {
+		$var(abs) = $sht(notruf=>a:$fU);
+	} else if ($sht(notruf=>standard) != $null && $sht(notruf=>standard) != "") {
+		$var(abs) = $sht(notruf=>standard);
+	} else {
+		$var(abs) = $sht(notruf=>benutzer);
+	}
+	$ru = "sip:" + $var(ziel) + "@" + $var(h) + ":" + $sht(notruf=>port);
+	if ($sht(notruf=>transport) == "tcp") {
+		$ru = $ru + ";transport=tcp";
+	}
+	remove_hf("P-Asserted-Identity");
+	remove_hf("P-Preferred-Identity");
+	remove_hf("Remote-Party-ID");
+	uac_replace_from("sip:$var(abs)@$var(h)");
+	add_rr_param(";cme-nb=1");
+	record_route();
+	# Notrufleitung im LAN (nie in den Tunnel); ein Name wird aufgelöst
+	if (is_ipv4("$var(h)") && (!is_in_subnet("$var(h)", "${LAN_NETZ}") || $var(h) == "${LAN_IP}")) {
+		xlog("L_WARN", "Notbetrieb: Notrufleitung $var(h) nicht im LAN\n");
+		sl_send_reply("503", "Kein Notrufweg");
+		exit;
+	}
+	if ($sht(notruf=>transport) == "tcp") {
+		force_send_socket(tcp:${LAN_IP}:5060);
+	} else {
+		force_send_socket(udp:${LAN_IP}:5060);
+	}
+	xlog("L_NOTICE", "Notbetrieb: Notruf $rU von $fU über die Leitung vor Ort ($var(h))\n");
+	t_on_failure("NOTRUF_AUTH");
+	if (!t_relay()) {
+		sl_reply_error();
+	}
+	exit;
+}
+
+# Fritz!Box verlangt Digest: einmal mit dem Konto der Notrufleitung wiederholen (Realm aus der Aufforderung)
+failure_route[NOTRUF_AUTH] {
+	if (t_is_canceled()) exit;
+	if (!t_check_status("401|407")) exit;
+	$var(ch) = $T_rpl($hdr(WWW-Authenticate));
+	if ($var(ch) == $null) {
+		$var(ch) = $T_rpl($hdr(Proxy-Authenticate));
+	}
+	$avp(nb_r) = $(var(ch){re.subst,/^.*realm="([^"]*)".*$/\1/});
+	$avp(nb_u) = $sht(notruf=>benutzer);
+	$avp(nb_p) = $sht(notruf=>kennwort);
+	if (!uac_auth()) {
+		xlog("L_WARN", "Notbetrieb: Digest für den Notruf nicht möglich\n");
+		exit;
+	}
+	xlog("L_NOTICE", "Notbetrieb: Notruf $rU mit Digest wiederholt (Aufforderung $T_reply_code)\n");
+	t_relay();
 }

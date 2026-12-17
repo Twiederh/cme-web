@@ -126,6 +126,9 @@ def daten(conn, standort_id: int, d) -> dict:
                   "ziele": {z: z for z in ziele}}                      # wie im Kontext notruf: EXTEN unverändert
         nummern = {r["e164"]: r["leitung"] for r in d.rufnummern}
         erste = next((r["e164"] for r in d.rufnummern if r["leitung"] == leitung["id"]), "")
+        # Absender für Geräte eines Anschlusses eines anderen Standorts, die hier stehen (wie der Kontext notruf
+        # ohne eigene Nummer auf der Notrufleitung: L_NR der Leitung)
+        notruf["standard"] = waehlplan.format_nummer(leitung["format"], erste) if erste else ""
         for a in d.anschluesse:
             if a["standort"] != standort_id:
                 continue

@@ -254,6 +254,11 @@ request_route {
 		sl_send_reply("403", "Path nicht erlaubt");
 		exit;
 	}
+	# Prüfung durch den Standort-Proxy (dispatcher, alle 5 s): Antwort ohne Anmeldung, sonst gälte die Zentrale als tot
+	if ($var(tunnel) == 1 && is_method("OPTIONS") && ($rU == $null || $rU == "") && !has_totag()) {
+		sl_send_reply("200", "OK");
+		exit;
+	}
 #!endif
 
 	if (is_method("REGISTER")) {

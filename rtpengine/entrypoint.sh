@@ -46,10 +46,20 @@ if [ "${RTPENGINE_ROLLE:-}" = standort ]; then
     --delete-delay=5 &
   RPID=$!
   trap 'kill -TERM $RPID 2>/dev/null; wait $RPID; exit 0' TERM INT
+  ROUTE_WEG=0
   while kill -0 $RPID 2>/dev/null; do
     sleep 20 &
     wait $! || true
-    if [ "$(wg_ip)" != "$W" ] || [ "$(lan || true)" != "$L" ]; then
+    # Standardroute kurz weg (DHCP-Erneuerung): weiterlaufen, nur eine geänderte Adresse zählt
+    NEU_L=$(lan || true)
+    if [ -z "$NEU_L" ]; then
+      [ "$ROUTE_WEG" = 1 ] || echo "rtpengine: Standardroute fehlt - LAN unverändert ${L%/*}, läuft weiter"
+      ROUTE_WEG=1
+      NEU_L=$L
+    else
+      ROUTE_WEG=0
+    fi
+    if [ "$(wg_ip)" != "$W" ] || [ "$NEU_L" != "$L" ]; then
       echo "rtpengine: Tunneladresse ($WG_DATA/standort.json) oder LAN geändert - Neustart"
       kill -TERM $RPID 2>/dev/null; wait $RPID || true
       exit 1
