@@ -435,9 +435,21 @@ for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}, {"WITH_ASTERIS
     assert "if ($sht(adr=>$var(gk)) == $null) return;" in am
     assert "Event: x-cme-angenommen" in amt and "X-CME-Call: \" + $ci" in amt
     assert '$uac_req(ruri) = "sip:cme-web@${HOST_IP}:${SHARED_LINE_PORT}";' in am
+# Hinweis-Anruf: Cisco-Telefone mit dialog-Abo (X-CME-Ohne, Gerätenamen von halten.py) bekommen keinen Zweig
+for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}, {"WITH_ASTERISK", "WITH_STANDORTE"}):
+    r = routen(auswerten(NEU, gesetzt))
+    hr = r["route[HINWEIS_RUF]"]
+    assert 'remove_hf("X-CME-Ohne");' in hr and hr.index('remove_hf("X-CME-Ohne");') < hr.index('if (!lookup("location")) {')
+    assert '$sht(hinweis=>$var(ok)) = 1;' in hr
+    assert 'if ($var(on) =~ "^[a-z0-9]+$") {' in hr
+    assert 'remove_hf("X-CME-Ohne");' in r["route[GERAET_HDR]"]
+    ba = r["branch_route[TO_APP]"]
+    i = ba.index('$var(ok) = "o:" + $ci + ":" + $sht(adr=>$var(gk));')
+    assert ba[i + 1] == "if ($sht(hinweis=>$var(ok)) != $null) {" and "drop;" in ba[i + 2:i + 4], ba[i:i + 4]
+    assert ba.index('if ($sht(hinweis=>$ci) != $null) {') < i
 # mit CME nichts davon
 for gesetzt in (set(), {"WITH_EXT"}):
     text = "\n".join(auswerten(NEU, gesetzt))
-    for s in ("x-cisco-alarm", "service-control", "DIALOG_ABO", "NEUSTART", "ANGENOMMEN_MELDEN", "x-cme-angenommen", "adr=>@", "SHARED_LINE_PORT};transport"):
+    for s in ("x-cisco-alarm", "service-control", "DIALOG_ABO", "NEUSTART", "ANGENOMMEN_MELDEN", "x-cme-angenommen", "adr=>@", "SHARED_LINE_PORT};transport", "X-CME-Ohne"):
         assert s not in text, s
 print("ok")

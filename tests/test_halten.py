@@ -38,14 +38,15 @@ class Ami:
         self.db = {k: v for k, v in self.db.items() if not k.startswith(f + "/")}
 
 
-def neu(klingeln=False):
+def neu(klingeln=False, ohne=None):
     class T:
         jetzt = 100.0
     t = T()
     t.ami, t.log = Ami(), []
     t.ami.kanal("1")
     t.h = Halten(t.ami, lambda kind, nr, dlg, holder, exclude="": t.log.append((kind, nr, dlg, holder, exclude)),
-                 "anlage.test", "192.0.2.1", warten=3.0, uhr=lambda: t.jetzt, klingeln=lambda: klingeln)
+                 "anlage.test", "192.0.2.1", warten=3.0, uhr=lambda: t.jetzt, klingeln=lambda: klingeln,
+                 **({"ohne": ohne} if ohne else {}))
 
     def ev(art, n, num="21", other="22", name="Carla", vor=0.0):
         t.h.handle({"Event": art, "Channel": K + n if "/" not in n else n, "CallerIDNum": num,
@@ -166,6 +167,33 @@ t = neu(klingeln=True)
 t.ami.vars[K + "1"]["CHANNEL(pjsip,call-id)"] = "x,HALTER=y"
 t.ev("Hold", "1", vor=3)
 check(t.ami.gesendet[0][1]["Variable"].endswith("=unbekannt"), "Call-ID kann keine Variablen einschleusen")
+
+# Cisco-Telefone mit dialog-Abo zeigen das gehaltene Gespräch schon an: Kamailio lässt sie beim Hinweis-Anruf aus
+gefragt = []
+t = neu(klingeln=True, ohne=lambda nr: gefragt.append(nr) or ["LAB8845a"])
+t.ev("Hold", "1", vor=3)
+v = t.ami.gesendet[0][1]["Variable"]
+check(gefragt == ["21"] and v == f"ANLAGE_NR=21,HALTER={K}1,PJSIP_HEADER(add,X-CME-Call)=call-1,PJSIP_HEADER(add,X-CME-Ohne)=LAB8845a",
+      f"X-CME-Ohne: {v}")
+t = neu(klingeln=True, ohne=lambda nr: ["LAB8845a", "a;b", "x,y=z", "", "ATA2"])
+t.ev("Hold", "1", vor=3)
+v = t.ami.gesendet[0][1]["Variable"]
+check(v.endswith(",PJSIP_HEADER(add,X-CME-Ohne)=LAB8845a;ATA2"), f"nur Namen aus Buchstaben und Ziffern: {v}")
+t = neu(klingeln=True, ohne=lambda nr: ["a;b"])
+t.ev("Hold", "1", vor=3)
+check("X-CME-Ohne" not in t.ami.gesendet[0][1]["Variable"], "kein gültiger Name: keine Kopfzeile")
+t = neu(klingeln=True, ohne=lambda nr: [])
+t.ev("Hold", "1", vor=3)
+check("X-CME-Ohne" not in t.ami.gesendet[0][1]["Variable"], "ohne Abo: keine Kopfzeile")
+
+
+def kaputt(nr):
+    raise RuntimeError("weg")
+
+
+t = neu(klingeln=True, ohne=kaputt)
+t.ev("Hold", "1", vor=3)
+check(namen(t) == ["Originate"] and "X-CME-Ohne" not in t.ami.gesendet[0][1]["Variable"], "Fehler beim Fragen: klingelt wie bisher")
 
 # --- AMI-Verbindung gegen einen kleinen Server ---
 srv = socket.create_server(("127.0.0.1", 0))

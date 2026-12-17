@@ -785,6 +785,14 @@ branch_route[TO_APP] {
 		if ($ru =~ "pn-provider=|cme-srtp=1" || $var(za) == $sht(hinweis=>$ci)) {
 			drop;
 		}
+		$var(gk) = "@" + $var(za);
+		if ($sht(adr=>$var(gk)) != $null) {
+			$var(ok) = "o:" + $ci + ":" + $sht(adr=>$var(gk));
+			if ($sht(hinweis=>$var(ok)) != $null) {
+				xlog("L_INFO", "Hinweis-Anruf: $sht(adr=>$var(gk)) zeigt das Gespräch schon an\n");
+				drop;
+			}
+		}
 	}
 #!endif
 	xlog("L_INFO", "Zweig $T_branch_idx an $ru über $du\n");
@@ -1098,6 +1106,7 @@ route[GERAET_HDR] {
 	remove_hf("X-CME-Geraet");
 	remove_hf("X-CME-Ziel");
 	remove_hf("X-CME-Adresse");
+	remove_hf("X-CME-Ohne");
 }
 
 # Geräteadresse, einmal am Anfang jeder Anfrage: $var(gadr) = ip:port, $var(gip) = ip des Geräts. Alles, was ein
@@ -1347,6 +1356,8 @@ route[TO_TELEFON] {
 
 # Hinweis-Anruf von Asterisk (halten.py): klingelt an den Tischtelefonen, ohne Push und ohne die Apps. Wer abhebt,
 # bekommt das gehaltene Gespräch. Die Auswahl trifft branch_route[TO_APP].
+# X-CME-Ohne nennt Cisco-Telefone mit dialog-Abo (Gerätenamen, ";" getrennt): Sie zeigen das Gespräch schon an und
+# bekommen keinen Zweig ($sht(hinweis=>o:<Call-ID>:<name>)). Bleibt keiner übrig: 480.
 route[HINWEIS_RUF] {
 	$var(halt) = $sht(halt=>$(hdr(X-CME-Call){s.trim}));
 	$sht(hinweis=>$ci) = "-";
@@ -1354,6 +1365,20 @@ route[HINWEIS_RUF] {
 		$sht(hinweis=>$ci) = $var(halt);
 	}
 	remove_hf("X-CME-Call");
+	if (is_present_hf("X-CME-Ohne")) {
+		$var(ohne) = $(hdr(X-CME-Ohne){s.trim}{s.tolower});
+		$var(n) = 0;
+		while ($var(ohne) != "" && $var(n) < 20) {
+			$var(on) = $(var(ohne){re.subst,/;.*//});
+			$var(ohne) = $(var(ohne){re.subst,/^[^;]*;?//});
+			if ($var(on) =~ "^[a-z0-9]+$") {
+				$var(ok) = "o:" + $ci + ":" + $var(on);
+				$sht(hinweis=>$var(ok)) = 1;
+			}
+			$var(n) = $var(n) + 1;
+		}
+		remove_hf("X-CME-Ohne");
+	}
 	if (!lookup("location")) {
 		t_reply("480", "Temporarily Unavailable");
 		exit;

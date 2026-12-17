@@ -1173,8 +1173,16 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         host = os.environ.get("VM_HOST_IP", "").strip()
         an.lampe = Lampe(verbindung, lambda nr: an.nachrichtenstand(postfaecher["boxes"](nr)), an.telefone,
                          lambda box: [a["nummer"] for a in an.daten().anschluesse if box in postfaecher["boxes"](a["nummer"])], host)
+
+        def mit_abo(nummer: str) -> list[str]:
+            """Tischtelefone der Nummer mit dialog-Abo (Leitungsanzeige): Der Hinweis-Anruf lässt sie aus"""
+            abos = app.config.get("CISCO_DIALOG")
+            if abos is None:
+                return []
+            return sorted(name for name, nr in an.telefone().items() if nr == nummer and abos.hat_abo(name))
+
         an.halten = Halten(verbindung, app.config["PHONEAPP_MOBILE"]["notify_held"], os.environ.get("SIP_DOMAIN", "").strip(),
-                           host, klingeln=lambda: an.einstellungen()["hinweis_ruf"], auch=Mithoerer(an.lampe, an.aufnahmen, einrichtung.Echotest(assistent),
+                           host, klingeln=lambda: an.einstellungen()["hinweis_ruf"], ohne=mit_abo, auch=Mithoerer(an.lampe, an.aufnahmen, einrichtung.Echotest(assistent),
                                           praesenz_ami.PraesenzAmi(app.config["PRAESENZ"], verbindung) if app.config.get("PRAESENZ") else None,
                                           leitungsanzeige(verbindung)))
         an.halten.start()

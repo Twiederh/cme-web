@@ -571,6 +571,44 @@ def s28_leitungsanzeige(lab):
 
 
 @scenario
+def s29_hinweis_leitungsanzeige(lab):
+    """Hinweis-Anruf: ein Tischtelefon mit dialog-Abo (zeigt das gehaltene Gespräch schon) klingelt nicht, eins ohne Abo
+    schon; ohne Abo klingelt es wieder. Bleibt kein Gerät übrig, klingelt nichts, Fortsetzen geht weiter."""
+    a, c, gig = lab.phone("LABa"), lab.phone("LABc"), lab.phone("LABgig")
+
+    def leeren():
+        for p in lab.phones:
+            while p.incoming.qsize():
+                p.incoming.get()
+
+    check(gig.abonnieren() == 200, "LABgig: dialog-Abo nicht angenommen")
+    dc, dh = connect(c, a)
+    leeren()
+    # nur das Gerät mit Abo neben dem haltenden: kein Zweig übrig, Kamailio 480, nichts klingelt
+    halten(dh)
+    check(not gig.wait_incoming(6), "LABgig klingelt trotz Leitungsanzeige")
+    check(dh.resume() == 200, "Fortsetzen abgelehnt (ohne Zweig für den Hinweis)")
+    # mit einem Gerät ohne Abo: nur das klingelt
+    b = lab.phone("LABb")
+    time.sleep(1)
+    leeren()
+    halten(dh)
+    r = b.wait_incoming(5)
+    check(r, "LABb (ohne Abo) klingelt nicht")
+    check(gig.incoming.empty(), "LABgig klingelt trotz Leitungsanzeige")
+    check(dh.resume() == 200 and r.wait_state("ended", 2), "klingelt nach dem Fortsetzen weiter")
+    # Abo beendet: LABgig klingelt wie vorher
+    check(gig.abonnieren(0) == 200, "Abo nicht beendet")
+    time.sleep(0.5)
+    leeren()
+    halten(dh)
+    rg, rb = gig.wait_incoming(5), b.wait_incoming(2)
+    check(rg and rb, f"ohne Abo klingeln nicht beide (LABgig {bool(rg)}, LABb {bool(rb)})")
+    rg.answer()
+    uebernommen(rg, dh, dc)
+
+
+@scenario
 def s26_name_im_push(lab):
     """Der Anrufername kommt auch mit Umlauten im Push an"""
     lab.phone("LABa", app=f";cme-srtp=1;pn-provider=apns;pn-prid={'ab' * 32}:voip;pn-param=TEAM.app.voip")
