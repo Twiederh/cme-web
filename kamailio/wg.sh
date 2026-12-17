@@ -4,7 +4,11 @@
 #   wg.sh standort   cme-wg = Tunneladresse aus ${WG_DATA}/standort.json (Kopplung), ein Peer: die Zentrale;
 #                    dazu standort_abruf.py (Notruf-Daten von der Zentrale, alle 60 s)
 # Beide übernehmen Änderungen alle 10 s per wg syncconf. Die Schlüssel entstehen beim ersten Start im Volume
-# (private.key 0600, public.key); die Zentrale legt den öffentlichen Schlüssel zusätzlich als zentrale.pub für cme-web ab.
+# (private.key 0600, public.key); die Zentrale legt den öffentlichen Schlüssel zusätzlich als zentrale.pub für cme-web ab
+# und schreibt in jedem Takt status.json (letzter Handshake je Peer) für cme-web.
+# cme-wg und die nft-Tabelle bleiben beim Anhalten stehen: Wird der Dienst neu erzeugt (Update, Einstellung), läuft der
+# Tunnel im Kernel weiter, und der nächste Start übernimmt das eigene cme-wg. Entfernt werden beide nur an der Zentrale
+# ohne Standorte. Im Tunnel kommt nur SIP (TCP 5060) und RTP (UDP RTP_PORTS) an, weitergeleitet wird nichts.
 set -eu
 
 ROLLE="${1:-zentrale}"
@@ -14,6 +18,7 @@ WG_IF=cme-wg
 WG_PORT=51820
 TAKT="${WG_TAKT:-10}"
 CONF=/run/cme-wg.conf
+RTP_PORTS="${RTP_PORTS:-40000-40199}"   # Bereich der rtpengine dieser Rolle (wie rtpengine/entrypoint.sh)
 
 log() { echo "wg: $*"; }
 
@@ -23,15 +28,20 @@ netz_ok() {
   printf '%s\n' "$1" | grep -Eq '^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){2}$'
 }
 netz_ok "$WG_NETZ" || { log "WG_NETZ=$WG_NETZ ungültig: genau drei Stellen 0–255, z. B. 10.99.0"; exit 2; }
+printf '%s\n' "$RTP_PORTS" | grep -Eq '^[0-9]{1,5}-[0-9]{1,5}$' || { log "RTP_PORTS=$RTP_PORTS ungültig, z. B. 40000-40199"; exit 2; }
 
 # Gehört cme-wg uns? Nur dann wird es gelöscht oder neu angelegt: Im Host-Netz könnte ein fremdes liegen.
 # (Nicht wg0: so heißt oft ein eigenes VPN des Betreibers.)
 unser_if() {
   [ -s "$WG_DATA/private.key" ] && [ "$(wg show "$WG_IF" private-key 2>/dev/null)" = "$(cat "$WG_DATA/private.key")" ]
 }
+# cme-wg ohne privaten Schlüssel: Rest eines abgebrochenen Starts (zwischen "ip link add" und syncconf), gilt als eigen
+rest_ohne_schluessel() {
+  [ "$(wg show "$WG_IF" private-key 2>/dev/null)" = "(none)" ]
+}
 if_weg() {
   if ip link show "$WG_IF" >/dev/null 2>&1; then
-    if unser_if; then ip link del "$WG_IF"; log "$WG_IF entfernt"
+    if unser_if || rest_ohne_schluessel; then ip link del "$WG_IF"; log "$WG_IF entfernt"
     else log "$WG_IF gehört nicht zu diesem Dienst, bleibt unberührt"; return 1; fi
   fi
 }
@@ -59,14 +69,73 @@ schluessel() {
   chmod 644 "$WG_DATA/public.key"
 }
 
+# Genau diese IPv4-Adresse an cme-wg; eine gleiche bleibt unberührt (bestehende Verbindungen laufen weiter)
+adresse_setzen() {   # $1 = Adresse mit /24
+  ip addr replace "$1" dev "$WG_IF"
+  for a in $(ip -4 -o addr show dev "$WG_IF" | awk '{print $4}'); do
+    [ "$a" = "$1" ] || ip addr del "$a" dev "$WG_IF"
+  done
+}
+
 anlegen() {   # $1 = eigene Adresse mit /24
   if ip link show "$WG_IF" >/dev/null 2>&1; then
-    if_weg || { log "Abbruch: $WG_IF ist schon belegt"; exit 1; }
+    if unser_if; then
+      # vom vorigen Lauf (Dienst neu erzeugt): weiterbenutzen, Peers gleicht syncconf ab, der Tunnel bleibt stehen
+      adresse_setzen "$1"
+      ip link set "$WG_IF" up
+      log "$WG_IF mit $1 übernommen"
+      return
+    fi
+    if rest_ohne_schluessel; then
+      ip link del "$WG_IF"
+      log "$WG_IF ohne Schlüssel (Rest eines abgebrochenen Starts) entfernt"
+    else
+      log "Abbruch: $WG_IF ist schon belegt (gehört nicht zu diesem Dienst)"
+      exit 1
+    fi
   fi
   ip link add "$WG_IF" type wireguard
   ip addr add "$1" dev "$WG_IF"
   ip link set "$WG_IF" up
   log "$WG_IF mit $1 angelegt"
+}
+
+# Filter für den Tunnel (beide Rollen, bei jedem Start neu): nichts von oder nach cme-wg weiterleiten (kein Weg von
+# Standort zu Standort, keiner in Docker-Netze; Kamailio und rtpengine laufen im Host-Netz). Aus cme-wg nur Antworten,
+# Ping, SIP (TCP 5060) und RTP (UDP RTP_PORTS) annehmen.
+filter() {
+  nft -f - <<EOF
+table inet cme-wg
+delete table inet cme-wg
+table inet cme-wg {
+  chain forward {
+    type filter hook forward priority 0; policy accept;
+    iifname "$WG_IF" drop
+    oifname "$WG_IF" drop
+  }
+  chain input {
+    type filter hook input priority 0; policy accept;
+    iifname "$WG_IF" jump tunnel
+  }
+  chain tunnel {
+    ct state established,related accept
+    icmp type echo-request accept
+    tcp dport 5060 accept
+    udp dport $RTP_PORTS accept
+    drop
+  }
+}
+EOF
+}
+
+# Für cme-web (Statusseite, Mail): letzter Handshake je Peer (Epoche, 0 = nie), atomar, lesbar für uid 10001
+status_schreiben() {
+  hs=$(wg show "$WG_IF" latest-handshakes 2>/dev/null) || return 0
+  {
+    printf '{"zeit": %s, "peers": {' "$(date +%s)"
+    printf '%s\n' "$hs" | awk '$1 ~ /^[A-Za-z0-9+\/]+=*$/ && $2 ~ /^[0-9]+$/ {printf "%s\"%s\": %s", (n++ ? ", " : ""), $1, $2}'
+    printf '}}\n'
+  } >"$WG_DATA/.status.json.tmp" && chmod 644 "$WG_DATA/.status.json.tmp" && mv "$WG_DATA/.status.json.tmp" "$WG_DATA/status.json"
 }
 
 # syncconf übernimmt nur geänderte Peers, bestehende Verbindungen bleiben
@@ -86,32 +155,21 @@ abgleichen() {   # $1 = Text der Peers
   wg syncconf "$WG_IF" "$CONF"
 }
 
-# Beim Anhalten eigenes Interface und eigene Tabelle entfernen (ein fremdes cme-wg bleibt)
+# Beim Anhalten bleiben cme-wg und die Tabelle stehen (siehe oben): Der Tunnel überbrückt das Neuerzeugen
 beenden() {
   kill "${ABRUF:-}" 2>/dev/null || true
-  if if_weg && [ "$ROLLE" = zentrale ]; then nft delete table inet cme-wg 2>/dev/null || true; fi
-  log "beendet"
+  log "beendet ($WG_IF bleibt)"
   exit 0
 }
 trap beenden INT TERM
 
 schluessel
+filter
 
 if [ "$ROLLE" = zentrale ]; then
   anlegen "$WG_NETZ.1/24"
   # erst mit cme-wg: cme-web koppelt Standorte nur, wenn der Tunnel der Zentrale steht
   cp "$WG_DATA/public.key" "$WG_DATA/.zentrale.pub.tmp" && mv "$WG_DATA/.zentrale.pub.tmp" "$WG_DATA/zentrale.pub"
-  # Kein Weg von Standort zu Standort: nichts von cme-wg nach cme-wg weiterleiten
-  nft -f - <<EOF
-table inet cme-wg
-delete table inet cme-wg
-table inet cme-wg {
-  chain forward {
-    type filter hook forward priority 0; policy accept;
-    iifname "$WG_IF" oifname "$WG_IF" drop
-  }
-}
-EOF
   alt=""
   while :; do
     peers=$(cat "$WG_DATA/peers.conf" 2>/dev/null || true)       # fehlt = keine Peers
@@ -120,6 +178,7 @@ EOF
     else
       log "Peers nicht übernommen (peers.conf fehlerhaft?)"
     fi
+    status_schreiben || log "status.json nicht geschrieben"
     sleep "$TAKT" &
     wait $! || true
   done
@@ -161,7 +220,7 @@ while :; do
     # shellcheck disable=SC2086
     set -- $werte
     if [ "$1" != "$WG_IP" ]; then          # neue Tunneladresse nach erneuter Kopplung
-      ip addr flush dev "$WG_IF" && ip addr add "$1/24" dev "$WG_IF" && WG_IP=$1
+      adresse_setzen "$1/24" && WG_IP=$1
       log "Tunneladresse jetzt $WG_IP"
     fi
     if abgleichen "$(printf '[Peer]\n# Zentrale\nPublicKey = %s\nEndpoint = %s\nAllowedIPs = %s/32\nPersistentKeepalive = 25\n' "$2" "$4" "$3")"; then

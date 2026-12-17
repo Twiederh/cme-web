@@ -16,7 +16,8 @@
 #   Nummer, P5 Fritz!Box-Leitung, P6 Notbetrieb intern, P7 Notruf vor Ort (NOTRUF_TEST, nie 110/112), P8 Grenzen im
 #   Notbetrieb, P9 zurück an die Zentrale, P10 Fälschungen, P11 Neustart der Zentrale, P12 gleiche LAN-Adresse an zwei
 #   Standorten, P13 Tunnel ohne Quelle, P14 rtpengine des Proxys gibt nicht angenommene Anrufe frei, P15 Kürzel der
-#   Fritz!Box im To eines Geräts (403), P16 Fritz!Box legt vor dem Annehmen auf (CANCEL über den Proxy)
+#   Fritz!Box im To eines Geräts (403), P16 Fritz!Box legt vor dem Annehmen auf (CANCEL über den Proxy), P18 wg der
+#   Zentrale neu erzeugt und Rest ohne Schlüssel, P19 nur SIP und RTP im Tunnel
 SKRIPT=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")   # absolut: der volle Lauf ruft sich nach dem cd selbst auf
 cd "$(dirname "$0")/../.." || exit 1
 # Protokolle je Modus: der angehängte Lauf ohne Zugang von außen überschreibt die des vollen Laufs nicht
@@ -169,10 +170,79 @@ route_pause() {
 }
 # Der Netzwerkraum des Standorts erreicht die Zentrale nur durch den Tunnel (UDP 51820) und den Abruf über HTTP
 # (zentrale_url, Port 8080). Sonst fiele eine falsche Richtung in rtpengine nicht auf: Medien gingen am Tunnel vorbei.
+# $1: zusätzliche Regel vorn (Ablauf P19: Weg durch den Tunnel ins Docker-Netz der Zentrale versuchen)
+trennung() {
+  printf 'table inet cme-trennung\ndelete table inet cme-trennung\ntable inet cme-trennung {\n chain aus { type filter hook output priority 0; %s ip daddr %s.0/24 udp dport 51820 accept; ip daddr %s tcp dport 8080 accept; ip daddr %s.0/24 drop; }\n}\n' \
+    "${1:-}" "$NETZ" "$HOST_IP" "$NETZ" | dc exec -T standort-wg nft -f -
+}
 if [ -z "${OHNE_STANDORTE:-}" ]; then
-  printf 'table inet cme-trennung {\n chain aus { type filter hook output priority 0; ip daddr %s.0/24 udp dport 51820 accept; ip daddr %s tcp dport 8080 accept; ip daddr %s.0/24 drop; }\n}\n' \
-    "$NETZ" "$HOST_IP" "$NETZ" | dc exec -T standort-wg nft -f - || { echo "Netzwerkraum des Standorts nicht abgetrennt"; exit 1; }
+  trennung || { echo "Netzwerkraum des Standorts nicht abgetrennt"; exit 1; }
 fi
+# Ergebnis eines Befehls (stdin) als Datei $1 in das Volume von standort-wg, das der Test liest
+ablegen() { dc exec -T standort-wg sh -c "cat >/data/wg/.$1 && mv /data/wg/.$1 /data/wg/$1"; }
+# Ablauf P18: wg der Zentrale wie bei einem Update neu erzeugen
+wg_neu() { dc up -d --force-recreate --no-deps wg; date +%s | ablegen wgneu; }
+# Ablauf P18: cme-wg ohne Schlüssel (Rest eines abgebrochenen Starts) im Netzwerkraum der Zentrale, dann wg starten
+wg_rest() {
+  dc stop wg
+  if dc run --rm --no-deps -T --entrypoint sh wg -c \
+      'ip link del cme-wg 2>/dev/null; ip link add cme-wg type wireguard && [ "$(wg show cme-wg private-key)" = "(none)" ]'; then
+    e=ok
+  else
+    e=fehler
+  fi
+  dc start wg
+  echo "rest=$e" | ablegen wgrest
+}
+wg_zustand() {
+  docker inspect -f 'status={{.State.Status}} neustarts={{.RestartCount}} exit={{.State.ExitCode}}' "$(dc ps -aq wg)" | ablegen wgzustand
+}
+# Ablauf P19: Ports im Tunnel von beiden Seiten (offen, abgelehnt, zeit) und Weiterleitung an der Zentrale
+PRUEFER='
+import socket, sys
+seite, ziel = sys.argv[1], sys.argv[2]
+for spez in sys.argv[3:]:
+    proto, port = spez.split(":")
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM)
+    s.settimeout(3)
+    try:
+        s.connect((ziel, int(port)))
+        if proto == "udp":
+            s.send(b"x")
+            s.recv(100)
+            e = "antwort"
+        else:
+            e = "offen"
+    except ConnectionRefusedError:
+        e = "abgelehnt"
+    except socket.timeout:
+        e = "zeit"
+    except OSError as f:
+        e = "fehler(%s)" % f.errno
+    finally:
+        s.close()
+    print("%s_%s%s=%s" % (seite, proto, port, e))
+'
+tunnel_probe() {
+  wg_ip=$(dc exec -T standort-wg sed -n 's/.*"wg_ip": *"\([0-9.]*\)".*/\1/p' /data/wg/standort.json)
+  zpub=$(dc exec -T standort-wg sed -n 's/.*"zentrale_pub": *"\([^"]*\)".*/\1/p' /data/wg/standort.json)
+  {
+    dc exec -T standort-wg python3 -c "$PRUEFER" st 10.99.0.1 tcp:5060 tcp:8080 udp:5080
+    dc exec -T wg python3 -c "$PRUEFER" ze "$wg_ip" tcp:5060 tcp:22
+    # Weg ins Docker-Netz der Zentrale (Asterisk): am Standort freigeben (Trennung, AllowedIPs, Route), an der
+    # Zentrale zählen, was aus cme-wg ankommt und was weitergeleitet hinausgeht (Quelle im Tunnelnetz; die
+    # verschlüsselten Pakete von WireGuard selbst tragen auch iif cme-wg, aber die Adresse der Zentrale)
+    printf 'table inet cme-test-fw {\n chain an { type filter hook prerouting priority -300; iifname "cme-wg" ip daddr %s.10 counter; }\n chain weiter { type filter hook postrouting priority 300; iifname "cme-wg" ip saddr 10.99.0.0/24 oifname != "cme-wg" counter; }\n}\n' "$NETZ" |
+      dc exec -T wg nft -f -
+    trennung 'oifname "cme-wg" accept;'
+    dc exec -T standort-wg sh -c "wg set cme-wg peer '$zpub' allowed-ips 10.99.0.1/32,$NETZ.10/32 && ip route replace $NETZ.10/32 dev cme-wg"
+    if dc exec -T standort-wg ping -c2 -W2 "$NETZ.10" >/dev/null 2>&1; then echo fw_ping=ok; else echo fw_ping=fehler; fi
+    dc exec -T wg nft list table inet cme-test-fw | awk '/counter/ {n++; sub(/.*packets /, ""); print (n == 1 ? "fw_an=" : "fw_weiter=") $1}'
+    dc exec -T wg nft delete table inet cme-test-fw
+    dc exec -T standort-wg sh -c "ip route del $NETZ.10/32 dev cme-wg; wg set cme-wg peer '$zpub' allowed-ips 10.99.0.1/32"
+    trennung
+  } 2>&1 | ablegen probe
+}
 rcdatei=$(mktemp)
 # ohne Standorte: nichts koppeln (die Zentrale hat keinen Tunnel), Abläufe P fallen weg
 if [ "${OHNE_STANDORTE:-}" ]; then STANDORT_PUB=""; fi
@@ -198,6 +268,10 @@ if [ "${OHNE_STANDORTE:-}" ]; then STANDORT_PUB=""; fi
     LOKAL) lokal_dump ;;
     PROXYLOG) proxy_log ;;
     ROUTEPAUSE) route_pause ;;
+    WGNEU) wg_neu ;;
+    WGREST) wg_rest ;;
+    WGZUSTAND) wg_zustand ;;
+    TUNNELPROBE) tunnel_probe ;;
     *) echo "$zeile" >&3 ;;
   esac >/dev/null 2>&1 </dev/null
 done 3>&1

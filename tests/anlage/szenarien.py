@@ -3875,6 +3875,66 @@ def p16_fritz_legt_auf(lab):
                     "Fritz!Box legt auf")
 
 
+def los_sh(befehl: str, datei: str, sekunden: float = 60) -> str:
+    """Befehl an los.sh, das nach getaner Arbeit datei im Volume von standort-wg ablegt; Ergebnis: ihr Inhalt"""
+    pfad = STANDORT_WG / datei
+    pfad.unlink(missing_ok=True)
+    print(befehl, flush=True)
+    warten(pfad.exists, f"los.sh beantwortet {befehl} nicht", sekunden)
+    return pfad.read_text()
+
+
+def schluessel_werte(text: str) -> dict:
+    return dict(z.split("=", 1) for z in text.split() if "=" in z)
+
+
+@scenario
+def p18_wg_neu_erzeugt(lab):
+    """Dienst wg der Zentrale wird neu erzeugt (Update, Einstellung, Agent): cme-wg bleibt, kein Notbetrieb, das
+    Gespräch hat weiter Ton, ein neuer Anruf klingelt. Danach ein cme-wg ohne Schlüssel (Rest eines abgebrochenen
+    Starts): wg räumt es weg und läuft, keine Neustartschleife, der Tunnel steht wieder"""
+    s1, c = lab.phone("LABs1"), lab.phone("LABc")
+    tunnel_wird("ok", 30)
+    vorher = len(proxy_log("Zentrale nicht erreichbar"))
+    d1, d2 = connect(s1, c)
+    hoeren_sich(d1, d2, "vor dem Neuerzeugen: ")
+    los_sh("WGNEU", "wgneu", 90)
+    ende = time.time() + 30
+    while time.time() < ende:
+        check(len(proxy_log("Zentrale nicht erreichbar")) == vorher, "Proxy im Notbetrieb nach dem Neuerzeugen von wg")
+        time.sleep(3)
+    hoeren_sich(d1, d2, "nach dem Neuerzeugen: ")
+    d1.hangup()
+    check(d2.wait_state("ended"), "LABc spricht nach dem Auflegen weiter")
+    d3, d4 = connect(c, s1)
+    hoeren_sich(d3, d4, "neuer Anruf: ")
+    d3.hangup()
+    z = schluessel_werte(los_sh("WGREST", "wgrest", 90))
+    check(z.get("rest") == "ok", f"cme-wg ohne Schlüssel nicht angelegt ({z})")
+    time.sleep(20)
+    z = schluessel_werte(los_sh("WGZUSTAND", "wgzustand"))
+    check(z.get("status") == "running" and z.get("neustarts") == "0", f"wg nach dem Rest: {z}")
+    tunnel_wird("ok", 30)
+    return "ok, kein Notbetrieb, Rest weggeräumt"
+
+
+@scenario
+def p19_nur_sip_und_rtp_im_tunnel(lab):
+    """Im Tunnel nur SIP (TCP 5060) und RTP: aus dem Standort TCP 10.99.0.1:5060 offen, TCP 8080 und UDP 5080 ohne
+    Antwort; kein Weg über 10.99.0.1 in das Docker-Netz der Zentrale (nichts weitergeleitet); von der Zentrale
+    zum Proxy TCP 5060 offen, TCP 22 ohne Antwort"""
+    tunnel_wird("ok", 30)
+    z = schluessel_werte(los_sh("TUNNELPROBE", "probe", 90))
+    soll = {"st_tcp5060": "offen", "st_tcp8080": "zeit", "st_udp5080": "zeit", "fw_ping": "fehler",
+            "fw_weiter": "0", "ze_tcp5060": "offen", "ze_tcp22": "zeit"}
+    falsch = {k: z.get(k) for k, v in soll.items() if z.get(k) != v}
+    # sonst prüft fw_weiter nichts: die Pakete müssen an der Zentrale angekommen sein
+    if z.get("fw_an", "0") in ("0", ""):
+        falsch["fw_an"] = z.get("fw_an")
+    check(not falsch, f"Tunnel: {falsch} (soll {soll}, alles {z})")
+    return "ok, " + " ".join(f"{k}={v}" for k, v in sorted(z.items()))
+
+
 # ---------- Besetztanzeige (Abläufe B): Zustand je Anschluss aus Asterisk, Kamailio und Kalender ----------
 
 def pz(ext: str = "23") -> dict[str, dict]:

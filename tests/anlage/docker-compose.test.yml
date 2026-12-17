@@ -127,6 +127,7 @@ services:
     cap_add: [NET_ADMIN]
     environment:
       WG_DATA: /data/wg
+      RTP_PORTS: 41000-41099      # wie standort-rtpengine: nur diese UDP-Ports nimmt der Tunnel an
       TZ: Europe/Berlin
     volumes:
       - standort-wg:/data/wg
