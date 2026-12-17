@@ -583,4 +583,261 @@ check(r.returncode == 0 and not (anlage / "traefik" / "traefik.yml").exists(), "
 r = haupt_lauf(VOLUME_DA=1, DOCKER_PS="0123456789ab", SS_TCP=tcp_anlage, SS_UDP=udp_anlage)
 check(r.returncode == 0 and (anlage / "traefik" / "traefik.yml").exists(), "Stand mit Dienst traefik: zweiter Lauf holt traefik.yml nach")
 
+# =============================================================================================================
+# Standort-Proxy: install.sh --standort <Code> --zentrale <URL>
+import base64
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from cryptography.hazmat.primitives import serialization
+
+# --- wg_schluessel -------------------------------------------------------------------------------------------
+wg_ordner = TMP / "st-schluessel" / "wg"
+r = lauf("wg_schluessel", wg_ordner)
+pub = r.stdout.strip()
+check(r.returncode == 0 and len(pub) == 44 and re.fullmatch(r"[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=", pub) is not None,
+      f"wg_schluessel: öffentlicher Schlüssel, 44 Zeichen Base64 ({pub!r}, {r.stderr.strip()})")
+priv_datei = wg_ordner / "private.key"
+check(stat.S_IMODE(priv_datei.stat().st_mode) == 0o600 and stat.S_IMODE(wg_ordner.stat().st_mode) == 0o700,
+      "wg_schluessel: private.key 0600, Ordner 0700")
+priv = priv_datei.read_text().strip()
+check(len(base64.b64decode(priv)) == 32, "wg_schluessel: private.key = Base64 der 32 Rohbytes (wie wg genkey)")
+gegen = X25519PrivateKey.from_private_bytes(base64.b64decode(priv)).public_key().public_bytes(
+    serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+check(base64.b64encode(gegen).decode() == pub, "wg_schluessel: öffentlicher Schlüssel passt zum privaten (X25519)")
+check(priv not in r.stdout + r.stderr, "wg_schluessel: privater Schlüssel nicht in der Ausgabe")
+r = lauf("wg_schluessel", wg_ordner)
+check(r.returncode == 0 and r.stdout.strip() == pub and priv_datei.read_text().strip() == priv,
+      "wg_schluessel: zweiter Aufruf, gleicher Schlüssel")
+
+# --- curl-Attrappe für die Zentrale: Kopplung, Registry ------------------------------------------------------
+# Antworten der Kopplung nacheinander aus KOPPELN_ANTWORTEN (Zeilen „<code> <json>“, die letzte gilt danach weiter);
+# Argumente nach CURL_LOG, der Körper (stdin) nach KOPPELN_KOERPER.
+(ATTRAPPEN / "curl").write_text(r'''#!/usr/bin/env python3
+import os, sys
+a = sys.argv[1:]
+with open(os.environ["CURL_LOG"], "a") as f:
+    f.write(" ".join(a) + "\n")
+url = a[-1]
+wert = lambda o: a[a.index(o) + 1] if o in a else None
+if url.endswith("/client/v1/standort/koppeln"):
+    koerper = sys.stdin.read() if "@-" in a else ""
+    with open(os.environ["KOPPELN_KOERPER"], "a") as f:
+        f.write(koerper + "\n")
+    zaehler = os.environ["KOPPELN_ANTWORTEN"] + ".n"
+    n = int(open(zaehler).read()) if os.path.exists(zaehler) else 0
+    open(zaehler, "w").write(str(n + 1))
+    zeilen = open(os.environ["KOPPELN_ANTWORTEN"]).read().splitlines()
+    code, _, text = zeilen[min(n, len(zeilen) - 1)].partition(" ")
+    if code == "000":
+        sys.stderr.write("curl: (7) Failed to connect\n"); sys.exit(7)
+    open(wert("-o"), "w").write(text)
+    sys.stdout.write(code)
+    sys.exit(0)
+if "/v2/" in url and "/manifests/" in url:
+    pfad = url.split("/v2/", 1)[1]
+    repo, tag = pfad.split("/manifests/")
+    sys.stdout.write("200" if os.path.exists(os.path.join(os.environ["FAKE_REG"], repo, tag)) else "404")
+    sys.exit(0)
+sys.exit(22)
+''')
+(ATTRAPPEN / "curl").chmod(0o755)
+
+ZPUB = base64.b64encode(bytes(range(32))).decode()
+TOKEN = "f" * 30 + "0123456789abcdef0123456789abcdef01"
+CODE = "Kop_plungs-Code123456A"
+ST_TAG = "d" * 40
+erfolg = json.dumps({"ok": True, "wg_ip": "10.99.0.2", "token": TOKEN, "zentrale_pub": ZPUB, "zentrale_wg_ip": "10.99.0.1",
+                     "sip_domain": "anlage.test", "standort": 1, "endpunkt": "sip.anlage.test:51820",
+                     "zentrale_url": "https://sip.anlage.test", "image_tag": ST_TAG})
+belegt = json.dumps({"ok": False, "error": "Tunnel der Zentrale startet noch, bitte gleich erneut versuchen."})
+falsch = json.dumps({"ok": False, "error": "Code falsch, abgelaufen oder schon benutzt."})
+
+
+def antworten(name, *zeilen):
+    p = TMP / f"koppeln-{name}"
+    p.write_text("".join(z + "\n" for z in zeilen))
+    Path(str(p) + ".n").unlink(missing_ok=True)
+    return p
+
+
+def koppeln(name, *zeilen, **mehr):
+    ziel_k = TMP / f"st-{name}"
+    (ziel_k / "wg").mkdir(parents=True, exist_ok=True)
+    log_k, koerper = TMP / f"curl-{name}.log", TMP / f"koerper-{name}"
+    for p in (log_k, koerper):
+        p.write_text("")
+    r = lauf("standort_koppeln", "https://sip.anlage.test", CODE, pub, CME_ZIEL=ziel_k, CURL_LOG=log_k,
+             KOPPELN_KOERPER=koerper, KOPPELN_ANTWORTEN=antworten(name, *zeilen), CME_KOPPELN_PAUSE=0, **mehr)
+    return r, ziel_k, log_k.read_text(), koerper.read_text()
+
+
+r, ziel_k, clog, koerper = koppeln("ok", f"503 {belegt}", f"503 {belegt}", f"200 {erfolg}")
+check(r.returncode == 0 and r.stdout.strip() == ST_TAG, f"standort_koppeln: 503, 503, 200 → Erfolg, gibt image_tag aus ({r.stdout!r}, {r.stderr[-300:]})")
+check(clog.count("/client/v1/standort/koppeln") == 3 and "startet noch" in r.stderr, "standort_koppeln: wiederholt bei 503")
+sj = ziel_k / "wg" / "standort.json"
+check(sj.exists() and stat.S_IMODE(sj.stat().st_mode) == 0o600, "standort_koppeln: standort.json 0600")
+kopplung = json.loads(sj.read_text())
+check(kopplung == {"zentrale_url": "https://sip.anlage.test", "token": TOKEN, "wg_ip": "10.99.0.2", "zentrale_pub": ZPUB,
+                   "zentrale_wg_ip": "10.99.0.1", "endpunkt": "sip.anlage.test:51820", "sip_domain": "anlage.test"},
+      f"standort_koppeln: Felder der standort.json ({kopplung})")
+check(TOKEN not in r.stdout + r.stderr, "standort_koppeln: Token nicht in der Ausgabe")
+check(CODE not in clog and pub in koerper.splitlines()[0] and json.loads(koerper.splitlines()[0]) == {"code": CODE, "wg_pub": pub},
+      "standort_koppeln: Code und Schlüssel nur im Körper (stdin), nicht in den Argumenten von curl")
+check("--data-binary @-" in clog and "-L" not in clog.split(), "standort_koppeln: Körper über stdin, keine Umleitungen")
+check(not [p for p in (ziel_k / "wg").iterdir() if p.name != "standort.json"], "standort_koppeln: keine Zwischendatei bleibt liegen")
+
+r, ziel_k, clog, _ = koppeln("403", f"403 {falsch}")
+check(r.returncode != 0 and "Code falsch, abgelaufen oder schon benutzt." in r.stderr and not (ziel_k / "wg" / "standort.json").exists(),
+      f"standort_koppeln: 403 → Abbruch mit Meldung der Zentrale, keine standort.json ({r.stderr.strip()})")
+check(not list((ziel_k / "wg").iterdir()), "standort_koppeln: 403 lässt nichts liegen")
+r, ziel_k, clog, _ = koppeln("429", '429 {"ok": false, "error": "Zu viele Fehlversuche, bitte später erneut versuchen."}')
+check(r.returncode != 0 and "Zu viele Fehlversuche" in r.stderr and clog.count("/standort/koppeln") == 1,
+      "standort_koppeln: 429 → Abbruch ohne Wiederholung")
+r, ziel_k, clog, _ = koppeln("400", '400 {"ok": false, "error": "Ungültiger WireGuard-Schlüssel."}')
+check(r.returncode != 0 and "Ungültiger WireGuard-Schlüssel." in r.stderr, "standort_koppeln: 400 → Abbruch")
+r, ziel_k, clog, _ = koppeln("503-immer", f"503 {belegt}", CME_KOPPELN_WARTEN=0)
+check(r.returncode != 0 and "startet noch" in r.stderr and not (ziel_k / "wg" / "standort.json").exists(),
+      "standort_koppeln: 503 bis zur Frist → Abbruch")
+r, ziel_k, clog, _ = koppeln("weg", "000 x")
+check(r.returncode != 0 and "nicht erreichbar" in r.stderr, "standort_koppeln: keine Verbindung → Abbruch")
+r, ziel_k, clog, _ = koppeln("kaputt", '200 {"ok": true, "wg_ip": "10.99.0.2; rm -rf /", "token": "x"}')
+check(r.returncode != 0 and not (ziel_k / "wg" / "standort.json").exists(), "standort_koppeln: unbrauchbare Antwort → Abbruch")
+ohne_ep = json.loads(erfolg)
+ohne_ep["endpunkt"] = ""
+r, ziel_k, clog, _ = koppeln("ohne-endpunkt", f"200 {json.dumps(ohne_ep)}")
+check(r.returncode == 0 and json.loads((ziel_k / "wg" / "standort.json").read_text())["endpunkt"] == "sip.anlage.test:51820",
+      "standort_koppeln: ohne Endpunkt der Zentrale gilt <Name aus --zentrale>:51820")
+r = lauf("standort_compose_adresse", ST_TAG)
+check(r.stdout == f"https://raw.githubusercontent.com/Twiederh/cme-web/{ST_TAG}/installation/docker-compose.standort.yml",
+      f"standort_compose_adresse: GitHub ({r.stdout!r})")
+r = lauf("standort_compose_adresse", ST_TAG, CME_QUELLE="/q/")
+check(r.stdout == f"/q/{ST_TAG}/docker-compose.standort.yml", "standort_compose_adresse: CME_QUELLE")
+
+# --- Hauptablauf --standort mit Attrappen --------------------------------------------------------------------
+# docker: compose exec … ping scheitert mit PING_KAPUTT; up legt wg/abruf.ok an (wie der Abruf im Dienst wg)
+attrappe("docker", 'echo "$*" >>"$DOCKER_LOG"\n'
+                   'case "$1" in\n'
+                   '  ps) echo "${DOCKER_PS:-}" ;;\n'
+                   '  compose) case " $* " in\n'
+                   '      *" exec "*) [ -n "$PING_KAPUTT" ] && exit 1 ;;\n'
+                   '      *" up "*) [ -n "$KEIN_ABRUF" ] || date >"$CME_ZIEL/wg/abruf.ok" ;;\n'
+                   '    esac ;;\n'
+                   'esac\nexit 0\n')
+st_quelle = TMP / "st-quelle"
+for t in (ST_TAG, "e" * 40):
+    (st_quelle / t).mkdir(parents=True)
+    (st_quelle / t / "docker-compose.standort.yml").write_text(f"name: cme-standort\nservices:\n  wg: {{}} # {t[:4]}\n")
+    for name in ("cme-kamailio", "cme-rtpengine"):
+        (reg / "twiederh" / name).mkdir(parents=True, exist_ok=True)
+        (reg / "twiederh" / name / t).touch()
+ca = TMP / "ca.pem"
+ca.write_text("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n")
+st_ziel = TMP / "standort"
+st_log = TMP / "st-log" / "install.log"
+st = dict(CME_ZIEL=st_ziel, CME_QUELLE=st_quelle, FAKE_REG=reg, CURL_LOG=TMP / "st-curl.log", DOCKER_LOG=TMP / "st-docker.log",
+          KOPPELN_KOERPER=TMP / "st-koerper", CME_LOG=st_log, CME_OS_RELEASE=deb12, CME_MEMINFO=meminfo(4000000),
+          SS_TCP=tcp_frei, SS_UDP=udp_frei, IP_GET="1.1.1.1 via 192.168.1.1 dev eth0 src 192.168.1.5",
+          IMAGE_PREFIX="localhost:5000/twiederh", AGENT_REGISTRY_HTTP=1, CME_KOPPELN_PAUSE=0, CME_STANDORT_PAUSE=0)
+
+
+def st_lauf(*args, **mehr):
+    env = {"PATH": f"{ATTRAPPEN}:/usr/local/bin:/usr/bin:/bin", "HOME": str(TMP)}
+    env.update({k: str(v) for k, v in {**st, **mehr}.items()})
+    for k in ("CURL_LOG", "DOCKER_LOG", "KOPPELN_KOERPER"):
+        Path(env[k]).write_text("")
+    return subprocess.run(["bash", str(SKRIPT), *args], capture_output=True, text=True, env=env, timeout=60)
+
+
+ZENTRALE = "https://sip.anlage.test"
+r = st_lauf("--standort", "--zentrale", ZENTRALE, KOPPELN_ANTWORTEN=antworten("st0", f"200 {erfolg}"))
+check(r.returncode != 0 and "erst koppeln" in r.stdout + r.stderr and not (st_ziel / ".env").exists()
+      and "koppeln" not in (TMP / "st-curl.log").read_text(), "--standort ohne Code und ohne standort.json → „erst koppeln“")
+for url in ("http://sip.anlage.test", "HTTPS://sip.anlage.test", "https://sip.anlage.test/x;y", "sip.anlage.test"):
+    r = st_lauf("--standort", CODE, "--zentrale", url, KOPPELN_ANTWORTEN=antworten("st0", f"200 {erfolg}"))
+    check(r.returncode != 0 and "https://" in r.stdout + r.stderr and "koppeln" not in (TMP / "st-curl.log").read_text(),
+          f"--standort: --zentrale {url} abgelehnt")
+r = st_lauf("--standort", CODE, KOPPELN_ANTWORTEN=antworten("st0", f"200 {erfolg}"))
+check(r.returncode != 0 and "--zentrale" in r.stdout + r.stderr, "--standort mit Code ohne --zentrale abgelehnt")
+r = st_lauf("--standort", "Code mit Leerzeichen", "--zentrale", ZENTRALE, KOPPELN_ANTWORTEN=antworten("st0", f"200 {erfolg}"))
+check(r.returncode != 0 and "Code" in r.stdout + r.stderr and "Leerzeichen" not in r.stdout + r.stderr,
+      "--standort: ungültiger Code abgelehnt, ohne ihn auszugeben")
+
+# Port 5060 belegt: Abbruch vor der Kopplung (der Code bleibt gültig)
+tcp_5060 = ss("tcp-5060", ['LISTEN 0 128 0.0.0.0:5060 0.0.0.0:* users:(("asterisk",pid=600,fd=9))'])
+udp_rtp_st = ss("udp-rtp-st", ['UNCONN 0 0 0.0.0.0:40150 0.0.0.0:* users:(("baresip",pid=601,fd=9))'])
+for name, mehr, text in (("tcp", {"SS_TCP": tcp_5060}, "TCP 5060 (asterisk)"), ("udp", {"SS_UDP": udp_rtp_st}, "UDP 40150 (baresip)")):
+    r = st_lauf("--standort", CODE, "--zentrale", ZENTRALE, KOPPELN_ANTWORTEN=antworten("st0", f"200 {erfolg}"),
+                CME_ZIEL=TMP / f"standort-belegt-{name}", **mehr)
+    check(r.returncode != 0 and text in r.stdout + r.stderr and "koppeln" not in (TMP / "st-curl.log").read_text(),
+          f"--standort: {text} belegt → Abbruch vor der Kopplung")
+# Ports der Zentrale (443, 8080, 40300) stören am Standort nicht
+tcp_zentrale = ss("tcp-zentrale", ['LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=900,fd=6))',
+                                   'LISTEN 0 511 [::]:8080 [::]:* users:(("java",pid=77,fd=9))'])
+udp_zentrale = ss("udp-zentrale", ['UNCONN 0 0 0.0.0.0:40300 0.0.0.0:* users:(("x",pid=1,fd=9))'])
+
+r = st_lauf("--standort", CODE, "--zentrale", ZENTRALE + "/", KOPPELN_ANTWORTEN=antworten("st1", f"503 {belegt}", f"200 {erfolg}"),
+            CME_CA_DATEI=ca, SS_TCP=tcp_zentrale, SS_UDP=udp_zentrale)
+aus = r.stdout + r.stderr
+check(r.returncode == 0, f"--standort: erster Lauf ({aus[-600:]})")
+check(stat.S_IMODE((st_ziel / "wg").stat().st_mode) == 0o700 and (st_ziel / "wg" / "private.key").exists(),
+      "--standort: wg/ 0700 mit private.key")
+check(json.loads((st_ziel / "wg" / "standort.json").read_text())["zentrale_url"] == ZENTRALE, "--standort: standort.json, URL ohne / am Ende")
+werte = agent.env_lesen(st_ziel / ".env")
+check(werte.get("IMAGE_TAG") == ST_TAG and werte.get("IMAGE_PREFIX") == "localhost:5000/twiederh"
+      and werte.get("CA_DATEI") == "/data/wg/ca.pem" and stat.S_IMODE((st_ziel / ".env").stat().st_mode) == 0o600,
+      f"--standort: .env 0600 mit IMAGE_TAG der Zentrale, IMAGE_PREFIX, CA_DATEI ({werte})")
+check((st_ziel / "wg" / "ca.pem").read_text() == ca.read_text(), "--standort: Vertrauensanker nach wg/ca.pem")
+check((st_ziel / "docker-compose.yml").read_text().startswith("name: cme-standort"), "--standort: Compose-Datei des Standorts")
+clog = (TMP / "st-curl.log").read_text()
+check(f"--cacert {ca}" in clog and f"{ZENTRALE}/client/v1/standort/koppeln" in clog, "--standort: Kopplung mit --cacert an die Zentrale")
+check(f"/cme-kamailio/manifests/{ST_TAG}" in clog and f"/cme-rtpengine/manifests/{ST_TAG}" in clog, "--standort: Images geprüft")
+dlog = (TMP / "st-docker.log").read_text().splitlines()
+kopf = f"compose -p cme-standort --project-directory {st_ziel} -f {st_ziel}/docker-compose.yml"
+check(f"{kopf} pull" in dlog and f"{kopf} up -d --remove-orphans" in dlog and f"{kopf} exec -T wg ping -c 1 -W 2 10.99.0.1" in dlog
+      and dlog.index(f"{kopf} pull") < dlog.index(f"{kopf} up -d --remove-orphans"), f"--standort: pull, up -d, Ping durch den Tunnel ({dlog})")
+check("Telefone am Standort: Server 192.168.1.5:5060, Domain anlage.test, Zugangsdaten wie an der Zentrale." in aus,
+      "--standort: Hinweis für die Telefone")
+log_text = st_log.read_text()
+check(stat.S_IMODE(st_log.stat().st_mode) == 0o600 and "Telefone am Standort" in log_text, "--standort: Protokoll 0600")
+for geheim, name in ((TOKEN, "Token"), (CODE, "Code"), ((st_ziel / "wg" / "private.key").read_text().strip(), "privater Schlüssel")):
+    check(geheim not in log_text and geheim not in aus and geheim not in "\n".join(dlog) and geheim not in clog,
+          f"--standort: {name} nicht im Protokoll, in der Ausgabe oder in Befehlszeilen")
+
+# Zweiter Lauf ohne Code: Version aus notruf.json, keine Kopplung, eigene Prozesse auf den Ports
+priv_vorher = (st_ziel / "wg" / "private.key").read_text()
+(st_ziel / ".env").write_text((st_ziel / ".env").read_text() + "LAN_IP=192.168.1.77\n")
+(st_ziel / "wg" / "notruf.json").write_text(json.dumps({"notruf": None, "absender": {}, "image_tag": "e" * 40}))
+tcp_st = ss("tcp-st", ['LISTEN 0 128 192.168.1.5:5060 0.0.0.0:* users:(("kamailio",pid=3100,fd=8))'])
+udp_st = ss("udp-st", ['UNCONN 0 0 192.168.1.5:5060 0.0.0.0:* users:(("kamailio",pid=3100,fd=7))',
+                       'UNCONN 0 0 192.168.1.5:40000 0.0.0.0:* users:(("rtpengine",pid=3300,fd=40))'])
+r = st_lauf("--standort", KOPPELN_ANTWORTEN=antworten("st2", f"403 {falsch}"), SS_TCP=tcp_st, SS_UDP=udp_st, DOCKER_PS="0123456789ab")
+aus = r.stdout + r.stderr
+werte = agent.env_lesen(st_ziel / ".env")
+check(r.returncode == 0 and werte.get("IMAGE_TAG") == "e" * 40 and werte.get("LAN_IP") == "192.168.1.77"
+      and werte.get("CA_DATEI") == "/data/wg/ca.pem", f"--standort: zweiter Lauf, Version aus notruf.json, LAN_IP bleibt ({aus[-400:]}, {werte})")
+check("koppeln" not in (TMP / "st-curl.log").read_text() and (st_ziel / "wg" / "private.key").read_text() == priv_vorher,
+      "--standort: zweiter Lauf ohne Kopplung, Schlüssel bleibt")
+check("# eeee" in (st_ziel / "docker-compose.yml").read_text(), "--standort: Compose-Datei der neuen Version")
+check("Server 192.168.1.77:5060" in aus, "--standort: Hinweis mit LAN_IP aus .env")
+zeilen = [z.split("=", 1)[0] for z in (st_ziel / ".env").read_text().splitlines() if "=" in z and not z.startswith("#")]
+check(len(zeilen) == len(set(zeilen)), "--standort: kein Schlüssel doppelt in .env")
+
+# Tunnel steht nicht: Hinweis auf UDP 51820, Installation bleibt
+r = st_lauf("--standort", SS_TCP=tcp_st, SS_UDP=udp_st, DOCKER_PS="0123456789ab", PING_KAPUTT=1, CME_STANDORT_WARTEN=0,
+            KOPPELN_ANTWORTEN=antworten("st3", f"403 {falsch}"))
+aus = r.stdout + r.stderr
+check(r.returncode != 0 and "An der Zentrale muss UDP 51820 von außen erreichbar sein." in aus and (st_ziel / ".env").exists(),
+      f"--standort: kein Ping → Abbruch mit Hinweis auf UDP 51820 ({aus[-300:]})")
+(st_ziel / "wg" / "abruf.ok").unlink()
+r = st_lauf("--standort", SS_TCP=tcp_st, SS_UDP=udp_st, DOCKER_PS="0123456789ab", KEIN_ABRUF=1, CME_STANDORT_WARTEN=0,
+            KOPPELN_ANTWORTEN=antworten("st4", f"403 {falsch}"))
+check(r.returncode != 0 and "UDP 51820" in r.stdout + r.stderr, "--standort: kein Abruf → Abbruch")
+
+# Kopplung abgelehnt: nichts installiert
+r = st_lauf("--standort", CODE, "--zentrale", ZENTRALE, KOPPELN_ANTWORTEN=antworten("st5", f"403 {falsch}"),
+            CME_ZIEL=TMP / "standort-403")
+aus = r.stdout + r.stderr
+check(r.returncode != 0 and "Code falsch" in aus and not (TMP / "standort-403" / ".env").exists()
+      and "pull" not in (TMP / "st-docker.log").read_text() and not (TMP / "standort-403" / "wg" / "standort.json").exists(),
+      "--standort: Code abgelehnt → nichts installiert")
+
 print("alle Prüfungen bestanden")

@@ -11,6 +11,18 @@
 # Ein zweiter Lauf repariert: vorhandene Werte in .env (Geheimnisse, IMAGE_TAG, NETZ …) bleiben, fehlende kommen
 # dazu, die Compose-Datei wird nur geholt, wenn sie fehlt, ein vorhandenes Passwort bleibt. Updates macht der Agent.
 #
+# Standort-Proxy (zweiter Standort, Entwurf docs/superpowers/specs/2026-12-16-standort-proxy-design.md, §6.1):
+#
+#   curl -fsSL …/installation/install.sh | sudo bash -s -- --standort <Code> --zentrale https://<SIP_GW_NAME>
+#
+#   Ziel /opt/cme-standort, Projekt cme-standort, Stack installation/docker-compose.standort.yml (wg, kamailio,
+#   rtpengine im Host-Netz). Prüft System, Docker und die Ports TCP/UDP 5060 und UDP 40000-40199, erzeugt den
+#   WireGuard-Schlüssel (wg/private.key), tauscht den Einmalcode bei der Zentrale (POST /client/v1/standort/koppeln)
+#   gegen Tunneladresse und Token (wg/standort.json, 0600) und nimmt die Version der Zentrale. Ohne Code (zweiter
+#   Lauf, Reparatur) gilt die vorhandene Kopplung und die Version aus dem letzten Abruf (wg/notruf.json).
+#   Code, Token und Kennwörter erscheinen nie in der Ausgabe, im Protokoll oder in einer Befehlszeile (curl liest
+#   den Körper von stdin).
+#
 # Umgebung (vor allem für Tests):
 #   CME_ZIEL            Installationsordner (/opt/cme-anlage)
 #   CME_QUELLE          Verzeichnis oder URL statt GitHub: <CME_QUELLE>/versionen.json (Antwort der GitHub-API
@@ -23,10 +35,23 @@
 #   CME_OS_RELEASE      Pfad statt /etc/os-release;  CME_MEMINFO  Pfad statt /proc/meminfo
 #   CME_LOG             Protokoll (/var/log/cme-anlage-install.log)
 #   CME_GESUND_WARTEN   Sekunden bis cme-web /healthz beantworten muss (300)
+#   Nur --standort:
+#   CME_CA_DATEI        eigener Vertrauensanker (Installationstest): curl --cacert und wg/ca.pem → CA_DATEI in .env
+#   CME_KOPPELN_WARTEN  Sekunden, die die Kopplung bei 503 (Tunnel der Zentrale startet) wiederholt (300)
+#   CME_KOPPELN_PAUSE   Pause zwischen den Versuchen (10)
+#   CME_STANDORT_WARTEN Sekunden bis Ping durch den Tunnel und erster Abruf gehen (120); CME_STANDORT_PAUSE (5)
 #
 # Einzelne Schritte für Tests: bash install.sh --nur <funktion> [argumente]
 set -euo pipefail
 
+STANDORT_MODUS=0
+for _arg in "$@"; do
+    if [ "$_arg" = --standort ]; then STANDORT_MODUS=1; fi
+done
+if [ "$STANDORT_MODUS" = 1 ]; then
+    CME_ZIEL=${CME_ZIEL:-/opt/cme-standort}
+    CME_LOG=${CME_LOG:-/var/log/cme-standort-install.log}
+fi
 CME_ZIEL=${CME_ZIEL:-/opt/cme-anlage}
 CME_QUELLE=${CME_QUELLE:-}
 CME_PRUEFUNG_ARCH=${CME_PRUEFUNG_ARCH:-1}
@@ -35,6 +60,7 @@ CME_MEMINFO=${CME_MEMINFO:-/proc/meminfo}
 CME_LOG=${CME_LOG:-/var/log/cme-anlage-install.log}
 
 PROJEKT=cme
+if [ "$STANDORT_MODUS" = 1 ]; then PROJEKT=cme-standort; fi
 STANDARD_PREFIX=ghcr.io/twiederh
 GITHUB_REPO=Twiederh/cme-web
 BILDER=(cme-web cme-voicemail cme-kamailio cme-rtpengine cme-push-relay cme-recorder)   # wie BILDER in agent.py
@@ -52,6 +78,15 @@ PORTS_UDP=(5060 5062 5064 5066 5067 5068 5074 5080)   # 5067: SIP über UDP von 
 PORTS_UDP_BEREICH=(40000 40399)
 # Prozesse der Anlage, die beim zweiten Lauf schon auf ihren Ports sitzen dürfen
 EIGENE_PROZESSE=(docker-proxy kamailio rtpengine python3 python)
+# Standort-Proxy: Kamailio und rtpengine im Host-Netz (installation/docker-compose.standort.yml, RTP_PORTS)
+STANDORT_PORTS_TCP=(5060)
+STANDORT_PORTS_UDP=(5060)
+STANDORT_PORTS_UDP_BEREICH=(40000 40199)
+WG_PORT=51820
+KOPPELN_WARTEN=${CME_KOPPELN_WARTEN:-300}
+KOPPELN_PAUSE=${CME_KOPPELN_PAUSE:-10}
+STANDORT_WARTEN=${CME_STANDORT_WARTEN:-120}
+STANDORT_PAUSE=${CME_STANDORT_PAUSE:-5}
 
 meldung() { printf '%s\n' "$*" >&2; }
 fehler() { printf 'FEHLER: %s\n' "$*" >&2; exit 1; }
@@ -113,9 +148,13 @@ anlage_laeuft() {
 
 pruefe_ports() {
     local eigene=0 belegt=() proto zeile port prozess p liste
-    WEB_PORT_PRUEFEN=$(env_wert WEB_PORT)          # .env gilt (zweiter Lauf), sonst Umgebung wie in schreibe_env
-    WEB_PORT_PRUEFEN=${WEB_PORT_PRUEFEN:-${WEB_PORT:-8080}}
-    [[ $WEB_PORT_PRUEFEN =~ ^[0-9]{1,5}$ ]] || fehler "Ungültiger WEB_PORT: $WEB_PORT_PRUEFEN"
+    if [ "$STANDORT_MODUS" = 1 ]; then
+        WEB_PORT_PRUEFEN=""                         # der Standort hat keine Verwaltung
+    else
+        WEB_PORT_PRUEFEN=$(env_wert WEB_PORT)      # .env gilt (zweiter Lauf), sonst Umgebung wie in schreibe_env
+        WEB_PORT_PRUEFEN=${WEB_PORT_PRUEFEN:-${WEB_PORT:-8080}}
+        [[ $WEB_PORT_PRUEFEN =~ ^[0-9]{1,5}$ ]] || fehler "Ungültiger WEB_PORT: $WEB_PORT_PRUEFEN"
+    fi
     iproute_noetig ss
     anlage_laeuft && eigene=1
     for proto in tcp udp; do
@@ -147,7 +186,7 @@ pruefe_ports() {
 port_noetig() {
     local proto=$1 port=$2 p
     if [ "$proto" = tcp ]; then
-        [ "$port" = "$WEB_PORT_PRUEFEN" ] && return 0
+        [ -n "$WEB_PORT_PRUEFEN" ] && [ "$port" = "$WEB_PORT_PRUEFEN" ] && return 0
         for p in "${PORTS_TCP[@]}"; do [ "$port" = "$p" ] && return 0; done
     else
         for p in "${PORTS_UDP[@]}"; do [ "$port" = "$p" ] && return 0; done
@@ -234,6 +273,9 @@ hilfsprogramme() {
     { command -v ss >/dev/null 2>&1 && command -v ip >/dev/null 2>&1; } || fehlt+=(iproute2)
     command -v curl >/dev/null 2>&1 || fehlt+=(curl ca-certificates)
     command -v python3 >/dev/null 2>&1 || fehlt+=(python3)
+    if [ "$STANDORT_MODUS" = 1 ]; then
+        command -v openssl >/dev/null 2>&1 || fehlt+=(openssl)       # WireGuard-Schlüssel (wg_schluessel)
+    fi
     [ "${#fehlt[@]}" -eq 0 ] && return 0
     meldung "Installiere ${fehlt[*]} …"
     DEBIAN_FRONTEND=noninteractive apt-get update -q </dev/null || fehler "apt-get update ist gescheitert."
@@ -341,9 +383,10 @@ print("\n".join([s for s in shas if re.fullmatch(r"[0-9a-f]{40}", s)][:int(sys.a
     fehler "Keine der letzten $HOECHSTENS_COMMITS Versionen hat alle Images unter ${IMAGE_PREFIX:-$STANDARD_PREFIX}. Später erneut versuchen."
 }
 
+# compose_holen <sha> [<adresse>]: Compose-Datei der Version nach <CME_ZIEL>/docker-compose.yml
 compose_holen() {
-    local sha=$1 ziel="$CME_ZIEL/docker-compose.yml" adresse
-    adresse=$(compose_adresse "$sha")
+    local sha=$1 ziel="$CME_ZIEL/docker-compose.yml" adresse=${2:-}
+    [ -n "$adresse" ] || adresse=$(compose_adresse "$sha")
     quelle_holen "$adresse" >"$ziel.neu" || { rm -f "$ziel.neu"; fehler "Compose-Datei der Version ${sha:0:7} nicht erreichbar ($adresse)."; }
     grep -q '^services:' "$ziel.neu" || { rm -f "$ziel.neu"; fehler "Unerwarteter Inhalt statt der Compose-Datei ($adresse)."; }
     chmod 0644 "$ziel.neu"
@@ -581,14 +624,19 @@ protokoll_schliessen() {
     exit "$rc"
 }
 
-main() {
+# Ausgabe ab hier zusätzlich ins Protokoll <CME_LOG> (0600: enthält das Einmal-Passwort)
+protokoll_starten() {
     mkdir -p "$(dirname "$CME_LOG")"
     (umask 077; touch "$CME_LOG")
-    chmod 0600 "$CME_LOG"          # enthält das Einmal-Passwort
+    chmod 0600 "$CME_LOG"
     exec 3>&1 4>&2
     exec > >(tee -a "$CME_LOG") 2>&1
     TEE_PID=$!
     trap protokoll_schliessen EXIT
+}
+
+main() {
+    protokoll_starten
     meldung "== Installation der Anlage, $(date -Iseconds) =="
 
     pruefe_system
@@ -672,8 +720,262 @@ main() {
     meldung "  Bitte nach dem ersten Anmelden löschen: rm $CME_LOG"
 }
 
+# ---------------------------------------------------------------------------------------------------------------
+# Standort-Proxy (install.sh --standort <Code> --zentrale <URL>)
+
+# wg_schluessel <ordner>: WireGuard-Schlüssel wie „wg genkey“ (Base64 der 32 Rohbytes, 0600) in <ordner>/private.key,
+# nur wenn er fehlt; gibt den öffentlichen Schlüssel aus. Mit openssl (X25519), der Schlüssel steht nie in argv.
+wg_schluessel() {
+    local ordner=$1 tmp pub
+    install -d -m 0700 "$ordner"
+    chmod 0700 "$ordner"
+    if [ ! -s "$ordner/private.key" ]; then
+        tmp=$(umask 077; mktemp "$ordner/.private.key.XXXXXX")
+        # PKCS#8 (DER) eines X25519-Schlüssels: 16 Byte Kopf, dann die 32 Rohbytes
+        if ! openssl genpkey -algorithm X25519 -outform DER 2>/dev/null | tail -c 32 | base64 -w 0 >"$tmp" \
+            || [ "$(wc -c <"$tmp")" != 44 ]; then
+            rm -f "$tmp"
+            fehler "Der WireGuard-Schlüssel lässt sich nicht erzeugen (openssl)."
+        fi
+        printf '\n' >>"$tmp"
+        mv "$tmp" "$ordner/private.key"
+    fi
+    chmod 0600 "$ordner/private.key"
+    pub=$({ printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x6e\x04\x22\x04\x20'; base64 -d <"$ordner/private.key"; } \
+        | openssl pkey -inform DER -pubout -outform DER 2>/dev/null | tail -c 32 | base64 -w 0) || true
+    [ "${#pub}" = 44 ] || fehler "Der öffentliche WireGuard-Schlüssel lässt sich nicht berechnen ($ordner/private.key unbrauchbar?)."
+    printf '%s\n' "$pub"
+}
+
+standort_compose_adresse() {
+    if [ -n "$CME_QUELLE" ]; then
+        printf '%s/%s/docker-compose.standort.yml' "${CME_QUELLE%/}" "$1"
+    else
+        printf 'https://raw.githubusercontent.com/%s/%s/installation/docker-compose.standort.yml' "$GITHUB_REPO" "$1"
+    fi
+}
+
+# standort_koppeln <zentrale> <code> <pub>: Einmalcode bei der Zentrale gegen Tunneladresse und Token tauschen.
+# Schreibt <CME_ZIEL>/wg/standort.json (0600) und gibt image_tag der Zentrale aus. 503 (Tunnel der Zentrale startet):
+# alle KOPPELN_PAUSE s erneut bis KOPPELN_WARTEN s; jede andere Ablehnung bricht mit der Meldung der Zentrale ab.
+# Code und Token gehen nur über stdin bzw. eine Datei (0600), nie in eine Befehlszeile oder die Ausgabe.
+standort_koppeln() {
+    local zentrale=${1%/} code=$2 pub=$3 ordner="$CME_ZIEL/wg" antwort http ende text ca=()
+    [ -z "${CME_CA_DATEI:-}" ] || ca=(--cacert "$CME_CA_DATEI")
+    install -d -m 0700 "$ordner"
+    antwort=$(umask 077; mktemp "$ordner/.koppeln.XXXXXX")
+    ende=$((SECONDS + KOPPELN_WARTEN))
+    while :; do
+        # printf ist eingebaut: Code und Schlüssel erscheinen in keiner Befehlszeile
+        http=$(printf '{"code":"%s","wg_pub":"%s"}' "$code" "$pub" \
+            | curl -sS -o "$antwort" -w '%{http_code}' -A "$UA" --max-time 30 "${ca[@]}" \
+                -H 'Content-Type: application/json' --data-binary @- "$zentrale/client/v1/standort/koppeln") || http=000
+        [ "$http" = 503 ] || break
+        if [ "$SECONDS" -ge "$ende" ]; then
+            rm -f "$antwort"
+            fehler "Der Tunnel der Zentrale startet noch, auch nach $KOPPELN_WARTEN s. Bitte install.sh später mit demselben Code erneut starten."
+        fi
+        meldung "Tunnel der Zentrale startet noch, neuer Versuch in $KOPPELN_PAUSE s …"
+        sleep "$KOPPELN_PAUSE"
+    done
+    if [ "$http" != 200 ]; then
+        text=""
+        [ "$http" = 000 ] || text=$(python3 -c '
+import json, sys
+try:
+    e = json.load(open(sys.argv[1], encoding="utf-8")).get("error")
+except Exception:
+    e = None
+print(str(e)[:200] if e else "")' "$antwort" 2>/dev/null) || text=""
+        rm -f "$antwort"
+        case "$http" in
+            000) fehler "Die Zentrale $zentrale ist nicht erreichbar." ;;
+            429) fehler "Kopplung abgelehnt (HTTP 429): ${text:-zu viele Versuche}. Bitte später erneut versuchen." ;;
+            *) fehler "Kopplung abgelehnt (HTTP $http): ${text:-keine Begründung}" ;;
+        esac
+    fi
+    python3 - "$antwort" "$ordner" "$zentrale" "$WG_PORT" <<'PY' || { rm -f "$antwort" "$ordner/.standort.json.tmp"; fehler "Unerwartete Antwort der Zentrale bei der Kopplung."; }
+import json, os, re, sys
+quelle, ordner, zentrale, wg_port = sys.argv[1:5]
+try:
+    d = json.load(open(quelle, encoding="utf-8"))
+    assert isinstance(d, dict)
+except Exception:
+    sys.exit(1)
+ip = r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}"
+endpunkt = d.get("endpunkt") or f"{zentrale.split('://', 1)[1].split(':')[0]}:{wg_port}"
+aus = {"zentrale_url": zentrale, "token": d.get("token"), "wg_ip": d.get("wg_ip"), "zentrale_pub": d.get("zentrale_pub"),
+       "zentrale_wg_ip": d.get("zentrale_wg_ip"), "endpunkt": endpunkt, "sip_domain": d.get("sip_domain") or ""}
+# wie standort_lesen in wg.sh: die Werte gehen dort in Befehle und die WireGuard-Konfiguration
+muster = {"token": r"[A-Za-z0-9_-]{32,128}", "wg_ip": ip, "zentrale_pub": r"[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=",
+          "zentrale_wg_ip": ip, "endpunkt": r"[A-Za-z0-9.-]+:[0-9]{1,5}", "sip_domain": r"[A-Za-z0-9.:\[\]-]{0,253}"}
+if not all(isinstance(aus[k], str) and re.fullmatch(m, aus[k]) for k, m in muster.items()):
+    sys.exit(1)
+tag = d.get("image_tag") or ""
+if not (isinstance(tag, str) and re.fullmatch(r"[A-Za-z0-9._-]{0,128}", tag)):
+    sys.exit(1)
+tmp = os.path.join(ordner, ".standort.json.tmp")
+if os.path.exists(tmp):
+    os.unlink(tmp)
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(aus, f, indent=1)
+    f.write("\n")
+os.replace(tmp, os.path.join(ordner, "standort.json"))
+print(tag)
+PY
+    rm -f "$antwort"
+}
+
+# Nicht geheimer Wert aus wg/standort.json (wg_ip, zentrale_wg_ip, sip_domain …), nie der Token
+standort_wert() {
+    [ "$1" != token ] || fehler "standort_wert: Der Token wird nicht ausgegeben."
+    python3 -c '
+import json, sys
+try:
+    print(json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2]) or "")
+except Exception:
+    print("")' "$CME_ZIEL/wg/standort.json" "$1"
+}
+
+# Version aus dem letzten Abruf (wg/notruf.json, Feld image_tag); leer, wenn es keinen gibt
+abruf_version() {
+    python3 -c '
+import json, re, sys
+try:
+    t = json.load(open(sys.argv[1], encoding="utf-8")).get("image_tag") or ""
+except Exception:
+    t = ""
+print(t if isinstance(t, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", t) else "")' "$CME_ZIEL/wg/notruf.json"
+}
+
+# .env des Standorts (0600): IMAGE_TAG, IMAGE_PREFIX und mit CME_CA_DATEI auch CA_DATEI neu; alles andere (LAN_IP) bleibt
+standort_env() {
+    local tag=$1 datei="$CME_ZIEL/.env" neu muster='IMAGE_TAG|IMAGE_PREFIX'
+    [ -z "${CME_CA_DATEI:-}" ] || muster="$muster|CA_DATEI"
+    neu=$(umask 077; mktemp "$CME_ZIEL/.env.XXXXXX")
+    if [ -f "$datei" ]; then
+        grep -Ev "^[[:space:]]*(export[[:space:]]+)?($muster)[[:space:]]*=" "$datei" >"$neu" || true
+    else
+        printf '# Standort-Proxy - geschrieben von install.sh (--standort).\n' >"$neu"
+    fi
+    env_zeile IMAGE_PREFIX "$IMAGE_PREFIX" >>"$neu"
+    env_zeile IMAGE_TAG "$tag" >>"$neu"
+    [ -z "${CME_CA_DATEI:-}" ] || env_zeile CA_DATEI /data/wg/ca.pem >>"$neu"
+    chmod 0600 "$neu"
+    mv "$neu" "$datei"
+}
+
+# Steht der Tunnel (Ping an die Zentrale durch cme-wg) und gelang ein Abruf nach <seit> (Epoche)?
+standort_bereit() {
+    local zentrale_ip=$1 seit=$2 ok="$CME_ZIEL/wg/abruf.ok"
+    compose exec -T wg ping -c 1 -W 2 "$zentrale_ip" >/dev/null 2>&1 || return 1
+    [ -f "$ok" ] && [ "$(stat -c %Y "$ok")" -ge "$seit" ]
+}
+
+standort_main() {
+    protokoll_starten
+    meldung "== Installation des Standort-Proxys, $(date -Iseconds) =="
+    local code="" zentrale="" hat_code=0 tag="" name rc pub start ende lan domain zentrale_ip
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --standort)
+                shift
+                if [ $# -gt 0 ] && [[ $1 != --* ]]; then code=$1; hat_code=1; shift; fi ;;
+            --zentrale)
+                [ $# -ge 2 ] || fehler "--zentrale braucht die Adresse der Zentrale (https://…)."
+                zentrale=$2; shift 2 ;;
+            *) fehler "Unbekanntes Argument. Aufruf: install.sh --standort <Code> --zentrale https://<Name der Zentrale>" ;;
+        esac
+    done
+    if [ -n "$zentrale" ]; then
+        [[ $zentrale =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/?$ ]] \
+            || fehler "--zentrale muss die Adresse der Zentrale mit https:// sein (z. B. https://sip.example.de)."
+        zentrale=${zentrale%/}
+    fi
+    if [ "$hat_code" = 1 ]; then
+        [[ $code =~ ^[A-Za-z0-9_-]{16,64}$ ]] \
+            || fehler "Ungültiger Code. Bitte den Befehl aus der Karte „Standorte“ der Zentrale vollständig kopieren."
+        [ -n "$zentrale" ] || fehler "--zentrale fehlt (https://<Name der Zentrale>)."
+    fi
+
+    pruefe_system
+    mkdir -p "$CME_ZIEL"
+    chmod 0755 "$CME_ZIEL"
+    exec 9>"$CME_ZIEL/.install.lock"
+    flock -n 9 || fehler "install.sh läuft bereits (Sperre $CME_ZIEL/.install.lock). Bitte das Ende abwarten."
+    if [ "$hat_code" = 0 ] && [ ! -s "$CME_ZIEL/wg/standort.json" ]; then
+        fehler "Dieser Standort ist noch nicht gekoppelt: erst koppeln mit install.sh --standort <Code> --zentrale https://<Name der Zentrale> (Code aus der Karte „Standorte“ der Zentrale)."
+    fi
+    if [ -s "$CME_ZIEL/wg/standort.json" ]; then
+        pruefe_ressourcen warnen
+    else
+        pruefe_ressourcen
+    fi
+    fremdes_docker              # vor apt-get: bei fremdem Docker nichts installieren
+    hilfsprogramme
+    PORTS_TCP=("${STANDORT_PORTS_TCP[@]}")
+    PORTS_UDP=("${STANDORT_PORTS_UDP[@]}")
+    PORTS_UDP_BEREICH=("${STANDORT_PORTS_UDP_BEREICH[@]}")
+    pruefe_ports                # vor der Kopplung: scheitert die Installation hier, bleibt der Code gültig
+    docker_installieren
+    IMAGE_PREFIX=${IMAGE_PREFIX:-$(env_wert IMAGE_PREFIX)}
+    IMAGE_PREFIX=${IMAGE_PREFIX:-$STANDARD_PREFIX}
+
+    pub=$(wg_schluessel "$CME_ZIEL/wg")
+    if [ -n "${CME_CA_DATEI:-}" ]; then
+        install -m 0644 "$CME_CA_DATEI" "$CME_ZIEL/wg/ca.pem"
+    fi
+    if [ "$hat_code" = 1 ]; then
+        meldung "Kopple mit der Zentrale $zentrale …"
+        tag=$(standort_koppeln "$zentrale" "$code" "$pub")
+        code=""
+        meldung "Gekoppelt: Tunneladresse $(standort_wert wg_ip), Zentrale $(standort_wert zentrale_wg_ip)."
+        [ -n "$tag" ] || tag=$(env_wert IMAGE_TAG)
+        [ -n "$tag" ] || fehler "Die Zentrale nennt keine Version (IMAGE_TAG). Bitte an der Zentrale prüfen."
+    else
+        tag=$(abruf_version)
+        [ -n "$tag" ] || tag=$(env_wert IMAGE_TAG)
+        [ -n "$tag" ] || fehler "Keine Version bekannt: bitte neu koppeln (Code aus der Karte „Standorte“ der Zentrale)."
+        meldung "Vorhandene Kopplung, Version der Zentrale: ${tag:0:7}"
+    fi
+    standort_env "$tag"         # gleich nach der Kopplung: ein erneuter Aufruf ohne Code kennt dann die Version
+    for name in cme-kamailio cme-rtpengine; do
+        rc=0
+        bild_da "$name" "$tag" || rc=$?
+        [ "$rc" != 2 ] || fehler "Registry $IMAGE_PREFIX nicht erreichbar ($REGISTRY_FEHLER bei $name:${tag:0:7}). Später erneut versuchen."
+        [ "$rc" != 1 ] || fehler "Das Image $name:${tag:0:7} gibt es nicht unter $IMAGE_PREFIX. Läuft an der Zentrale eine veröffentlichte Version?"
+    done
+    compose_holen "$tag" "$(standort_compose_adresse "$tag")"
+    meldung "Standort-Proxy in $CME_ZIEL, Version ${tag:0:7}"
+
+    meldung "Lade die Images …"
+    compose pull || fehler "Die Images lassen sich nicht laden."
+    start=$(date +%s)
+    meldung "Starte den Standort-Proxy …"
+    compose up -d --remove-orphans || fehler "Der Standort-Proxy lässt sich nicht starten ('docker compose -p $PROJEKT ps' zeigt den Stand)."
+    zentrale_ip=$(standort_wert zentrale_wg_ip)
+    meldung "Warte auf den Tunnel zur Zentrale ($zentrale_ip) und den ersten Abruf (höchstens $STANDORT_WARTEN s) …"
+    ende=$((SECONDS + STANDORT_WARTEN))
+    until standort_bereit "$zentrale_ip" "$start"; do
+        if [ "$SECONDS" -ge "$ende" ]; then
+            fehler "Der Tunnel zur Zentrale steht nicht (kein Ping an $zentrale_ip oder kein Abruf der Standortdaten). An der Zentrale muss UDP 51820 von außen erreichbar sein. Protokoll: docker compose -p $PROJEKT logs wg. Ein erneuter Aufruf von install.sh --standort repariert."
+        fi
+        sleep "$STANDORT_PAUSE"
+    done
+
+    lan=$(env_wert LAN_IP)
+    [ -n "$lan" ] || lan=$(host_ip)
+    domain=$(standort_wert sip_domain)
+    meldung ""
+    meldung "Der Standort-Proxy läuft, der Tunnel zur Zentrale steht."
+    meldung "Telefone am Standort: Server $lan:5060, Domain ${domain:-wie an der Zentrale}, Zugangsdaten wie an der Zentrale."
+    meldung "  Protokoll dieser Installation: $CME_LOG"
+}
+
 NUR_ERLAUBT=(pruefe_system pruefe_ressourcen pruefe_ports waehle_version schreibe_env einmal_passwort freies_netz
-             host_ip env_wert version_schreiben compose_holen traefik_holen einmal_passwort_ablegen docker_installieren hilfsprogramme)
+             host_ip env_wert version_schreiben compose_holen traefik_holen einmal_passwort_ablegen docker_installieren hilfsprogramme
+             wg_schluessel standort_compose_adresse standort_koppeln)
 
 if [ "${1:-}" = --nur ]; then
     f=${2:-}
@@ -686,4 +988,8 @@ if [ "${1:-}" = --nur ]; then
     done
     fehler "Unbekannte Funktion: $f"
 fi
-main "$@"
+if [ "$STANDORT_MODUS" = 1 ]; then
+    standort_main "$@"
+else
+    main "$@"
+fi
