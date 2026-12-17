@@ -118,8 +118,47 @@ def test_gelesen_alle_geraete():
 
 def test_ziele():
     j = c.get("/client/v1/chat/ziele?ext=21", headers=H).get_json()
-    check(j["ok"] and j["ziele"] == [{"nummer": "22", "name": "Bert"}, {"nummer": "23", "name": "Cora"}],
+    check(j["ok"] and j["ziele"] == [{"nummer": "22", "anzeige": "22", "name": "Bert"},
+                                     {"nummer": "23", "anzeige": "23", "name": "Cora"}],
           f"nur Nummern mit App, ohne eigene {j}")
+
+
+def test_lange_nummern():
+    """Mit CME ist ext die volle DN (+49…): Server vergleicht und liefert die letzten 8 Ziffern, Feld ich"""
+    lang = [{"number": "+4961874191283", "name": "Lang A"}, {"number": "+4961874191284", "name": "Lang B"}]
+    NUMMERN.extend(lang)
+    DB.put("cme-phoneapp-mobile", {**MOB, "MOBA": {"number": "+4961874191283", "art": "app"},
+                                   "MOBB": {"number": "+4961874191284", "art": "app"}})
+    try:
+        z = c.get("/client/v1/chat/ziele?ext=%2B4961874191283", headers=H).get_json()["ziele"]
+        b = [x for x in z if x["name"] == "Lang B"]
+        check(b == [{"nummer": "74191284", "anzeige": "+4961874191284", "name": "Lang B"}], f"ziele normalisiert {z}")
+        check(not any(x["name"] == "Lang A" for x in z), "eigene Nummer fehlt in ziele")
+        r = senden("+4961874191283", "0049 6187 4191284", "Hallo lang", device="MOBLANG1")
+        j = r.get_json()
+        check(r.status_code == 200 and j["ich"] == "74191283", f"POST liefert ich {j}")
+        m = j["nachricht"]
+        check(m["von"] == j["ich"] and m["an"] == b[0]["nummer"], "von/an in derselben Form wie ich und ziele")
+        e = c.get("/client/v1/chat?ext=%2B4961874191284&seit=0", headers=H).get_json()
+        check(e["ich"] == "74191284", "GET liefert ich")
+        n = [x for x in e["nachrichten"] if x["id"] == m["id"]]
+        check(n and n[0]["an"] == e["ich"] and e["namen"].get(n[0]["von"]) == "Lang A", "Empfänger erkennt sich, Name")
+        r = c.post("/client/v1/chat/gelesen", json={"ext": "+4961874191284", "mit": n[0]["von"], "bis": m["id"]},
+                   headers=H)
+        check(r.status_code == 200, "gelesen mit normalisierter Nummer")
+        a = c.get("/client/v1/chat?ext=%2B4961874191283&seit=0", headers=H).get_json()
+        check(next(x for x in a["nachrichten"] if x["id"] == m["id"])["gelesen"], "Absender sieht gelesen")
+    finally:
+        del NUMMERN[-2:]
+        DB.put("cme-phoneapp-mobile", MOB)
+
+
+def test_riesige_zahlen():
+    r = c.get("/client/v1/chat?ext=21&seit=" + "9" * 30, headers=H)
+    check(r.status_code == 400 and r.get_json()["error"] == "seit ungültig.", f"seit zu groß -> 400 ({r.status_code})")
+    r = c.post("/client/v1/chat/gelesen", json={"ext": "21", "mit": "22", "bis": 10 ** 30}, headers=H)
+    check(r.status_code == 400 and r.get_json()["error"] == "bis ungültig.", f"bis zu groß -> 400 ({r.status_code})")
+    check(c.get("/client/v1/chat?ext=21&seit=" + str(2 ** 63 - 1), headers=H).status_code == 200, "Grenze geht")
 
 
 def test_push_inhalt():

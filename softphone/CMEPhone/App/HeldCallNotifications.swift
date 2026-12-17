@@ -150,7 +150,7 @@ extension HeldCallNotifications: UNUserNotificationCenterDelegate {
         }
         if notification.request.content.categoryIdentifier == Self.chatCategory {
             // Eine Nachricht darf nie die Audio-Sitzung anfassen: nur Anzeige, Ton nur ohne Gespräch
-            let von = (info["chat"] as? [String: Any])?["von"] as? String ?? ""
+            let von = ChatModell.normal((info["chat"] as? [String: Any])?["von"] as? String ?? "")
             let box = HandlerBox(completionHandler)
             Task { @MainActor in
                 let chat = ChatModell.shared

@@ -14,6 +14,18 @@ namespace chat {
 
 constexpr int kMaxZeichen = 2000;
 
+// Wie praesenz.normal in cme-web: nur Ziffern, davon die letzten 8. Der Server speichert und liefert Nummern in
+// dieser Form (Nachrichten, namen, ziele[].nummer, ich); mit CME ist die eigene Nummer aber die volle DN (+49…).
+// Verglichen wird deshalb immer nur diese Form.
+inline std::string Normal(const std::string &nr)
+{
+	std::string z;
+	for (char c : nr)
+		if (c >= '0' && c <= '9')
+			z += c;
+	return z.size() > 8 ? z.substr(z.size() - 8) : z;
+}
+
 struct Nachricht {
 	long long id = 0;
 	std::string von, an, text;
@@ -37,6 +49,7 @@ inline const char *StatusMarke(Status s)   // UTF-8
 }
 
 struct Seite {
+	std::string ich;   // eigene Nummer laut Server (normalisiert), leer bei älterem cme-web
 	long long stand = 0;
 	bool mehr = false;
 	std::vector<Nachricht> nachrichten;
@@ -44,8 +57,10 @@ struct Seite {
 };
 
 struct Ziel {
-	std::string nummer, name;
-	std::string anzeige() const { return name.empty() ? nummer : name; }
+	std::string nummer, name;   // nummer = Kennung wie in den Nachrichten (normalisiert)
+	std::string rufnummer;      // zum Anzeigen (Feld „anzeige“ des Servers), leer = nummer
+	const std::string &angezeigteNummer() const { return rufnummer.empty() ? nummer : rufnummer; }
+	std::string anzeige() const { return name.empty() ? angezeigteNummer() : name; }
 };
 
 // Textlänge wie der Server (Python len): Unicode-Scalars, nicht Grapheme. Zählt jedes Byte, das kein
@@ -97,8 +112,8 @@ inline Nachricht ParseNachricht(const Json &e)
 {
 	Nachricht m;
 	m.id = e["id"].i(0);
-	m.von = e["von"].s();
-	m.an = e["an"].s();
+	m.von = Normal(e["von"].s());
+	m.an = Normal(e["an"].s());
 	m.text = e["text"].s();
 	m.zeit = e["zeit"].type == Json::Number ? e["zeit"].num : 0;
 	m.zugestellt = e["zugestellt"].type == Json::Number;
@@ -113,6 +128,7 @@ inline bool ParseSeite(const std::string &text, Seite &out)
 	if (!Json::parse(text, j) || j.type != Json::Object || !j.has("stand") || j["nachrichten"].type != Json::Array)
 		return false;
 	Seite s;
+	s.ich = Normal(j["ich"].s());
 	s.stand = j["stand"].i(0);
 	s.mehr = j["mehr"].truthy();
 	for (const Json &e : j["nachrichten"].arr) {
@@ -122,7 +138,7 @@ inline bool ParseSeite(const std::string &text, Seite &out)
 	}
 	if (j["namen"].type == Json::Object)
 		for (const auto &kv : j["namen"].obj)
-			s.namen[kv.first] = kv.second.s();
+			s.namen[Normal(kv.first)] = kv.second.s();
 	out = s;
 	return true;
 }
@@ -146,7 +162,7 @@ inline bool ParseZiele(const std::string &text, std::vector<Ziel> &out)
 		return false;
 	std::vector<Ziel> z;
 	for (const Json &e : j["ziele"].arr) {
-		Ziel x{ e["nummer"].s(), e["name"].s() };
+		Ziel x{ Normal(e["nummer"].s()), e["name"].s(), e["anzeige"].s() };
 		if (!x.nummer.empty())
 			z.push_back(x);
 	}
@@ -167,9 +183,10 @@ inline std::string GelesenJson(const std::string &ext, const std::string &mit, l
 
 struct Unterhaltung {
 	std::string nummer, name;
+	std::string rufnummer;   // zum Anzeigen, leer = nummer
 	Nachricht letzte;
 	int ungelesen = 0;
-	std::string anzeige() const { return name.empty() ? nummer : name; }
+	std::string anzeige() const { return !name.empty() ? name : (rufnummer.empty() ? nummer : rufnummer); }
 };
 
 struct Ergebnis {   // eines Abrufs einer Seite (vom HTTP-Teil gefüllt)
@@ -192,7 +209,8 @@ inline bool SeitenAbrufen(const SeitenHolen &holen, long long seit, std::vector<
 		}
 		bool vorwaerts = r.seite.stand > seit;
 		bool mehr = r.seite.mehr;
-		seit = std::max(seit, r.seite.stand);
+		// Stand des Servers übernehmen, auch wenn er kleiner ist (zurückgespielte cme-chat.db), wie Chat.swift
+		seit = r.seite.stand;
 		seiten.push_back(std::move(r.seite));
 		if (!mehr)
 			break;
@@ -207,13 +225,15 @@ inline bool SeitenAbrufen(const SeitenHolen &holen, long long seit, std::vector<
 
 class Modell {
 public:
-	// Eigene Nummer; bei einem Wechsel gilt alles Gespeicherte nicht mehr
+	// Eigene Nummer (Einstellung, auch +49…); gespeichert normalisiert. Bei einem Wechsel gilt alles
+	// Gespeicherte nicht mehr.
 	void SetzeNummer(const std::string &nr)
 	{
-		if (nr == meine_)
+		std::string n = Normal(nr);
+		if (n == meine_)
 			return;
 		Zuruecksetzen();
-		meine_ = nr;
+		meine_ = n;
 	}
 	void Zuruecksetzen()
 	{
@@ -244,7 +264,9 @@ public:
 		}
 		for (const auto &kv : s.namen)
 			namen_[kv.first] = kv.second;
-		stand_ = std::max(stand_, s.stand);
+		if (!s.ich.empty())
+			meine_ = s.ich;   // eigene Nummer, wie der Server sie vergleicht
+		stand_ = s.stand;   // Stand des Servers, auch kleiner (zurückgespielte Datenbank): dann holt der nächste Abruf ab dort
 	}
 
 	// Holt alles seit dem letzten Stand seitenweise und übernimmt jede erfolgreiche Seite sofort. false bei
@@ -267,8 +289,9 @@ public:
 	void SetzeZiele(const std::vector<Ziel> &z) { ziele_ = z; }
 	const std::vector<Ziel> &ziele() const { return ziele_; }
 
-	std::string Name(const std::string &nr) const
+	std::string Name(const std::string &roh) const
 	{
+		std::string nr = Normal(roh);
 		auto it = namen_.find(nr);
 		if (it != namen_.end() && !it->second.empty())
 			return it->second;
@@ -300,6 +323,7 @@ public:
 			if (u.nummer.empty()) {
 				u.nummer = g;
 				u.name = Name(g);
+				u.rufnummer = Rufnummer(g);
 			}
 			if (m.id >= u.letzte.id)
 				u.letzte = m;
@@ -313,9 +337,20 @@ public:
 		return v;
 	}
 
-	// aufsteigend nach id
-	std::vector<Nachricht> Verlauf(const std::string &mit) const
+	// Rufnummer zum Anzeigen (aus den Zielen, sonst die Kennung)
+	std::string Rufnummer(const std::string &roh) const
 	{
+		std::string nr = Normal(roh);
+		for (const Ziel &z : ziele_)
+			if (z.nummer == nr)
+				return z.angezeigteNummer();
+		return nr;
+	}
+
+	// aufsteigend nach id
+	std::vector<Nachricht> Verlauf(const std::string &roh) const
+	{
+		std::string mit = Normal(roh);
 		std::vector<Nachricht> v;
 		for (const auto &kv : nach_)
 			if (Gegenueber(kv.second) == mit)
@@ -324,8 +359,9 @@ public:
 	}
 
 	// Höchste ungelesene eingegangene id von `mit`, 0 = nichts zu melden
-	long long OffenBis(const std::string &mit) const
+	long long OffenBis(const std::string &roh) const
 	{
+		std::string mit = Normal(roh);
 		long long bis = 0;
 		for (const auto &kv : nach_)
 			if (kv.second.von == mit && Ungelesen(kv.second))
@@ -334,8 +370,9 @@ public:
 	}
 
 	// Erst nach Bestätigung des Servers aufrufen: alles von `mit` bis `bis` ist gelesen (und damit zugestellt)
-	void GelesenBestaetigt(const std::string &mit, long long bis)
+	void GelesenBestaetigt(const std::string &roh, long long bis)
 	{
+		std::string mit = Normal(roh);
 		for (auto &kv : nach_) {
 			Nachricht &m = kv.second;
 			if (m.id <= bis && m.von == mit && m.an == meine_ && !m.gelesen) {

@@ -79,7 +79,7 @@ std::string ZeitText(double z)
 std::string AnzeigeName(const std::string &nr)
 {
 	std::string n = g_m.Name(nr);
-	return n.empty() ? nr : n;
+	return n.empty() ? g_m.Rufnummer(nr) : n;
 }
 
 // Eingegebener Text, wie er gesendet würde: Zeilenenden vereinheitlicht, außen zugeschnitten
@@ -173,7 +173,7 @@ void FuelleVerlauf()
 	if (!g_verlauf)
 		return;
 	std::wstring kopf = g_offen.empty() ? L"Keine Unterhaltung ausgewählt"
-	                                    : W(AnzeigeName(g_offen) + (g_m.Name(g_offen).empty() ? "" : " · " + g_offen));
+	                                    : W(AnzeigeName(g_offen) + (g_m.Name(g_offen).empty() ? "" : " · " + g_m.Rufnummer(g_offen)));
 	SetWindowTextW(g_kopf, kopf.c_str());
 	std::vector<Nachricht> v = g_m.Verlauf(g_offen);
 	if (v.size() > 500)
@@ -381,8 +381,9 @@ void ZieleLaden()
 
 // --- Auswählen, Senden ---
 
-void Oeffnen(const std::string &nr)
+void Oeffnen(const std::string &roh)
 {
+	std::string nr = chat::Normal(roh);   // Unterhaltungen tragen die normalisierte Nummer (letzte 8 Ziffern)
 	if (nr.empty() || nr == g_offen)
 		return;
 	g_offen = nr;
@@ -443,7 +444,7 @@ void NeueNachricht()
 	std::vector<Ziel> z = g_m.ziele();   // Kopie: das Menü lässt Nachrichten durch
 	HMENU m = CreatePopupMenu();
 	for (size_t i = 0; i < z.size(); i++) {
-		std::string t = z[i].name.empty() ? z[i].nummer : z[i].name + "  (" + z[i].nummer + ")";
+		std::string t = z[i].name.empty() ? z[i].angezeigteNummer() : z[i].name + "  (" + z[i].angezeigteNummer() + ")";
 		AppendMenuW(m, MF_STRING, CMD_ZIEL_BASE + (UINT)i, W(t).c_str());
 	}
 	RECT rc{};
@@ -603,7 +604,7 @@ void ChatLaden()
 	Settings st = SettingsCopy();
 	if (!st.hasCmeWeb() || st.extensionNumber.empty())
 		return;
-	if (g_m.nummer() != st.extensionNumber) {   // andere Nummer: alles Gespeicherte gilt nicht mehr
+	if (g_m.nummer() != chat::Normal(st.extensionNumber)) {   // andere Nummer: alles Gespeicherte gilt nicht mehr
 		Zuruecksetzen();
 		g_m.SetzeNummer(st.extensionNumber);
 	}

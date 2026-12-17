@@ -8,7 +8,7 @@ struct ChatBereich: View {
     /// Aus Kollegenliste oder Anrufliste direkt in die Unterhaltung springen
     @MainActor static func oeffnen(_ nummer: String) {
         UserDefaults.standard.set("chat", forKey: "menuPanelList")
-        ChatModell.shared.offen = nummer
+        ChatModell.shared.oeffnen(nummer)
     }
 
     var body: some View {
@@ -100,7 +100,7 @@ private struct ZielAuswahl: View {
                                 HStack {
                                     Text(z.anzeigename).lineLimit(1)
                                     Spacer()
-                                    Text(z.nummer).font(.caption).foregroundStyle(.secondary)
+                                    Text(z.anzeige).font(.caption).foregroundStyle(.secondary)
                                 }
                                 .padding(.horizontal, 14).frame(height: 32).contentShape(Rectangle())
                             }
@@ -133,7 +133,8 @@ private struct UnterhaltungAnsicht: View {
                     .buttonStyle(.borderless).font(.caption)
                 Spacer()
                 let n = chat.name(von: nummer)
-                Text(n.isEmpty ? nummer : "\(n) · \(nummer)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                let r = chat.anzeige(von: nummer)
+                Text(n.isEmpty ? r : "\(n) · \(r)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             .padding(.horizontal, 14)
             ScrollViewReader { proxy in

@@ -11,7 +11,9 @@ final class ChatNavigation: ObservableObject {
     /// /client/v1/info wahr). ContentView löscht sie, sobald auf den Tab gewechselt wurde.
     @Published private(set) var ausstehend: String?
 
-    func oeffnen(_ nummer: String) {
+    func oeffnen(_ roh: String) {
+        let nummer = ChatModell.normal(roh)   // +49…/0049… aus Kollegen, Anrufliste, Mitteilung
+        guard !nummer.isEmpty else { return }
         ChatModell.shared.offen = nummer
         ausstehend = nummer
         anforderungen += 1
@@ -151,7 +153,7 @@ private struct ZielAuswahl: View {
                             HStack {
                                 Text(z.anzeigename).lineLimit(1)
                                 Spacer()
-                                Text(z.nummer).font(.caption).foregroundStyle(.secondary)
+                                Text(z.anzeige).font(.caption).foregroundStyle(.secondary)
                             }
                         }
                         .foregroundStyle(.primary)
@@ -180,7 +182,7 @@ private struct UnterhaltungAnsicht: View {
     }
     private var titel: String {
         let n = chat.name(von: nummer)
-        return n.isEmpty ? nummer : n
+        return n.isEmpty ? chat.anzeige(von: nummer) : n
     }
 
     var body: some View {

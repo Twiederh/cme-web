@@ -90,7 +90,7 @@ final class LobbyWatcher: NSObject {
         let chat = ChatModell.shared
         for m in neu {
             if chat.aktiv, chat.offen == m.von { chat.gelesen(mit: m.von); continue }
-            let name = chat.name(von: m.von).isEmpty ? m.von : chat.name(von: m.von)
+            let name = chat.name(von: m.von).isEmpty ? chat.anzeige(von: m.von) : chat.name(von: m.von)
             let text = m.text.count <= 100 ? m.text : String(m.text.prefix(100)) + "…"
             SIPManager.shared.log("Chat: neue Nachricht von \(m.von)")
             if ToastController.shared.imGespraech {
@@ -133,7 +133,7 @@ extension LobbyWatcher: UNUserNotificationCenterDelegate {
         if let nr = response.notification.request.content.userInfo["chat"] as? String {
             Task { @MainActor in
                 UserDefaults.standard.set("chat", forKey: "menuPanelList")
-                ChatModell.shared.offen = nr
+                ChatModell.shared.oeffnen(nr)
                 StatusBarController.shared.show()
             }
             completionHandler()
