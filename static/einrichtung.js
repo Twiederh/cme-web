@@ -256,18 +256,16 @@ async function api(path, opts = {}) {
   // und erkennt sie an der Adresse (identify), Codecs und DTMF wie waehlplan.pjsip
   function gegenstelle(D, l) {
     const ip = D.host_ip || "<IP dieser Anlage>";
-    const nummern = l ? D.rufnummern.filter(r => r.leitung === l.id).map(r => r.e164) : [];
-    const beispiel = (nummern.length ? nummern : ["+49…"]).map((n, i) =>
-      `dial-peer voice ${100 + i} voip\n destination-pattern ${n}\n session protocol sipv2\n session target ipv4:${ip}:5080\n` +
-      ` session transport udp\n codec g711alaw\n dtmf-relay rtp-nte\n no vad`).join("\n!\n");
+    const beispiel = `dial-peer voice <Nummer> voip\n destination-pattern <Rufnummern dieser Anlage>\n session protocol sipv2\n` +
+      ` session target ipv4:${ip}:5080\n session transport udp`;
     return `<div class="hint"><b>Auf der anderen TK-Anlage eintragen</b>
       <ul style="margin:6px 0 6px 18px;padding:0">
         <li>Gegenstelle <b>${esc(ip)}</b>, Port <b>5080</b>, <b>UDP</b>, ohne Anmeldung. Diese Anlage erkennt die andere an ihrer Adresse${l ? ` (${esc(l.host)})` : ""}.</li>
-        <li>Anrufe hierher an ${nummern.length ? nummern.map(n => `<b>${esc(n)}</b>`).join(", ") : "die Rufnummern dieser Anlage"}, die Nummer in der Zieladresse (Request-URI), am besten mit Landesvorwahl.${nummern.length ? "" : " Die Rufnummern legen Sie im nächsten Schritt an."}</li>
-        <li>Anrufe von hier kommen von ${esc(ip)} und gehen an Server und Port oben; die andere Anlage muss sie annehmen.</li>
-        <li>Codecs G.722, G.711 (a-law, µ-law); Tasten (DTMF) nach RFC 2833.</li>
+        <li>Anrufe hierher an die Rufnummern, die in dieser Anlage angelegt sind (Schritt „Nummern und Benutzer“), mit der Nummer in der Zieladresse (Request-URI).</li>
+        <li>Anrufe von hier kommen von ${esc(ip)}; die andere Anlage muss sie annehmen.</li>
+        <li>Codecs G.722 oder G.711; Tasten (DTMF) nach RFC 2833.</li>
       </ul>
-      Bei der Cisco CME zum Beispiel (der Dial-Peer macht die Adresse zugleich vertrauenswürdig):
+      Bei der Cisco CME zum Beispiel ein Dial-Peer (er macht die Adresse zugleich vertrauenswürdig):
       <pre style="margin:6px 0 0;white-space:pre-wrap">${esc(beispiel)}</pre></div>`;
   }
 
