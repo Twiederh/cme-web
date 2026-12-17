@@ -6,6 +6,7 @@ struct ContentView: View {
     private enum Reiter { case telefon, kollegen }
     @State private var reiter = Reiter.telefon
     @Environment(\.scenePhase) private var scenePhase
+    @EnvironmentObject private var sip: SIPManager
 
     var body: some View {
         TabView(selection: $reiter) {
@@ -17,6 +18,10 @@ struct ContentView: View {
                 .tabItem { Label("Kollegen", systemImage: "person.2") }
                 .tag(Reiter.kollegen)
         }
+        // Gesprächssteuerung (Karte, Video-Vollbild) hängt nur im Tab Telefon: bei jedem Gespräch dorthin wechseln,
+        // auch wenn die App schon mit laufendem Gespräch startet (CallKit-Annehmen)
+        .onChange(of: sip.calls.first?.id) { _, id in if id != nil { reiter = .telefon } }
+        .onAppear { if sip.calls.first != nil { reiter = .telefon } }
     }
 }
 

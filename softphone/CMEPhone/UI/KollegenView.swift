@@ -140,7 +140,7 @@ private struct KollegenEinstellungen: View {
                         if let u = benutzerseite() { UIApplication.shared.open(u) }
                     }
                 } footer: {
-                    Text("Im Termin zeigt anderen nur „bis HH:MM“, keine Einzelheiten.")
+                    Text("Im Termin zeigt anderen nur „bis HH:MM“, keine Einzelheiten. Nur im Heimnetz oder über VPN erreichbar.")
                 }
             }
             .navigationTitle("Kollegen")
