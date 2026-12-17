@@ -139,10 +139,15 @@ async function api(path, opts = {}) {
         <div class="row">${auswahl("art", "Ich habe", [["eigen", "Einen eigenen Namen"], ["duckdns", "DuckDNS"], ["ipv64", "IPv64"]], "eigen")}
           ${feld("name", "Name der Anlage im Internet", (st.domains || [])[0] || "", 'required placeholder="telefon.example.de" autocapitalize="none" spellcheck="false"')}</div>
         <div id="teil-eigen">
-          ${A.http_moeglich ? `<div class="hint">Die Prüfung läuft über Port 80: Der Name muss auf diese Anlage zeigen, und Port 80 muss von außen ankommen.</div>`
-            : `<div class="row">${auswahl("provider", "DNS-Anbieter", dns.map(([k, p]) => [k, p.name]), prov)}<div></div></div>
-               <div><label>Zugangsdaten (NAME=Wert, eine Zeile je Variable)</label>
-                 <textarea name="env" class="mono" rows="3" spellcheck="false">${esc(st.env || vorlage(prov))}</textarea></div>`}
+          ${A.http_moeglich ? `<div class="row">${auswahl("pruefung", "Prüfung", [["http", "Über Port 80 (HTTP)"], ["dns", "Über den DNS-Anbieter"]],
+              st.methode === "dns" && (st.env || c) ? "dns" : "http")}<div></div></div>
+            <div class="hint" id="teil-http">Die Prüfung läuft über Port 80: Der Name muss auf diese Anlage zeigen, und Port 80 muss von außen ankommen.</div>` : ""}
+          <div id="teil-dns">
+            <div class="hint">Die Prüfung läuft über einen TXT-Eintrag beim DNS-Anbieter (lego); Port 80 ist dafür nicht nötig.</div>
+            <div class="row">${auswahl("provider", "DNS-Anbieter", dns.map(([k, p]) => [k, p.name]), prov)}<div></div></div>
+            <div><label>Zugangsdaten (NAME=Wert, eine Zeile je Variable)</label>
+              <textarea name="env" class="mono" rows="3" spellcheck="false" style="width:100%">${esc(st.env || vorlage(prov))}</textarea></div>
+          </div>
         </div>
         <div id="teil-duckdns" hidden>${feld("duckdns", "DuckDNS-Token", "", 'type="password" autocomplete="new-password"')}</div>
         <div id="teil-ipv64" hidden>${feld("ipv64", "IPv64-API-Schlüssel", "", 'type="password" autocomplete="new-password"')}</div>
@@ -152,9 +157,13 @@ async function api(path, opts = {}) {
         <div id="dns-out"></div><div class="msg" id="name-msg"></div><div id="acme-out"></div></form>`;
     const f = $("#f-name", el);
     const zeige = () => { const a = f.elements.art.value;
-      ["eigen", "duckdns", "ipv64"].forEach(k => { $(`#teil-${k}`, el).hidden = k !== a; }); };
+      ["eigen", "duckdns", "ipv64"].forEach(k => { $(`#teil-${k}`, el).hidden = k !== a; });
+      const http = !!f.elements.pruefung && f.elements.pruefung.value === "http";
+      $("#teil-dns", el).hidden = http;
+      if (f.elements.pruefung) $("#teil-http", el).hidden = !http; };
     f.elements.art.addEventListener("change", zeige);
-    if (f.elements.provider) f.elements.provider.addEventListener("change", () => {
+    if (f.elements.pruefung) f.elements.pruefung.addEventListener("change", zeige);
+    f.elements.provider.addEventListener("change", () => {
       f.elements.env.value = f.elements.provider.value === st.provider && st.env ? st.env : vorlage(f.elements.provider.value); });
     $("#pruefen", el).addEventListener("click", async () => {
       const out = $("#dns-out", el), name = f.elements.name.value.trim();
@@ -172,7 +181,7 @@ async function api(path, opts = {}) {
       let methode = "dns", provider = "", env = "";
       if (art === "duckdns") { provider = "duckdns"; env = "DUCKDNS_TOKEN=" + f.elements.duckdns.value.trim(); }
       else if (art === "ipv64") { provider = "ipv64"; env = "IPV64_API_KEY=" + f.elements.ipv64.value.trim(); }
-      else if (A.http_moeglich) methode = "http";
+      else if (f.elements.pruefung && f.elements.pruefung.value === "http") methode = "http";
       else { provider = f.elements.provider.value; env = f.elements.env.value; }
       meldung(m, true, "Wird gespeichert …");
       const s = await senden("/api/acme", "POST", { domains: name, methode, provider, env, email: f.elements.email.value.trim(),
