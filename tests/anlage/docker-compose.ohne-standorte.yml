@@ -1,0 +1,13 @@
+# Testanlage ohne Standorte (OHNE_STANDORTE=1 tests/anlage/los.sh): Kamailio und rtpengine wie eine Installation
+# ohne Standort-Proxy (STANDORTE leer, kein WITH_STANDORTE, kein Socket und keine Schnittstelle im Tunnel), der
+# Dienst wg ruht. Die Abläufe P brauchen den Tunnel und fallen weg.
+services:
+  anlage-kamailio:
+    environment:
+      STANDORTE: ""
+  anlage-rtpengine:
+    environment:
+      STANDORTE: ""
+  wg:
+    environment:
+      STANDORTE: ""

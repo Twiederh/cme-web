@@ -190,8 +190,8 @@ import tempfile
 
 TMP = Path(tempfile.mkdtemp())
 (TMP / "bin").mkdir()
-# Attrappe für "ip": meldet 10.99.0.1 an cme-wg nur, wenn ADRESSE_DA=1
-(TMP / "bin/ip").write_text('#!/bin/sh\n[ "$ADRESSE_DA" = 1 ] && echo "9: cme-wg    inet 10.99.0.1/24 scope global cme-wg"\nexit 0\n')
+# Attrappe für "ip": meldet ADRESSE (Standard 10.99.0.1) an cme-wg nur, wenn ADRESSE_DA=1
+(TMP / "bin/ip").write_text('#!/bin/sh\n[ "$ADRESSE_DA" = 1 ] && echo "9: cme-wg    inet ${ADRESSE:-10.99.0.1}/24 scope global cme-wg"\nexit 0\n')
 (TMP / "bin/ip").chmod(0o755)
 
 
@@ -219,8 +219,11 @@ assert "#!define WITH_ASTERISK" not in cme
 spaet = erzeugen(ANLAGE="asterisk", STANDORTE="1", ADRESSE_DA="0")
 assert "#!define WITH_STANDORTE" not in spaet and "listen=tcp:10.99.0.1:5060" not in spaet
 # anderes Netz
-andere = erzeugen(ANLAGE="asterisk", STANDORTE="1", WG_NETZ="10.98.7", ADRESSE_DA="1")
-assert "listen=tcp:10.98.7.1:5060" not in andere   # Attrappe meldet nur 10.99.0.1
+andere = erzeugen(ANLAGE="asterisk", STANDORTE="1", WG_NETZ="10.98.7", ADRESSE_DA="1", ADRESSE="10.98.7.1")
+assert "listen=tcp:10.98.7.1:5060" in andere and "#!define WITH_STANDORTE" in andere
+assert "10\\.98\\.7\\." in andere and "10.99.0" not in andere
+falsch = erzeugen(ANLAGE="asterisk", STANDORTE="1", WG_NETZ="10.98.7", ADRESSE_DA="1")   # nur 10.99.0.1 da
+assert "listen=tcp:10.98.7.1:5060" not in falsch and "#!define WITH_STANDORTE" not in falsch
 # ungültiges Netz: Abbruch
 r = subprocess.run(["sh", str(ROOT / "kamailio/entrypoint.sh"), "erzeugen"], capture_output=True, text=True,
                    env={"PATH": os.environ["PATH"], "HOST_IP": "1.2.3.4", "CME_IP": "1.2.3.5", "ANLAGE": "asterisk",
@@ -255,18 +258,43 @@ for gesetzt in ({"WITH_ASTERISK", "WITH_STANDORTE"}, {"WITH_ASTERISK", "WITH_STA
     assert '$Ri == "${WG_IP}"' in ga and "${WG_NETZ_RE}" in ga
     assert 'remove_hf("X-CME-Quelle");' in ga and 'remove_hf("X-CME-Leitung");' in ga
     assert 'sl_send_reply("403", "Standort unbekannt");' in ga
+    # Tunnel-Socket nur aus dem Tunnelnetz; Anfragen aus dem Tunnel ohne Quelle (außer Leitung, Dialog, ACK/CANCEL,
+    # OPTIONS an Kamailio) abgelehnt
+    assert '$Ri == "${WG_IP}" && !($si =~ "^${WG_NETZ_RE}[0-9]+$")' in ga and 'sl_send_reply("403", "Nur aus dem Tunnel");' in ga
+    assert '$var(quelle) != 1 && $var(leitung) == "" && !has_totag()' in ga and 'sl_send_reply("403", "Quelle fehlt");' in ga
+    # gleiche LAN-Adressen an zwei Standorten: Standort vor der Geräteadresse, Rohadresse getrennt
+    assert '$var(gadr) = "st" + $var(standort) + "/" + $var(qadr);' in ga
+    assert '$var(gip) = "st" + $var(standort) + "/" + $var(qip);' in ga
+    sel = "\n".join(r["route[SELBST]"])
+    assert "$var(za) = $var(zpre) + $var(za);" in sel
+    tz = r["route[TUNNEL_ZIEL]"]
+    assert tz.index('$var(zpre) = "";') < tz.index("if (!($(var(ziel){uri.host}) =~ \"^${WG_NETZ_RE}[0-9]+$\")) return;")
+    assert "route(ST_PRAEFIX);" in tz
+    sp = "\n".join(r["route[ST_PRAEFIX]"])
+    assert '$var(zpre) = "st" + $sht(standort=>$var(tk)) + "/";' in sp
+    assert "route(PATH_PRAEFIX);" in r["route[ANDERE]"] and "route(PATH_PRAEFIX);" in r["route[PUSH_CANCEL]"]
+    assert "route(PATH_PRAEFIX);" in r["route[PUSH]"]
+    assert any("$var(zpre) + $(var(addr){uri.host}) == $var(pc_keep)" in z for z in r["route[PUSH_CANCEL]"])
+    otp = "\n".join(r["onreply_route[TO_APP]"])
+    assert "$var(gip) = $var(zpre) + $(var(q){s.select,0,:});" in otp and "$var(gip) = $var(zpre) + $(ct{nameaddr.uri}{uri.host});" in otp
+    assert any("$var(za) = $var(zpre) + $(var(ziel){uri.host})" in z for z in r["branch_route[TO_TELEFON]"])
+    assert "$var(za) = $var(zpre) + $var(za);" in r["branch_route[TO_APP]"]
+    assert '$avp(RECEIVED) = "sip:" + $var(qadr);' in r["route[REGISTER]"]
+    # abgelehnte/abgebrochene Anrufe an Geräte: rtpengine-Sitzung freigeben (sonst laufen die Ports voll)
+    fa = r["failure_route[TO_APP]"]
+    assert fa.index("rtpengine_delete();") < fa.index("if (t_is_canceled()) {")
     # alle Stellen aus Spec 5.1 mit der Geräteadresse
     reg = r["route[REGISTER]"]
     assert "$sht(adr=>$(au{s.tolower})) = $var(gadr);" in reg
     assert "$sht(adr=>$(var(geraet){s.tolower})) = $var(gadr);" in r["route[FROM_APP]"]
-    assert any("X-CME-Source: \" + $var(gip)" in z for z in reg)
+    assert any("X-CME-Source: \" + $var(qip)" in z for z in reg)
     assert "$sht(halt=>$ci) = $var(gadr);" in r["route[WITHINDLG]"]
     assert r["onreply_route[TO_APP]"].count("$var(pc_keep) = $var(gip);") == 2
     assert not any("$si" in z and ("adr=>" in z or "halt=>" in z or "pc_keep" in z or "xo=>" in z)
                    for n, inhalt in r.items() for z in inhalt if n != "route[CME_TO_EXT]"), "noch $si"
     # Bereinigung: Tunneladressen nie als Gerät, gleiche private Adresse nur über denselben Weg
     treg = "\n".join(reg)
-    assert '$var(gip) =~ "^(10\\.|192\\.168\\.' in treg and "ulc(r=>path)" in treg
+    assert '$var(qip) =~ "^(10\\.|192\\.168\\.' in treg and "ulc(r=>path)" in treg
     # REGISTER: Path nur aus dem Tunnel, Quelle aus dem Tunnel Pflicht
     assert 'modparam("registrar", "use_path", 1)' in text and 'modparam("registrar", "path_mode", 2)' in text
     assert any('is_present_hf("Path")' in z for z in haupt + reg)

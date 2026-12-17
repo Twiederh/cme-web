@@ -32,6 +32,8 @@ WG_WARTET=0
 # hostname -I statt ip (iproute2 fehlt im Image)
 wg_da() { hostname -I 2>/dev/null | tr ' ' '\n' | grep -qx "$WG_IP"; }
 if [ "${STANDORTE:-}" = 1 ]; then
+  command -v hostname >/dev/null 2>&1 || {
+    echo "rtpengine: hostname fehlt im Image - Tunneladresse nicht prüfbar, STANDORTE=1 geht so nicht" >&2; exit 1; }
   WG_NETZ="${WG_NETZ:-10.99.0}"
   printf '%s\n' "$WG_NETZ" | grep -Eq '^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){2}$' || {
     echo "rtpengine: WG_NETZ=$WG_NETZ ungültig: genau drei Stellen 0–255, z. B. 10.99.0" >&2; exit 1; }

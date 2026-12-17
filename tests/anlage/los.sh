@@ -6,6 +6,8 @@
 #   OHNE_EXT=1 tests/anlage/los.sh S1 A1   Kamailio ohne Zugang von außen (kein WITH_EXT, wie eine Installation
 #                                  ohne Zertifikat), Abläufe D fallen weg. Ein voller Lauf fährt danach von selbst
 #                                  S1 S4 S12 A1 E1 in diesem Modus (OHNE_KURZ).
+#   OHNE_STANDORTE=1 tests/anlage/los.sh S1   Kamailio und rtpengine ohne Standorte (STANDORTE leer, Abläufe P fallen
+#                                  weg). Ein voller Lauf fährt danach von selbst OHNE_ST_KURZ in diesem Modus.
 #   PROJEKT=anlagetest-st NETZ=172.30.82 STANDORT_NETZ=172.30.83 tests/anlage/los.sh P0
 #                                  zweiter Lauf neben einem anderen: eigenes Compose-Projekt, eigene Images,
 #                                  eigene Netze und Protokolle (Standard anlagetest, 172.30.78, 172.30.81)
@@ -14,12 +16,14 @@ cd "$(dirname "$0")/../.." || exit 1
 # Protokolle je Modus: der angehängte Lauf ohne Zugang von außen überschreibt die des vollen Laufs nicht
 PROJEKT=${PROJEKT:-anlagetest} NETZ=${NETZ:-172.30.78} STANDORT_NETZ=${STANDORT_NETZ:-172.30.81}
 export PROJEKT NETZ STANDORT_NETZ HOST_IP="$NETZ.20" SIP_DOMAIN=anlage.test
-LOGS=/tmp/$PROJEKT${OHNE_EXT:+-ohne-ext}
+LOGS=/tmp/$PROJEKT${OHNE_EXT:+-ohne-ext}${OHNE_STANDORTE:+-ohne-standorte}
 export CME_WEB_USER=- CME_WEB_PASS=-      # verlangt die Compose-Datei, im Test ohne Anmeldung
 AMI_SECRET=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); export AMI_SECRET
 OHNE_KURZ="S1 S4 S12 A1 E1"
+# ohne Standorte: Klingeln, Halten, Übernehmen, *8, wie die Apps, Hinweis-Ruf, Leitung, Echotest, Adressen
+OHNE_ST_KURZ="S1 S3 S4 S8 S12 S27 A1 E1 D1"
 dc() { docker compose --project-directory . -p "$PROJEKT" -f docker-compose.anlage.yml -f tests/anlage/docker-compose.test.yml \
-  ${OHNE_EXT:+-f tests/anlage/docker-compose.ohne-ext.yml} "$@"; }
+  ${OHNE_EXT:+-f tests/anlage/docker-compose.ohne-ext.yml} ${OHNE_STANDORTE:+-f tests/anlage/docker-compose.ohne-standorte.yml} "$@"; }
 # Kamailio-Vorlage ohne CME mit und ohne WITH_EXT, mit und ohne Standorte (WITH_STANDORTE, Tunneladresse 10.99.0.1
 # im Prüfcontainer an lo): kamailio -c (Syntax, Module, Routen). Nicht in tests/run.sh, dessen Image hat kein
 # Kamailio; hier ist das Image der Testanlage schon gebaut.
@@ -71,7 +75,10 @@ tunnel_pruefen() {
     echo "handshake=$(wg show cme-wg latest-handshakes | awk "{print \$2}")"; } >/data/wg/.pruefung.tmp && mv /data/wg/.pruefung.tmp /data/wg/pruefung'
 }
 rcdatei=$(mktemp)
-{ dc run --rm -T ${OHNE_EXT:+-e OHNE_EXT=1} -e STANDORT=1 -e STANDORT_PUB="$STANDORT_PUB" test python -u szenarien.py "$@"; echo $? >"$rcdatei"; } | while IFS= read -r zeile; do
+# ohne Standorte: nichts koppeln (die Zentrale hat keinen Tunnel), Abläufe P fallen weg
+if [ "${OHNE_STANDORTE:-}" ]; then STANDORT_PUB=""; fi
+{ dc run --rm -T ${OHNE_EXT:+-e OHNE_EXT=1} ${OHNE_STANDORTE:+-e OHNE_STANDORTE=1} ${STANDORT_PUB:+-e STANDORT=1 -e STANDORT_PUB="$STANDORT_PUB"} \
+    test python -u szenarien.py "$@"; echo $? >"$rcdatei"; } | while IFS= read -r zeile; do
   case "$zeile" in
     NEUSTART) dc kill anlage-asterisk; dc start anlage-asterisk ;;
     NEUANLEGEN) dc rm -sf anlage-asterisk; dc up -d --no-deps anlage-asterisk ;;   # wie bei einem Deployment
@@ -101,15 +108,30 @@ if dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep "mandatory hea
 if [ "${OHNE_EXT:-}" ] && dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep "kamailio: von außen"; then
   echo "OHNE_EXT: Kamailio läuft trotzdem mit Zugang von außen"; rc=1
 fi
+# Standorte: im normalen Lauf mit Socket im Tunnel, ohne Standorte ohne (Kamailio und rtpengine)
+if [ "${OHNE_STANDORTE:-}" ]; then
+  if dc logs --no-color --no-log-prefix anlage-kamailio anlage-rtpengine 2>&1 | grep -E "Standorte über|listen=tcp:10\.99"; then
+    echo "OHNE_STANDORTE: Kamailio oder rtpengine laufen trotzdem mit Standorten"; rc=1
+  fi
+else
+  dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep -q "kamailio: Standorte über den Tunnel" || {
+    echo "Kamailio läuft ohne Standorte (WITH_STANDORTE fehlt)"; rc=1; }
+  dc logs --no-color --no-log-prefix anlage-rtpengine 2>&1 | grep -q "Standorte über" || {
+    echo "rtpengine läuft ohne Schnittstelle tunnel"; rc=1; }
+fi
 if [ "$rc" -ne 0 ]; then
   dc logs --no-color --timestamps > "$LOGS.log" 2>&1
   echo "Protokoll der Dienste: $LOGS.log"
 fi
 # Voller Lauf: danach eine Auswahl ohne Zugang von außen (Standard einer Installation ohne Zertifikat)
-if [ $# -eq 0 ] && [ -z "${OHNE_EXT:-}" ]; then
+if [ $# -eq 0 ] && [ -z "${OHNE_EXT:-}" ] && [ -z "${OHNE_STANDORTE:-}" ]; then
   echo "--- ohne Zugang von außen (OHNE_EXT=1): $OHNE_KURZ"
   weg
   # shellcheck disable=SC2086
   OHNE_EXT=1 sh "$SKRIPT" $OHNE_KURZ || rc=1
+  echo "--- ohne Standorte (OHNE_STANDORTE=1): $OHNE_ST_KURZ"
+  weg
+  # shellcheck disable=SC2086
+  OHNE_STANDORTE=1 sh "$SKRIPT" $OHNE_ST_KURZ || rc=1
 fi
 exit "$rc"

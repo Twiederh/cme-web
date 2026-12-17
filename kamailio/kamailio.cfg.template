@@ -502,7 +502,7 @@ route[REGISTER] {
 			sl_send_reply("403", "Quelle fehlt");
 			exit;
 		}
-		$avp(RECEIVED) = "sip:" + $var(gadr);
+		$avp(RECEIVED) = "sip:" + $var(qadr);
 		$sht(geraet_st=>$(au{s.tolower})) = $var(standort);
 	} else {
 		fix_nated_register();
@@ -560,9 +560,9 @@ route[REGISTER] {
 			if ($(ulc(r=>instance)[$var(i)]) =~ "$var(inst)") {
 				$var(same) = 1;
 #!ifdef WITH_ASTERISK
-			} else if ($var(gip) =~ "^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)") {
+			} else if ($var(qip) =~ "^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)") {
 				$var(rcv) = $(ulc(r=>received)[$var(i)]);
-				if ($(var(rcv){uri.host}) == $var(gip)) {
+				if ($(var(rcv){uri.host}) == $var(qip)) {
 					$var(same) = 1;
 				}
 #!ifdef WITH_STANDORTE
@@ -573,7 +573,7 @@ route[REGISTER] {
 				if ($var(pf) != $null && $var(pf) != "") {
 					$var(ph) = $(var(pf){nameaddr.uri}{uri.host});
 				}
-				if ($var(gip) =~ "^${WG_NETZ_RE}" || $var(ph) != $var(weg)) {
+				if ($var(qip) =~ "^${WG_NETZ_RE}" || $var(ph) != $var(weg)) {
 					$var(same) = 0;
 				}
 #!endif
@@ -613,7 +613,7 @@ route[REGISTER] {
 	$uac_req(turi) = "sip:cme-web@${HOST_IP}";
 #!ifdef WITH_ASTERISK
 	$uac_req(hdrs) = "Event: x-cme-app\r\nX-CME-Device: " + $au + "\r\nX-CME-Number: " + $tU
-		+ "\r\nX-CME-Expires: " + $var(exp) + "\r\nX-CME-Source: " + $var(gip) + "\r\nX-CME-UA: " + $ua + "\r\n";
+		+ "\r\nX-CME-Expires: " + $var(exp) + "\r\nX-CME-Source: " + $var(qip) + "\r\nX-CME-UA: " + $ua + "\r\n";
 #!ifdef WITH_STANDORTE
 	if ($var(tunnel) == 1) {
 		$uac_req(hdrs) = $uac_req(hdrs) + "X-CME-Standort: " + $var(standort) + "\r\n";
@@ -752,6 +752,9 @@ branch_route[TO_APP] {
 	}
 	if ($sht(hinweis=>$ci) != $null) {
 		$var(za) = $(var(ziel){uri.host}) + ":" + $(var(ziel){uri.port});
+#!ifdef WITH_STANDORTE
+		$var(za) = $var(zpre) + $var(za);
+#!endif
 		if ($ru =~ "pn-provider=|cme-srtp=1" || $var(za) == $sht(hinweis=>$ci)) {
 			drop;
 		}
@@ -806,11 +809,13 @@ onreply_route[TO_APP] {
 	$var(gip) = $si;
 #!ifdef WITH_STANDORTE
 	if ($Ri == "${WG_IP}" && $si =~ "^${WG_NETZ_RE}[0-9]+$") {
+		$var(ph) = $si;
+		route(ST_PRAEFIX);
 		$var(q) = $(hdr(X-CME-Quelle){s.trim});
 		if ($hdrc(X-CME-Quelle) == 1 && $var(q) =~ "^[0-9]{1,3}(\.[0-9]{1,3}){3}:[0-9]{1,5}$") {
-			$var(gip) = $(var(q){s.select,0,:});
+			$var(gip) = $var(zpre) + $(var(q){s.select,0,:});
 		} else if (is_present_hf("Contact")) {
-			$var(gip) = $(ct{nameaddr.uri}{uri.host});
+			$var(gip) = $var(zpre) + $(ct{nameaddr.uri}{uri.host});
 		}
 	}
 	remove_hf("X-CME-Quelle");
@@ -882,6 +887,13 @@ onreply_route[TO_APP] {
 }
 
 failure_route[TO_APP] {
+#!ifdef WITH_ASTERISK
+	# Kein Gerät hat angenommen (abgelehnt, besetzt, abgebrochen): Sitzung bei rtpengine freigeben. Ein reines Angebot
+	# ohne Antwort löscht rtpengine nie selbst (kein Zeitlimit); die Ports liefen sonst voll ("Ran out of ports").
+	if (is_method("INVITE") && !has_totag()) {
+		rtpengine_delete();
+	}
+#!endif
 	if (t_is_canceled()) {
 		exit;
 	}
@@ -1033,13 +1045,17 @@ route[GERAET_HDR] {
 }
 
 # Geräteadresse, einmal am Anfang jeder Anfrage: $var(gadr) = ip:port, $var(gip) = ip des Geräts. Alles, was ein
-# Gerät an seiner Adresse erkennt (adr, halt, xo, pc_keep, Bereinigung in REGISTER, X-CME-Source), nimmt diese Werte.
-# Ohne Standorte immer $si:$sp. Asterisk erkennt Leitungen am line-Parameter der R-URI (Registrierung mit line=yes):
+# Gerät an seiner Adresse erkennt (adr, halt, xo, pc_keep, SELBST, Hinweis-Ruf), nimmt diese Werte. Ohne Standorte
+# immer $si:$sp. Hinter einem Standort-Proxy mit Standort davor ("st<id>/ip:port", "st<id>/ip"): Die LANs zweier
+# Standorte haben oft dieselben Adressen (Fritz!Box 192.168.178.x). $var(qadr)/$var(qip) = Adresse ohne Standort
+# (received der Anmeldung, Bereinigung in REGISTER, X-CME-Source). Asterisk erkennt Leitungen am line-Parameter der R-URI (Registrierung mit line=yes):
 # von Geräten (und jedem außer einer Leitung am Standort) nie durchlassen, sonst käme ein Gerät mit dem Token in den
 # Kontext der Leitung.
 route[GERAET_ADR] {
 	$var(gadr) = $si + ":" + $sp;
 	$var(gip) = $si;
+	$var(qadr) = $var(gadr);
+	$var(qip) = $si;
 	$var(leitung) = "";
 #!ifdef WITH_STANDORTE
 	# Aus dem Tunnel (WireGuard garantiert die Quelle) kommt ein Standort-Proxy: Er nennt die Adresse des Geräts in
@@ -1047,7 +1063,13 @@ route[GERAET_ADR] {
 	$var(tunnel) = 0;
 	$var(quelle) = 0;
 	$var(standort) = "";
-	if ($Ri == "${WG_IP}" && $si =~ "^${WG_NETZ_RE}[0-9]+$") {
+	if ($Ri == "${WG_IP}" && !($si =~ "^${WG_NETZ_RE}[0-9]+$")) {
+		# Socket im Tunnel nur für Standort-Proxys (wg leitet nichts anderes dorthin)
+		xlog("L_WARN", "Anfrage an den Tunnel-Socket von außerhalb des Tunnels: $si\n");
+		sl_send_reply("403", "Nur aus dem Tunnel");
+		exit;
+	}
+	if ($Ri == "${WG_IP}") {
 		$var(tk) = "ip=" + $si;
 		if ($sht(standort=>$var(tk)) == $null) {
 			xlog("L_WARN", "Anfrage aus dem Tunnel von unbekanntem Standort $si\n");
@@ -1059,14 +1081,24 @@ route[GERAET_ADR] {
 		$var(q) = $(hdr(X-CME-Quelle){s.trim});
 		if ($hdrc(X-CME-Quelle) == 1 && $var(q) =~ "^[0-9]{1,3}(\.[0-9]{1,3}){3}:[0-9]{1,5}$"
 		    && !($var(q) =~ "^${WG_NETZ_RE}")) {
-			$var(gadr) = $var(q);
-			$var(gip) = $(var(q){s.select,0,:});
+			$var(qadr) = $var(q);
+			$var(qip) = $(var(q){s.select,0,:});
+			$var(gadr) = "st" + $var(standort) + "/" + $var(qadr);
+			$var(gip) = "st" + $var(standort) + "/" + $var(qip);
 			$var(quelle) = 1;
 		}
 		$var(ln) = $(hdr(X-CME-Leitung){s.trim});
 		if ($hdrc(X-CME-Leitung) == 1 && $var(ln) =~ "^[0-9]{1,9}$" && !has_totag()
 		    && $(ru{uri.param,line}) =~ "^[A-Za-z0-9]+$") {
 			$var(leitung) = $var(ln);
+		}
+		# Anfragen eines Geräts ohne Quelle: es gäbe keine Geräteadresse (adr, halt, xo …), nur die des Proxys.
+		# Ausgenommen Leitungen, Folgeanfragen im Dialog, ACK/CANCEL und OPTIONS an Kamailio selbst (Prüfung des Proxys).
+		if ($var(quelle) != 1 && $var(leitung) == "" && !has_totag() && !is_method("ACK|CANCEL")
+		    && !(is_method("OPTIONS") && ($rU == $null || $rU == ""))) {
+			xlog("L_WARN", "$rm aus dem Tunnel ohne Quelle von $si\n");
+			sl_send_reply("403", "Quelle fehlt");
+			exit;
 		}
 	}
 	remove_hf("X-CME-Quelle");
@@ -1089,9 +1121,12 @@ route[GERAET_ADR] {
 # und gleichem Proxy.
 route[TUNNEL_ZIEL] {
 	$var(tziel) = 0;
+	$var(zpre) = "";
 	if (!($(var(ziel){uri.host}) =~ "^${WG_NETZ_RE}[0-9]+$")) return;
 	$var(tziel) = 1;
 	$var(tph) = $(var(ziel){uri.host});
+	$var(ph) = $var(tph);
+	route(ST_PRAEFIX);
 	if (!reg_fetch_contacts("location", "sip:$var(aor)@${SIP_DOMAIN}", "t")) return;
 	$var(j) = 0;
 	while ($var(j) < $(ulc(t=>count))) {
@@ -1102,6 +1137,27 @@ route[TUNNEL_ZIEL] {
 		}
 		$var(j) = $var(j) + 1;
 	}
+}
+
+# $var(zpre) = "st<id>/" für den Standort-Proxy mit Tunneladresse $var(ph), sonst "" (Gerät an der Zentrale)
+route[ST_PRAEFIX] {
+	$var(zpre) = "";
+	if ($var(ph) == $null || !($var(ph) =~ "^${WG_NETZ_RE}[0-9]+$")) return;
+	$var(tk) = "ip=" + $var(ph);
+	if ($sht(standort=>$var(tk)) != $null) {
+		$var(zpre) = "st" + $sht(standort=>$var(tk)) + "/";
+	} else {
+		$var(zpre) = "st?" + $var(ph) + "/";   # Standort gelöscht: nie gleich einem bekannten
+	}
+}
+
+# $var(zpre) aus dem Path eines Kontakts ($var(pf), leer/null = direkt angemeldet)
+route[PATH_PRAEFIX] {
+	$var(ph) = "";
+	if ($var(pf) != $null && $var(pf) != "") {
+		$var(ph) = $(var(pf){nameaddr.uri}{uri.host});
+	}
+	route(ST_PRAEFIX);
 }
 
 # Asterisk -> Leitung an einem Standort mit Proxy: Asterisk schickt über outbound_proxy mit Route-Parametern cme-st
@@ -1256,7 +1312,7 @@ branch_route[TO_TELEFON] {
 	}
 	route(TUNNEL_ZIEL);
 	if ($var(tziel) == 1) {
-		$var(za) = $(var(ziel){uri.host}) + ":" + $(var(ziel){uri.port});
+		$var(za) = $var(zpre) + $(var(ziel){uri.host}) + ":" + $(var(ziel){uri.port});
 		force_send_socket(tcp:${WG_IP}:5060);
 	}
 #!endif
@@ -1272,6 +1328,9 @@ route[SELBST] {
 	if ($sht(von=>$ci) == $null) return;
 	$var(vk) = $sht(von=>$ci);
 	$var(za) = $(var(ziel){uri.host}) + ":" + $(var(ziel){uri.port});
+#!ifdef WITH_STANDORTE
+	$var(za) = $var(zpre) + $var(za);    # Standort des Ziels (TUNNEL_ZIEL bzw. Path des Kontakts), sonst leer
+#!endif
 	if ($sht(adr=>$var(vk)) == $var(za)) {
 		$var(selbst) = 1;
 	}
@@ -1284,6 +1343,10 @@ route[ANDERE] {
 	$var(i) = 0;
 	while ($var(i) < $(ulc(c=>count))) {
 		$var(ziel) = $(ulc(c=>received)[$var(i)]);
+#!ifdef WITH_STANDORTE
+		$var(pf) = $(ulc(c=>path)[$var(i)]);
+		route(PATH_PRAEFIX);
+#!endif
 		route(SELBST);
 		if ($var(selbst) == 0) {
 			$var(andere) = $var(andere) + 1;
@@ -1868,6 +1931,10 @@ route[PUSH] {
 		$var(key) = $ci + "|" + $var(prid);
 #!ifdef WITH_ASTERISK
 		$var(ziel) = $(ulc(c=>received)[$var(i)]);
+#!ifdef WITH_STANDORTE
+		$var(pf) = $(ulc(c=>path)[$var(i)]);
+		route(PATH_PRAEFIX);
+#!endif
 		route(SELBST);
 		if ($var(selbst) == 1) {
 			$var(prid) = "";                   # das anrufende Gerät selbst
@@ -1916,8 +1983,16 @@ route[PUSH_CANCEL] {
 		if ($var(rcv) == $null) {
 			$var(rcv) = "";
 		}
+#!ifdef WITH_STANDORTE
+		# Kontakt hinter einem Standort-Proxy: Standort vor die Adresse, wie $var(gip) im onreply
+		$var(pf) = $(ulc(c=>path)[$var(i)]);
+		route(PATH_PRAEFIX);
+		if ($var(pc_keep) != "" && ($var(zpre) + $(var(addr){uri.host}) == $var(pc_keep)
+				|| ($var(rcv) != "" && $var(zpre) + $(var(rcv){uri.host}) == $var(pc_keep)))) {
+#!else
 		if ($var(pc_keep) != "" && ($(var(addr){uri.host}) == $var(pc_keep)
 				|| ($var(rcv) != "" && $(var(rcv){uri.host}) == $var(pc_keep)))) {
+#!endif
 			$sht(pushed=>$var(key)) = $null;
 		} else if ($var(prid) != "" && $sht(pushed=>$var(key)) != $null) {
 			$sht(pushed=>$var(key)) = $null;

@@ -3102,6 +3102,9 @@ def main(args: list[str]) -> int:
         if os.environ.get("OHNE_EXT") and name[0] == "D":
             print(f"{name} übersprungen (ohne Zugang von außen)", flush=True)
             continue
+        if os.environ.get("OHNE_STANDORTE") and name[0] == "P":
+            print(f"{name} übersprungen (ohne Standorte)", flush=True)
+            continue
         if not os.environ.get("STANDORT") and name[0] == "P":
             print(f"{name} übersprungen (ohne zweiten Standort, STANDORT nicht gesetzt)", flush=True)
             continue
