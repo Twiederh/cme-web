@@ -541,10 +541,18 @@ check(r2.startswith("SIP/2.0 403") and time.monotonic() - t0 < 0.3, "Empfang wä
 with agent.cisco.lock:
     agent.senden(agent.cisco.aendern(Gespraech("21", "LABa", "call-s2", "ast-2", "dev-2", "", "", False), None))
 n1 = kam.recvfrom(65535)[0].decode()
-n2 = kam.recvfrom(65535)[0].decode()
 check(time.monotonic() - t0 >= 0.35, "erstes NOTIFY nach der Pause")
-check(n1.startswith("NOTIFY ") and 'notify-state="full"' in n1 and "call-s2" in n2 and 'notify-state="partial"' in n2,
-      "Reihenfolge: volles NOTIFY vor dem wartenden Gespräch")
+# Gespräch während der Pause: ein einziges volles NOTIFY mit dem jetzigen Stand statt zweier, die sich in Kamailio
+# überholen können (Z5)
+check(n1.startswith("NOTIFY ") and 'notify-state="full"' in n1 and "call-s2" in n1,
+      "nach der Pause ein volles NOTIFY mit dem wartenden Gespräch")
+kam.settimeout(0.3)
+try:
+    kam.recvfrom(65535)
+    check(False, "nur ein NOTIFY nach der Pause")
+except socket.timeout:
+    check(True, "nur ein NOTIFY nach der Pause")
+kam.settimeout(2)
 ab_b = next(ab for ab in agent.cisco.abos.values() if ab.call_id == "sock-b")
 v = ab_b.version
 kam.sendto(("SIP/2.0 404 Not here\r\nVia: SIP/2.0/UDP 127.0.0.1;branch=z9hG4bKr\r\nFrom: x;tag=a\r\nTo: y;tag=b\r\n"

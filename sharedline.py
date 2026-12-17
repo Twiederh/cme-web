@@ -285,9 +285,13 @@ class Agent:
                     self._senden_jetzt(addr, text)
 
     def _erst_senden(self, call_id: str) -> None:
-        """Timer nach DIALOG_NOTIFY_PAUSE: das erste NOTIFY eines Abos und alles, was dahinter wartet"""
-        with self._wlock:
+        """Timer nach DIALOG_NOTIFY_PAUSE: das erste NOTIFY eines Abos und alles, was dahinter wartet. Wartet mehr als
+        eins, geht stattdessen ein einziges volles NOTIFY mit dem jetzigen Stand hinaus: Kurz hintereinander gesendete
+        NOTIFYs verarbeiten verschiedene Kamailio-Prozesse und überholen sich (Z5: gehalten kam vor confirmed an)."""
+        with self.cisco.lock, self._wlock:      # Reihenfolge wie cisco_dialog: Abos.lock vor _wlock
             liste = self._wartend.pop(call_id, [])
+            if len(liste) > 1:
+                liste = self.cisco.voll(call_id) or liste
             jetzt = time.time()
             for k in [k for k, t in self._erst.items() if t + 30 < jetzt]:
                 del self._erst[k]
