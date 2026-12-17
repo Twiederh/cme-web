@@ -1163,21 +1163,25 @@ route[LEITUNG_SOCKET] {
 }
 
 # Anmeldung einer Leitung bestätigt: Kürzel und Adresse des Anbieters gelten (route VON_LEITUNG) für die gewährte
-# Dauer (Parameter expires im Contact, sonst Kopfzeile Expires), mindestens 1 h, dazu 10 min Reserve. Asterisk meldet
-# sich erst kurz vor Ablauf der gewährten Dauer neu an.
+# Dauer (Parameter expires des eigenen Contacts, sonst Kopfzeile Expires), mindestens 1 h, dazu 10 min Reserve.
+# Asterisk meldet sich erst kurz vor Ablauf der gewährten Dauer neu an. Anbieter nennen in der 200 oft alle Bindungen
+# des Kontos (auch fremde, in mehreren Contact-Kopfzeilen oder mit Komma getrennt): Zählt nur der Contact mit
+# line=<Kürzel> (Kürzel nur [a-z0-9], route ZU_LEITUNG; [^,]* bleibt im selben Contact).
 onreply_route[LEITUNG_REG] {
 	if ($rs != 200 || $sht(lrr=>$ci) == $null) return;
 	$var(lv) = $sht(lrr=>$ci);
 	$var(ln) = $(var(lv){s.select,0, });
 	$var(lk) = $(var(lv){s.select,1, });
 	$var(ex) = 0;
-	$var(ch) = $(hdr(Contact){s.tolower});
-	if ($var(ch) =~ "expires=[0-9]+") {
-		$var(ex) = $(var(ch){re.subst,/.*expires=([0-9]+).*/\1/}{s.int});
-	} else if ($(hdr(Expires){s.trim}) =~ "^[0-9]+$") {
+	$var(ch) = $(hdr(Contact)[*]{s.tolower});
+	$var(mu) = "line=" + $var(lk) + "[^a-z0-9,][^,]*expires=[0-9]+";
+	if ($var(ch) =~ $var(mu)) {
+		$var(su) = "/.*line=" + $var(lk) + "[^a-z0-9,][^,]*expires=([0-9]+).*/\\1/";
+		$var(ex) = $(var(ch){re.subst,$var(su)}{s.int});
+	} else if ($(hdr(Expires){s.trim}) =~ "^[0-9]+$" && $(hdr(Expires){s.trim}{s.int}) > 0) {
 		$var(ex) = $(hdr(Expires){s.trim}{s.int});
 	} else if (!is_present_hf("Contact")) {
-		return;                       # Antwort auf eine Abmeldung: nichts ändern
+		return;                       # Antwort auf eine Abmeldung (Expires 0, ohne Contact): nichts ändern
 	}
 	$var(ttl) = $var(ex) + 600;
 	if ($var(ttl) < 3600) {
@@ -1186,6 +1190,7 @@ onreply_route[LEITUNG_REG] {
 	if ($var(ttl) > 604800) {
 		$var(ttl) = 604800;
 	}
+	xlog("L_INFO", "Leitung $var(ln) bei $si angemeldet für $var(ex) s, gilt in Kamailio $var(ttl) s\n");
 	$sht(lr=>k=$var(lk)) = $var(ln);
 	$shtex(lr=>k=$var(lk)) = $var(ttl);
 	$sht(lr=>q=$var(ln)) = $si;

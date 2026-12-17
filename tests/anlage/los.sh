@@ -22,6 +22,7 @@
 # Leitungen über Kamailio (Asterisk 5080 nur im Docker-Netz): A18 Leitung am Standort nur von Kamailio (acl), A19
 #   Anmeldung beim Amt über HOST_IP:5080, fremde Adresse mit Kürzel abgelehnt, A20 Leitung ohne Anmeldung an der
 #   Adresse des Amts, A21 gewährte Dauer übersteht einen Neustart von Kamailio, ohne line nur bei eindeutiger Adresse
+#   A22 Dauer der Anmeldung aus dem eigenen Contact, wenn der Anbieter mehrere Bindungen nennt (Attrappe fremd:5096)
 SKRIPT=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")   # absolut: der volle Lauf ruft sich nach dem cd selbst auf
 cd "$(dirname "$0")/../.." || exit 1
 # Protokolle je Modus: der angehängte Lauf ohne Zugang von außen überschreibt die des vollen Laufs nicht

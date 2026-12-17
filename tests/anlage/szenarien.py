@@ -4094,6 +4094,27 @@ def a21_leitung_anmeldung_dauer_und_ohne_kuerzel(lab):
 
 
 @amtslauf
+def a22_leitung_ablauf_aus_eigenem_contact(lab):
+    """Leitung 2 meldet sich bei einem Anbieter an, der in der 200 mehrere Bindungen nennt (Attrappe in fremd.py,
+    Port 5096): erste Contact-Kopfzeile fremd mit 60 s, zweite mit der eigenen Bindung (4000 s) und dahinter einer
+    fremden (70 s). Kamailio nimmt die Ablaufzeit aus dem Contact mit dem eigenen Kürzel, nicht aus der ersten
+    Kopfzeile und nicht die letzte Angabe einer Kopfzeile"""
+    muster = f"Leitung 2 bei {FREMD} angemeldet"
+    vorher = len(zentrale_log(muster))
+    try:
+        leitung(2, host=FREMD, port=5096)
+        ende = time.time() + 45
+        while len(zeilen := zentrale_log(muster)) <= vorher:
+            check(time.time() < ende, "Leitung 2 meldet sich bei der Attrappe nicht an")
+            time.sleep(2)
+        check("für 4000 s, gilt in Kamailio 4600 s" in zeilen[-1], f"Ablaufzeit nicht aus dem eigenen Contact: {zeilen[-1]}")
+    finally:
+        leitung(2, host=AMT, port=5060)
+    warten(lambda: zustand(2) == "angemeldet", "Leitung 2 meldet sich beim Amt nicht wieder an", 45)
+    return "ok, 4000 s aus dem eigenen Contact (fremde 60/70 s übergangen)"
+
+
+@amtslauf
 def a20_leitung_ohne_anmeldung(lab):
     """Leitung 2 ohne Anmeldung: Kamailio erkennt sie an der Adresse des Amts (Datei leitungen von cme-web, htable lip)
     und nennt sie Asterisk in X-CME-Amt-Leitung. Amt ruft über `trunk` (ohne line) NR2 an: Gruppe 30 klingelt,
