@@ -304,9 +304,11 @@ def pjsip(d: Daten, host_ip: str) -> str:
     """Leitungen nach draußen. kennwort ist hier Klartext oder None. UDP läuft über transport-udp aus
     etc-anlage/pjsip.conf (Port 5080)."""
     out = [KOPF]
-    # Leitungen am Standort mit Proxy gehen immer über transport-udp (zu Kamailio), brauchen also keinen eigenen
-    for t in sorted({l["transport"] for l in d.leitungen if not am_proxy(d, l)} - {"udp"}):
-        # nur für Verbindungen, die Asterisk selbst aufbaut, die Ports sind nicht veröffentlicht
+    # TCP und TLS immer, auch ohne Leitung dafür: Asterisk legt beim Start fest, für welche Transporte sein Resolver
+    # Namen auflöst ("'TLS+IPv4' is not an available SIP transport"). Ein später per reload ergänzter Transport bekommt
+    # keine Namensauflösung mehr, die Leitung schickte dann nichts hinaus ("No response received", telefon2 17.12.).
+    for t in ("tcp", "tls"):
+        # nur für Verbindungen, die Asterisk selbst aufbaut, die Ports sind nicht veröffentlicht (nur 5080/udp)
         out.append(_abschnitt(
             f"transport-{t}", type="transport", protocol=t, bind="0.0.0.0:5080" if t == "tcp" else "0.0.0.0:5081",
             external_media_address=host_ip, external_signaling_address=host_ip,

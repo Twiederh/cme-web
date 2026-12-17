@@ -177,7 +177,11 @@ check([x[(f"leitung-{i}", "endpoint")]["transport"] for i in range(1, 5)]
 for t in ("transport-tcp", "transport-tls"):
     check(x[(t, "transport")]["external_media_address"] == x[(t, "transport")]["external_signaling_address"] == "192.168.1.110", t)
 check(x[("transport-tls", "transport")]["verify_server"] == "yes", "TLS prüft das Zertifikat")
-check(not any(t == "transport" for _, t in mit(leitung(1))), "ohne TCP und TLS kein weiterer Transport")
+leer = abschnitte(pjsip(Daten([], [], [], [], []), "192.168.1.110"))
+check({n for n, t in leer if t == "transport"} == {"transport-tcp", "transport-tls"},
+      "TCP und TLS auch ohne Leitung (Resolver von Asterisk kennt nur Transporte vom Start)")
+check(leer[("transport-tls", "transport")] == x[("transport-tls", "transport")], "TLS-Transport unabhängig von den Leitungen")
+check(mit(leitung(1)).keys() >= {("transport-tcp", "transport"), ("transport-tls", "transport")}, "nur UDP-Leitungen: TCP und TLS trotzdem da")
 check(x[("leitung-3", "aor")]["contact"] == "sip:sip3.example.net:5061;transport=tls", "Contact mit Transport")
 check(x[("leitung-1", "registration")]["client_uri"] == "sip:konto1@sip1.example.net", "Anmeldename")
 e = [x[(f"leitung-{i}", "endpoint")] for i in range(1, 5)]
@@ -211,8 +215,8 @@ check(x[("leitung-2", "endpoint")]["transport"] == x[("leitung-2", "registration
       "TCP-Leitung am Proxy: Weg zu Kamailio über UDP")
 check(x[("leitung-2", "registration")]["server_uri"].endswith(";transport=tcp") and x[("leitung-2", "aor")]["contact"].endswith(";transport=tcp"),
       "…ins LAN bleibt TCP")
-check(("transport-tcp", "transport") not in x and ("transport-tls", "transport") not in x,
-      "Leitungen nur am Proxy: kein eigener Transport TCP/TLS (alles über transport-udp zu Kamailio)")
+check(all(x[(f"leitung-{i}", "endpoint")]["transport"] == "transport-udp" for i in (1, 2)),
+      "Leitungen am Proxy nutzen die TCP/TLS-Transporte nicht (alles über transport-udp zu Kamailio)")
 check(("leitung-2", "identify") not in x, "am Proxy keine Erkennung an der Adresse")
 check(x[("leitung-2", "registration")]["line"] == "yes", "am Proxy Zuordnung über line")
 check(not any(n in ("leitung-3", "leitung-4") for n, _ in x), "TLS und ohne Anmeldung am Proxy: nicht erzeugt")
