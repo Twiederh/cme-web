@@ -256,12 +256,24 @@ async function api(path, opts = {}) {
         || `<tr><td colspan="4" class="empty">Noch keine Rufnummer.</td></tr>`}</tbody></table>
       ${D.leitungen.length && D.anschluesse.length ? neu("rufnummer", "Rufnummer anlegen", formRufnummer)
         : '<div class="body muted">Zuerst eine Leitung und einen Anschluss anlegen.</div>'}`;
+    // Standort-Proxy (standort_proxy.py): Tunneladresse und letzter Abruf; gekoppelt wird in T2 über die Oberfläche
+    const proxy = (s) => s.proxy && s.wg_ip ? `<span class="mono">${esc(s.wg_ip)}</span>${s.zuletzt ? ` <span class="muted">Abruf ${esc(s.zuletzt)}</span>` : ' <span class="muted">noch kein Abruf</span>'}`
+      : '<span class="muted">–</span>';
+    const mitProxy = D.standorte.some(s => s.proxy);
     $("#standort-card").innerHTML = `<h2>Standorte <span class="count">(${D.standorte.length})</span></h2>
-      <table><thead><tr><th>Name</th><th>Vorwahl</th><th>Notrufleitung</th><th></th></tr></thead><tbody>
+      <table><thead><tr><th>Name</th><th>Vorwahl</th><th>Notrufleitung</th>${mitProxy ? "<th>Standort-Proxy</th>" : ""}<th></th></tr></thead><tbody>
       ${D.standorte.map(s => `<tr><td>${esc(s.name)}</td><td class="mono">${s.vorwahl ? "0" + esc(s.vorwahl) : '<span class="muted">–</span>'}</td>
-        <td>${s.notruf_leitung === null ? badge("bad", "fehlt") : esc(leitungName(s.notruf_leitung))}</td><td>${knoepfe("standort", s.id)}</td></tr>
-        ${offen === `standort/${s.id}` ? `<tr><td colspan="4">${formStandort(s)}</td></tr>` : ""}`).join("")}</tbody></table>
-      ${neu("standort", "Standort anlegen", formStandort)}`;
+        <td>${s.notruf_leitung === null ? badge("bad", "fehlt") : esc(leitungName(s.notruf_leitung))}</td>${mitProxy ? `<td>${proxy(s)}</td>` : ""}<td>${knoepfe("standort", s.id)}</td></tr>
+        ${offen === `standort/${s.id}` ? `<tr><td colspan="${mitProxy ? 5 : 4}">${formStandort(s)}</td></tr>` : ""}`).join("")}</tbody></table>
+      ${neu("standort", "Standort anlegen", formStandort)}
+      ${window.UMGEBUNG ? `<div class="body" id="standort-proxy-einst" hidden><h3>Standort-Proxys</h3>
+        <div class="hint">Telefone und Leitungen eines zweiten Standorts über einen Proxy mit WireGuard-Tunnel (UDP 51820 an der Zentrale muss von außen offen sein).</div>
+        <div data-umgebung="STANDORTE,WG_NETZ"></div></div>` : ""}`;
+    // nur in der Installation (mit Agent): sonst bleibt der Abschnitt verborgen
+    if (window.UMGEBUNG) window.UMGEBUNG.einbauen($("#standort-card")).then(() => {
+      const b = $("#standort-proxy-einst");
+      if (b && b.querySelector("form")) b.hidden = false;
+    });
   }
 
   // Karte „Ansagemenüs“; der Editor (static/menue.js) lebt in #menue-editor und wird mit jedem Zeichnen wieder geöffnet, solange offen = "menue/…"
@@ -439,7 +451,8 @@ async function api(path, opts = {}) {
 
   beide("submit", async (e) => {
     e.preventDefault();
-    if (!e.target.dataset.form) return;      // Formulare des Menü-Editors (static/menue.js) behandelt dieser selbst
+    // Formulare des Menü-Editors (static/menue.js) und der Einstellungen der Installation (static/umgebung.js) behandeln diese selbst
+    if (!e.target.dataset.form || e.target.classList.contains("umgebung-form")) return;
     const f = e.target, art = f.dataset.form, btn = f.querySelector("button[type=submit]"), v = (n) => f[n] ? f[n].value.trim() : "";
     const key = f.dataset.key || (art === "rufnummer" ? e164(v("nummer")) : v("nummer"));
     let r;

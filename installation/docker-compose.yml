@@ -19,8 +19,8 @@
 #   SIP_PUBLIC_IP (öffentliche Adresse für rtpengine, nur nötig, wenn SIP_GW_NAME über 1.1.1.1 nicht auflösbar ist;
 #   nur von Hand in .env), PUSH_ZENTRALE_URL (zentraler Push-Dienst für Installationen ohne eigenen APNs-Schlüssel,
 #   Standard https://push.wiederhol.de; nur von Hand in .env, nicht über den Agent).
-#   STANDORTE (1 = Dienst wg läuft, Tunnel zu Standort-Proxys), WG_NETZ (Tunnelnetz, Standard 10.99.0); beide setzt
-#   künftig cme-web über den Agent.
+#   STANDORTE (1 = Dienst wg läuft, Tunnel zu Standort-Proxys), WG_NETZ (Tunnelnetz, Standard 10.99.0); beide im Tab
+#   Einstellungen, Karte Standorte (über den Agent).
 # Ports auf dem Host: TCP 80 und 443 (Traefik), TCP WEB_PORT, UDP 51820 (wg, nur mit Standorten), UDP 5074 (Anmeldungen der Apps), TCP/UDP 5062 (Geräte), UDP 5064, 5066, 5068,
 # 5080, 40000-40399. Der Agent hat keinen Port auf dem Host (nur ${NETZ}.13:9095 im internen Netz).
 name: cme

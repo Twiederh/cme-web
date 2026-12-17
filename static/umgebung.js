@@ -21,6 +21,8 @@
     VERWALTUNG_NETZE: { name: "Verwaltungsnetze", hinweis: "Netze mit Komma, z. B. 192.168.1.0/24,10.8.0.0/24. Leer: alle privaten Netze. Die Adresse des Servers gehört immer dazu.", ph: "leer = private Netze" },
     PUSH_ZENTRALE_URL: { name: "Adresse des zentralen Push-Dienstes", ph: "https://…" },
     VM_WHISPER_MODEL: { name: "Modell der Abschrift", hinweis: "Größere Modelle erkennen besser, brauchen aber mehr Arbeitsspeicher und Zeit." },
+    STANDORTE: { name: "Tunnel zu Standort-Proxys", auswahl: [["", "aus"], ["1", "an"]], hinweis: "An: Dienst wg baut den Tunnel auf, Kamailio und rtpengine hören darin. Kamailio und rtpengine starten neu." },
+    WG_NETZ: { name: "Tunnelnetz", hinweis: "Drei Zahlen eines privaten Netzes, z. B. 10.99.0: Zentrale .1, Standorte ab .2. Nur ändern, solange kein Proxy gekoppelt ist.", ph: "10.99.0" },
   };
   let U = null, ladend = null, auftrag = null;
   const meldungen = {};          // Formular-Kennung → {ok, text, link}

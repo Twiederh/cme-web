@@ -3,7 +3,7 @@
 Die Werte liegen in der .env der Installation; geändert werden sie nur über den Dienste-Agent (agent.py, PUT /umgebung,
 legt einen Auftrag an: Dienste neu, prüfen, sonst zurück). Hier: Weitergabe, Bestätigung gefährlicher Änderungen und
 eine Testmail. Karten: „Server und Netz“, „E-Mail-Versand“, dazu Felder in „Anmeldung und Zugriff“, „Zentraler
-Push-Dienst“ und im Tab Module (static/umgebung.js). Registriert nur mit AGENT_URL.
+Push-Dienst“, „Standorte“ (STANDORTE, WG_NETZ) und im Tab Module (static/umgebung.js). Registriert nur mit AGENT_URL.
 
 Das SMTP-Kennwort geht nie an die Oberfläche: Leer im Formular heißt unverändert, löschen nur mit SMTP_PASSWORD_LOESCHEN."""
 from __future__ import annotations
@@ -27,7 +27,7 @@ NAMEN = {"HOST_IP": "Adresse des Servers", "WEB_PORT": "Port der Oberfläche", "
          "SIP_DOMAIN": "SIP-Domain", "SIP_PUBLIC_IP": "Öffentliche IP für Medien", "KAMAILIO_LOG_LEVEL": "Protokollstufe Kamailio",
          "SMTP_HOST": "Mailserver", "SMTP_PORT": "Port", "SMTP_USER": "Benutzer", "SMTP_PASSWORD": "Kennwort",
          "SMTP_FROM": "Absender", "VERWALTUNG_NETZE": "Verwaltungsnetze", "PUSH_ZENTRALE_URL": "Adresse des Push-Dienstes",
-         "VM_WHISPER_MODEL": "Modell der Abschrift"}
+         "VM_WHISPER_MODEL": "Modell der Abschrift", "STANDORTE": "Standort-Proxys", "WG_NETZ": "Tunnelnetz"}
 ADRESSE = re.compile(r"[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+")
 
 
@@ -51,9 +51,35 @@ def verwaltung(ip: str, netze_text: str, host_ip: str, gateway: str | None) -> b
     return any(a.version == n.version and a in n for n in netze)
 
 
-def warnungen(neu: dict, jetzt: dict, absender: str, gateway: str | None, push_schluessel: bool) -> list[str]:
+def standort_fehler(neu: dict, jetzt: dict, gekoppelt: int) -> str:
+    """Grund, die Änderung abzulehnen (leer = in Ordnung). gekoppelt: Zahl der Standorte mit Proxy und Tunneladresse."""
+    if "WG_NETZ" in neu:
+        if gekoppelt:
+            return (f"Tunnelnetz: {gekoppelt} Standort-Proxy(s) haben Adressen im bisherigen Netz "
+                    f"{jetzt.get('WG_NETZ')}.x. Erst die Proxys entkoppeln, dann das Netz ändern.")
+        netz = ipaddress.ip_network(neu["WG_NETZ"] + ".0/24")
+        ip = neu.get("HOST_IP", jetzt.get("HOST_IP", ""))
+        try:
+            if ip and ipaddress.ip_address(ip) in netz:
+                return f"Tunnelnetz: {neu['WG_NETZ']}.x enthält die Adresse des Servers {ip}."
+        except ValueError:
+            pass
+    elif "HOST_IP" in neu and jetzt.get("WG_NETZ"):
+        try:
+            if ipaddress.ip_address(neu["HOST_IP"]) in ipaddress.ip_network(jetzt["WG_NETZ"] + ".0/24"):
+                return f"Adresse des Servers: {neu['HOST_IP']} liegt im Tunnelnetz {jetzt['WG_NETZ']}.x."
+        except ValueError:
+            pass
+    return ""
+
+
+def warnungen(neu: dict, jetzt: dict, absender: str, gateway: str | None, push_schluessel: bool,
+              gekoppelt: int = 0) -> list[str]:
     """Texte, die vor dem Speichern bestätigt werden müssen. neu: nur geänderte Werte."""
     aus = []
+    if neu.get("STANDORTE") == "" and gekoppelt:
+        aus.append(f"Der Tunnel zu {gekoppelt} Standort-Proxy(s) wird abgebaut. Die Telefone dort erreichen die Zentrale "
+                   "nicht mehr (Notbetrieb vor Ort: interne Anrufe und Notruf).")
     ip, port = neu.get("HOST_IP", jetzt.get("HOST_IP", "")), neu.get("WEB_PORT", jetzt.get("WEB_PORT", ""))
     if "HOST_IP" in neu:
         aus.append(f"Die Anlage hört danach auf {ip} statt {jetzt.get('HOST_IP')}. Tischtelefone und Leitungen, die die "
@@ -103,8 +129,9 @@ def testmail_senden(an: str) -> None:
         smtp.send_message(msg)
 
 
-def register(app, client, data_dir: Path) -> None:
-    """GET/PUT /api/umgebung, POST /api/umgebung/testmail. client: dienste.Client"""
+def register(app, client, data_dir: Path, gekoppelt=lambda: 0) -> None:
+    """GET/PUT /api/umgebung, POST /api/umgebung/testmail. client: dienste.Client; gekoppelt(): Zahl der Standorte mit
+    Proxy und Tunneladresse (standort_proxy.py)"""
     from dienste import AgentFehler
     import push_zentrale
     import zugriff
@@ -154,7 +181,11 @@ def register(app, client, data_dir: Path) -> None:
                if k == "SMTP_PASSWORD" and (v or jetzt.get("gesetzt", {}).get(k)) or k != "SMTP_PASSWORD" and stand.get(k, "") != v}
         if not neu:
             return jsonify(ok=True, geaendert=[])
-        texte = warnungen(neu, stand, auth.client_ip(request), zugriff._gateway(), push_schluessel())
+        anzahl = gekoppelt() if {"STANDORTE", "WG_NETZ"} & set(neu) else 0
+        grund = standort_fehler(neu, stand, anzahl)
+        if grund:
+            return fehler(grund, feld="WG_NETZ" if "WG_NETZ" in neu else "HOST_IP")
+        texte = warnungen(neu, stand, auth.client_ip(request), zugriff._gateway(), push_schluessel(), anzahl)
         if texte and daten.get("bestaetigt") is not True:
             return fehler("Bitte bestätigen", 409, bestaetigen=texte)
         try:

@@ -178,7 +178,8 @@ for datei, dienste_ in (("neu", neu), ("alt", alt)):
     check(g["volumes"] == ["softphone:/data/push"] and "ports" not in g and "profiles" not in g, f"wg ({datei}): Volume softphone, keine Ports, kein Profil")
     check(dienste_["services"][ALT["web"] if datei == "alt" else "web"]["environment"]["WG_NETZ"] == "${WG_NETZ:-10.99.0}",
           f"web ({datei}): WG_NETZ wie wg")
-check("wg" not in agent.KERN and "STANDORTE" not in agent.UMGEBUNG_ERLAUBT, "wg: kein Kerndienst, STANDORTE in T1 nicht über den Agent")
+check("wg" not in agent.KERN and {"STANDORTE", "WG_NETZ"} <= set(agent.UMGEBUNG_ERLAUBT),
+      "wg: kein Kerndienst, STANDORTE und WG_NETZ über den Agent (Karte Standorte)")
 
 # statische Traefik-Konfiguration: Text prüfen (kein YAML-Parser im Testimage)
 tt = open(os.path.join(ROOT, "installation", "traefik", "traefik.yml"), encoding="utf-8").read()

@@ -27,6 +27,7 @@ Container des neuen Images (`agent.py --nachfolger`), der nach 3 s `up -d agent`
 """
 import argparse
 import hmac
+import ipaddress
 import json
 import os
 import queue
@@ -54,7 +55,7 @@ WHISPER_URL = "http://whisper:9000"      # in die .env, solange das Modul abschr
 UMGEBUNG_ERLAUBT = ("SIP_DOMAIN", "CME_PUBLIC_URL", "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD",
                     "SMTP_FROM", "WHISPER_URL", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN", "VERWALTUNG_NETZE",
                     "HOST_IP", "WEB_PORT", "SIP_PUBLIC_IP", "PUSH_ZENTRALE_URL", "KAMAILIO_LOG_LEVEL",
-                    "VM_WHISPER_MODEL")
+                    "VM_WHISPER_MODEL", "STANDORTE", "WG_NETZ")
 # Welche Dienste eine Änderung neu erzeugt (aus installation/docker-compose.yml; Compose erzeugt nur sie neu).
 # Die Oberfläche warnt damit vor abgebrochenen Gesprächen, der Agent prüft danach, ob sie laufen.
 UMGEBUNG_DIENSTE = {
@@ -65,10 +66,13 @@ UMGEBUNG_DIENSTE = {
     "SMTP_USER": ("web", "asterisk", "recorder"), "SMTP_PASSWORD": ("web", "asterisk", "recorder"),
     "SMTP_FROM": ("web", "asterisk", "recorder"), "VERWALTUNG_NETZE": ("web",),
     "PUSH_ZENTRALE_URL": ("web", "relay"), "VM_WHISPER_MODEL": ("whisper",), "WHISPER_URL": ("asterisk", "recorder"),
+    # Standort-Proxys: wg baut den Tunnel, Kamailio und rtpengine hören darin, cme-web vergibt die Tunneladressen
+    "STANDORTE": ("kamailio", "rtpengine", "wg"), "WG_NETZ": ("web", "kamailio", "rtpengine", "wg"),
 }
 # Vorgaben der Compose-Datei (${K:-wert}): Ein fehlender Schlüssel gilt mit diesem Wert
 UMGEBUNG_STANDARD = {"WEB_PORT": "8080", "SMTP_PORT": "587", "SIP_DOMAIN": "anlage.local", "KAMAILIO_LOG_LEVEL": "2",
-                     "VM_WHISPER_MODEL": "small", "PUSH_ZENTRALE_URL": "https://push.wiederhol.de"}
+                     "VM_WHISPER_MODEL": "small", "PUSH_ZENTRALE_URL": "https://push.wiederhol.de",
+                     "WG_NETZ": "10.99.0"}
 UMGEBUNG_GEHEIM = ("SMTP_PASSWORD",)               # nie in einer Antwort
 WHISPER_MODELLE = ("tiny", "base", "small", "medium", "large-v3")
 # Ports, die die Anlage auf dem Host selbst belegt (Compose, Kamailio und rtpengine im Host-Netz): nicht für WEB_PORT
@@ -262,6 +266,19 @@ def _url(w):
     return w.rstrip("/")
 
 
+def wg_netz_pruefen(w):
+    """Tunnelnetz der Standort-Proxys: drei Oktette eines privaten Netzes (RFC 1918), z. B. 10.99.0. Die Zentrale ist .1,
+    die Standorte bekommen .2 bis .254. Leer = Vorgabe."""
+    if w == "":
+        return UMGEBUNG_STANDARD["WG_NETZ"]
+    if not re.fullmatch(r"(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){2}", w):
+        raise ValueError("genau drei Zahlen 0–255 mit Punkt, z. B. 10.99.0")
+    netz = ipaddress.ip_network(w + ".0/24")
+    if not any(netz.subnet_of(ipaddress.ip_network(p)) for p in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+        raise ValueError("kein privates Netz (10.x.x, 172.16–31.x, 192.168.x)")
+    return w
+
+
 def umgebung_pruefen(k, v):
     """Prüft und normalisiert einen Wert für die .env (ValueError mit deutschem Text). Für Agent und cme-web."""
     if k not in UMGEBUNG_ERLAUBT:
@@ -306,6 +323,12 @@ def umgebung_pruefen(k, v):
         if w not in WHISPER_MODELLE:
             raise ValueError("Modell: " + ", ".join(WHISPER_MODELLE))
         return w
+    if k == "STANDORTE":                   # 1 = Tunnel zu Standort-Proxys (Dienst wg), sonst aus
+        if w not in ("", "0", "1"):
+            raise ValueError("1 (an) oder leer (aus)")
+        return "1" if w == "1" else ""
+    if k == "WG_NETZ":
+        return wg_netz_pruefen(w)
     if k == "VERWALTUNG_NETZE":
         netze = [n.strip() for n in w.split(",") if n.strip()]
         if netze:
@@ -1258,6 +1281,13 @@ class Agent:
         nach = "" if rc2 == 0 else f" Neustart mit den alten Werten fehlgeschlagen: {_ende(out2, 200)}"
         raise Fehler(f"{grund}. Änderung zurückgenommen.{nach}")
 
+    @staticmethod
+    def _laeuft_wie_gewollt(d, env):
+        """running; wg ohne Standorte (STANDORTE nicht 1) endet dagegen gewollt mit Exit 0 und bleibt aus"""
+        if d.get("dienst") == "wg" and env.get("STANDORTE") != "1":
+            return d.get("zustand") == "exited" and bool(re.search(r"\(0\)", d.get("status") or ""))
+        return d.get("zustand") == "running"
+
     def _laufen_pruefen(self, aid, dienste, env):
         """Zweimal im Abstand die betroffenen Dienste: laufen und starten nicht neu (Kamailio und rtpengine im Host-Netz
         scheitern an einer falschen HOST_IP erst beim Binden). Leer = in Ordnung, sonst Grund."""
@@ -1271,7 +1301,7 @@ class Agent:
                 stand = {d["dienst"]: d for d in self._dienste_status(env)}
             except (Fehler, ValueError) as e:
                 return f"Zustand der Dienste nicht lesbar: {e}"
-            schlecht = [d for d in dienste if (stand.get(d) or {}).get("zustand") != "running"
+            schlecht = [d for d in dienste if not self._laeuft_wie_gewollt(stand.get(d) or {}, env)
                         or (vorher and stand[d].get("neustarts") != vorher[d].get("neustarts"))]
             if schlecht:
                 return "Dienst startet nicht: " + ", ".join(schlecht)

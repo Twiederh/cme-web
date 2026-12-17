@@ -986,7 +986,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     if agent_url:                           # Einstellungen der .env in der Oberfläche (umgebung.py)
         import umgebung
         umgebung.register(app, dienste.Client(agent_url, os.environ.get("AGENT_TOKEN", "")),
-                          Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push")))
+                          Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push")), gekoppelt=lambda: an.db.anlage().execute(
+                              "SELECT COUNT(*) FROM standort WHERE proxy = 1 AND wg_ip IS NOT NULL").fetchone()[0])
 
     @app.get("/static/umgebung.js")
     def anlage_umgebung_js():           # ohne AGENT_URL gibt es die API nicht (404), die Karten bleiben verborgen

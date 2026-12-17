@@ -176,8 +176,10 @@ check(agent.MODULE == {"sprache": "sprache", "aufzeichnung": "recorder", "abschr
 check(agent.UMGEBUNG_ERLAUBT == ("SIP_DOMAIN", "CME_PUBLIC_URL", "SMTP_HOST", "SMTP_PORT", "SMTP_USER",
                                  "SMTP_PASSWORD", "SMTP_FROM", "WHISPER_URL", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN",
                                  "VERWALTUNG_NETZE", "HOST_IP", "WEB_PORT", "SIP_PUBLIC_IP", "PUSH_ZENTRALE_URL",
-                                 "KAMAILIO_LOG_LEVEL", "VM_WHISPER_MODEL"),
-      "UMGEBUNG_ERLAUBT (ab B2 mit Gateway und Netzen, seit Einstellungen-GUI alles aus der Oberfläche)")
+                                 "KAMAILIO_LOG_LEVEL", "VM_WHISPER_MODEL", "STANDORTE", "WG_NETZ"),
+      "UMGEBUNG_ERLAUBT (ab B2 mit Gateway und Netzen, seit Einstellungen-GUI alles aus der Oberfläche, Standort-Proxys)")
+check(agent.UMGEBUNG_DIENSTE["STANDORTE"] == ("kamailio", "rtpengine", "wg")
+      and agent.UMGEBUNG_DIENSTE["WG_NETZ"] == ("web", "kamailio", "rtpengine", "wg"), "UMGEBUNG_DIENSTE: Standort-Proxys")
 check(set(agent.UMGEBUNG_DIENSTE) == set(agent.UMGEBUNG_ERLAUBT)
       and all(set(d) <= set(agent.DIENSTE) - {"agent"} for d in agent.UMGEBUNG_DIENSTE.values()),
       "UMGEBUNG_DIENSTE: jeder Schlüssel, nur bekannte Dienste")
@@ -201,7 +203,9 @@ for k, v in (("HOST_IP", "0.0.0.0"), ("HOST_IP", "127.0.0.1"), ("HOST_IP", "abc"
              ("KAMAILIO_LOG_LEVEL", "x"), ("VM_WHISPER_MODEL", "huge"), ("SMTP_FROM", "ohne-at"),
              ("SIP_DOMAIN", ""), ("SIP_DOMAIN", "a b"), ("SIP_DOMAIN", "-x.test"), ("SMTP_HOST", "a_b c"),
              ("SIP_GW_NAME", "*.beispiel.test"), ("VERWALTUNG_NETZE", "10.0.0.0/33"), ("SMTP_PASSWORD", "it's"),
-             ("SMTP_USER", "a\nb")):
+             ("SMTP_USER", "a\nb"), ("STANDORTE", "ja"), ("STANDORTE", "2"), ("WG_NETZ", "10.99"),
+             ("WG_NETZ", "10.99.0.0"), ("WG_NETZ", "10.99.256"), ("WG_NETZ", "8.8.8"), ("WG_NETZ", "172.32.0"),
+             ("WG_NETZ", "100.64.0"), ("WG_NETZ", "10.099.0"), ("WG_NETZ", "10.99.0/24")):
     try:
         agent.umgebung_pruefen(k, v)
         check(False, f"umgebung_pruefen {k}={v!r} abgelehnt")
@@ -217,13 +221,26 @@ for k, v, soll in (("HOST_IP", " 192.168.1.60 ", "192.168.1.60"), ("SIP_PUBLIC_I
                    ("SIP_DOMAIN", "Anlage.Beispiel.test", "anlage.beispiel.test"),
                    ("SIP_DOMAIN", "192.168.1.50", "192.168.1.50"), ("SMTP_HOST", "", ""),
                    ("SMTP_PASSWORD", "a$b #c", "a$b #c"), ("VERWALTUNG_NETZE", " 10.0.0.0/8 , 192.168.1.0/24",
-                                                            "10.0.0.0/8,192.168.1.0/24")):
+                                                            "10.0.0.0/8,192.168.1.0/24"),
+                   ("STANDORTE", "1", "1"), ("STANDORTE", " 0 ", ""), ("STANDORTE", "", ""), ("STANDORTE", 1, "1"),
+                   ("WG_NETZ", "", "10.99.0"), ("WG_NETZ", " 10.98.7 ", "10.98.7"), ("WG_NETZ", "172.31.255", "172.31.255"),
+                   ("WG_NETZ", "192.168.200", "192.168.200")):
     check(agent.umgebung_pruefen(k, v) == soll, f"umgebung_pruefen {k}={v!r} → {soll!r}")
 try:
     agent.umgebung_pruefen("FOO", "1")
     check(False, "umgebung_pruefen: unbekannter Schlüssel")
 except ValueError:
     check(True, "umgebung_pruefen: unbekannter Schlüssel abgelehnt")
+
+# --- wg ruht ohne Standorte gewollt (Exit 0), sonst muss er laufen ---
+_g = agent.Agent._laeuft_wie_gewollt
+check(_g({"dienst": "wg", "zustand": "exited", "status": "Exited (0) 3 seconds ago"}, {})
+      and not _g({"dienst": "wg", "zustand": "exited", "status": "Exited (1) 3 seconds ago"}, {})
+      and not _g({"dienst": "wg", "zustand": "running", "status": "Up"}, {"STANDORTE": ""})
+      and _g({"dienst": "wg", "zustand": "running", "status": "Up"}, {"STANDORTE": "1"})
+      and not _g({"dienst": "wg", "zustand": "exited", "status": "Exited (0) 3 seconds ago"}, {"STANDORTE": "1"})
+      and not _g({"dienst": "kamailio", "zustand": "exited", "status": "Exited (0) 1 second ago"}, {}),
+      "_laeuft_wie_gewollt: wg ohne Standorte Exit 0, mit Standorte running, andere immer running")
 
 # --- env_lesen / env_setzen ---
 w = Welt()
