@@ -1554,7 +1554,45 @@ def a16_line_im_to(lab):
     check(not kanal and not klingelt and not r.start.startswith("SIP/2.0 2"),
           f"Folgeanfrage mit erfundenem To-Tag: {r.start}, Kanal {kanal!r}, LABa klingelt: {bool(klingelt)}")
     check(gesehen() == [], f"beim Amt angekommen: {gesehen()}")
+    # Zweiter To-Kopf mit dem Kürzel (der erste ohne): Kamailio verwirft die Anfrage schon beim Parsen („duplicate To
+    # header field“, keine Antwort, das Telefon meldet nach Zeitablauf 408); sie darf nie bei Asterisk ankommen
+    d = c.call(NR1, extra=(f"To: <sip:{NR1}@{asterisk}:5080;line={k}>",))
+    klingelt = a.wait_incoming(4)
+    kanal = leitungskanal(1)
+    if klingelt:
+        klingelt.reject(486, "Besetzt")
+    d.wait_state("ended", 10)
+    check(not klingelt and not kanal and not 200 <= d.status < 300,
+          f"zwei To-Köpfe: Status {d.status}, LABa klingelt: {bool(klingelt)}, Kanal {kanal!r}")
     return f"ok, Folgeanfrage: {r.start}"
+
+
+def ruf_abgebrochen(ziel: Phone, lid: int, auflegen, text: str, log: bool = True) -> None:
+    """Anrufer über die Leitung lid legt vor dem Annehmen auf: ziel hört binnen 3 s auf zu klingeln, Asterisk hält keinen
+    Kanal der Leitung mehr (kein Postfach, kein Weiterklingeln), Kamailio lehnt das CANCEL nicht ab (log: Protokoll der
+    Zentrale lesen, nur mit Standort)"""
+    vorher = len(zentrale_log("Parameter line im To")) if log else 0
+    r = ziel.wait_incoming(10)
+    check(r, f"{text}: {ziel.device} klingelt nicht")
+    check(leitungskanal(lid), f"{text}: kein Kanal der Leitung {lid}")
+    time.sleep(1)
+    auflegen()
+    ende = r.wait_state("ended", 3)
+    if not ende:
+        r.reject(486, "Besetzt")
+    time.sleep(2)
+    kanal = leitungskanal(lid)
+    neu = zentrale_log("Parameter line im To")[vorher:] if log else []
+    check(ende and not kanal and not neu,
+          f"{text}: {ziel.device} {'aufgehört' if ende else 'klingelt weiter'}, Kanal {kanal!r}, Kamailio: {neu}")
+
+
+@amtslauf
+def a17_amt_legt_auf(lab):
+    """Amt ruft NR1 und legt vor dem Annehmen auf (Leitung ohne Standort, CANCEL direkt an Asterisk)"""
+    a = lab.phone("LABa")
+    amt_ruft(NR1)
+    ruf_abgebrochen(a, 1, lambda: amt_befehl("channel request hangup all"), "Amt legt auf", log=False)
 
 
 # ---------- Ansagemenüs (Rufnummer NR1 → Menü 200) ----------
@@ -3794,6 +3832,20 @@ def p15_line_im_to(lab):
     r.answer()
     echo(r, "Fritz!Box herein: ")
     r.hangup()
+
+
+@scenario
+def p16_fritz_legt_auf(lab):
+    """Fritz!Box am Standort ruft an und legt vor dem Annehmen auf: Das CANCEL kommt über den Proxy (tm baut es ohne
+    X-CME-Leitung, der To trägt das Kürzel) und muss an der Zentrale durchgehen, LABs1 hört auf zu klingeln"""
+    leitungen_anlegen()
+    lid = einr.fritz_leitung(einr.STANDORT_ID)
+    warten(lambda: zustand(lid) == "angemeldet", f"Fritz!Box-Leitung: {zustand(lid)}", 60)
+    s1 = lab.phone("LABs1")
+    fritz(f"Action: Originate\r\nChannel: PJSIP/fritz1@fritz1\r\nApplication: Echo\r\nAsync: true\r\n"
+          "Timeout: 20000\r\nCallerID: <01701234567>")
+    ruf_abgebrochen(s1, lid, lambda: fritz("Action: Command\r\nCommand: channel request hangup all"),
+                    "Fritz!Box legt auf")
 
 
 def anrufen(number: str, dauer: float = 600) -> None:

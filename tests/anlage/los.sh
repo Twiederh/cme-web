@@ -16,7 +16,7 @@
 #   Nummer, P5 Fritz!Box-Leitung, P6 Notbetrieb intern, P7 Notruf vor Ort (NOTRUF_TEST, nie 110/112), P8 Grenzen im
 #   Notbetrieb, P9 zurück an die Zentrale, P10 Fälschungen, P11 Neustart der Zentrale, P12 gleiche LAN-Adresse an zwei
 #   Standorten, P13 Tunnel ohne Quelle, P14 rtpengine des Proxys gibt nicht angenommene Anrufe frei, P15 Kürzel der
-#   Fritz!Box im To eines Geräts (403)
+#   Fritz!Box im To eines Geräts (403), P16 Fritz!Box legt vor dem Annehmen auf (CANCEL über den Proxy)
 SKRIPT=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")   # absolut: der volle Lauf ruft sich nach dem cd selbst auf
 cd "$(dirname "$0")/../.." || exit 1
 # Protokolle je Modus: der angehängte Lauf ohne Zugang von außen überschreibt die des vollen Laufs nicht
@@ -27,7 +27,7 @@ export CME_WEB_USER=- CME_WEB_PASS=-      # verlangt die Compose-Datei, im Test 
 AMI_SECRET=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); export AMI_SECRET
 OHNE_KURZ="S1 S4 S12 A1 E1"
 # ohne Standorte: Klingeln, Halten, Übernehmen, *8, wie die Apps, Hinweis-Ruf, Leitung, Echotest, Adressen
-OHNE_ST_KURZ="S1 S3 S4 S8 S12 S27 A1 A16 E1 D1"
+OHNE_ST_KURZ="S1 S3 S4 S8 S12 S27 A1 A16 A17 E1 D1"
 dc() { docker compose --project-directory . -p "$PROJEKT" -f docker-compose.anlage.yml -f tests/anlage/docker-compose.test.yml \
   ${OHNE_EXT:+-f tests/anlage/docker-compose.ohne-ext.yml} ${OHNE_STANDORTE:+-f tests/anlage/docker-compose.ohne-standorte.yml} "$@"; }
 # Kamailio-Vorlage ohne CME mit und ohne WITH_EXT, mit und ohne Standorte (WITH_STANDORTE, Tunneladresse 10.99.0.1

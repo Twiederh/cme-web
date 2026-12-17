@@ -1128,7 +1128,9 @@ route[GERAET_ADR] {
 	}
 	# Den To umzuschreiben ist im Dialog heikel, und kein Gerät braucht line darin: neue Anfragen ablehnen. Folgeanfragen
 	# ordnet Asterisk dem Dialog zu (die Fritz!Box am Standort wiederholt dort ihr Kürzel), Asterisk selbst ist ausgenommen.
-	if ($var(leitung) == "" && !has_totag() && !($si == "${CME_IP}" && $sp == ${CME_PORT})
+	# CANCEL auch: Der Proxy baut es per tm ohne X-CME-Leitung, mit dem To des INVITE (Kürzel der Fritz!Box); es geht
+	# nur an eine bestehende Transaktion (t_check_trans in request_route), nie als neuer Anruf zu Asterisk.
+	if ($var(leitung) == "" && !has_totag() && !is_method("CANCEL") && !($si == "${CME_IP}" && $sp == ${CME_PORT})
 	    && $(tu{s.unescape.param}{s.tolower}) =~ ";line(=|;|[?]|$)") {
 		xlog("L_WARN", "$rm mit Parameter line im To abgelehnt: $si:$sp\n");
 		sl_send_reply("403", "Parameter line nicht erlaubt");

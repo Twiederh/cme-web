@@ -94,6 +94,14 @@ erzeugte `kamailio.cfg` Zeichen für Zeichen gleich (`tests/test_kamailio_cfg.py
   - RED (Kamailio ohne die Prüfung, `endpoint_identifier_order=ip`): A16 „Kanal PJSIP/leitung-1-00000000
     (LEITUNG='1'): Gerät im Kontext von-leitung-1“, ebenso mit `OHNE_STANDORTE=1`; P15 „LABc: Kanal
     PJSIP/leitung-3-00000002 (LEITUNG='3'): Gerät im Kontext von-leitung-3“. GREEN: siehe „Tests“.
+- **Nachtrag N1 (aus dem Re-Review):** Die To-Prüfung lehnte das CANCEL der Fritz!Box ab: Der Proxy baut es per tm ohne
+  `X-CME-Leitung`, mit dem To des INVITE (Kürzel). Legte der Anrufer vor dem Annehmen auf, klingelte das Gerät weiter.
+  CANCEL ist jetzt ausgenommen (es geht nur an eine bestehende Transaktion, `t_check_trans`). Ablauf **P16** (Fritz!Box
+  legt vor dem Annehmen auf: LABs1 hört binnen 3 s auf, kein Kanal der Leitung, keine Ablehnung im Protokoll), RED:
+  „LABs1 klingelt weiter … CANCEL mit Parameter line im To abgelehnt“. **A17** dasselbe für das Amt an der Zentrale
+  (CANCEL direkt an Asterisk, ohne Kamailio): war auch vorher grün.
+- **Nachtrag N2:** Zwei To-Köpfe verwirft schon der Parser von Kamailio („duplicate To header field“, keine Antwort),
+  bevor das Skript läuft; eine Prüfung `$hdrc(To)` dort wäre nie erreicht. A16 prüft es: kein Klingeln, kein Kanal.
 - **M2 Prüfwert-Geheimnis nicht in argv:** `NB_GEHEIM` wird nicht mehr per sed eingesetzt. Der Entrypoint schreibt
   `/run/kamailio/geheim_st` (umask 077, nur Hex-Zeichen aus `db/nb_geheim`, ohne Befehlszeile: `tr` liest die Datei
   über die Umleitung), Kamailio lädt es als htable `geheim` (db_text, wie `notruf_st`).
@@ -110,6 +118,8 @@ erzeugte `kamailio.cfg` Zeichen für Zeichen gleich (`tests/test_kamailio_cfg.py
   `OHNE_STANDORTE=1` 12/12 ok, rc 0. A16: gefälschtes Re-INVITE → 481. Im laufenden Proxy geprüft: htable `geheim`
   enthält den Wert aus `db/nb_geheim`, er steht weder in `kamailio.cfg` noch in einer Befehlszeile (`/proc/*/cmdline`).
   Kein voller Lauf nach diesen Änderungen.
+- Nach dem Nachtrag N1/N2: `tests/run.sh` 50/50 ok; `los.sh P16 A17 P0 P1 P7 P10 P15 A1 A16 S1` 10/10 ok, mit
+  `OHNE_STANDORTE=1` `A17 A1 A16 S1` 4/4 ok, rc 0. Kein voller Lauf (steht vor dem Merge aus).
 - `tests/run.sh`: 50/50 ok, rc 0.
 - Gezielt nach den Nachbesserungen: `los.sh P6 P7 P8 P9 P10 P14` → alle ok, rc 0 (P6 Notbetrieb nach 11 s,
   P7 From 06181900, P9 nach 30 s wieder an der Zentrale, P14 „36 angelegt, 38 freigegeben, offen 0“).
