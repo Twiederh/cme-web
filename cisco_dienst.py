@@ -38,18 +38,30 @@ def erlaubt(adresse: str) -> bool:
     return any(a in n for n in NETZE)
 
 
+def rechte_abgeben(system=os, uid: int = 10001, gid: int = 10001) -> bool:
+    """Nach dem Binden der Ports (69 braucht root) auf den Benutzer cme (10001) wechseln.
+    Nur als root; sonst nichts tun (Tests, Aufruf ohne root). Scheitert der Wechsel: Fehler."""
+    if system.geteuid() != 0:
+        return False
+    system.setgroups([])
+    system.setgid(gid)
+    system.setuid(uid)
+    return True
+
+
 def _sauber(text: str) -> str:
     """Namen aus dem Netz für das Protokoll: keine Steuerzeichen, begrenzt"""
     return "".join(c if c.isprintable() else "?" for c in text)[:120]
 
 
 class Dienst:
-    def __init__(self, ordner: Path, host: str, tftp_port: int = 69, http_port: int = 6970, uhr=time.monotonic):
+    def __init__(self, ordner: Path, host: str, tftp_port: int = 69, http_port: int = 6970, uhr=time.monotonic, abgeben: bool = True):
         self.ordner = Path(ordner)
         self.host = host
         self.tftp_port = tftp_port
         self.http_port = http_port
         self.uhr = uhr
+        self.abgeben = abgeben
         self.log = lambda zeile: print(zeile, flush=True)
         self._gemeldet: dict[str, float] = {}
         self._sperre = threading.Lock()
@@ -242,6 +254,12 @@ class Dienst:
         http.server.ThreadingHTTPServer.daemon_threads = True
         self._http = http.server.ThreadingHTTPServer((self.host, self.http_port), self._handler())
         self.http_port = self._http.server_address[1]
+        try:
+            if self.abgeben and rechte_abgeben():
+                self.log("cisco: Rechte auf Benutzer cme abgegeben")
+        except OSError as e:
+            self.log(f"cisco: Wechsel auf Benutzer cme gescheitert ({e.__class__.__name__}), Dienst beendet")
+            sys.exit(1)
         threading.Thread(target=self._tftp_schleife, daemon=True).start()
         threading.Thread(target=self._http.serve_forever, daemon=True).start()
         self.log(f"cisco: gestartet auf {self.host}, TFTP {self.tftp_port}, HTTP {self.http_port}")

@@ -285,7 +285,7 @@ services:
       - web   # erst cme-web: es füllt das leere Volume softphone (Besitzer uid 10001)
 
   # Modul „cisco“: TFTP (69) und HTTP (6970) für Cisco-Telefone im LAN (cisco_dienst.py), lauscht nur auf HOST_IP und
-  # antwortet nur Absendern aus privaten Netzen. Root nur für Port 69 (cap_drop ALL, nur NET_BIND_SERVICE), Dateien nur lesbar;
+  # antwortet nur Absendern aus privaten Netzen. Startet als root nur für Port 69 und wechselt danach auf uid 10001 (cap_drop ALL, NET_BIND_SERVICE/SETUID/SETGID), Dateien nur lesbar;
   # beschreibbar ist allein der Unterordner gesehen (Meldungen über unbekannte Telefone, liest cme-web).
   cisco:
     image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-web:${IMAGE_TAG:?IMAGE_TAG = Commit-SHA der Version}
@@ -295,7 +295,7 @@ services:
     user: "0"
     network_mode: host
     cap_drop: [ALL]
-    cap_add: [NET_BIND_SERVICE]
+    cap_add: [NET_BIND_SERVICE, SETUID, SETGID]   # Port 69 binden, dann auf uid 10001 wechseln (cisco_dienst.py)
     healthcheck:
       disable: true                        # der HEALTHCHECK des Images prüft cme-web (Port 8080)
     cpu_shares: 512

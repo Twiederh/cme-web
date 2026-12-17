@@ -25,7 +25,7 @@ aussen.write_text("nicht lesen")
 (ordner / "link").symlink_to(aussen)
 
 zeit = [0.0]
-d = cisco_dienst.Dienst(ordner, "127.0.0.1", 0, 0, uhr=lambda: zeit[0])
+d = cisco_dienst.Dienst(ordner, "127.0.0.1", 0, 0, uhr=lambda: zeit[0], abgeben=False)  # der Test läuft als root im Container
 zeilen = []
 d.log = zeilen.append
 d.start()
@@ -135,6 +135,19 @@ check(not cisco_dienst.erlaubt("8.8.8.8") and not cisco_dienst.erlaubt("100.64.0
 check("cisco: tftp 127.0.0.1 SEPE840400D4BEE.cnf.xml 200" in zeilen, "Protokollzeile TFTP")
 check("cisco: http 127.0.0.1 SEPE840400D4BEE.cnf.xml 200" in zeilen, "Protokollzeile HTTP")
 check(not any(klein.decode() in z or "nicht lesen" in z for z in zeilen), "kein Inhalt im Protokoll")
+
+# Rechte abgeben: nur als root
+class Sys:
+    def __init__(self, euid): self.euid, self.aufrufe = euid, []
+    def geteuid(self): return self.euid
+    def setgroups(self, g): self.aufrufe.append(("groups", g))
+    def setgid(self, g): self.aufrufe.append(("gid", g))
+    def setuid(self, u): self.aufrufe.append(("uid", u))
+x = Sys(1000)
+check(cisco_dienst.rechte_abgeben(x) is False and x.aufrufe == [], "nicht root: kein Wechsel")
+x = Sys(0)
+check(cisco_dienst.rechte_abgeben(x) is True and x.aufrufe == [("groups", []), ("gid", 10001), ("uid", 10001)],
+      "root: Gruppen leer, gid vor uid, 10001")
 
 d.stop()
 print("alles in Ordnung")
