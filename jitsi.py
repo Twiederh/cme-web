@@ -31,6 +31,8 @@ from pathlib import Path
 
 from flask import jsonify, request, send_file
 
+from db import open_db
+
 BASE = Path(__file__).resolve().parent
 
 PROPS = "/etc/jitsi/jigasi/sip-communicator.properties"
@@ -578,7 +580,7 @@ echo TRUST=neu
 # ---------------- Flask ----------------
 
 def register(app, router, apply, demo: bool, cfgdir: Path, ami=None) -> None:
-    store = cfgdir / "cme-jitsi.json"
+    db = open_db(cfgdir)
     key_path = cfgdir / "cme-jitsi-ssh"
     known = cfgdir / "cme-jitsi-known_hosts"
     data = Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push"))
@@ -593,15 +595,11 @@ def register(app, router, apply, demo: bool, cfgdir: Path, ami=None) -> None:
     def settings() -> dict:
         s = {"host": "", "user": "thomas", "port": 22, "rooms": [], "dialout": True, "codec": "3", "muc": "",
              "jigasi_ip": "", "sip_port": 5060, "domain": ""}
-        try:
-            s.update(json.loads(store.read_text()))
-        except (FileNotFoundError, ValueError):
-            pass
+        s.update(db.get("cme-jitsi", {}))
         return s
 
     def save(s: dict) -> None:
-        store.write_text(json.dumps(s, indent=1))
-        os.chmod(store, 0o600)
+        db.put("cme-jitsi", s)
 
     # ---- SSH ----
     def pubkey() -> str:

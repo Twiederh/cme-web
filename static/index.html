@@ -1071,6 +1071,7 @@ $("#raw-run").addEventListener("click", async () => {
 (async () => {
   const meta = await api("/api/meta");
   META = meta;
+  if (window.limitTabs) limitTabs(meta.tabs);
   const me = await api("/api/me");
   if (me.user) {
     $("#user-name").textContent = me.user.name + (me.user.provider ? ` (${me.user.provider})` : "");

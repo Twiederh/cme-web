@@ -32,7 +32,11 @@ import threading
 import time
 from pathlib import Path
 
-from flask import jsonify, request
+from flask import jsonify, request, send_file
+
+from db import open_db
+
+BASE = Path(__file__).resolve().parent
 
 EXPIRES = 600
 # Anmeldungen der Apps (iPhone/iPad) bei Flexisip: im Hintergrund erneuert iOS sie nicht – sie müssen bis zum
@@ -162,7 +166,11 @@ class Reg:
 
     def __init__(self, number: str, device: str, username: str, password: str):
         self.number, self.device, self.username, self.password = number, device, username, password
-        self.call_id, self.tag, self.cseq = _rnd(16), _rnd(9), 20
+        # Call-ID je Pool fest, CSeq aus der Uhrzeit: Nach einem Neustart von cme-web ist das REGISTER für die CME eine
+        # Auffrischung. Mit neuer Call-ID galten zwei Anmeldungen, und die CME nahm den Pool bis zum Ablauf der alten
+        # (bis 10 min) von der Shared Line – die Apps klingelten solange nicht.
+        self.call_id = hashlib.md5(f"cme-web-reg:{device}".encode()).hexdigest()[:16]
+        self.tag, self.cseq = _rnd(9), int(time.time())
         self.state, self.error, self.since, self.next = "neu", "", 0.0, 0.0
 
 
@@ -185,6 +193,7 @@ class Agent:
         self.held: dict[tuple[str, str], dict] = {}
         self.on_held = None
         self.on_held_end = None
+        self.on_app_reg = None      # (gerät, angemeldet): App bei Kamailio an- oder abgemeldet
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("0.0.0.0", port))
         threading.Thread(target=self._recv_loop, daemon=True, name="sharedline-recv").start()
@@ -340,6 +349,8 @@ class Agent:
         self.app_devices[name.lower()] = {"name": name, "number": number, "time": now, "expires": expires,
                                           "ip": _header(msg, "X-CME-Source").strip(),
                                           "ua": _header(msg, "X-CME-UA")[:60]}
+        if self.on_app_reg:
+            self.on_app_reg(name, expires > 0)
 
     def app_status(self) -> list[dict]:
         """Anmeldungen der Mobilgeräte bei Flexisip: angemeldet (gültig), abgelaufen oder abgemeldet."""
@@ -530,11 +541,11 @@ class Agent:
 def register(app, router, demo: bool, cfgdir: Path) -> None:
     from cme_web import parse_pool_brief, parse_voice_register_config
 
-    store = cfgdir / "cme-sharedline.json"
+    db = open_db(cfgdir)
     # Anmeldungen der Mobilgeräte: gelten bis zu 7 Tage, die App erneuert sie im Hintergrund nicht - nach einem
-    # Neustart von cme-web sonst bis zum nächsten Öffnen der App unbekannt
-    apps_store = cfgdir / "cme-sharedline-apps.json"
-    cme = os.environ.get("CME_HOST", "").strip()
+    # Neustart von cme-web sonst bis zum nächsten Öffnen der App unbekannt (Dokument cme-sharedline-apps)
+    ohne_cme = app.config["ANLAGE"].name != "cme"          # dann nur die Anmeldungen der Apps (x-cme-app)
+    cme = "" if ohne_cme else os.environ.get("CME_HOST", "").strip()
     host = os.environ.get("SHARED_LINE_HOST", "").strip() or os.environ.get("VM_HOST_IP", "").strip()
     port = int(os.environ.get("SHARED_LINE_PORT", "5074") or 5074)
     # Ziel der Mobilgeraete-Pools (Contact beim REGISTER an CME): der B2BUA in Flexisip (B2BUA_PORT). CME ordnet
@@ -578,13 +589,12 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
 
     def settings() -> dict:
         s = {"enabled": True}
-        try:
-            s.update(json.loads(store.read_text()))
-        except (FileNotFoundError, ValueError):
-            pass
+        s.update(db.get("cme-sharedline", {}))
         return s
 
     def check() -> None:
+        if ohne_cme:
+            return
         dns, pools = parse_voice_register_config(router.show("show running-config | section voice register"))
         brief = parse_pool_brief(router.show("show voice register pool all brief"))
         users = parse_shared_users(router.show("show shared-line details"))
@@ -599,30 +609,33 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     def loop() -> None:
         while True:
             try:
-                if info["agent"] is None and cme and host:
+                if info["agent"] is None and (cme or ohne_cme) and host:
                     a = Agent(cme, host, port, flexisip, credentials, realm)
-                    try:
-                        a.app_devices = json.loads(apps_store.read_text())
-                    except (FileNotFoundError, ValueError):
-                        pass
-                    a.on_held = lambda number, d, holder: notify("held", number, d, holder)
-                    a.on_held_end = lambda number, call_id: notify("held_end", number, {"call_id": call_id}, "")
+                    a.app_devices = db.get("cme-sharedline-apps", a.app_devices)
+                    if not ohne_cme:
+                        a.on_held = lambda number, d, holder: notify("held", number, d, holder)
+                        a.on_held_end = lambda number, call_id: notify("held_end", number, {"call_id": call_id}, "")
+                    a.on_app_reg = mobile_cfg().get("app_registered")
                     info["agent"] = a
                 check()
                 a = info["agent"]
                 if a and a.app_devices != info.get("apps_saved"):
                     info["apps_saved"] = json.loads(json.dumps(a.app_devices))
-                    apps_store.write_text(json.dumps(a.app_devices))
+                    db.put("cme-sharedline-apps", info["apps_saved"])
                 info["error"] = ""
             except Exception as e:  # noqa: BLE001
                 info["error"] = str(e)[:300]
             info["last"] = time.time()
             time.sleep(CHECK_EVERY)
 
+    @app.get("/static/sharedline.js")
+    def sharedline_js():
+        return send_file(BASE / "static" / "sharedline.js", mimetype="text/javascript", max_age=0)
+
     @app.get("/api/sharedline")
     def sharedline_status():
         a = info["agent"]
-        missing = "" if (cme and host) else "CME_HOST und VM_HOST_IP (oder SHARED_LINE_HOST) müssen gesetzt sein."
+        missing = "" if ((cme or ohne_cme) and host) else "CME_HOST und VM_HOST_IP (oder SHARED_LINE_HOST) müssen gesetzt sein."
         return jsonify(ok=True, enabled=settings()["enabled"], host=host, port=port, running=a is not None,
                        error=missing or info["error"], last=int(info["last"]),
                        subs=a.status() if a else [], candidates=info["candidates"],
@@ -633,7 +646,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         d = request.get_json(force=True) or {}
         s = settings()
         s["enabled"] = bool(d.get("enabled"))
-        store.write_text(json.dumps(s))
+        db.put("cme-sharedline", s)
         if not s["enabled"] and info["agent"]:
             threading.Thread(target=info["agent"].stop_all, daemon=True).start()
         else:

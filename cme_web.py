@@ -31,12 +31,14 @@ import ipaddress
 import os
 import re
 import secrets
+import tempfile
 import threading
 import time
 from pathlib import Path
 
 from flask import Flask, jsonify, request, send_from_directory
 
+import db
 import media
 import translation
 import voicemail
@@ -866,6 +868,17 @@ class DemoRouter:
 # Web-App
 # --------------------------------------------------------------------------
 
+def _einmal_dir(web_pass: str, demo: bool = False) -> Path | None:
+    """Konfigurationsordner für die Anmeldung mit Einmal-/eigenem Passwort: im Betrieb ohne CME und ohne CME_WEB_PASS
+    immer (ohne Einmal-Passwort und Hash kommt niemand lokal hinein). Offen nur mit ausdrücklichem CME_ANMELDUNG=offen."""
+    import anlage
+    if demo or web_pass or anlage.betrieb() != "asterisk":
+        return None
+    if os.environ.get("CME_ANMELDUNG", "").strip().lower() == "offen":
+        return None
+    return Path(os.environ.get("VM_CONFIG_DIR", "/data/asterisk"))
+
+
 def create_app(router, web_user: str = "", web_pass: str = "") -> Flask:
     app = Flask(__name__, static_folder=None)
     state = {"cache": None, "cache_ts": 0.0, "dirty": False}
@@ -876,7 +889,8 @@ def create_app(router, web_user: str = "", web_pass: str = "") -> Flask:
         return "ok"
 
     from auth import setup_auth
-    app.config["AUTH"] = setup_auth(app, BASE, web_user, web_pass)
+    einmal_dir = _einmal_dir(web_pass, demo=isinstance(router, DemoRouter))
+    app.config["AUTH"] = setup_auth(app, BASE, web_user, web_pass, einmal_dir=einmal_dir)
 
     @app.errorhandler(InputError)
     def on_input_error(e):
@@ -968,7 +982,26 @@ def create_app(router, web_user: str = "", web_pass: str = "") -> Flask:
         elif time.time() - state["cache_ts"] > 10 and not state.get("refreshing"):
             state["refreshing"] = True
             threading.Thread(target=refresh_background, daemon=True).start()
-        return {**state["cache"], "dirty": state["dirty"]}
+        return {**state["cache"], "dirty": state["dirty"], "errors": state["cache"].get("errors", []) + db.problems()}
+
+    # Treiber der Telefonanlage (ANLAGE), die Module holen ihn sich bei Bedarf aus app.config
+    import anlage
+    demo = isinstance(router, DemoRouter)
+
+    @app.get("/api/meta")
+    def meta():
+        return jsonify(phone_types=PHONE_TYPES, codecs=CODECS, list_codecs=LIST_CODECS, softphone_prefix=SOFTPHONE_PREFIX,
+                       hunt_types=HUNT_TYPES,
+                       raw_commands=RAW_COMMANDS,
+                       anlage=app.config["ANLAGE"].name, tabs=list(app.config["ANLAGE"].tabs),
+                       demo=demo)
+
+    if anlage.betrieb() == "asterisk":
+        import anlage_asterisk
+        cfgdir = Path(tempfile.gettempdir()) / "cme-web-demo-anlage" if demo \
+            else Path(os.environ.get("VM_CONFIG_DIR", "/data/asterisk"))
+        anlage_asterisk.register(app, router, demo, cfgdir)
+        return app
 
     if not isinstance(router, DemoRouter):
         # Beim Start schon einmal alles lesen, damit der erste Seitenaufruf nicht wartet
@@ -986,6 +1019,8 @@ def create_app(router, web_user: str = "", web_pass: str = "") -> Flask:
     def output_tail(out: str, n: int = 25) -> str:
         rows = [l for l in (out or "").splitlines() if l.strip()]
         return "\n".join(rows[-n:])
+
+    app.config["ANLAGE"] = anlage.create(app, router)
 
     # Hintergrundbilder und Klingeltoene (media.py), Uebersetzungsregeln (translation.py)
     media.register(app, router, apply, isinstance(router, DemoRouter))
@@ -1006,13 +1041,6 @@ def create_app(router, web_user: str = "", web_pass: str = "") -> Flask:
         tags = "".join(f'<script src="{src}"></script>\n' for src in extra_scripts)
         return html.replace("</body>", tags + "</body>", 1), 200, {
             "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache"}
-
-    @app.get("/api/meta")
-    def meta():
-        return jsonify(phone_types=PHONE_TYPES, codecs=CODECS, list_codecs=LIST_CODECS, softphone_prefix=SOFTPHONE_PREFIX,
-                       hunt_types=HUNT_TYPES,
-                       raw_commands=RAW_COMMANDS,
-                       demo=isinstance(router, DemoRouter))
 
     @app.get("/api/status")
     def status():
@@ -1696,11 +1724,15 @@ def main():
                     help="Ohne Router mit Beispieldaten starten")
     args = ap.parse_args()
 
+    import anlage
     web_user = os.environ.get("CME_WEB_USER", "")
     web_pass = os.environ.get("CME_WEB_PASS", "")
 
     if args.demo:
         router = DemoRouter()
+    elif anlage.betrieb() == "asterisk":
+        from anlage_asterisk import KeineCme
+        router = KeineCme()
     else:
         if not (args.host and args.user):
             ap.error("--host und --user sind noetig (oder --demo).")
@@ -1727,7 +1759,9 @@ def main():
     print(f"Oeffne http://{args.listen}:{args.web_port}", flush=True)
     try:
         from waitress import serve
-        serve(app, host=args.listen, port=args.web_port, threads=16)   # + Long-Polls der Mac-Apps
+        from auth import waitress_optionen
+        serve(app, host=args.listen, port=args.web_port, threads=16,   # + Long-Polls der Mac-Apps
+              **waitress_optionen(auth))
     except ImportError:
         app.run(host=args.listen, port=args.web_port, threaded=True, debug=False)
 

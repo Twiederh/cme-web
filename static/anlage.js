@@ -1,0 +1,495 @@
+// Startseite im Betrieb ohne CME (ANLAGE=asterisk, static/anlage.html): Helfer für die übrigen Karten, Reiter und
+// der Tab „Anlage“ mit Anschlüssen, Geräten, Gruppen, Leitungen, Rufnummern, im Tab „Einstellungen“ die Standorte. Server: anlage_asterisk.py, Geräte phoneapp.py
+const META = { anlage: "asterisk" };
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const badge = (cls, txt) => `<span class="badge ${cls}">${esc(txt)}</span>`;
+function showMsg(el, ok, text) { el.className = "msg " + (ok ? "ok" : "bad"); el.textContent = text; }
+
+async function api(path, opts = {}) {
+  let r;
+  try { r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts }); }
+  catch { return { ok: false, error: "cme-web ist nicht erreichbar." }; }
+  if (r.status === 401) {   // Sitzung abgelaufen -> zur Anmeldung
+    location.href = "/login?next=" + encodeURIComponent(location.pathname);
+    return { ok: false, error: "Nicht angemeldet" };
+  }
+  let j; try { j = await r.json(); } catch { j = { ok: false, error: `HTTP ${r.status}` }; }
+  if (!r.ok && j.ok === undefined) j.ok = false;
+  return j;
+}
+
+// ---------- Reiter ----------
+(() => {
+  const style = document.createElement("style");
+  style.textContent = `
+    nav.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: 0 0 18px; flex-wrap: wrap; }
+    nav.tabs button { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: none;
+      padding: 10px 14px; color: var(--muted); font-weight: 500; }
+    nav.tabs button.active { color: var(--accent); border-bottom-color: var(--accent); }
+    .geraet { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 4px 0; }
+    #hinweise-card li { display: flex; gap: 10px; align-items: baseline; padding: 4px 0; }
+    :is(#tab-anlage, #tab-einstellungen) details { margin: 4px 0 12px; } :is(#tab-anlage, #tab-einstellungen) summary { cursor: pointer; color: var(--muted); margin-bottom: 10px; }
+    .zugang td { padding: 4px 12px 4px 0; border: none; }
+    @media (max-width: 600px) { :is(#tab-anlage, #tab-einstellungen) form .row { grid-template-columns: minmax(0, 1fr); } :is(#tab-anlage, #tab-einstellungen) form { max-width: calc(100vw - 84px); } }`;
+  document.head.appendChild(style);
+  const panels = [...document.querySelectorAll("section.tab-panel")], nav = $("nav.tabs");
+  nav.innerHTML = panels.map(p => `<button type="button" data-tab="${p.id.slice(4)}">${esc(p.dataset.label)}</button>`).join("");
+  const weg = new Set();       // Tabs ausgeschalteter Module (data-modul), nicht erreichbar und nicht in der Reiterleiste
+  const frei = (x) => !weg.has(x.id);
+  const show = () => {
+    const p = panels.find(p => p.id === "tab-" + location.hash.slice(1) && frei(p)) || panels.find(frei);
+    panels.forEach(x => { x.hidden = x !== p; });
+    nav.querySelectorAll("button").forEach(b => b.classList.toggle("active", "tab-" + b.dataset.tab === p.id));
+  };
+  nav.addEventListener("click", (e) => { if (e.target.dataset.tab) location.hash = e.target.dataset.tab; });
+  addEventListener("hashchange", show);
+  show();
+  // Module aus: Karten und Tabs mit data-modul verschwinden (m: {id: bool} aus /api/anlage)
+  window.modulSichtbar = (m) => {
+    document.querySelectorAll("[data-modul]").forEach(el => {
+      const aus = m[el.dataset.modul] === false;
+      if (el.classList.contains("tab-panel")) {
+        aus ? weg.add(el.id) : weg.delete(el.id);
+        nav.querySelector(`button[data-tab="${el.id.slice(4)}"]`).hidden = aus;
+      } else el.hidden = aus;
+    });
+    show();
+  };
+  (async () => {
+    const [meta, me] = await Promise.all([api("/api/meta"), api("/api/me")]);
+    $("#demo").hidden = !meta.demo;
+    if (me.user) {
+      $("#user-name").textContent = me.user.name + (me.user.provider ? ` (${me.user.provider})` : "");
+      $("#user").hidden = false;
+    }
+  })();
+})();
+
+// ---------- Tab „Anlage“ ----------
+(() => {
+  let D = null, APPS = {}, offen = "", kopie = null;   // offen: welche Zeile ein Formular zeigt, z. B. "anschluss/21"; kopie: Werte für „Leitung anlegen“ nach „Kopieren“
+  const url = (art, key) => `/api/anlage/${art}/${encodeURIComponent(key)}`;
+  const geraetUrl = (name, was = "") => `/api/phoneapp/mobiles/${encodeURIComponent(name)}${was}`;
+  const zeit = (t) => new Date(t * 1000).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+  const wahl = (liste, wert) => liste.map(([k, t]) =>
+    `<option value="${esc(k)}" ${String(k) === String(wert ?? "") ? "selected" : ""}>${esc(t)}</option>`).join("");
+
+  const zustand = (name) => {
+    const a = APPS[name.toLowerCase()];
+    if (!a) return badge("warn", "noch nie angemeldet");
+    if (a.state === "angemeldet") return badge("ok", "angemeldet") + (a.ip ? ` <span class="muted mono">${esc(a.ip)}</span>` : "");
+    if (a.state === "abgemeldet") return badge("warn", "abgemeldet, klingelt nicht");
+    return badge("bad", `abgelaufen seit ${zeit(a.until)}`);
+  };
+
+  const geraet = (g) => `<div class="geraet"><span class="mono">${esc(g.name)}</span>
+      <span class="muted">${g.art === "telefon" ? "Telefon" : "App"}</span> ${zustand(g.name)}
+      ${g.art === "telefon" ? "" : `<button class="small" data-act="qr" data-name="${esc(g.name)}">QR-Code</button>`}
+      <button class="small" data-act="kennwort" data-art="${esc(g.art)}" data-name="${esc(g.name)}">Neues Kennwort</button>
+      <button class="small danger" data-act="geraet-weg" data-name="${esc(g.name)}">Entfernen</button></div>`;
+
+  const formAnschluss = (a) => `<form data-form="anschluss" data-key="${esc(a ? a.nummer : "")}">
+      <div class="row"><div><label>Nummer</label><input name="nummer" required inputmode="numeric" pattern="[1-9][0-9]{1,4}"
+          title="2 bis 5 Ziffern" placeholder="24" value="${esc(a ? a.nummer : "")}" ${a ? "disabled" : ""}></div>
+        <div><label>Name (zeigen die anderen Geräte an)</label><input name="name" required maxlength="60" value="${esc(a ? a.name : "")}"></div></div>
+      <div class="row"><div><label>Standort</label><select name="standort">${wahl(D.standorte.map(s => [s.id, s.name]), a && a.standort)}</select></div>
+        <div>${D.rufnummern.length ? `<label>Nummer nach draußen</label><select name="abgehend">${wahl([["", "keine, nur intern und Notruf"],
+          ...D.rufnummern.map(r => [r.e164, `${r.e164} (${leitungName(r.leitung)})`])], a && a.abgehend)}</select>` : ""}</div></div>
+      <div class="actions"><button class="primary" type="submit">${a ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
+
+  const formGeraet = (a) => `<form data-form="geraet" data-key="${esc(a.nummer)}">
+      <div class="row"><div><label>Art</label><select name="art">${wahl([["app", "App (iPhone, iPad, Mac, Android, Windows)"],
+          ["telefon", "Telefon (Tischtelefon, DECT-Basis)"]], "app")}</select></div>
+        <div><label>Gerätename (ohne Leerzeichen, eindeutig)</label><input name="name" required maxlength="20" pattern="[A-Za-z0-9]{3,20}"
+          title="3 bis 20 Buchstaben und Ziffern" placeholder="iPhoneKueche"></div></div>
+      <div class="actions"><button class="primary" type="submit">Gerät anlegen</button></div><div class="msg"></div></form>`;
+
+  const formGruppe = (g) => `<form data-form="gruppe" data-key="${esc(g ? g.nummer : "")}">
+      <div class="row"><div><label>Nummer</label><input name="nummer" required inputmode="numeric" pattern="[1-9][0-9]{1,4}" title="2 bis 5 Ziffern"
+          placeholder="30" value="${esc(g ? g.nummer : "")}" ${g ? "disabled" : ""}></div>
+        <div><label>Name</label><input name="name" required maxlength="60" value="${esc(g ? g.name : "")}"></div></div>
+      <div class="row"><div><label>Klingelt bei</label><div style="display:flex;flex-wrap:wrap;gap:4px 18px">${D.anschluesse.map(a =>
+          `<label class="check" style="margin:0"><input type="checkbox" name="m" value="${esc(a.nummer)}" ${g && g.mitglieder.includes(a.nummer)
+            ? "checked" : ""}> ${esc(a.nummer)} ${esc(a.name)}</label>`).join("")}</div></div>
+        <div><label>Klingeldauer in Sekunden</label><input name="sekunden" type="number" min="5" max="120" value="${esc(g ? g.sekunden : 30)}"></div></div>
+      <div class="actions"><button class="primary" type="submit">${g ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
+
+  const postfach = (nr) => D.postfaecher.find(p => p.nummer === nr);
+  const formPostfach = (nr, gruppe) => {
+    if (D.module && D.module.voicemail === false) return "";       // Modul Voicemail aus
+    const p = postfach(nr) || { eingeschaltet: false, sekunden: 25, email: "", neu: 0, alt: 0 }, neu = !postfach(nr);
+    const mail = `<div><label>E-Mail (freiwillig)</label><input name="email" type="email" maxlength="200" value="${esc(p.email)}">
+        ${D.mail ? "" : '<div class="hint">E-Mail-Versand ist nicht eingerichtet.</div>'}</div>`;
+    return `<form data-form="postfach" data-key="${esc(nr)}" autocomplete="off" style="margin-top:18px">
+      <div class="row"><div><label class="check"><input type="checkbox" name="eingeschaltet" ${p.eingeschaltet ? "checked" : ""}> Postfach</label>
+          ${neu ? "" : `<span class="muted">${esc(p.neu)} neue, ${esc(p.alt)} alte Nachrichten</span>`}</div>
+        <div class="hint">Abhören am Telefon mit <b class="mono">*98${gruppe ? esc(nr) : ""}</b>${gruppe ? " und PIN" : ""}.</div></div>
+      <div class="row">${gruppe ? "" : `<div><label>Klingelzeit in Sekunden</label><input name="sekunden" type="number" min="5" max="120" required
+          value="${esc(p.sekunden)}"></div>`}
+        <div><label>PIN (4–10 Ziffern)</label><input name="pin" type="password" inputmode="numeric" autocomplete="new-password" maxlength="10"
+          placeholder="${neu ? "" : "gespeichert, leer lassen zum Behalten"}"></div>${gruppe ? mail : ""}</div>
+      ${gruppe ? "" : `<div class="row">${mail}<div></div></div>`}
+      <div class="actions"><button class="primary" type="submit">Postfach speichern</button></div><div class="msg"></div></form>`;
+  };
+
+  const formStandort = (s) => `<form data-form="standort" data-key="${esc(s ? s.id : "neu")}">
+      <div class="row"><div><label>Name</label><input name="name" required maxlength="60" value="${esc(s ? s.name : "")}"></div>
+        <div><label>Vorwahl (für Anrufe ohne Vorwahl)</label><input name="vorwahl" inputmode="numeric" placeholder="06187"
+          value="${esc(s && s.vorwahl ? "0" + s.vorwahl : "")}"></div></div>
+      ${D.leitungen.length ? `<div class="row"><div><label>Notrufleitung (110 und 112)</label><select name="notruf_leitung">${wahl([["", "nicht gewählt"],
+          ...D.leitungen.map(l => [l.id, l.name])], s && s.notruf_leitung)}</select></div>
+        <div class="hint">Die Leitstelle richtet sich nach dem Anschluss der Leitung. Hier gehört die Leitung hin, die an diesem Standort gemeldet ist.</div></div>` : ""}
+      <div class="actions"><button class="primary" type="submit">${s ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
+
+  const ARTEN = [["provider", "Provider (SIP-Anschluss)"], ["fritzbox", "Fritz!Box"], ["sip", "Anderes SIP-Konto"], ["trunk", "TK-Anlage (feste Adresse)"]];
+  const leitungName = (id) => (D.leitungen.find(l => l.id === id) || {}).name || "";
+  const zustandLeitung = (l) => !l.kennwort_lesbar ? badge("bad", "Kennwort neu eingeben")
+    : badge({ angemeldet: "ok", "ohne Anmeldung": "ok", "meldet sich an": "warn", "": "neutral" }[l.zustand] || "bad", l.zustand || "unbekannt");
+
+  // w: Werte der Felder. Bei einer neuen Leitung die Vorgaben der gewählten Art, dazu was schon eingetippt ist.
+  const formLeitung = (l, w = l || { ...D.vorgaben.provider, art: "provider" }) => {
+    const feld = (n, t, extra = "") => `<div><label>${t}</label><input name="${n}" value="${esc(w[n] ?? "")}" ${extra}></div>`;
+    const liste = (n, t, werte) => `<div><label>${t}</label><select name="${n}">${wahl(werte, w[n])}</select></div>`;
+    return `<form data-form="leitung" data-key="${esc(l ? l.id : "neu")}" autocomplete="off">
+      <div class="row">${liste("art", "Art", ARTEN)}${feld("name", "Name", 'required maxlength="60" placeholder="Festnetz"')}</div>
+      <div class="row">${feld("host", w.art === "fritzbox" ? "Adresse der Fritz!Box" : "Server", 'required autocapitalize="none" spellcheck="false"')}
+        ${liste("standort", "Standort", D.standorte.map(s => [s.id, s.name]))}</div>
+      <div class="row">${feld("benutzer", "Benutzername", 'autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="100"')}
+        <div><label>Kennwort</label><input name="kennwort" type="password" autocomplete="new-password" maxlength="128"
+          placeholder="${l && l.kennwort_gesetzt ? (l.kennwort_lesbar ? "gespeichert, leer lassen zum Behalten" : "bitte neu eingeben") : ""}"></div></div>
+      ${w.art === "fritzbox" ? `<div class="hint">In der Fritz!Box ein Telefoniegerät „Telefon (mit und ohne Anrufbeantworter)“ mit Anschluss „LAN/WLAN“
+        anlegen. Dessen Benutzername und Kennwort gehören hierher. Je Leitung geht eine Rufnummer.</div>` : ""}
+      <div class="row"><div><label>Grenzen</label><label class="check"><input type="checkbox" name="ausland" ${w.ausland ? "checked" : ""}>
+          Ausland, 0900 und 118xx erlauben</label></div><div class="row" style="margin:0">
+        ${feld("minuten", "Minuten je Tag", 'type="number" min="1" max="1440" required')}
+        ${feld("gleichzeitig", "Gespräche gleichzeitig", 'type="number" min="1" max="50" required')}</div></div>
+      <div class="row">${liste("gerufen", "Gerufene Nummer bei Anrufen von draußen", [["to", "Rufnummer steht im To"],
+          ["ruri", "Rufnummer steht in der Zieladresse"], ["fest", "Nur der Kontoname, immer die eine Rufnummer der Leitung"]])}
+        <div class="hint">Klingelt es bei Anrufen von draußen nicht, obwohl die Leitung angemeldet ist, meldet der Provider vermutlich nur den Namen
+          des Kontos. Dann „Nur der Kontoname“ wählen. Die Leitung kann in dem Fall nur eine Rufnummer haben.</div></div>
+      <details ${w.offen ? "open" : ""}><summary>Weitere Einstellungen</summary>
+        <div class="row">${liste("transport", "Transport", [["udp", "UDP (unverschlüsselt)"], ["tcp", "TCP (unverschlüsselt)"], ["tls", "TLS (verschlüsselt)"]])}
+          ${feld("port", "Port", 'type="number" min="1" max="65535" required')}</div>
+        <div class="row">${liste("format", "Rufnummern wählen als", [["e164", "+49…"], ["ohneplus", "49…"], ["national", "0…"]])}
+          ${liste("absender", "Eigene Nummer melden in", [["pai", "P-Asserted-Identity"], ["from", "From"], ["konto", "gar nicht, das Konto bestimmt sie"]])}</div>
+        <div class="row"><div><label>Anmeldung</label><label class="check"><input type="checkbox" name="anmelden" ${w.anmelden ? "checked" : ""}>
+            bei der Gegenstelle anmelden</label></div><div></div></div></details>
+      <div class="actions"><button class="primary" type="submit">${l ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
+  };
+  const leitungWerte = (f) => ({ ...Object.fromEntries(["art", "name", "host", "standort", "benutzer", "minuten", "gleichzeitig", "transport", "port",
+      "format", "absender", "gerufen"].map(n => [n, f.elements[n].value.trim()])),
+    ausland: f.elements.ausland.checked ? 1 : 0, anmelden: f.elements.anmelden.checked ? 1 : 0, kennwort: f.elements.kennwort.value });
+
+  const formRufnummer = (r) => `<form data-form="rufnummer" data-key="${esc(r ? r.e164 : "")}">
+      <div class="row"><div><label>Rufnummer mit Vorwahl</label><input name="nummer" required inputmode="tel" placeholder="06187 1111"
+          value="${esc(r ? r.e164 : "")}" ${r ? "disabled" : ""}></div>
+        <div><label>Leitung</label><select name="leitung">${wahl(D.leitungen.map(l => [l.id, l.name]), r && r.leitung)}</select></div></div>
+      <div class="row"><div><label>Klingelt bei</label><select name="ziel">${[["Anschlüsse", D.anschluesse], ["Gruppen", D.gruppen],
+          ["Ansagemenüs", D.menues.map(m => ({ nummer: m.number, name: m.name }))],
+          ["Konferenzräume", D.konferenzen.map(k => ({ nummer: k.number, name: k.name }))]].filter(([, l]) => l.length).map(([t, l]) =>
+          `<optgroup label="${t}">${wahl(l.map(z => [z.nummer, `${z.nummer} ${z.name}`]), r && r.ziel)}</optgroup>`).join("")}</select></div><div></div></div>
+      <div class="actions"><button class="primary" type="submit">${r ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
+  const e164 = (t) => {
+    const n = t.replace(/[\s/().-]/g, "");
+    return n.startsWith("+") ? n : n.startsWith("00") ? "+" + n.slice(2) : n.startsWith("0") ? "+49" + n.slice(1) : n;
+  };
+
+  const knoepfe = (art, key) => `<div class="actions">
+      <button class="small" data-act="auf" data-id="${art}/${esc(key)}">${offen === `${art}/${key}` ? "Schließen" : "Bearbeiten"}</button>
+      ${art === "leitung" ? `<button class="small" data-act="kopie" data-key="${esc(key)}" title="Neue Leitung mit denselben Einstellungen, ohne Benutzername und Kennwort">Kopieren</button>` : ""}
+      <button class="small danger" data-act="weg" data-art="${art}" data-key="${esc(key)}">Löschen</button></div>`;
+  const neu = (art, text, form) => `<div class="body" style="border-top:1px solid var(--line)">${offen === `${art}/neu`
+      ? form() + `<button class="small" data-act="auf" data-id="${art}/neu" style="margin-top:8px">Abbrechen</button>`
+      : `<button class="primary" data-act="auf" data-id="${art}/neu">${text}</button>`}</div>`;
+
+  function render() {
+    const mehrere = D.standorte.length > 1, ort = Object.fromEntries(D.standorte.map(s => [s.id, s.name]));
+    const name = Object.fromEntries(D.anschluesse.map(a => [a.nummer, a.name]));
+    $("#anschluss-card").innerHTML = `<h2>Anschlüsse <span class="count">(${D.anschluesse.length})</span></h2>
+      <div class="body"><div class="hint">Ein Anschluss ist eine interne Nummer. Alle seine Geräte klingeln gemeinsam, ein gehaltenes
+        Gespräch lässt sich an jedem davon mit <b>Übernehmen</b> oder <b class="mono">*8</b> weiterführen.</div>
+        <label class="check"><input type="checkbox" id="hinweis-ruf" ${D.einstellungen.hinweis_ruf ? "checked" : ""}>
+          Tischtelefone klingeln kurz, wenn ein Gespräch länger als 3 Sekunden gehalten wird. Abheben übernimmt es.</label></div>
+      <table><thead><tr><th>Nummer</th><th>Name</th>${mehrere ? "<th>Standort</th>" : ""}<th>Geräte</th><th></th></tr></thead><tbody>
+      ${D.anschluesse.map(a => `<tr><td class="mono">${esc(a.nummer)}</td><td>${esc(a.name)}</td>
+        ${mehrere ? `<td>${esc(ort[a.standort])}</td>` : ""}
+        <td>${a.geraete.map(geraet).join("") || '<span class="muted">noch keins</span>'}
+          <div><button class="small" data-act="auf" data-id="geraet/${esc(a.nummer)}">${offen === `geraet/${a.nummer}` ? "Abbrechen" : "+ Gerät"}</button></div>
+          ${offen === `geraet/${a.nummer}` ? formGeraet(a) : ""}</td>
+        <td>${knoepfe("anschluss", a.nummer)}</td></tr>
+        ${offen === `anschluss/${a.nummer}` ? `<tr><td colspan="5">${formAnschluss(a)}${formPostfach(a.nummer, false)}</td></tr>` : ""}`).join("")
+        || `<tr><td colspan="5" class="empty">Noch kein Anschluss.</td></tr>`}</tbody></table>
+      ${neu("anschluss", "Anschluss anlegen", formAnschluss)}`;
+    $("#gruppe-card").innerHTML = `<h2>Gruppen <span class="count">(${D.gruppen.length})</span></h2>
+      <div class="body"><div class="hint">Eine Gruppe klingelt bei mehreren Anschlüssen gleichzeitig.</div></div>
+      <table><thead><tr><th>Nummer</th><th>Name</th><th>Klingelt bei</th><th>Dauer</th><th></th></tr></thead><tbody>
+      ${D.gruppen.map(g => `<tr><td class="mono">${esc(g.nummer)}</td><td>${esc(g.name)}</td>
+        <td>${g.mitglieder.map(m => `<span class="mono">${esc(m)}</span> ${esc(name[m])}`).join("<br>")}</td><td>${esc(g.sekunden)} s</td>
+        <td>${knoepfe("gruppe", g.nummer)}</td></tr>
+        ${offen === `gruppe/${g.nummer}` ? `<tr><td colspan="5">${formGruppe(g)}${formPostfach(g.nummer, true)}</td></tr>` : ""}`).join("")
+        || `<tr><td colspan="5" class="empty">Noch keine Gruppe.</td></tr>`}</tbody></table>
+      ${D.anschluesse.length ? neu("gruppe", "Gruppe anlegen", formGruppe) : ""}`;
+    $("#hinweise-card").hidden = !D.hinweise.length;
+    $("#hinweise-card").innerHTML = `<h2>Hinweise</h2><div class="body"><ul style="margin:0;padding:0">${D.hinweise.map(h =>
+      `<li>${badge(h.stufe === "info" ? "neutral" : h.stufe, { bad: "Fehler", warn: "Achtung", info: "Info" }[h.stufe])} <span>${esc(h.text)}</span></li>`).join("")}</ul></div>`;
+    $("#leitung-card").innerHTML = `<h2>Leitungen <span class="count">(${D.leitungen.length})</span></h2>
+      <div class="body"><div class="hint">Über eine Leitung telefoniert die Anlage nach draußen. 110 und 112 gehen immer, auch wenn die Grenzen erreicht sind.</div></div>
+      <table><thead><tr><th>Name</th><th>Art</th>${mehrere ? "<th>Standort</th>" : ""}<th>Zustand</th><th>Heute</th><th></th></tr></thead><tbody>
+      ${D.leitungen.map(l => `<tr><td>${esc(l.name)}<br><span class="muted mono">${esc(l.host)}</span></td>
+        <td>${esc((ARTEN.find(a => a[0] === l.art) || ["", l.art])[1])}</td>${mehrere ? `<td>${esc(ort[l.standort])}</td>` : ""}
+        <td>${zustandLeitung(l)}</td><td>${Math.ceil(l.verbraucht / 60)} von ${esc(l.minuten)} min</td><td>${knoepfe("leitung", l.id)}</td></tr>
+        ${offen === `leitung/${l.id}` ? `<tr><td colspan="6">${formLeitung(l)}</td></tr>` : ""}`).join("")
+        || `<tr><td colspan="6" class="empty">Noch keine Leitung.</td></tr>`}</tbody></table>
+      ${neu("leitung", "Leitung anlegen", () => kopie ? formLeitung(null, kopie) : formLeitung())}`;
+    renderMenues();
+    renderKonferenzen();
+    $("#rufnummer-card").innerHTML = `<h2>Rufnummern <span class="count">(${D.rufnummern.length})</span></h2>
+      <div class="body"><div class="hint">Die eigenen Nummern, unter denen man von draußen anruft. Welche Nummer ein Anschluss beim Anrufen zeigt, steht beim Anschluss.</div></div>
+      <table><thead><tr><th>Rufnummer</th><th>Leitung</th><th>Klingelt bei</th><th></th></tr></thead><tbody>
+      ${D.rufnummern.map(r => `<tr><td class="mono">${esc(r.e164)}</td><td>${esc(leitungName(r.leitung))}</td>
+        <td><span class="mono">${esc(r.ziel)}</span> ${esc(name[r.ziel] || (D.gruppen.find(g => g.nummer === r.ziel) || {}).name
+          || ((D.menues.find(m => m.number === r.ziel) || {}).name || "") && `Menü ${D.menues.find(m => m.number === r.ziel).name}`
+          || ((D.konferenzen.find(k => k.number === r.ziel) || {}).name || "") && `Konferenz ${D.konferenzen.find(k => k.number === r.ziel).name}`)}</td>
+        <td>${knoepfe("rufnummer", r.e164)}</td></tr>
+        ${offen === `rufnummer/${r.e164}` ? `<tr><td colspan="4">${formRufnummer(r)}</td></tr>` : ""}`).join("")
+        || `<tr><td colspan="4" class="empty">Noch keine Rufnummer.</td></tr>`}</tbody></table>
+      ${D.leitungen.length && D.anschluesse.length ? neu("rufnummer", "Rufnummer anlegen", formRufnummer)
+        : '<div class="body muted">Zuerst eine Leitung und einen Anschluss anlegen.</div>'}`;
+    // Standort-Proxy (standort_proxy.py): Tunneladresse und letzter Abruf; gekoppelt wird in T2 über die Oberfläche
+    const proxy = (s) => s.proxy && s.wg_ip ? `<span class="mono">${esc(s.wg_ip)}</span>${s.zuletzt ? ` <span class="muted">Abruf ${esc(s.zuletzt)}</span>` : ' <span class="muted">noch kein Abruf</span>'}`
+      : '<span class="muted">–</span>';
+    const mitProxy = D.standorte.some(s => s.proxy);
+    $("#standort-card").innerHTML = `<h2>Standorte <span class="count">(${D.standorte.length})</span></h2>
+      <table><thead><tr><th>Name</th><th>Vorwahl</th><th>Notrufleitung</th>${mitProxy ? "<th>Standort-Proxy</th>" : ""}<th></th></tr></thead><tbody>
+      ${D.standorte.map(s => `<tr><td>${esc(s.name)}</td><td class="mono">${s.vorwahl ? "0" + esc(s.vorwahl) : '<span class="muted">–</span>'}</td>
+        <td>${s.notruf_leitung === null ? badge("bad", "fehlt") : esc(leitungName(s.notruf_leitung))}</td>${mitProxy ? `<td>${proxy(s)}</td>` : ""}<td>${knoepfe("standort", s.id)}</td></tr>
+        ${offen === `standort/${s.id}` ? `<tr><td colspan="${mitProxy ? 5 : 4}">${formStandort(s)}</td></tr>` : ""}`).join("")}</tbody></table>
+      ${neu("standort", "Standort anlegen", formStandort)}
+      ${window.UMGEBUNG ? `<div class="body" id="standort-proxy-einst" hidden><h3>Standort-Proxys</h3>
+        <div class="hint">Telefone und Leitungen eines zweiten Standorts über einen Proxy mit WireGuard-Tunnel (UDP 51820 an der Zentrale muss von außen offen sein).</div>
+        <div data-umgebung="STANDORTE,WG_NETZ"></div></div>` : ""}`;
+    // nur in der Installation (mit Agent): sonst bleibt der Abschnitt verborgen
+    if (window.UMGEBUNG) window.UMGEBUNG.einbauen($("#standort-card")).then(() => {
+      const b = $("#standort-proxy-einst");
+      if (b && b.querySelector("form")) b.hidden = false;
+    });
+  }
+
+  // Karte „Ansagemenüs“; der Editor (static/menue.js) lebt in #menue-editor und wird mit jedem Zeichnen wieder geöffnet, solange offen = "menue/…"
+  function renderMenues() {
+    const ziel = (m) => D.rufnummern.filter(r => r.ziel === m.number).map(r => `<span class="mono">${esc(r.e164)}</span>`).join("<br>")
+      || '<span class="muted">keine</span>';
+    $("#menue-card").innerHTML = `<h2>Ansagemenüs <span class="count">(${D.menues.length})</span></h2>
+      <div class="body"><div class="hint">Ein Anrufer hört eine vorgelesene Ansage und kommt mit einer Taste zu einem Anschluss, einer Gruppe, einem Postfach, einem Konferenzraum oder einem
+        weiteren Menü. Eine Rufnummer führt zu einem Menü, indem man sie dort als Ziel wählt. Ein Menü hat eine eigene interne Nummer.</div></div>
+      <table><thead><tr><th>Name</th><th>Nummer</th><th>Ansage</th><th>Rufnummern</th><th></th></tr></thead><tbody>
+      ${D.menues.map(m => `<tr><td>${esc(m.name)}</td><td class="mono">${esc(m.number)}</td>
+        <td>${m.ansage ? `<button class="small" data-act="menue-hoeren" data-id="${m.id}">▶ Anhören</button>` : '<span class="muted">keine Ansage</span>'}
+          ${m.ansage_veraltet ? `<br><button class="small" data-act="menue-ansage" data-id="${m.id}" title="Die Ansage gehört noch zum vorigen Text">Ansage veraltet – erneut erzeugen</button>` : ""}</td>
+        <td>${ziel(m)}</td><td>${knoepfe("menue", m.id)}</td></tr>`).join("")
+        || `<tr><td colspan="5" class="empty">Noch kein Ansagemenü.</td></tr>`}</tbody></table>
+      <div class="body" style="border-top:1px solid var(--line)">${offen === "menue/neu" ? "" : `<button class="primary" data-act="auf" data-id="menue/neu">+ Neues Menü</button>`}
+        <div id="menue-editor" hidden></div></div>`;
+    if (!offen.startsWith("menue/")) return;
+    const m = offen === "menue/neu" ? null : D.menues.find(x => String(x.id) === offen.slice(6));
+    if (offen !== "menue/neu" && !m) { offen = ""; return; }
+    const nr = (l) => l.map(x => ({ number: x.nummer, name: x.name }));
+    MenueEditor.oeffnen($("#menue-editor"), {
+      menue: m,
+      menues: D.menues.map(x => ({ id: x.id, name: x.name })),
+      ziele: { dial: nr([...D.anschluesse, ...D.gruppen]), conf: D.konferenzen.map(r => ({ id: String(r.id), name: r.name, number: r.number })), voicemail: D.postfaecher.filter(p => p.eingeschaltet).map(p => ({ number: p.nummer })) },
+      neuMethode: "PUT", titelNeu: "Neues Ansagemenü", nummerPlatzhalter: "200", freieNummer: false, tasten: [..."1234567890*#"], sprache: D.sprache, hochladen: false, nummerPflicht: true, textImMenue: true,
+      aktionen: ["dial", "ivr", "conf", "voicemail", "repeat", "hangup"],
+      urls: {
+        speichern: (id) => `/api/anlage/menue/${id ?? "neu"}`,
+        ansageNeu: (id) => `/api/anlage/menue/${id}/ansage`,
+        anhoeren: (id) => `/api/anlage/menue/${id}/ansage`,
+        probe: "/api/anlage/sprache/probe",
+      },
+      nachSpeichern: async (id) => { offen = `menue/${id}`; await load(); },
+      nachSchliessen: () => { offen = ""; render(); },
+    });
+  }
+
+  const formKonferenz = (k) => `<form data-form="konferenz" data-key="${esc(k ? k.id : "neu")}" autocomplete="off">
+      <div class="row"><div><label>Name</label><input name="name" required maxlength="60" value="${esc(k ? k.name : "")}"></div>
+        <div><label>Nummer</label><input name="nummer" required inputmode="numeric" pattern="[1-9][0-9]{1,4}" title="2 bis 5 Ziffern"
+          placeholder="500" value="${esc(k ? k.number : "")}"></div></div>
+      <div class="row"><div><label>PIN (3–8 Ziffern, leer = ohne)</label><input name="pin" inputmode="numeric" pattern="[0-9]{3,8}" maxlength="8"
+          autocomplete="off" value="${esc(k ? k.pin : "")}"></div>
+        <div><label>Moderator-PIN (3–8 Ziffern, leer = ohne)</label><input name="mpin" inputmode="numeric" pattern="[0-9]{3,8}" maxlength="8"
+          autocomplete="off" value="${esc(k ? k.mpin : "")}"></div></div>
+      <div class="row"><div><label>Höchstzahl Teilnehmer (2–50, leer = unbegrenzt)</label><input name="max" type="number" min="2" max="50"
+          value="${esc(k && k.max ? k.max : "")}"></div>
+        <div><label class="check"><input type="checkbox" name="music" ${k && !k.music ? "" : "checked"}> Wartemusik, solange man allein im Raum ist</label>
+          <label class="check"><input type="checkbox" name="announce" ${k && !k.announce ? "" : "checked"}> Teilnehmerzahl ansagen</label>
+          <label class="check"><input type="checkbox" name="aufzeichnen" ${k && k.aufzeichnen ? "checked" : ""}> Aufzeichnen</label>
+          ${D.aufzeichnung && D.aufzeichnung.immer ? "" : `<div class="hint" style="margin:0 0 0 24px">Nur bei Aufzeichnung „immer“.</div>`}</div></div>
+      <div class="actions"><button class="primary" type="submit">${k ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
+
+  function renderKonferenzen() {
+    const ziel = (k) => D.rufnummern.filter(r => r.ziel === k.number).map(r => `<span class="mono">${esc(r.e164)}</span>`).join("<br>")
+      || '<span class="muted">keine</span>';
+    $("#konferenz-card").innerHTML = `<h2>Konferenzräume <span class="count">(${D.konferenzen.length})</span></h2>
+      <div class="body"><div class="hint">Wer die Nummer eines Raums wählt, kommt in die Konferenz, auch von draußen, wenn eine Rufnummer darauf zeigt oder ein Ansagemenü
+        den Raum als Ziel hat. Mit Moderator-PIN beginnt die Konferenz erst, wenn ein Moderator da ist.</div></div>
+      <table><thead><tr><th>Name</th><th>Nummer</th><th>PIN</th><th>Jetzt drin</th><th>Rufnummern</th><th></th></tr></thead><tbody>
+      ${D.konferenzen.map(k => `<tr><td>${esc(k.name)}</td><td class="mono">${esc(k.number)}</td>
+        <td>${k.pin ? "gesetzt" : '<span class="muted">keine</span>'}${k.mpin ? ", Moderator" : ""}</td><td>${esc(k.aktiv)}</td>
+        <td>${ziel(k)}</td><td>${knoepfe("konferenz", k.id)}</td></tr>
+        ${offen === `konferenz/${k.id}` ? `<tr><td colspan="6">${formKonferenz(k)}</td></tr>` : ""}`).join("")
+        || `<tr><td colspan="6" class="empty">Noch kein Konferenzraum.</td></tr>`}</tbody></table>
+      ${neu("konferenz", "Konferenzraum anlegen", formKonferenz)}`;
+  }
+
+  function hinweis(text) {
+    const e = $("#errors");
+    e.textContent = text || "";
+    e.style.display = text ? "block" : "none";
+  }
+
+  async function load() {
+    const [j, sl] = await Promise.all([api("/api/anlage"), api("/api/sharedline")]);
+    if (!j.ok) { hinweis(j.error || "Fehler beim Laden"); return; }
+    D = j;
+    modulSichtbar(j.module || {});
+    APPS = Object.fromEntries((sl.apps || []).map(a => [a.name.toLowerCase(), a]));
+    hinweis(j.meldung);
+    render();
+  }
+
+  // Zugangsdaten gibt der Server nur einmal heraus
+  async function zugang(name) {
+    const z = await api(geraetUrl(name, "/zugang"));
+    if (!z.ok) { alert(z.error || "Fehler"); return; }
+    const zeilen = [["Registrar / Server", z.server], ["Port", z.port], ["Transport", "UDP"], ["Domain", z.domain],
+                    ["Benutzername / Rufnummer", z.number], ["Anmeldename (Auth-Name)", z.username], ["Kennwort", z.password]];
+    const box = document.createElement("div");
+    box.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;z-index:1000";
+    box.innerHTML = `<div role="dialog" style="background:var(--card);padding:20px;border-radius:10px;max-width:520px">
+      <h3 style="margin-top:0">${esc(name)} einrichten</h3>
+      <div class="hint">Diese Werte am Telefon eintragen. Das Kennwort erscheint nur dieses eine Mal, danach hilft <b>Neues Kennwort</b>.</div>
+      <table class="zugang">${zeilen.map(([t, w]) => `<tr><td class="muted">${t}</td><td class="mono">${esc(w)}</td>
+        <td><button class="small" data-kopie="${esc(w)}">Kopieren</button></td></tr>`).join("")}</table>
+      <div class="actions" style="margin-top:12px"><button class="primary" data-zu>Fertig</button></div></div>`;
+    box.addEventListener("click", async (e) => {
+      if ("zu" in e.target.dataset) box.remove();
+      else if (e.target.dataset.kopie !== undefined) {
+        e.target.textContent = await kopieren(e.target.dataset.kopie) ? "Kopiert" : "Bitte markieren";
+      }
+    });
+    document.body.appendChild(box);
+  }
+
+  async function qr(name) {
+    const r = await api(geraetUrl(name, "/onboarding"), { method: "POST", body: "{}" });
+    if (r.ok) showOnboarding(r); else alert(r.error || "Fehler");
+  }
+
+  // Karten von anlage.js stehen in den Tabs Anlage und Einstellungen (Standorte)
+  const beide = (typ, f) => ["#tab-anlage", "#tab-einstellungen"].forEach(t => $(t).addEventListener(typ, f));
+  beide("click", async (e) => {
+    const b = e.target.closest("button[data-act]");
+    if (!b) return;
+    const { act, name, art, key } = b.dataset;
+    if (act === "auf") { offen = offen === b.dataset.id ? "" : b.dataset.id; kopie = null; return render(); }
+    if (act === "kopie") {       // neue Leitung mit den Einstellungen dieser, z. B. weiteres Konto beim selben Provider
+      const l = D.leitungen.find(x => String(x.id) === b.dataset.key);
+      kopie = { ...l, name: `${l.name} (Kopie)`, benutzer: "", offen: true };
+      offen = "leitung/neu";
+      render();
+      const f = $('#leitung-card form[data-key="neu"]');
+      f.scrollIntoView({ block: "center" });
+      f.elements.benutzer.focus();
+      return;
+    }
+    if (act === "menue-hoeren") { MenueEditor.abspielen(`/api/anlage/menue/${b.dataset.id}/ansage?t=${Date.now()}`).catch(() => alert("Abspielen nicht möglich.")); return; }
+    let r = { ok: true };
+    b.disabled = true;
+    if (act === "weg") {
+      const p = art === "anschluss" || art === "gruppe" ? postfach(key) : null, n = p ? p.neu + p.alt : 0;
+      if (confirm(`${{ anschluss: "Anschluss", gruppe: "Gruppe", standort: "Standort", leitung: "Leitung", rufnummer: "Rufnummer", menue: "Ansagemenü", konferenz: "Konferenzraum" }[art]} wirklich löschen?`
+                  + (n ? ` Auch ${n} Nachricht${n === 1 ? " wird" : "en werden"} gelöscht.` : "")))
+        r = await api(url(art, key) + (n ? "?nachrichten=1" : ""), { method: "DELETE" });
+    } else if (act === "geraet-weg") {
+      if (confirm(`${name} entfernen? Das Gerät kann sich danach nicht mehr anmelden.`)) r = await api(geraetUrl(name), { method: "DELETE" });
+    } else if (act === "kennwort") {
+      if (confirm(art === "telefon" ? `Neues Kennwort für ${name}? Das Telefon kann sich erst damit wieder anmelden.`
+                                    : `Neues Kennwort für ${name}? Die App holt es sich beim nächsten Abruf.`)) {
+        r = await api(geraetUrl(name, "/password"), { method: "POST", body: "{}" });
+        if (r.ok && art === "telefon") await zugang(name);
+      }
+    } else if (act === "menue-ansage") {
+      const vorher = b.textContent;
+      b.textContent = "Ansage wird erzeugt …";
+      r = await api(`/api/anlage/menue/${b.dataset.id}/ansage`, { method: "POST", body: "{}" });
+      b.textContent = vorher;
+    } else if (act === "qr") await qr(name);
+    b.disabled = false;
+    if (!r.ok) { alert(r.error || "Fehler"); return; }
+    if (act !== "qr") await load();
+    if (act === "weg" && r.warnung) hinweis(r.warnung);      // z. B. Nachrichten ließen sich nicht löschen
+  });
+
+  beide("change", async (e) => {
+    const f = e.target.form;
+    if (e.target.name === "art" && f && f.dataset.form === "leitung") {      // Vorgaben der Art einsetzen, Eingetipptes bleibt
+      const l = D.leitungen.find(x => String(x.id) === f.dataset.key), w = leitungWerte(f);
+      const { benutzer, ausland, minuten, gleichzeitig, ...technik } = D.vorgaben[w.art];
+      f.outerHTML = formLeitung(l, { ...w, ...technik, offen: f.querySelector("details").open || !technik.anmelden });
+      const k = $("#leitung-card form").elements;
+      k.kennwort.value = w.kennwort;
+      k.art.focus();
+      return;
+    }
+    if (e.target.id !== "hinweis-ruf") return;
+    const r = await api("/api/anlage/einstellungen", { method: "PUT", body: JSON.stringify({ hinweis_ruf: e.target.checked }) });
+    if (!r.ok) alert(r.error || "Fehler");
+    load();
+  });
+
+  beide("submit", async (e) => {
+    e.preventDefault();
+    // Formulare des Menü-Editors (static/menue.js) und der Einstellungen der Installation (static/umgebung.js) behandeln diese selbst
+    if (!e.target.dataset.form || e.target.classList.contains("umgebung-form")) return;
+    const f = e.target, art = f.dataset.form, btn = f.querySelector("button[type=submit]"), v = (n) => f[n] ? f[n].value.trim() : "";
+    const key = f.dataset.key || (art === "rufnummer" ? e164(v("nummer")) : v("nummer"));
+    let r;
+    btn.disabled = true;
+    if (art === "geraet") {
+      r = await api("/api/phoneapp/mobiles", { method: "POST", body: JSON.stringify({ name: v("name"), dn: key, art: v("art") }) });
+    } else {
+      const b = art === "leitung" ? leitungWerte(f) : { neu: !f.dataset.key, name: f.elements.name ? f.elements.name.value : "" };
+      if (art === "anschluss") Object.assign(b, { standort: v("standort"), abgehend: v("abgehend") });
+      if (art === "gruppe") Object.assign(b, { sekunden: v("sekunden"),
+        mitglieder: [...f.querySelectorAll("input[name=m]:checked")].map(i => i.value) });
+      if (art === "standort") Object.assign(b, { vorwahl: v("vorwahl"), notruf_leitung: v("notruf_leitung") || null });
+      if (art === "postfach") Object.assign(b, { eingeschaltet: f.elements.eingeschaltet.checked, pin: v("pin"), email: v("email"),
+        ...(f.elements.sekunden ? { sekunden: v("sekunden") } : {}) });
+      if (art === "konferenz") Object.assign(b, { number: v("nummer"), pin: v("pin"), mpin: v("mpin"), max: v("max"),
+        music: f.elements.music.checked ? "default" : "", announce: f.elements.announce.checked, aufzeichnen: f.elements.aufzeichnen.checked });
+      if (art === "rufnummer") Object.assign(b, { leitung: v("leitung"), ziel: v("ziel") });
+      r = await api(url(art, key), { method: "PUT", body: JSON.stringify(b) });
+    }
+    btn.disabled = false;
+    if (!r.ok) { showMsg(f.querySelector(".msg"), false, r.error || "Fehler"); return; }
+    offen = "";
+    kopie = null;
+    const gname = v("name"), gart = v("art");
+    await load();
+    if (art === "geraet") await (gart === "telefon" ? zugang(gname) : qr(gname));
+  });
+
+  window.anlageLaden = load;
+  addEventListener("hashchange", () => { if (["#anlage", "#einstellungen"].includes(location.hash) && !offen) load(); });
+  load();
+  if (window.domainKarte) window.domainKarte(document.getElementById("domain-card"));
+  // Anmeldungen auffrischen, solange niemand ein Formular offen hat. Meldet sich gerade eine Leitung an, öfter.
+  let takt = 0;
+  setInterval(() => {
+    const bald = D && D.leitungen.some(l => l.zustand === "meldet sich an");
+    if (++takt % 5 && !bald) return;
+    if (!document.hidden && !offen && !($("#tab-anlage").hidden && $("#tab-einstellungen").hidden)) load();
+  }, 3000);
+})();

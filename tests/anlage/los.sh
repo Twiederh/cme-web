@@ -1,0 +1,250 @@
+#!/bin/sh
+# Testanlage lokal starten, Abläufe mit Test-Telefonen fahren, wegräumen. Braucht Docker, keine echten Geräte.
+#   tests/anlage/los.sh            alle Abläufe
+#   tests/anlage/los.sh S1 S4      nur diese
+#   BLEIBT=1 tests/anlage/los.sh   Anlage danach stehen lassen (wegräumen: tests/anlage/los.sh --weg)
+#   OHNE_EXT=1 tests/anlage/los.sh S1 A1   Kamailio ohne Zugang von außen (kein WITH_EXT, wie eine Installation
+#                                  ohne Zertifikat), Abläufe D fallen weg. Ein voller Lauf fährt danach von selbst
+#                                  S1 S4 S12 A1 E1 in diesem Modus (OHNE_KURZ).
+#   OHNE_STANDORTE=1 tests/anlage/los.sh S1   Kamailio und rtpengine ohne Standorte (STANDORTE leer, Abläufe P fallen
+#                                  weg). Ein voller Lauf fährt danach von selbst OHNE_ST_KURZ in diesem Modus.
+#   PROJEKT=anlagetest-st NETZ=172.30.82 STANDORT_NETZ=172.30.83 tests/anlage/los.sh P0
+#                                  zweiter Lauf neben einem anderen: eigenes Compose-Projekt, eigene Images,
+#                                  eigene Netze und Protokolle (Standard anlagetest, 172.30.78, 172.30.81)
+# Abläufe P (Standort-Proxy, zweiter Standort im Netz STANDORT_NETZ mit Proxy, Tunnel und Fritz!Box-Attrappe):
+#   P0 Tunnel und Abruf, P1 Anmeldung über den Proxy, P2 Gespräch, P3 Halten/*8/Übernehmen, P4 zwei Telefone einer
+#   Nummer, P5 Fritz!Box-Leitung, P6 Notbetrieb intern, P7 Notruf vor Ort (NOTRUF_TEST, nie 110/112), P8 Grenzen im
+#   Notbetrieb, P9 zurück an die Zentrale, P10 Fälschungen, P11 Neustart der Zentrale, P12 gleiche LAN-Adresse an zwei
+#   Standorten, P13 Tunnel ohne Quelle, P14 rtpengine des Proxys gibt nicht angenommene Anrufe frei, P15 Kürzel der
+#   Fritz!Box im To eines Geräts (403), P16 Fritz!Box legt vor dem Annehmen auf (CANCEL über den Proxy)
+SKRIPT=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")   # absolut: der volle Lauf ruft sich nach dem cd selbst auf
+cd "$(dirname "$0")/../.." || exit 1
+# Protokolle je Modus: der angehängte Lauf ohne Zugang von außen überschreibt die des vollen Laufs nicht
+PROJEKT=${PROJEKT:-anlagetest} NETZ=${NETZ:-172.30.78} STANDORT_NETZ=${STANDORT_NETZ:-172.30.81}
+export PROJEKT NETZ STANDORT_NETZ HOST_IP="$NETZ.20" SIP_DOMAIN=anlage.test
+LOGS=/tmp/$PROJEKT${OHNE_EXT:+-ohne-ext}${OHNE_STANDORTE:+-ohne-standorte}
+export CME_WEB_USER=- CME_WEB_PASS=-      # verlangt die Compose-Datei, im Test ohne Anmeldung
+AMI_SECRET=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); export AMI_SECRET
+OHNE_KURZ="S1 S4 S12 A1 E1"
+# ohne Standorte: Klingeln, Halten, Übernehmen, *8, wie die Apps, Hinweis-Ruf, Leitung, Echotest, Adressen
+OHNE_ST_KURZ="S1 S3 S4 S8 S12 S27 A1 A16 A17 E1 D1"
+dc() { docker compose --project-directory . -p "$PROJEKT" -f docker-compose.anlage.yml -f tests/anlage/docker-compose.test.yml \
+  ${OHNE_EXT:+-f tests/anlage/docker-compose.ohne-ext.yml} ${OHNE_STANDORTE:+-f tests/anlage/docker-compose.ohne-standorte.yml} "$@"; }
+# Kamailio-Vorlage ohne CME mit und ohne WITH_EXT, mit und ohne Standorte (WITH_STANDORTE, Tunneladresse 10.99.0.1
+# im Prüfcontainer an lo): kamailio -c (Syntax, Module, Routen). Nicht in tests/run.sh, dessen Image hat kein
+# Kamailio; hier ist das Image der Testanlage schon gebaut.
+kamailio_pruefen() {
+  for st in 0 1; do
+  for ext in 0 1; do
+    if aus=$(docker run --rm --network none --cap-add NET_ADMIN --entrypoint sh -e ANLAGE=asterisk -e HOST_IP="$HOST_IP" \
+        -e CME_IP="$NETZ.10" -e SIP_DOMAIN="$SIP_DOMAIN" -e EXT="$ext" -e ST="$st" "$PROJEKT-kamailio" -c '
+        if [ "$EXT" = 1 ]; then
+          mkdir -p /tls && openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=sip.anlage.test \
+            -keyout /tls/key.pem -out /tls/cert.pem 2>/dev/null || exit 1
+          export SIP_PUBLIC_DOMAIN=anlage.test SIP_GW_NAME=sip.anlage.test TLS_CERT_DIR=/tls
+        fi
+        if [ "$ST" = 1 ]; then
+          ip addr add 10.99.0.1/32 dev lo || exit 1
+          export STANDORTE=1 WG_NETZ=10.99.0
+        fi
+        /usr/local/bin/kamailio-entrypoint check >/tmp/k.log 2>&1 || { cat /tmp/k.log; exit 1; }
+        if grep -q "kamailio: von außen" /tmp/k.log; then ist=1; else ist=0; fi
+        [ "$ist" = "$EXT" ] || { echo "WITH_EXT ist $ist, erwartet $EXT"; exit 1; }
+        if grep -q "^#!define WITH_STANDORTE" /run/kamailio/kamailio.cfg; then ist=1; else ist=0; fi
+        [ "$ist" = "$ST" ] || { echo "WITH_STANDORTE ist $ist, erwartet $ST"; exit 1; }' 2>&1); then
+      echo "Kamailio-Vorlage WITH_ASTERISK, WITH_EXT=$ext, WITH_STANDORTE=$st: kamailio -c ok"
+    else
+      printf '%s\n' "$aus" | grep -E "ERROR|CRITICAL|WITH_EXT|WITH_STANDORTE|error" | head -5
+      echo "Kamailio-Vorlage WITH_ASTERISK, WITH_EXT=$ext, WITH_STANDORTE=$st: kamailio -c FEHLER"
+      return 1
+    fi
+  done
+  done
+  # Vorlage des Standort-Proxys (KAMAILIO_ROLLE=standort): LAN- und Tunneladresse an lo, Kopplung als Attrappe
+  if aus=$(docker run --rm --network none --cap-add NET_ADMIN --entrypoint sh "$PROJEKT-kamailio" -c '
+      ip addr add 192.168.77.2/24 dev lo && ip addr add 10.99.0.2/32 dev lo || exit 1
+      mkdir -p /data/wg && printf "{\"wg_ip\": \"10.99.0.2\", \"zentrale_wg_ip\": \"10.99.0.1\"}" > /data/wg/standort.json
+      KAMAILIO_ROLLE=standort LAN_IP=192.168.77.2 WG_DATA=/data/wg /usr/local/bin/kamailio-entrypoint check' 2>&1); then
+    echo "Kamailio-Vorlage Standort-Proxy: kamailio -c ok"
+  else
+    printf '%s\n' "$aus" | grep -E "ERROR|CRITICAL|error|kamailio:" | head -8
+    echo "Kamailio-Vorlage Standort-Proxy: kamailio -c FEHLER"
+    return 1
+  fi
+}
+weg() { dc --profile test down -v --remove-orphans >/dev/null 2>&1; }
+
+if [ "${1:-}" = --weg ]; then weg; exit 0; fi
+weg
+[ "${BLEIBT:-}" ] || trap weg EXIT
+trap 'exit 130' INT TERM
+dc up -d --build --quiet-pull >"$LOGS-start.log" 2>&1 || { tail -30 "$LOGS-start.log"; exit 1; }
+kamailio_pruefen || exit 1
+# Standardroute des Standorts ins LAN des Standorts (wie an einem echten Standort): Kamailio und rtpengine des Proxys
+# ermitteln ihr LAN daraus (kein LAN_IP in der Testanlage). Docker legt sie sonst über das erste Netz (anlage).
+dc exec -T standort-wg ip route replace default via "$STANDORT_NETZ.1" || { echo "Standardroute des Standorts nicht gesetzt"; exit 1; }
+# Kopplung des zweiten Standorts (bis T2 das über die Oberfläche macht): öffentlicher Schlüssel des Proxys an einrichten.py
+for _ in $(seq 30); do
+  STANDORT_PUB=$(dc exec -T standort-wg cat /data/wg/public.key 2>/dev/null) && [ -n "$STANDORT_PUB" ] && break
+  sleep 1
+done
+[ -n "${STANDORT_PUB:-}" ] || { echo "standort-wg: kein öffentlicher Schlüssel"; dc logs standort-wg | tail -10; exit 1; }
+# Tunnel prüfen (Ablauf P0): Ping zur Zentrale und letzter Handshake, Ergebnis in das Volume, das der Test liest
+tunnel_pruefen() {
+  dc exec -T standort-wg sh -c '{ if ping -c1 -W2 10.99.0.1 >/dev/null 2>&1; then echo ping=ok; else echo ping=fehler; fi
+    echo "handshake=$(wg show cme-wg latest-handshakes | awk "{print \$2}")"; echo "port=$(wg show cme-wg listen-port)"; } >/data/wg/.pruefung.tmp && mv /data/wg/.pruefung.tmp /data/wg/pruefung'
+}
+# Anfrage aus dem Tunnel ohne X-CME-Quelle (Ablauf P13): neues INVITE über TCP an die Zentrale, erste endgültige Antwort
+tunnel_anfrage() {
+  dc exec -T standort-wg python3 -c '
+import json, re, socket, secrets
+k = json.load(open("/data/wg/standort.json"))
+s = socket.create_connection((k["zentrale_wg_ip"], 5060), 5)
+ich = s.getsockname()
+s.sendall(("INVITE sip:22@%s SIP/2.0\r\nVia: SIP/2.0/TCP %s:%d;branch=z9hG4bK%s\r\nMax-Forwards: 70\r\n"
+           "From: <sip:24@%s>;tag=%s\r\nTo: <sip:22@%s>\r\nCall-ID: %s\r\nCSeq: 1 INVITE\r\n"
+           "Contact: <sip:24@%s:%d;transport=tcp>\r\nContent-Length: 0\r\n\r\n" % (
+           k["sip_domain"], ich[0], ich[1], secrets.token_hex(6), k["sip_domain"], secrets.token_hex(4),
+           k["sip_domain"], secrets.token_hex(8), ich[0], ich[1])).encode())
+puffer, antwort = b"", ""
+while not antwort:
+    teil = s.recv(65536)
+    if not teil:
+        break
+    puffer += teil
+    for z in puffer.decode(errors="replace").split("\r\n"):
+        if re.match(r"SIP/2.0 [2-6]", z):
+            antwort = z
+            break
+open("/data/wg/.anfrage", "w").write(antwort or "keine Antwort")
+' && dc exec -T standort-wg mv /data/wg/.anfrage /data/wg/anfrage
+}
+# Sitzungen in rtpengine des Standorts (Ablauf P14): offen (ng "list") sowie angelegt/freigegeben laut Protokoll
+rtp_zaehler() {
+  { dc exec -T standort-wg python3 -c '
+import re, secrets, socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(3)
+# Cookie je Abfrage neu: rtpengine beantwortet ein bekanntes Cookie aus dem Zwischenspeicher (alte Liste)
+s.sendto(secrets.token_hex(6).encode() + b" d7:command4:list5:limiti1000ee", ("127.0.0.1", 2224))
+a = s.recv(65536).decode(errors="replace")
+m = re.search(r"5:callsl(.*)e6:result", a)
+ids = []
+if m:
+    rest = m.group(1)
+    while rest[:1].isdigit():
+        laenge, _, rest = rest.partition(":")
+        ids.append(rest[:int(laenge)])
+        rest = rest[int(laenge):]
+print("offen=%d ids=%s" % (len(ids), ",".join(ids)) if "2:ok" in a else "offen=fehler")'
+    echo "angelegt=$(dc logs --no-color --no-log-prefix standort-rtpengine 2>&1 | grep -c "Creating new call")"
+    echo "freigegeben=$(dc logs --no-color --no-log-prefix standort-rtpengine 2>&1 | grep -c "Final packet stats")"
+  } | dc exec -T standort-wg sh -c 'cat >/data/wg/.rtp && mv /data/wg/.rtp /data/wg/rtp'
+}
+# Protokoll der Zentrale-Kamailio für die Abläufe (Abbruch-Push in P12) in das Volume, das der Test liest
+kamailio_log() {
+  dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep -a -E "Push an|F2B|Quelle|Parameter line" |
+    dc exec -T standort-wg sh -c 'cat >/data/wg/.zentrale.log && mv /data/wg/.zentrale.log /data/wg/zentrale.log'
+}
+# Anmeldungen, die sich der Proxy für den Notbetrieb merkt (htable lokal, Abläufe P6–P10): Tabelle samt Ablaufzeit
+lokal_dump() {
+  dc exec -T standort-kamailio sh -c 'kamcmd -s unix:/run/kamailio/kamailio_ctl htable.store lokal >/dev/null &&
+      kamcmd -s unix:/run/kamailio/kamailio_ctl db_text.dump >/dev/null && cat /data/kamailio/db/lokal_st' |
+    dc exec -T standort-wg sh -c 'cat >/data/wg/.lokal && mv /data/wg/.lokal /data/wg/lokal'
+}
+# Protokoll von Proxy und rtpengine des Standorts (Notbetrieb, Neustarts)
+proxy_log() {
+  dc logs --no-color --no-log-prefix -t standort-kamailio standort-rtpengine 2>&1 |
+    grep -a -E "Standort:|Notbetrieb|Notruf|kamailio:|rtpengine:" |
+    dc exec -T standort-wg sh -c 'cat >/data/wg/.proxy.log && mv /data/wg/.proxy.log /data/wg/proxy.log'
+}
+# Standardroute im Netzwerkraum des Standorts 25 s weg (DHCP-Erneuerung): Proxy und rtpengine dürfen nicht neu starten
+route_pause() {
+  r=$(dc exec -T standort-wg ip -4 route show default | head -1)
+  [ -n "$r" ] || return 1
+  dc exec -T standort-wg ip -4 route del default
+  sleep 25
+  dc exec -T standort-wg sh -c "ip -4 route add $r"
+  dc exec -T standort-wg sh -c 'date +%s >/data/wg/.route && mv /data/wg/.route /data/wg/route'
+}
+# Der Netzwerkraum des Standorts erreicht die Zentrale nur durch den Tunnel (UDP 51820) und den Abruf über HTTP
+# (zentrale_url, Port 8080). Sonst fiele eine falsche Richtung in rtpengine nicht auf: Medien gingen am Tunnel vorbei.
+if [ -z "${OHNE_STANDORTE:-}" ]; then
+  printf 'table inet cme-trennung {\n chain aus { type filter hook output priority 0; ip daddr %s.0/24 udp dport 51820 accept; ip daddr %s tcp dport 8080 accept; ip daddr %s.0/24 drop; }\n}\n' \
+    "$NETZ" "$HOST_IP" "$NETZ" | dc exec -T standort-wg nft -f - || { echo "Netzwerkraum des Standorts nicht abgetrennt"; exit 1; }
+fi
+rcdatei=$(mktemp)
+# ohne Standorte: nichts koppeln (die Zentrale hat keinen Tunnel), Abläufe P fallen weg
+if [ "${OHNE_STANDORTE:-}" ]; then STANDORT_PUB=""; fi
+{ dc run --rm -T ${OHNE_EXT:+-e OHNE_EXT=1} ${OHNE_STANDORTE:+-e OHNE_STANDORTE=1} ${STANDORT_PUB:+-e STANDORT=1 -e STANDORT_PUB="$STANDORT_PUB"} \
+    test python -u szenarien.py "$@"; echo $? >"$rcdatei"; } | while IFS= read -r zeile; do
+  case "$zeile" in
+    NEUSTART) dc kill anlage-asterisk; dc start anlage-asterisk ;;
+    NEUANLEGEN) dc rm -sf anlage-asterisk; dc up -d --no-deps anlage-asterisk ;;   # wie bei einem Deployment
+    SPOOLLEER) dc exec -T anlage-asterisk sh -c 'rm -rf /var/spool/asterisk/voicemail/default/*' ;;
+    WEBAUS) dc kill anlage-web ;;
+    WEBAN) dc start anlage-web ;;
+    SPRACHEAUS) dc stop sprache ;;
+    SPRACHEKILL) dc kill sprache ;;
+    SPRACHEAN) dc start sprache ;;
+    TUNNELAUS) printf 'table inet cme-test {\n chain aus { type filter hook output priority 0; udp dport 51820 drop; }\n chain ein { type filter hook input priority 0; udp sport 51820 drop; }\n}\n' | dc exec -T standort-wg nft -f - ;;
+    TUNNELAN) dc exec -T standort-wg nft delete table inet cme-test ;;
+    TUNNELPRUEFEN) tunnel_pruefen ;;
+    KAMAILIONEU) dc restart anlage-kamailio ;;
+    PROXYNEU) dc restart standort-kamailio ;;
+    KAMAILIOLOG) kamailio_log ;;
+    TUNNELANFRAGE) tunnel_anfrage ;;
+    RTPZAEHLER) rtp_zaehler ;;
+    LOKAL) lokal_dump ;;
+    PROXYLOG) proxy_log ;;
+    ROUTEPAUSE) route_pause ;;
+    *) echo "$zeile" >&3 ;;
+  esac >/dev/null 2>&1 </dev/null
+done 3>&1
+rc=$(cat "$rcdatei"); rm -f "$rcdatei"
+# Fehler im Wählplan (fehlende Funktion, fehlendes Ziel) fallen in den Abläufen nicht immer auf.
+# "Request to hangup": AmtSperre legt beide Leitungen auf, die zweite ist manchmal schon mit der ersten weg.
+if dc logs --no-color --no-log-prefix anlage-asterisk 2>&1 | grep -v "Request to hangup non-existent" | grep -E "not registered|non-existent|No such function|No application|Unable to load module|Error loading module|could not be loaded|Unable to open|does not exist in any format|Unable to find"; then rc=1; fi
+# Aufzeichnung: MixMonitor kann den Eingang nicht schreiben, der Recorder scheitert an einer Datei
+if dc logs --no-color --no-log-prefix anlage-asterisk 2>&1 | grep -E "MixMonitor.*(Cannot|Unable|failed)"; then rc=1; fi
+if dc logs --no-color --no-log-prefix anlage-recorder 2>&1 | grep -E "Auswertung fehlgeschlagen|keine Sprachdatei|Eingang: [A-Za-z]+Error|Traceback"; then rc=1; fi
+# Antworten, die topos verstümmelt: Asterisk wiederholt seine Anfrage dann
+if dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep "mandatory headers missing" | head -3 | grep .; then rc=1; fi
+# Modus ohne Zugang von außen: Kamailio darf ihn wirklich nicht eingeschaltet haben
+if [ "${OHNE_EXT:-}" ] && dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep "kamailio: von außen"; then
+  echo "OHNE_EXT: Kamailio läuft trotzdem mit Zugang von außen"; rc=1
+fi
+# Standorte: im normalen Lauf mit Socket im Tunnel, ohne Standorte ohne (Kamailio und rtpengine)
+if [ "${OHNE_STANDORTE:-}" ]; then
+  if dc logs --no-color --no-log-prefix anlage-kamailio anlage-rtpengine 2>&1 | grep -E "Standorte über|listen=tcp:10\.99"; then
+    echo "OHNE_STANDORTE: Kamailio oder rtpengine laufen trotzdem mit Standorten"; rc=1
+  fi
+else
+  dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep -q "kamailio: Standorte über den Tunnel" || {
+    echo "Kamailio läuft ohne Standorte (WITH_STANDORTE fehlt)"; rc=1; }
+  dc logs --no-color --no-log-prefix anlage-rtpengine 2>&1 | grep -q "Standorte über" || {
+    echo "rtpengine läuft ohne Schnittstelle tunnel"; rc=1; }
+  # LAN des Proxys selbst ermittelt (Schnittstelle der Standardroute, echtes Präfix), im Protokoll genannt
+  if dc logs --no-color --no-log-prefix standort-kamailio 2>&1 | grep -q "Standort-Proxy im LAN"; then
+    dc logs --no-color --no-log-prefix standort-kamailio 2>&1 | grep -qF "Standort-Proxy im LAN $STANDORT_NETZ.2 (UDP/TCP 5060), Netz $STANDORT_NETZ.0/24 (Schnittstelle der Standardroute)" || {
+      echo "Standort-Kamailio: LAN nicht aus der Standardroute"; dc logs --no-color --no-log-prefix standort-kamailio 2>&1 | grep "kamailio:" | tail -3; rc=1; }
+    dc logs --no-color --no-log-prefix standort-rtpengine 2>&1 | grep -qF "LAN $STANDORT_NETZ.2 ($STANDORT_NETZ.2/24, Schnittstelle der Standardroute)" || {
+      echo "Standort-rtpengine: LAN nicht aus der Standardroute"; rc=1; }
+  fi
+fi
+if [ "$rc" -ne 0 ]; then
+  dc logs --no-color --timestamps > "$LOGS.log" 2>&1
+  echo "Protokoll der Dienste: $LOGS.log"
+fi
+# Voller Lauf: danach eine Auswahl ohne Zugang von außen (Standard einer Installation ohne Zertifikat)
+if [ $# -eq 0 ] && [ -z "${OHNE_EXT:-}" ] && [ -z "${OHNE_STANDORTE:-}" ]; then
+  echo "--- ohne Zugang von außen (OHNE_EXT=1): $OHNE_KURZ"
+  weg
+  # shellcheck disable=SC2086
+  OHNE_EXT=1 sh "$SKRIPT" $OHNE_KURZ || rc=1
+  echo "--- ohne Standorte (OHNE_STANDORTE=1): $OHNE_ST_KURZ"
+  weg
+  # shellcheck disable=SC2086
+  OHNE_STANDORTE=1 sh "$SKRIPT" $OHNE_ST_KURZ || rc=1
+fi
+exit "$rc"

@@ -26,6 +26,8 @@ from pathlib import Path
 
 from flask import jsonify, request, send_file
 
+from db import open_db
+
 BASE = Path(__file__).resolve().parent
 RE_NUM = re.compile(r"^\+?[0-9*#]{1,32}$")
 RE_NAME = re.compile(r"^[A-Za-z0-9 äöüÄÖÜß_.,()/+\-]{1,40}$")
@@ -44,10 +46,7 @@ def dial_targets(numbers: list[dict], cfgdir: Path) -> list[dict]:
     """Vorschläge fürs Durchstellen: Rufnummern der Telefone und Jitsi-Räume.
     Durchstellen geht aber an jede Nummer, die die CME wählen kann."""
     out = [{"number": n["number"], "name": n.get("name", "")} for n in numbers]
-    try:
-        rooms = json.loads((cfgdir / "cme-jitsi.json").read_text()).get("rooms", [])
-    except (FileNotFoundError, ValueError):
-        rooms = []
+    rooms = open_db(cfgdir).get("cme-jitsi", {}).get("rooms", [])
     have = {n["number"] for n in out}
     out += [{"number": r["number"], "name": f"Jitsi {r.get('room', '')}"} for r in rooms
             if r.get("number") and r["number"] not in have]
@@ -87,6 +86,7 @@ def parse_queue_show(out: str) -> dict[str, dict]:
 
 def register(app, router, apply, demo: bool, ctx: dict) -> None:
     cfgdir: Path = ctx["cfgdir"]
+    db = open_db(cfgdir)
     mohdir = cfgdir / "moh"
     host_ip = ctx["host_ip"]
     ami = ctx["ami"]
@@ -96,17 +96,11 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
 
     def data() -> dict:
         d = {"queues": [], "music": []}
-        try:
-            d.update(json.loads((cfgdir / "cme-queues.json").read_text()))
-        except FileNotFoundError:
-            pass
+        d.update(db.get("cme-queues", {}, strict=True))
         return d
 
     def apps() -> dict:
-        try:
-            return json.loads((cfgdir / "cme-apps.json").read_text())
-        except FileNotFoundError:
-            return {"fax": [], "ivrs": []}
+        return db.get("cme-apps", {"fax": [], "ivrs": []}, strict=True)
 
     def dial_target(num: str, secs: int = 60) -> str:
         return f"Dial(PJSIP/{num}@cme,{secs})"
@@ -163,7 +157,8 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
 
     def save(d: dict, reload_moh: bool = False) -> None:
         cfgdir.mkdir(parents=True, exist_ok=True)
-        files = {"cme-queues.json": json.dumps(d, indent=2, ensure_ascii=False), **write_asterisk(d)}
+        files = write_asterisk(d)
+        db.put("cme-queues", d)
         for name, text in files.items():
             tmp = cfgdir / f".{name}.tmp"
             tmp.write_text(text, encoding="utf-8")
@@ -184,7 +179,7 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
         except Exception as e:
             print(f"Warteschlangen: Dateien nicht neu geschrieben ({type(e).__name__}: {e})", flush=True)
 
-    if not demo and (cfgdir / "cme-queues.json").exists():
+    if not demo and db.get("cme-queues", None) is not None:
         threading.Thread(target=regenerate, daemon=True, name="queues-regen").start()
 
     # ---------------- Router ----------------

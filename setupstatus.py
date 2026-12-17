@@ -19,12 +19,13 @@ Die Prüflogik (evaluate, fix_lines) ist ohne Flask testbar (tests/test_setupsta
 from __future__ import annotations
 
 import ipaddress
-import json
 import os
 import re
 import threading
 import time
 from pathlib import Path
+
+from db import open_db
 
 CODEC_TAG = "3"
 CODEC_LINES = ["voice class codec 3", " codec preference 1 g722-64", " codec preference 2 g711alaw",
@@ -508,10 +509,7 @@ def register(app, router, apply, demo: bool, cfgdir: Path) -> None:
             return dns_cache["res"], dns_cache["err"]
 
     def acme_settings() -> dict:
-        try:
-            return json.loads((cfgdir / "cme-acme.json").read_text())
-        except (OSError, ValueError):
-            return {}
+        return open_db(cfgdir).get("cme-acme", {})
 
     def pilot() -> str:
         vm = app.config.get("VOICEMAIL") or {}
@@ -569,3 +567,224 @@ def register(app, router, apply, demo: bool, cfgdir: Path) -> None:
         if (request.get_json(silent=True) or {}).get("apply"):
             return jsonify(apply(lines))
         return jsonify(ok=True, config=lines, target="Befehle für die CME")
+
+
+# ---------------------------------------------------------------- Betrieb ohne CME
+
+GIB = 1024 ** 3
+
+
+def evaluate_anlage(env: dict, cert: dict | None, name: str, dns: tuple[str, str] | None, leitungen: list[dict],
+                    zustand: dict[int, str], standorte: list[dict], intern: bool, apns: bool, agent: dict | None,
+                    agent_fehler: str, frei: int | None, abgeschlossen: bool, zentrale: dict | None = None,
+                    jetzt: float | None = None) -> list[dict]:
+    """Statusseite ohne CME. Reine Funktion, die Daten holt register_anlage.
+    dns: (Warnung, Hinweis) von acme.a_pruefung oder None (nicht geprüft). zustand: Leitung -> Zustand wie
+    AsteriskAnlage.zustand. agent: Antwort von /status, None ohne Agent. zentrale: push_zentrale.Wache.zustand(),
+    None ohne Schlüssel für den zentralen Push-Dienst."""
+    if jetzt is None:
+        jetzt = time.time()
+    rows: list[dict] = []
+
+    def zeile(id_, area, title, state, detail, **mehr):
+        rows.append({"id": id_, "area": area, "title": title, "state": state, "detail": detail, **mehr})
+
+    # Einrichtung
+    if abgeschlossen:
+        zeile("einrichtung", "Einrichtung", "Einrichtungs-Assistent", OK, "Die Einrichtung ist abgeschlossen.")
+    else:
+        zeile("einrichtung", "Einrichtung", "Einrichtungs-Assistent", INFO, "Die Einrichtung ist noch nicht abgeschlossen.",
+              link="/einrichtung")
+
+    # Zertifikat
+    if cert is None:
+        zeile("cert", "Netz", "Zertifikat", WARN, "Noch kein Zertifikat: Der Browser warnt, Apps erreichen die Anlage "
+              "von außen nicht.", tab="softphone")
+    elif cert["days"] < 0:
+        zeile("cert", "Netz", "Zertifikat", BAD, f"Abgelaufen ({cert.get('issuer', '')}).", tab="softphone")
+    elif cert["days"] < 21:
+        zeile("cert", "Netz", "Zertifikat", WARN, f"Läuft in {cert['days']} Tagen ab, die Verlängerung hat offenbar "
+              "nicht geklappt.", tab="softphone")
+    else:
+        zeile("cert", "Netz", "Zertifikat", OK, f"{cert.get('issuer', '')}, gültig noch {cert['days']} Tage.", tab="softphone")
+
+    # DNS
+    if not name:
+        zeile("dns", "Netz", "Name der Anlage im DNS", INFO, "Noch kein Name eingerichtet.", tab="softphone")
+    elif dns is None:
+        zeile("dns", "Netz", "Name der Anlage im DNS", INFO, f"{name}: noch nicht geprüft.", tab="softphone")
+    elif dns[0]:
+        zeile("dns", "Netz", "Name der Anlage im DNS", WARN, dns[0], tab="softphone")
+    else:
+        zeile("dns", "Netz", "Name der Anlage im DNS", OK, f"{name} zeigt auf die Anlage.", tab="softphone",
+              **({"hint": dns[1]} if dns[1] else {}))
+
+    # Ports von außen: der zentrale Push-Dienst prüft sie (push_zentrale.Wache.ports_pruefen)
+    erreichbar = zentrale.get("erreichbar") if zentrale else None
+    ports = erreichbar.get("ports") if isinstance(erreichbar, dict) else None
+    if zentrale is None:
+        zeile("ports", "Netz", "Erreichbarkeit der Ports von außen", OFF,
+              "Prüfung von außen braucht den zentralen Push-Dienst als Gegenstelle (kein Schlüssel eingetragen).")
+    elif not ports:
+        zeile("ports", "Netz", "Erreichbarkeit der Ports von außen", INFO, "Noch nicht geprüft.")
+    else:
+        liste = sorted(ports, key=lambda p: int(p) if str(p).isdigit() else 0)
+        zu = [p for p in liste if ports[p] is not True]
+        ip = erreichbar.get("ip", "")
+        if zu:
+            zeile("ports", "Netz", "Erreichbarkeit der Ports von außen", WARN,
+                  f"Von {ip} aus nicht erreichbar: TCP {', '.join(zu)}. Portweiterleitung im Router prüfen.")
+        else:
+            zeile("ports", "Netz", "Erreichbarkeit der Ports von außen", OK,
+                  f"Von {ip} aus erreichbar: TCP {', '.join(liste)}.")
+
+    # Leitungen und Notruf (Texte wie anlage_asterisk.hinweise)
+    import waehlplan
+    from anlage_asterisk import notruf_pruefung
+    if not leitungen:
+        if intern:
+            zeile("leitung", "Telefonie", "Leitung nach draußen", WARN,
+                  "Nur intern eingerichtet: keine Leitung nach draußen, 110 und 112 gehen nicht.", tab="anlage")
+        else:
+            zeile("leitung", "Telefonie", "Leitung nach draußen", BAD,
+                  "Es gibt keine Leitung nach draußen, auch 110 und 112 sind nicht erreichbar.", tab="anlage")
+        zeile("notruf", "Telefonie", "Notruf 110/112", OFF if intern else BAD,
+              "Ohne Leitung gehen 110 und 112 nicht.", tab="anlage")
+    else:
+        kaputt = []
+        for l in leitungen:
+            z = zustand.get(l["id"], "")
+            if l.get("kennwort_lesbar", True) is False:
+                kaputt.append(f"Leitung {l['name']}: Das Kennwort ist nicht mehr lesbar.")
+            elif z in ("abgelehnt", "nicht erreichbar"):
+                kaputt.append(f"Leitung {l['name']}: {z}.")
+        if kaputt:
+            zeile("leitung", "Telefonie", "Leitung nach draußen", BAD, " ".join(kaputt), tab="anlage")
+        else:
+            zeile("leitung", "Telefonie", "Leitung nach draußen", OK,
+                  ", ".join(f"{l['name']}: {zustand.get(l['id']) or 'Zustand unbekannt'}" for l in leitungen), tab="anlage")
+        d = waehlplan.Daten(standorte=standorte, anschluesse=[], gruppen=[], rufnummern=[], leitungen=leitungen)
+        probleme = notruf_pruefung(d, zustand)
+        if any(st == "bad" for st, _ in probleme):
+            zeile("notruf", "Telefonie", "Notruf 110/112", BAD, " ".join(x for st, x in probleme if st == "bad"), tab="einstellungen")
+        elif probleme:
+            zeile("notruf", "Telefonie", "Notruf 110/112", WARN, " ".join(x for _, x in probleme), tab="einstellungen")
+        else:
+            zeile("notruf", "Telefonie", "Notruf 110/112", OK, "Notrufleitung je Standort gewählt und erreichbar.", tab="einstellungen")
+
+    if apns:
+        zeile("push", "Dienste", "Push für iPhones (APNs)", OK, "Schlüssel ist hochgeladen.", tab="softphone")
+    elif zentrale is not None:
+        zeile("push", "Dienste", "Push für iPhones (APNs)", OK, "Über den zentralen Push-Dienst.", tab="softphone")
+    else:
+        zeile("push", "Dienste", "Push für iPhones (APNs)", INFO,
+              "Kein APNs-Schlüssel: iPhones klingeln nur, solange die App läuft.", tab="softphone")
+    if zentrale is not None:
+        ok, seit = zentrale.get("ok"), zentrale.get("seit")
+        if ok is None:
+            zeile("push_zentrale", "Dienste", "Zentraler Push-Dienst", INFO, "Noch nicht geprüft.", tab="softphone")
+        elif ok:
+            zeile("push_zentrale", "Dienste", "Zentraler Push-Dienst", OK, "Erreichbar.", tab="softphone")
+        else:
+            seit = seit if isinstance(seit, (int, float)) else jetzt
+            fehler = zentrale.get("fehler") or "unbekannt"
+            # push_zentrale.SCHLUESSEL_UNGUELTIG: der Dienst ist da, lehnt aber den Schlüssel ab
+            was = fehler if fehler == "Schlüssel ungültig oder gesperrt" else f"nicht erreichbar: {fehler}"
+            zeile("push_zentrale", "Dienste", "Zentraler Push-Dienst", WARN if jetzt - seit < 600 else BAD,
+                  f"Seit {time.strftime('%H:%M', time.localtime(seit))} {was}", tab="softphone")
+    mail = bool(env.get("VM_SMTP_HOST", "").strip() and env.get("VM_SMTP_USER", "").strip())
+    zeile("smtp", "Dienste", "E-Mail-Versand (Voicemail, Aufzeichnung)", OK if mail else INFO,
+          "Mailserver eingetragen." if mail else "Kein Mailserver eingetragen: Voicemails und Aufnahmen kommen nicht per Mail.")
+
+    # Server
+    if agent_fehler:
+        zeile("agent", "Server", "Dienste-Agent", BAD, agent_fehler)
+    elif agent is None:
+        zeile("agent", "Server", "Dienste-Agent", OFF, "Kein Agent eingerichtet (kein AGENT_URL).")
+    else:
+        zeile("agent", "Server", "Dienste-Agent", OK, f"Version {str(agent.get('version') or '–')[:7]}")
+    if frei is None:
+        zeile("platz", "Server", "Freier Platz", INFO, "Unbekannt.")
+    else:
+        text = f"{frei / GIB:.1f} GB frei.".replace(".", ",")
+        zeile("platz", "Server", "Freier Platz", BAD if frei < 2 * GIB else WARN if frei < 5 * GIB else OK, text)
+    return rows
+
+
+def register_anlage(app, an, cfgdir: Path) -> None:
+    """GET /api/setup und /static/setup.js im Betrieb ohne CME"""
+    import shutil
+    from flask import jsonify, request, send_from_directory
+
+    import einrichtung      # Push: dieselbe Prüfung wie der Assistent (Schlüssel und Key-ID)
+    import push_zentrale
+
+    base = Path(__file__).resolve().parent
+    data = Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push"))
+    dns_cache: dict = {"ts": 0.0, "res": None, "name": None}
+    lock = threading.Lock()
+
+    def name() -> str:
+        doms = open_db(cfgdir).get("cme-acme", {}).get("domains") or []
+        return str(doms[0]).strip() if doms else os.environ.get("SIP_GW_NAME", "").strip()
+
+    def dns(n: str, force: bool) -> tuple[str, str] | None:
+        if not n:
+            return None
+        with lock:
+            if force or dns_cache["name"] != n or time.time() - dns_cache["ts"] > 600:
+                import acme
+                host = os.environ.get("VM_HOST_IP", "").strip()
+                try:
+                    dns_cache["res"] = acme.a_pruefung([n], host) if host else None
+                except Exception as e:  # noqa: BLE001
+                    dns_cache["res"] = (f"Prüfung fehlgeschlagen: {type(e).__name__}: {e}", "")
+                dns_cache.update(ts=time.time(), name=n)
+            return dns_cache["res"]
+
+    def cert() -> dict | None:
+        import acme
+        try:
+            return acme.cert_info((data / "tls" / "cert.pem").read_bytes())
+        except Exception:  # noqa: BLE001
+            return None
+
+    def agent() -> tuple[dict | None, str]:
+        url = os.environ.get("AGENT_URL", "").strip()
+        if not url:
+            return None, ""
+        import dienste
+        try:
+            return dienste.Client(url, os.environ.get("AGENT_TOKEN", "")).aufruf("GET", "/status", zeitlimit=5), ""
+        except dienste.AgentFehler as e:
+            return None, e.text
+
+    def zentrale() -> dict | None:
+        """Zustand der Überwachung, None ohne Schlüssel für den zentralen Push-Dienst"""
+        wache = app.config.get("PUSH_ZENTRALE")
+        if wache is None or not push_zentrale.gesetzt(open_db(cfgdir)):
+            return None
+        return wache.zustand()
+
+    @app.get("/static/setup.js")
+    def setup_js():
+        return send_from_directory(base / "static", "setup.js", mimetype="text/javascript", max_age=0)
+
+    @app.get("/api/setup")
+    def setup_status():
+        doc = open_db(cfgdir).get("einrichtung", {})
+        doc = doc if isinstance(doc, dict) else {}
+        n = name()
+        d = an.daten()
+        ag, fehler = agent()
+        frei = ag.get("frei") if ag and isinstance(ag.get("frei"), int) else None
+        if frei is None:
+            try:
+                frei = shutil.disk_usage(cfgdir).free
+            except OSError:
+                frei = None
+        rows = evaluate_anlage(dict(os.environ), cert(), n, dns(n, request.args.get("dns") == "1"), d.leitungen,
+                               an.zustand(d.leitungen), d.standorte, doc.get("anbindung") == "intern",
+                               einrichtung.apns_da(data), ag, fehler, frei, bool(doc.get("abgeschlossen")),
+                               zentrale(), time.time())
+        return jsonify(ok=True, rows=rows, ts=time.time())

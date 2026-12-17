@@ -1,0 +1,273 @@
+"""Stack-Datei der Installation (installation/docker-compose.yml) gegen docker-compose.anlage.yml.
+Start: tests/run.sh test_install_compose
+Das Testimage hat kein PyYAML; die Dateien nutzen nur Einrückung, Listen, Einzeiler {…}/[…] und Kommentare."""
+import os, re, sys
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, ROOT)
+import agent
+
+
+def check(cond, msg):
+    print("✓" if cond else "✗", msg)
+    assert cond, msg
+
+
+def skalar(s):
+    s = s.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
+        return s[1:-1]
+    if s.startswith("["):
+        return [skalar(x) for x in s[1:-1].split(",") if x.strip()]
+    if s.startswith("{"):
+        return {k.strip(): skalar(v) for k, v in (p.split(":", 1) for p in s[1:-1].split(",") if p.strip())}
+    return s
+
+
+def ohne_kommentar(z):
+    """Kommentar ab ' #' entfernen, außer in Anführungszeichen."""
+    q = None
+    for i, c in enumerate(z):
+        if q:
+            if c == q:
+                q = None
+        elif c in "\"'":
+            q = c
+        elif c == "#" and (i == 0 or z[i - 1] == " "):
+            return z[:i]
+    return z
+
+
+def lesen(pfad):
+    zeilen = []
+    for roh in open(pfad, encoding="utf-8"):
+        z = ohne_kommentar(roh.rstrip("\n")).rstrip()
+        if z.strip():
+            zeilen.append((len(z) - len(z.lstrip()), z.strip()))
+    wert, ende = block(zeilen, 0, 0)
+    assert ende == len(zeilen), zeilen[ende]
+    return wert
+
+
+def block(zeilen, i, tiefe):
+    if zeilen[i][1].startswith("- "):
+        liste = []
+        while i < len(zeilen) and zeilen[i][0] == tiefe and zeilen[i][1].startswith("- "):
+            inhalt = zeilen[i][1][2:]
+            if ": " in inhalt and not inhalt.startswith(("\"", "'", "[", "{")):
+                # Listeneintrag ist ein Eintrag einer Zuordnung (- subnet: x, darunter weitere Schlüssel)
+                zeilen[i] = (tiefe + 2, inhalt)
+                eintrag, i = block(zeilen, i, tiefe + 2)
+                liste.append(eintrag)
+            else:
+                liste.append(skalar(inhalt))
+                i += 1
+        return liste, i
+    d = {}
+    while i < len(zeilen) and zeilen[i][0] == tiefe:
+        schluessel, _, w = zeilen[i][1].partition(":")
+        w = w.strip()
+        i += 1
+        if w:
+            d[schluessel] = skalar(w)
+        elif i < len(zeilen) and zeilen[i][0] > tiefe:
+            d[schluessel], i = block(zeilen, i, zeilen[i][0])
+        else:
+            d[schluessel] = None
+    return d, i
+
+
+neu = lesen(os.path.join(ROOT, "installation", "docker-compose.yml"))
+alt = lesen(os.path.join(ROOT, "docker-compose.anlage.yml"))
+
+check(neu["name"] == "cme", "Projektname cme")
+dienste = set(neu["services"])
+check(dienste == set(agent.DIENSTE), f"Dienstnamen wie agent.DIENSTE ({sorted(dienste)})")
+
+# Zuordnung Dienst (Installation) -> Dienst (anlage.yml)
+ALT = {"web": "anlage-web", "asterisk": "anlage-asterisk", "kamailio": "anlage-kamailio",
+       "rtpengine": "anlage-rtpengine", "relay": "anlage-relay", "sprache": "sprache", "recorder": "anlage-recorder",
+       "wg": "wg"}
+# Abweichungen: nur Anmeldung (Einmal-Passwort statt CME_WEB_PASS) und der Agent
+ERLAUBT_NEU = {"web": {"AGENT_URL", "AGENT_TOKEN", "TRAEFIK_IP", "VERWALTUNG_NETZE", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN",
+                       "CME_ACME_SERVER", "LEGO_CA_CERTIFICATES",     # beide nur im Ende-zu-Ende-Test gesetzt
+                       "HOST_IP",                                     # zählt als Verwaltungsnetz (zugriff.py)
+                       "PUSH_ZENTRALE_URL"},                          # B4: zentraler Push-Dienst (Überwachung)
+               "relay": {"PUSH_ZENTRALE_URL"},                        # B4: Weiterleitung ohne eigenen APNs-Schlüssel
+               "kamailio": {"SIP_GW_NAME", "SIP_PUBLIC_DOMAIN"},
+               "rtpengine": {"SIP_GW_NAME", "SIP_PUBLIC_DOMAIN", "SIP_PUBLIC_IP"}}
+ERLAUBT_ALT = {"web": {"CME_WEB_USER", "CME_WEB_PASS"}}
+for d, a in ALT.items():
+    en, ea = set(neu["services"][d]["environment"]), set(alt["services"][a]["environment"])
+    check(en - ea == ERLAUBT_NEU.get(d, set()), f"{d}: nur erlaubte neue Variablen ({sorted(en - ea)})")
+    check(ea - en == ERLAUBT_ALT.get(d, set()), f"{d}: keine Variable gegenüber anlage.yml verloren ({sorted(ea - en)})")
+    check(neu["services"][d]["container_name"] == f"cme-anlage-{d}", f"{d}: Container cme-anlage-{d}")
+    for k in ("cpu_shares", "cpus", "network_mode", "cap_add", "ulimits"):
+        if k in alt["services"][a]:
+            check(neu["services"][d].get(k) == alt["services"][a][k], f"{d}: {k} wie anlage.yml")
+
+check("CME_WEB_PASS" not in neu["services"]["web"]["environment"], "web: kein CME_WEB_PASS")
+for k in ("CME_ACME_SERVER", "LEGO_CA_CERTIFICATES"):
+    check(neu["services"]["web"]["environment"][k] == "${%s:-}" % k, f"web: {k} im Betrieb leer (Testhilfe)")
+check(neu["services"]["web"]["environment"]["AGENT_URL"] == "http://${NETZ}.13:9095", "web: AGENT_URL")
+check(neu["services"]["web"]["environment"]["AGENT_TOKEN"].startswith("${AGENT_TOKEN"), "web: AGENT_TOKEN aus .env")
+
+# Module: Profile laut agent.MODULE
+for modul, dienst in agent.MODULE.items():
+    check(neu["services"][dienst].get("profiles") == [modul], f"{dienst}: Profil {modul}")
+for d in agent.KERN:
+    check("profiles" not in neu["services"][d], f"{d}: Kerndienst ohne Profil")
+
+# Docker-Zugriff nur für den Agent
+for d, s in neu["services"].items():
+    sock = any("docker.sock" in str(v) for v in s.get("volumes", []))
+    check(sock == (d == "agent"), f"{d}: docker.sock {'ja' if sock else 'nein'}")
+agent_s = neu["services"]["agent"]
+check("ports" not in agent_s, "agent: keine Ports")
+check(agent_s["user"] == "0", "agent: root")
+check(agent_s["restart"] == "unless-stopped", "agent: restart unless-stopped")
+check(agent_s["networks"]["anlage"]["ipv4_address"] == "${NETZ}.13", "agent: feste IP .13")
+check(agent_s["command"] == ["python3", "agent.py"], "agent: Startbefehl")
+check("${CME_ZIEL:-/opt/cme-anlage}:${CME_ZIEL:-/opt/cme-anlage}" in agent_s["volumes"], "agent: Ziel unter gleichem Pfad")
+for k in ("CME_QUELLE", "AGENT_REGISTRY_HTTP", "AGENT_GESUND_WARTEN"):   # nur Ende-zu-Ende-Test, im Betrieb leer
+    check(agent_s["environment"].get(k) == "${" + k + ":-}", f"agent: {k} nur aus der Umgebung, sonst leer")
+check(neu["services"]["asterisk"]["networks"]["anlage"]["ipv4_address"] == "${NETZ}.10", "asterisk: .10")
+check(neu["services"]["web"]["networks"]["anlage"]["ipv4_address"] == "${NETZ}.11", "web: .11")
+check(neu["services"]["sprache"]["networks"]["anlage"]["ipv4_address"] == "${NETZ}.12", "sprache: .12")
+
+# Traefik (B2)
+t = neu["services"]["traefik"]
+check(t["image"] == "${TRAEFIK_IMAGE:-traefik:v3.3.5}", "traefik: Image fest, für den Test überschreibbar")
+check(t["container_name"] == "cme-anlage-traefik", "traefik: Container")
+check(t["networks"]["anlage"]["ipv4_address"] == "${NETZ}.14", "traefik: feste IP .14")
+check(t["ports"] == ["0.0.0.0:80:80", "0.0.0.0:443:443"], "traefik: Ports 80 und 443 nur IPv4 (kein docker-proxy für IPv6)")
+check(set(t["volumes"]) == {"./traefik/traefik.yml:/etc/traefik/traefik.yml:ro", "traefik:/data/traefik:ro",
+                            "softphone:/data/push:ro"}, "traefik: Konfiguration, dynamische Datei und Zertifikat nur lesend")
+check("ping" in " ".join(t["healthcheck"]["test"]), "traefik: Healthcheck über ping")
+check("docker.sock" not in str(t), "traefik: kein Docker-Zugriff")
+check(t["security_opt"] == ["no-new-privileges:true"] and t["cap_drop"] == ["ALL"] and "cap_add" not in t,
+      "traefik: no-new-privileges, keine Capabilities")
+check(t["user"] == "10001:10001", "traefik: als uid 10001 (liest key.pem von cme-web)")
+check(str(t["sysctls"]["net.ipv4.ip_unprivileged_port_start"]) == "0", "traefik: Ports < 1024 ohne Capability")
+w_env = neu["services"]["web"]["environment"]
+check(w_env["TRAEFIK_IP"] == "${NETZ}.14" and w_env["VERWALTUNG_NETZE"] == "${VERWALTUNG_NETZE:-}", "web: TRAEFIK_IP, VERWALTUNG_NETZE")
+check(w_env["SIP_GW_NAME"] == "${SIP_GW_NAME:-}" and w_env["SIP_PUBLIC_DOMAIN"] == "${SIP_PUBLIC_DOMAIN:-}",
+      "web: Gateway-Name aus .env (Vergleich im Haken)")
+check("traefik:/data/traefik" in neu["services"]["web"]["volumes"], "web: Volume traefik schreibbar")
+check(w_env["HOST_IP"] == "${HOST_IP}", "web: HOST_IP (Absender des Servers selbst zählt als Verwaltungsnetz)")
+r_env = neu["services"]["rtpengine"]["environment"]
+check(r_env["SIP_GW_NAME"] == "${SIP_GW_NAME:-}" and r_env["SIP_PUBLIC_DOMAIN"] == "${SIP_PUBLIC_DOMAIN:-}"
+      and r_env["SIP_PUBLIC_IP"] == "${SIP_PUBLIC_IP:-}",
+      "rtpengine: SIP_GW_NAME, SIP_PUBLIC_DOMAIN, SIP_PUBLIC_IP wie im CME-Stack (öffentliche Adresse im SDP)")
+c_env = lesen(os.path.join(ROOT, "docker-compose.traefik.yml"))["services"]["rtpengine"]["environment"]
+check(all(r_env[k] == c_env[k] for k in ("SIP_GW_NAME", "SIP_PUBLIC_DOMAIN", "SIP_PUBLIC_IP")), "rtpengine: wie docker-compose.traefik.yml")
+check("traefik" in neu["volumes"], "Volume traefik vorhanden")
+k_env = neu["services"]["kamailio"]["environment"]
+check(k_env["SIP_GW_NAME"] == "${SIP_GW_NAME:-}" and k_env["SIP_PUBLIC_DOMAIN"] == "${SIP_PUBLIC_DOMAIN:-}",
+      "kamailio: SIP_GW_NAME und SIP_PUBLIC_DOMAIN leer, solange kein Zertifikat da ist")
+check(not any(str(v).startswith("traefik:") for d_, s_ in neu["services"].items() if d_ not in ("web", "traefik")
+              for v in s_.get("volumes", [])), "Volume traefik nur in web und traefik")
+
+# Tunnel zu den Standort-Proxys: aus dem Kamailio-Image, ohne Standorte aus (Exit 0, kein Neustart)
+for datei, dienste_ in (("neu", neu), ("alt", alt)):
+    g = dienste_["services"]["wg"]
+    check(g["entrypoint"] == ["/usr/local/bin/wg.sh", "zentrale"] and "/cme-kamailio:" in g["image"], f"wg ({datei}): wg.sh zentrale aus cme-kamailio")
+    check(g["network_mode"] == "host" and g["cap_add"] == ["NET_ADMIN"] and g["restart"] == "on-failure",
+          f"wg ({datei}): Host-Netz, NET_ADMIN, restart on-failure")
+    check(g["environment"] == {"STANDORTE": "${STANDORTE:-}", "WG_NETZ": "${WG_NETZ:-10.99.0}", "TZ": "Europe/Berlin"},
+          f"wg ({datei}): STANDORTE leer, WG_NETZ mit Standard")
+    check(g["volumes"] == ["softphone:/data/push"] and "ports" not in g and "profiles" not in g, f"wg ({datei}): Volume softphone, keine Ports, kein Profil")
+    check(dienste_["services"][ALT["web"] if datei == "alt" else "web"]["environment"]["WG_NETZ"] == "${WG_NETZ:-10.99.0}",
+          f"web ({datei}): WG_NETZ wie wg")
+check("wg" not in agent.KERN and {"STANDORTE", "WG_NETZ"} <= set(agent.UMGEBUNG_ERLAUBT),
+      "wg: kein Kerndienst, STANDORTE und WG_NETZ über den Agent (Karte Standorte)")
+
+# statische Traefik-Konfiguration: Text prüfen (kein YAML-Parser im Testimage)
+tt = open(os.path.join(ROOT, "installation", "traefik", "traefik.yml"), encoding="utf-8").read()
+tz = [ohne_kommentar(z).rstrip() for z in tt.splitlines()]
+tz = [z for z in tz if z.strip()]
+check("  web:" in tz and '    address: ":80"' in tz and "  websecure:" in tz and '    address: ":443"' in tz, "traefik.yml: Entrypoints web und websecure")
+check(not any(w_ in "\n".join(tz) for w_ in ("forwardedHeaders", "trustedIPs", "proxyProtocol", "insecure")),
+      "traefik.yml: kein forwardedHeaders, trustedIPs, proxyProtocol, insecure")
+check("api:" not in tz and "accessLog:" not in tz and "certificatesResolvers:" not in tz, "traefik.yml: kein Dashboard, kein Zugriffsprotokoll, kein ACME")
+check("  file:" in tz and "    directory: /data/traefik/dyn" in tz and "    watch: true" in tz, "traefik.yml: File-Provider mit watch")
+check("ping:" in tz and "  entryPoint: ping" in tz and '    address: ":8082"' in tz, "traefik.yml: ping auf eigenem Entrypoint")
+check("  level: INFO" in tz, "traefik.yml: Protokollstufe INFO")
+
+# Images: fester Tag aus .env, nie latest (außer whisper mit fester Version)
+for d, s in neu["services"].items():
+    img = s["image"]
+    if d == "traefik":
+        check(re.fullmatch(r"\$\{TRAEFIK_IMAGE:-traefik:v\d+\.\d+\.\d+\}", img), f"traefik: feste Version ({img})")
+    elif d == "whisper":
+        check(re.fullmatch(r"onerahmet/openai-whisper-asr-webservice:v\d+\.\d+\.\d+", img), f"whisper: feste Version ({img})")
+    else:
+        check(re.search(r":\$\{IMAGE_TAG:\?[^}]+\}$", img) is not None, f"{d}: Tag ${{IMAGE_TAG:?…}}")
+    check("latest" not in img, f"{d}: kein latest")
+
+# Volumes: die gesicherten müssen es geben
+for v in agent.VOLUMES:
+    check(v in neu["volumes"], f"Volume {v} vorhanden")
+for v, wo in (("config", "web"), ("softphone", "web"), ("kamailio", "kamailio"), ("asterisk", "asterisk"), ("spool", "web")):
+    check(any(str(x).startswith(v + ":") for x in neu["services"][wo]["volumes"]), f"Volume {v} wird in {wo} benutzt")
+
+# Zentraler Push-Dienst (B4): Standard-URL in relay und web; seit den Einstellungen in der Oberfläche über den Agent
+for d in ("relay", "web"):
+    check(neu["services"][d]["environment"].get("PUSH_ZENTRALE_URL") == "${PUSH_ZENTRALE_URL:-https://push.wiederhol.de}",
+          f"{d}: PUSH_ZENTRALE_URL mit Standard https://push.wiederhol.de")
+check("PUSH_ZENTRALE_URL" in agent.UMGEBUNG_ERLAUBT, "PUSH_ZENTRALE_URL über den Agent änderbar (Karte Push-Zentrale)")
+
+# Image des Relays: alle Module (pushenc, zentrale, weiterleitung) per Glob, keine Testdateien im Ordner
+df = [z.strip() for z in open(os.path.join(ROOT, "push-relay", "Dockerfile"), encoding="utf-8")]
+check("COPY *.py ./" in df, "push-relay/Dockerfile: COPY *.py ./")
+py = sorted(f for f in os.listdir(os.path.join(ROOT, "push-relay")) if f.endswith(".py"))
+check(py == ["pushenc.py", "relay.py", "weiterleitung.py", "zentrale.py"], f"push-relay: nur die Module des Relays ({py})")
+
+# Stack der Zentrale (nur vorbereitet, Ausrollen macht Thomas)
+zs = lesen(os.path.join(ROOT, "push-zentrale", "docker-compose.yml"))
+check(set(zs["services"]) == {"zentrale"}, "push-zentrale: nur Dienst zentrale")
+z = zs["services"]["zentrale"]
+check(re.fullmatch(r"ghcr\.io/twiederh/cme-push-relay:\$\{IMAGE_TAG:\?[^}]+\}", z["image"]) is not None,
+      f"zentrale: Image cme-push-relay mit Tag ${{IMAGE_TAG:?…}} ({z['image']})")
+check(z["container_name"] == "cme-push-zentrale", "zentrale: Container cme-push-zentrale")
+ze = z["environment"]
+check(ze["RELAY_ROLLE"] == "zentral", "zentrale: RELAY_ROLLE zentral")
+check(ze["RELAY_HTTP_HOST"] == "0.0.0.0" and str(ze["RELAY_HTTP_PORT"]) == "8093", "zentrale: hört auf 0.0.0.0:8093 (hinter Traefik)")
+check(ze["RELAY_DATA_DIR"] == "/data" and ze["APNS_KEY_PATH"] == "/data/apns/AuthKey.p8", "zentrale: Daten und APNs-Schlüssel unter /data")
+check({"APNS_TEAM_ID", "APNS_KEY_ID", "TZ"} <= set(ze), "zentrale: APNS_TEAM_ID, APNS_KEY_ID, TZ")
+check("PUSH_ZENTRALE_URL" not in ze, "zentrale: leitet nicht weiter")
+check("ports" not in z and "network_mode" not in z, "zentrale: kein Port auf dem Host")
+check(z["volumes"] == ["zentrale-daten:/data", "./apns/AuthKey.p8:/data/apns/AuthKey.p8:ro"] and "zentrale-daten" in zs["volumes"],
+      "zentrale: Volume zentrale-daten, APNs-Schlüssel nur lesbar")
+hc = z["healthcheck"]["test"]
+check(hc[:2] == ["CMD", "python3"] and "http://127.0.0.1:8093/health" in " ".join(hc), "zentrale: Healthcheck GET /health mit python3")
+check(z["networks"] == ["proxy"] and zs["networks"]["proxy"]["external"] == "true", "zentrale: nur Netz proxy (extern)")
+lab = set(z["labels"])
+for l in ("traefik.enable=true", "traefik.docker.network=proxy",
+          "traefik.http.routers.push-zentrale.rule=Host(`push.wiederhol.de`)",
+          "traefik.http.routers.push-zentrale.entrypoints=https",
+          "traefik.http.routers.push-zentrale.tls.certresolver=letsencrypt",
+          "traefik.http.services.push-zentrale.loadbalancer.server.port=8093"):
+    check(l in lab, f"zentrale: Label {l}")
+check("docker.sock" not in str(zs), "zentrale: kein Docker-Zugriff")
+
+# Container ohne Namen des CME-Stacks
+for d, s in neu["services"].items():
+    check(s["container_name"] == f"cme-anlage-{d}", f"{d}: Containername")
+
+# Stack des Standort-Proxys (installation/docker-compose.standort.yml)
+st = lesen(os.path.join(ROOT, "installation", "docker-compose.standort.yml"))
+check(st["name"] == "cme-standort", "Standort: Projekt cme-standort")
+check(set(st["services"]) == {"wg", "kamailio", "rtpengine"}, "Standort: nur wg, kamailio, rtpengine")
+for d, s in st["services"].items():
+    check(s["container_name"] == f"cme-standort-{d}", f"Standort {d}: Containername")
+    check(s["network_mode"] == "host" and "ports" not in s, f"Standort {d}: Host-Netz")
+    check(s["environment"]["WG_DATA"] == "/data/wg" and s["volumes"][0].startswith("wg:/data/wg"), f"Standort {d}: Kopplung im Volume wg")
+check(st["services"]["wg"]["entrypoint"] == ["/usr/local/bin/wg.sh", "standort"], "Standort wg: wg.sh standort")
+check(st["services"]["kamailio"]["environment"]["KAMAILIO_ROLLE"] == "standort", "Standort kamailio: Rolle standort")
+check(st["services"]["rtpengine"]["environment"]["RTPENGINE_ROLLE"] == "standort", "Standort rtpengine: Rolle standort")
+# LAN_IP nur als Überschreibung: ohne .env leer, dann ermitteln Kamailio und rtpengine das LAN selbst
+check(all(st["services"][d]["environment"]["LAN_IP"] == "${LAN_IP:-}" for d in ("kamailio", "rtpengine")),
+      "Standort: LAN_IP nicht Pflicht")
+check(all(k in ("KAMAILIO_ROLLE", "RTPENGINE_ROLLE", "LAN_IP", "WG_DATA", "TZ")
+          for s in st["services"].values() for k in s["environment"]), "Standort: keine weiteren Einstellungen über .env")
+print("alle Prüfungen bestanden")

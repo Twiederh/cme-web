@@ -2,9 +2,13 @@
 # Startet Asterisk als Voicemail fuer CME. Konfiguration aus Vorlagen + Umgebungsvariablen.
 set -euo pipefail
 
+# cme = Voicemail fuer die CME, asterisk = Asterisk ist selbst die Anlage (hinter Kamailio, SIP auf UDP 5080)
+ANLAGE="${ANLAGE:-cme}"
+case "$ANLAGE" in cme|asterisk) ;; *) echo "ANLAGE=$ANLAGE unbekannt (cme oder asterisk)" >&2; exit 1 ;; esac
+
 missing=""
 [ -n "${HOST_IP:-}" ] || missing="$missing VM_HOST_IP"
-[ -n "${CME_IP:-}" ] || missing="$missing CME_HOST"
+[ -n "${CME_IP:-}" ] || [ "$ANLAGE" = asterisk ] || missing="$missing CME_HOST"
 [ -n "${AMI_SECRET:-}" ] || missing="$missing VM_AMI_SECRET"
 if [ -n "$missing" ]; then
   # Nicht neu starten lassen, sondern warten, bis die Variablen gesetzt sind
@@ -14,8 +18,13 @@ fi
 # Neuere Docker-Versionen geben Containern ein riesiges Datei-Limit (~1 Mrd.).
 # Asterisk bleibt damit beim Start nach den Codecs haengen -> Limit senken.
 ulimit -n "${ASTERISK_NOFILE:-65536}" 2>/dev/null || true
-RTP_START="${RTP_START:-10000}"
-RTP_END="${RTP_END:-10049}"
+if [ "$ANLAGE" = asterisk ]; then
+  RTP_START="${RTP_START:-40200}"
+  RTP_END="${RTP_END:-40399}"
+else
+  RTP_START="${RTP_START:-10000}"
+  RTP_END="${RTP_END:-10049}"
+fi
 # Eigenes Docker-Netz: dort spricht Asterisk direkt, sonst mit HOST_IP
 LOCAL_NET="${LOCAL_NET:-$( (ip -o -4 route show scope link 2>/dev/null || true) | awk 'NR==1 {print $1}')}"
 LOCAL_NET="${LOCAL_NET:-172.16.0.0/12}"
@@ -35,17 +44,46 @@ for f in queues.conf musiconhold.conf; do
 done
 mkdir -p /etc/asterisk/cme/sounds /etc/asterisk/cme/moh /var/spool/asterisk/voicemail/fax/out
 
-for src in /opt/cme-asterisk/*.conf; do
-  sed -e "s|@HOST_IP@|${HOST_IP}|g" -e "s|@CME_IP@|${CME_IP}|g" \
+sources=(/opt/cme-asterisk/*.conf)
+if [ "$ANLAGE" = asterisk ]; then
+  # AstDB: gehaltene Gespraeche (held/...) zeigten nach einem Neustart auf fremde Kanaele. Von den verbrauchten Minuten
+  # der Leitungen bleibt der heutige Tag, sonst hebt ein Neustart die Grenze auf.
+  python3 - <<'PY' || rm -f /var/lib/asterisk/astdb.sqlite3*
+import os, sqlite3, time
+p = "/var/lib/asterisk/astdb.sqlite3"
+if os.path.exists(p):
+    c = sqlite3.connect(p)
+    c.execute("DELETE FROM astdb WHERE key NOT LIKE '/minuten/%/' || ?", (time.strftime("%Y%m%d"),))
+    c.commit()
+PY
+  sources+=(/opt/cme-anlage/*.conf)   # danach: ueberschreibt gleichnamige
+  [ -e /etc/asterisk/cme/confbridge_anlage.conf ] || : > /etc/asterisk/cme/confbridge_anlage.conf
+  [ -e /etc/asterisk/cme/pjsip_anlage.conf ] || : > /etc/asterisk/cme/pjsip_anlage.conf
+  [ -e /etc/asterisk/cme/extensions_anlage.conf ] || printf '[von-geraet]\n[anschluss]\n[abgehend]\n[leitung]\n[eigene]\n[postfach]\n' > /etc/asterisk/cme/extensions_anlage.conf
+fi
+for src in "${sources[@]}"; do
+  sed -e "s|@HOST_IP@|${HOST_IP}|g" -e "s|@CME_IP@|${CME_IP:-}|g" \
       -e "s|@AMI_SECRET@|${AMI_SECRET}|g" -e "s|@LOCAL_NET@|${LOCAL_NET}|g" \
       -e "s|@RTP_START@|${RTP_START}|g" -e "s|@RTP_END@|${RTP_END}|g" \
       "$src" > "/etc/asterisk/$(basename "$src")"
   chmod 640 "/etc/asterisk/$(basename "$src")"
 done
 
+# Spracherkennung im Ansagemenue: Dienst sprache (sprache_dienst.py) per AEAP. Der Abschnitt heisst wie die Engine in
+# SpeechCreate(sprache). codecs=slin16: Asterisk schickt immer 16 kHz (der Codec heisst bei 8 und 16 kHz "slin").
+# Ist der Dienst nicht da, scheitert nur SpeechCreate, das Menue spielt dann wie ohne Erkennung.
+printf '[sprache]\ntype=client\nurl=%s\nprotocol=speech_to_text\ncodecs=slin16\n' \
+  "${SPRACHE_URL:-ws://sprache:9091}" > /etc/asterisk/aeap.conf
+chmod 640 /etc/asterisk/aeap.conf
+
 mkdir -p /var/spool/asterisk/voicemail/default /run/asterisk
+# Eingang des Recorders (Aufzeichnung ohne CME, Volume aufnahmen): Asterisk schreibt, cme-web legt <id>.info.json dazu, der
+# Recorder liest und loescht. Alle drei laufen mit uid 10001 (Recorder mit --clear-groups, also nur ueber den Besitzer);
+# ein neues Volume gehoert aber root, wenn ein anderer Container es zuerst eingehaengt hat.
+if [ "$ANLAGE" = asterisk ]; then mkdir -p /var/spool/asterisk/aufnahme; fi
 chown -R asterisk:asterisk /etc/asterisk /var/spool/asterisk /var/lib/asterisk /var/log/asterisk /run/asterisk
 chmod -R g+rwX,u+rwX /etc/asterisk/cme /var/spool/asterisk/voicemail
+if [ -d /var/spool/asterisk/aufnahme ]; then chmod 775 /var/spool/asterisk/aufnahme; fi
 
-echo "Asterisk-Voicemail: HOST_IP=${HOST_IP} CME_IP=${CME_IP} LOCAL_NET=${LOCAL_NET} RTP ${RTP_START}-${RTP_END}"
+echo "Asterisk (Betrieb ${ANLAGE}): HOST_IP=${HOST_IP} CME_IP=${CME_IP:-} LOCAL_NET=${LOCAL_NET} RTP ${RTP_START}-${RTP_END} Sprache ${SPRACHE_URL:-ws://sprache:9091}"
 exec asterisk -f -U asterisk -G asterisk -vv

@@ -32,7 +32,19 @@ enum URLRouter {
             guard !number.isEmpty else { return }
             dial(number)
         case "cmephone":
-            if url.host == "dial" { StatusBarController.shared.show(number: url.lastPathComponent) }
+            if let link = SetupLink(url) {
+                // Einrichtung per Link aus cme-web (Mail mit QR-Code): erst nachfragen
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.messageText = "CME Phone einrichten?"
+                alert.informativeText = link.summary
+                alert.addButton(withTitle: "Übernehmen")
+                alert.addButton(withTitle: "Abbrechen")
+                if alert.runModal() == .alertFirstButtonReturn {
+                    link.apply()
+                    SettingsWindow.shared.show()
+                }
+            } else if url.host == "dial" { StatusBarController.shared.show(number: url.lastPathComponent) }
         default: break
         }
     }

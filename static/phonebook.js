@@ -4,6 +4,7 @@
   let B = { entries: [], settings: {}, peers: [] };
   let SD = { pools: [] };
   let filter = "", onlyEmpty = false;
+  const ohneCme = typeof META !== "undefined" && META.anlage === "asterisk";      // kein Router, keine Cisco-Telefone
 
   let card = document.getElementById("phonebook-card");
   if (!card) {
@@ -14,9 +15,9 @@
   }
   card.innerHTML = `<h2>Telefonbuch <span class="count" id="c-pb"></span></h2>
     <div class="body">
-      <div class="hint">Rufnummern mit Namen. Eingehende Anrufe sammelt die Seite jede Minute aus der Anrufliste des Routers;
+      <div class="hint">${ohneCme ? "Rufnummern mit Namen." : `Rufnummern mit Namen. Eingehende Anrufe sammelt die Seite jede Minute aus der Anrufliste des Routers;
         neue Nummern erscheinen hier ohne Namen – Name eintragen, fertig. Die Namen erscheinen in der Voicemail (Web und Telefon),
-        im Verzeichnis am Telefon und – wenn eingeschaltet – beim Klingeln.</div>
+        im Verzeichnis am Telefon und – wenn eingeschaltet – beim Klingeln.`}</div>
       <form id="f-pb-add" class="row" style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin:10px 0">
         <div><label>Rufnummer</label><input name="number" placeholder="z. B. 006187123456" required></div>
         <div style="flex:1;min-width:200px"><label>Name</label><input name="name" placeholder="Name" style="width:100%"></div>
@@ -25,15 +26,15 @@
       <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
         <input type="search" id="pb-q" placeholder="Suchen …" style="max-width:260px">
         <label class="check" style="margin:0"><input type="checkbox" id="pb-empty"> nur ohne Namen</label>
-        <button class="small" type="button" id="pb-collect">Anrufliste jetzt abfragen</button>
+        <button class="small" type="button" id="pb-collect" ${ohneCme ? "hidden" : ""}>Anrufliste jetzt abfragen</button>
         <span class="muted" id="pb-status" style="font-size:12px"></span>
       </div>
       <div class="msg" id="m-pb"></div>
     </div>
     <table><thead><tr><th>Name</th><th>Rufnummer</th><th>Herkunft</th><th>Anrufe</th><th>Zuletzt</th><th></th></tr></thead>
       <tbody id="t-pb"><tr><td colspan="6" class="empty">Lädt …</td></tr></tbody></table>
-    <div class="body" style="border-top:1px solid var(--line)" id="pb-settings"></div>
-    <div class="body" style="border-top:1px solid var(--line)" id="pb-sd"></div>`;
+    <div class="body" style="border-top:1px solid var(--line)" id="pb-settings" ${ohneCme ? "hidden" : ""}></div>
+    <div class="body" style="border-top:1px solid var(--line)" id="pb-sd" ${ohneCme ? "hidden" : ""}></div>`;
 
   const SRC = { manual: ["neutral", "von Hand"], router: ["neutral", "Anrufliste"], lookup: ["ok", "Telefonbuch"] };
   const when = (t) => t ? new Date(t * 1000).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short" }) : "–";
@@ -56,7 +57,7 @@
           <button class="small danger" data-pb-del="${esc(e.id)}">Löschen</button></div></td></tr>`;
     }).join("") || `<tr><td colspan="6" class="empty">${B.entries.length ? "Keine Treffer." : "Noch keine Einträge."}</td></tr>`;
     const st = B.status || {};
-    $("#pb-status").textContent = B.demo ? "Demo: keine Anrufliste" :
+    $("#pb-status").textContent = ohneCme ? "" : B.demo ? "Demo: keine Anrufliste" :
       (st.error ? `Anrufliste: ${st.error}` : st.poll ? `Anrufliste zuletzt abgefragt ${when(st.poll)}` : "");
     $("#pb-status").classList.toggle("bad-text", !!st.error);
     dlist();

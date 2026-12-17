@@ -4,7 +4,7 @@ vm-mail.py - Versand der Voicemail-Mails (mailcmd von app_voicemail)
 
 Asterisk uebergibt die fertige Mail (mit WAV-Anhang) auf stdin. Das Skript schickt die
 Aufnahme an den Whisper-Container (WHISPER_URL), setzt die Abschrift an der Stelle
-@@ABSCHRIFT@@ in den Text ein und verschickt die Mail per SMTP (z.B. iCloud).
+@@ABSCHRIFT@@ in den Text ein (ohne WHISPER_URL entfaellt der Abschnitt) und verschickt die Mail per SMTP (z.B. iCloud).
 Klappt die Abschrift nicht, geht die Mail trotzdem raus.
 
 Umgebung: SMTP_HOST, SMTP_PORT (587 = STARTTLS, 465 = TLS), SMTP_USER, SMTP_PASSWORD,
@@ -14,6 +14,7 @@ SMTP_FROM (Absender, Standard SMTP_USER), WHISPER_URL, WHISPER_LANGUAGE (Standar
 from __future__ import annotations
 
 import os
+import re
 import smtplib
 import ssl
 import sys
@@ -76,7 +77,9 @@ def main() -> int:
             log(f"Abschrift fehlgeschlagen: {type(e).__name__}: {e}")
     if textpart is not None:
         body = textpart.get_content()
-        if MARKER in body:
+        if MARKER in body and not os.environ.get("WHISPER_URL", "").strip():
+            body = re.sub(rf"(?:Abschrift:\s*)?{MARKER}\s*", "", body)        # kein Whisper-Dienst: ohne den Abschnitt
+        elif MARKER in body:
             body = body.replace(MARKER, transcript or "(keine Abschrift verfuegbar)")
         elif transcript:
             body = f"{body.rstrip()}\n\nAbschrift:\n{transcript}\n"
@@ -84,8 +87,9 @@ def main() -> int:
 
     user = os.environ.get("SMTP_USER", "")
     sender = os.environ.get("SMTP_FROM", "") or user
-    if not (user and sender):
-        log("SMTP_USER fehlt, Mail nicht verschickt")
+    host = os.environ.get("SMTP_HOST", "smtp.mail.me.com")
+    if not (user and sender and host):
+        log("SMTP_HOST oder SMTP_USER fehlt, Mail nicht verschickt")
         return 1
     del msg["From"]
     msg["From"] = formataddr(("Voicemail", sender))
@@ -94,8 +98,7 @@ def main() -> int:
         log("Kein Empfaenger in der Mail")
         return 1
 
-    host = os.environ.get("SMTP_HOST", "smtp.mail.me.com")
-    port = int(os.environ.get("SMTP_PORT", "587"))
+    port = int(os.environ.get("SMTP_PORT") or 587)
     ctx = ssl.create_default_context()
     try:
         if port == 465:

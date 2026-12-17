@@ -1,0 +1,217 @@
+# Testanlage auf einem Rechner ohne LAN-Adresse (Docker Desktop): alles im internen Netz, HOST_IP = ${NETZ}.20.
+# Nur zusammen mit docker-compose.anlage.yml, siehe los.sh. Die Dienste des Host-Netzes teilen sich einen Netzwerkraum,
+# dort laufen auch cme-web (Kamailio erreicht es unter HOST_IP) und die Test-Telefone.
+# Zweiter Standort (Standort-Proxy): Netz standort (${STANDORT_NETZ}.0/24, das LAN des Standorts), Netzwerkraum
+# standort-netz (.2 im LAN, ${NETZ}.40 im Netz anlage als „Internet“) mit dem Tunnel standort-wg, Fritz!Box-Attrappe .30.
+# Images heißen nach dem Projekt (PROJEKT, Standard anlagetest): parallele Läufe bauen sich nichts gegenseitig um.
+name: anlagetest
+
+services:
+  netz:
+    image: python:3.12-slim
+    command: sleep infinity
+    init: true
+    # Domains der Gegenstelle (Abläufe D) für Kamailio (teilt sich diesen Netzwerkraum): DNS der Gegenstelle
+    dns: ["${NETZ:-172.30.77}.32"]
+    networks:
+      anlage:
+        ipv4_address: ${NETZ:-172.30.77}.20
+      standort:                 # hier binden die Test-Telefone des Standorts (hinter dem Proxy)
+        ipv4_address: ${STANDORT_NETZ:-172.30.81}.20
+
+  anlage-web:
+    build: .
+    image: ${PROJEKT:-anlagetest}-web
+    container_name: !reset null
+    network_mode: service:netz
+    networks: !reset null
+    ports: !reset []
+    environment:
+      CME_WEB_USER: ""
+      SIP_PUBLIC_DOMAIN: anlage.test      # Adressen <name>@anlage.test (Abläufe D)
+      SIP_GW_NAME: sip.anlage.test
+      MENUE_SPRACHE_ERSATZ: "6"   # kein Internet für die Stimmen: 6 s Stille statt Piper (Sätze 1 s), Sprechen
+                                  # während der Ansage bricht sie hörbar früher ab (Ablauf M10)
+      NOTRUF_TEST: "9110"         # Notrufziel für den Notbetrieb am Standort (Abläufe P7): nie echte 110/112 wählen
+  anlage-asterisk:
+    build: ./asterisk
+    image: ${PROJEKT:-anlagetest}-asterisk
+    container_name: !reset null
+    ports: !reset []
+    cpuset: "0"                 # ein Kern: Wettläufe in Asterisk fallen auf (Ablauf A14)
+  anlage-kamailio:
+    build: ./kamailio
+    image: ${PROJEKT:-anlagetest}-kamailio
+    container_name: !reset null
+    network_mode: !override service:netz
+    # Zugang von außen (WITH_EXT, Abläufe D): selbstsigniertes Zertifikat für sip.anlage.test bei jedem Start
+    entrypoint: ["sh", "-c", "mkdir -p /tls && openssl req -x509 -newkey rsa:2048 -nodes -days 3 -subj /CN=sip.anlage.test -keyout /tls/key.pem -out /tls/cert.pem 2>/dev/null && exec /usr/local/bin/kamailio-entrypoint"]
+    environment:
+      SIP_PUBLIC_DOMAIN: anlage.test
+      SIP_GW_NAME: sip.anlage.test
+      TLS_CERT_DIR: /tls
+      STANDORTE: "1"                   # Standorte (WITH_STANDORTE) in allen Abläufen
+  anlage-rtpengine:
+    build: ./rtpengine
+    image: ${PROJEKT:-anlagetest}-rtpengine
+    container_name: !reset null
+    network_mode: !override service:netz
+    environment:
+      SIP_PUBLIC_IP: ${HOST_IP}        # Schnittstelle "ext" für Anrufe nach/von draußen (Abläufe D), ohne DNS-Abfrage
+      STANDORTE: "1"
+  wg:                           # Tunnel der Zentrale, im Netzwerkraum der Anlage wie Kamailio
+    image: ${PROJEKT:-anlagetest}-kamailio
+    container_name: !reset null
+    network_mode: !override service:netz
+    restart: "no"
+    environment:
+      STANDORTE: "1"
+    depends_on: [anlage-kamailio]
+  anlage-relay:
+    build: ./push-relay
+    image: ${PROJEKT:-anlagetest}-relay
+    container_name: !reset null
+    network_mode: !override service:netz
+
+  anlage-recorder:
+    build: ./recorder
+    image: ${PROJEKT:-anlagetest}-recorder
+    container_name: !reset null
+
+  amt:                          # simuliertes Amt
+    image: ${PROJEKT:-anlagetest}-asterisk
+    entrypoint: ["sh", "/amt/start.sh"]
+    environment:
+      AMI_SECRET: ${AMI_SECRET}
+      TZ: Europe/Berlin
+      SPRACHE: ${NETZ:-172.30.77}.12:9091
+    volumes:
+      - ./tests/anlage/amt:/amt:ro
+      - ./tests/anlage/worte:/worte:ro     # gesprochene Testwörter (Piper, Thorsten), Ablauf M8
+    ulimits:
+      nofile: {soft: 65536, hard: 65536}
+    depends_on: [anlage-asterisk]
+    networks:
+      anlage:
+        ipv4_address: ${NETZ:-172.30.77}.30
+  gegenstelle:                  # Gegenstelle draußen per TLS (Abläufe D): fremd.test, gesperrt.test, a.gesperrt.test, badgesperrt.test
+    image: ${PROJEKT:-anlagetest}-asterisk
+    entrypoint: ["sh", "/gegenstelle/start.sh"]
+    environment:
+      AMI_SECRET: ${AMI_SECRET}
+      ANLAGE_IP: ${HOST_IP}
+      TZ: Europe/Berlin
+      DNS_NAMEN: "anlage.test=${HOST_IP},sip.anlage.test=${HOST_IP},fremd.test=${NETZ:-172.30.77}.32,gesperrt.test=${NETZ:-172.30.77}.32,a.gesperrt.test=${NETZ:-172.30.77}.32,badgesperrt.test=${NETZ:-172.30.77}.32"
+    dns: ["${NETZ:-172.30.77}.32"]
+    volumes:
+      - ./tests/anlage/gegenstelle:/gegenstelle:ro
+    depends_on: [anlage-asterisk]
+    networks:
+      anlage:
+        ipv4_address: ${NETZ:-172.30.77}.32
+  standort-netz:                # Netzwerkraum des Standort-Proxys
+    image: python:3.12-slim
+    command: sleep infinity
+    init: true
+    cap_add: [NET_ADMIN]
+    networks:
+      anlage:
+        ipv4_address: ${NETZ:-172.30.77}.40
+      standort:
+        ipv4_address: ${STANDORT_NETZ:-172.30.81}.2
+  standort-wg:                  # Tunnel des Standorts (wg.sh standort), wartet auf standort.json von einrichten.py
+    image: ${PROJEKT:-anlagetest}-kamailio
+    entrypoint: ["/usr/local/bin/wg.sh", "standort"]
+    network_mode: service:standort-netz
+    cap_add: [NET_ADMIN]
+    environment:
+      WG_DATA: /data/wg
+      TZ: Europe/Berlin
+    volumes:
+      - standort-wg:/data/wg
+    depends_on: [anlage-kamailio, standort-netz]
+  standort-kamailio:            # Standort-Proxy (KAMAILIO_ROLLE=standort): Telefone und Fritz!Box über den Tunnel
+    image: ${PROJEKT:-anlagetest}-kamailio
+    network_mode: service:standort-netz
+    environment:
+      KAMAILIO_ROLLE: standort
+      WG_DATA: /data/wg
+      RTPENGINE_NG_PORT: "2224"
+      TZ: Europe/Berlin
+    volumes:
+      - standort-wg:/data/wg:ro
+      - standort-kamailio:/data/kamailio
+    depends_on: [standort-wg, standort-rtpengine]
+  standort-rtpengine:
+    image: ${PROJEKT:-anlagetest}-rtpengine
+    network_mode: service:standort-netz
+    environment:
+      RTPENGINE_ROLLE: standort
+      WG_DATA: /data/wg
+      RTPENGINE_NG_PORT: "2224"
+      RTP_PORTS: 41000-41099
+      TZ: Europe/Berlin
+    volumes:
+      - standort-wg:/data/wg:ro
+    depends_on: [standort-wg]
+  fritz:                        # Fritz!Box-Attrappe im LAN des Standorts (Konto fritz1, Digest für REGISTER und INVITE)
+    image: ${PROJEKT:-anlagetest}-asterisk
+    entrypoint: ["sh", "/fritz/start.sh"]
+    environment:
+      AMI_SECRET: ${AMI_SECRET}
+      TZ: Europe/Berlin
+    volumes:
+      - ./tests/anlage/fritz:/fritz:ro
+    depends_on: [anlage-asterisk]
+    networks:
+      standort:
+        ipv4_address: ${STANDORT_NETZ:-172.30.81}.30
+  sprache:                      # Spracherkennung (Vosk), aus dem cme-web-Image, Adresse wie im Stack (.12)
+    image: ${PROJEKT:-anlagetest}-web
+    container_name: !reset null
+    depends_on: [anlage-web]
+  fremd:                        # fremdes Gerät im selben Netz
+    image: python:3.12-slim
+    init: true
+    command: python -u /anlage/fremd.py
+    environment:
+      ZIEL: ${NETZ:-172.30.77}.10
+    volumes:
+      - ./tests/anlage:/anlage:ro
+    networks:
+      anlage:
+        ipv4_address: ${NETZ:-172.30.77}.31
+
+  test:
+    image: ${PROJEKT:-anlagetest}-recorder    # python:3.12-slim mit ffmpeg: Abläufe R prüfen die Aufnahmen (Pegel je Kanal)
+    network_mode: service:netz
+    profiles: [test]
+    working_dir: /anlage
+    environment:
+      HOST_IP: ${HOST_IP}
+      SIP_DOMAIN: ${SIP_DOMAIN}
+      ASTERISK: ${NETZ:-172.30.77}.10
+      AMT: ${NETZ:-172.30.77}.30
+      FREMD: ${NETZ:-172.30.77}.31
+      GEGENSTELLE: ${NETZ:-172.30.77}.32
+      SPRACHE: ${NETZ:-172.30.77}.12:9091
+      AMT_KENNWORT: ${AMI_SECRET}
+      STANDORT_NETZ: ${STANDORT_NETZ:-172.30.81}
+      FRITZ: ${STANDORT_NETZ:-172.30.81}.30
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ./tests/anlage:/anlage:ro
+      - recordings:/recordings:ro   # fertige Aufnahmen
+      - aufnahmen:/eingang:ro       # Eingang des Recorders: bleibt nach jedem Gespräch leer
+      - standort-wg:/standort-wg    # Kopplung: einrichten.py schreibt standort.json, P0 liest notruf.json
+
+networks:
+  standort:                     # LAN des zweiten Standorts
+    ipam:
+      config:
+        - subnet: ${STANDORT_NETZ:-172.30.81}.0/24
+          ip_range: ${STANDORT_NETZ:-172.30.81}.128/25
+
+volumes:
+  standort-wg:
+  standort-kamailio:

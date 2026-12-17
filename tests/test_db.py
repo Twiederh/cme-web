@@ -1,0 +1,230 @@
+"""Test der Datenbank (db.py). Start: tests/run.sh test_db"""
+import json, os, subprocess, sys, tempfile, threading
+from pathlib import Path
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, ROOT)
+import db
+
+
+def check(cond, msg):
+    print("✓" if cond else "✗", msg)
+    assert cond, msg
+
+
+cfg = Path(tempfile.mkdtemp())
+(cfg / "cme-users.json").write_text('{"users": {"a": {"numbers": ["21"]}}}')
+(cfg / "cme-queues.json").write_text('{"queues": [')                      # abgeschnitten
+(cfg / "cme-apps.json").write_bytes(b'{"ivrs": "\xff"}')                  # kein UTF-8
+(cfg / "fremd.json").write_text('{"x": 1}')
+d = db.Db(cfg)
+check(d.get("cme-users", {})["users"]["a"]["numbers"] == ["21"], "JSON übernommen")
+check((cfg / "cme-users.json").exists(), "Datei bleibt als Sicherung liegen")
+check(sorted(d.import_errors) == ["cme-apps.json", "cme-queues.json"]
+      and d.get("cme-queues", {"x": 1}) == {"x": 1}, "kaputte Dateien gemeldet")
+check((cfg / "cme-queues.json").read_text() == '{"queues": [', "kaputte Datei unverändert")
+check(d.get("fremd", None) is None, "fremde Datei bleibt draußen")
+check(d.get("phonebook", None) is None, "fehlende Datei: Vorgabe")
+
+d.put("cme-users", {"users": {}})
+(cfg / "cme-users.json").write_text('{"users": {"alt": {}}}')
+check(db.Db(cfg).get("cme-users", None) == {"users": {}}, "zweiter Start übernimmt die alte Datei nicht noch einmal")
+(cfg / "cme-queues.json").write_text('{"queues": [{"id": 1}]}')
+e = db.Db(cfg)
+check(e.get("cme-queues", {}) == {"queues": [{"id": 1}]} and e.import_errors == ["cme-apps.json"],
+      "reparierte Datei wird beim nächsten Start übernommen")
+
+x = d.get("cme-users", {}); x["users"]["b"] = {}
+check(d.get("cme-users", {}) == {"users": {}}, "get liefert eine Kopie")
+vorgabe = {"a": []}
+d.get("gibtsnicht", vorgabe)["a"].append(1)
+check(vorgabe == {"a": []}, "auch die Vorgabe wird kopiert")
+d.put("phonebook", {"entries": [{"name": "Jürgen Süß"}]})
+check(d.get("phonebook", {})["entries"][0]["name"] == "Jürgen Süß", "Umlaute")
+try:
+    d.put("phonebook", {"entries": {1, 2}})
+    check(False, "nicht speicherbarer Wert")
+except TypeError:
+    check(d.get("phonebook", {})["entries"][0]["name"] == "Jürgen Süß", "nicht speicherbarer Wert lässt den alten stehen")
+
+for f in cfg.glob("cme-web.db*"):
+    check(oct(os.stat(f).st_mode)[-3:] == "600", f"Rechte 0600: {f.name}")
+c = d.connect()
+check(c.execute("PRAGMA foreign_keys").fetchone()[0] == 1 and c.execute("PRAGMA user_version").fetchone()[0] == 1
+      and c.execute("SELECT stand FROM dokument WHERE name='phonebook'").fetchone()["stand"], "Verbindung für Tabellen")
+check(db.open_db(cfg) is db.open_db(Path(str(cfg) + "/.")), "je Ordner ein Objekt")
+
+# kaputte Datei: Vorgaben dürfen den Inhalt nicht ersetzen, sonst gälte die reparierte Datei nicht mehr
+for what in (lambda: e.put("cme-apps", {}), lambda: e.get("cme-apps", {}, strict=True)):
+    try:
+        what()
+        check(False, "kaputte Datei")
+    except db.KaputteDatei as ex:
+        check("cme-apps.json" in str(ex) and isinstance(ex, OSError) and isinstance(ex, ValueError), "kaputte Datei: abgelehnt")
+check(len(e.problems()) == 1 and "cme-apps.json" in e.problems()[0], "Meldung für die Oberfläche")
+
+# gleichzeitige Schreiber
+fehler = []
+def schreiben(i):
+    try:
+        for n in range(50):
+            d.put(f"t{i}", {"n": n})
+    except Exception as ex:  # noqa: BLE001
+        fehler.append(ex)
+ts = [threading.Thread(target=schreiben, args=(i,)) for i in range(8)]
+[t.start() for t in ts]; [t.join() for t in ts]
+check(not fehler and all(d.get(f"t{i}", {}) == {"n": 49} for i in range(8)), f"8 Threads gleichzeitig {fehler}")
+
+# Datenbank der ersten Fassung: Tabellen kommen dazu, Einstellungen bleiben
+import sqlite3
+alt = Path(tempfile.mkdtemp())
+v1 = sqlite3.connect(alt / "cme-web.db")
+v1.executescript("""CREATE TABLE dokument (name TEXT PRIMARY KEY, inhalt TEXT NOT NULL, stand TEXT NOT NULL);
+    INSERT INTO dokument VALUES ('cme-users', '{"users": {"a": {}}}', 'x'); PRAGMA user_version = 1""")
+v1.close()
+a1 = db.Db(alt)
+check(a1.get("cme-users", {}) == {"users": {"a": {}}}, "Stand 1: Einstellungen bleiben")
+check([tuple(r) for r in a1.anlage().execute("SELECT id, name FROM standort")] == [(1, "Zentrale")]
+      and a1.anlage().execute("PRAGMA user_version").fetchone()[0] == 7, "Stand 1 → 7: Tabellen und erster Standort")
+a1.anlage().execute("UPDATE standort SET name = 'Büro'"); a1.anlage().commit()
+check(db.Db(alt).anlage().execute("SELECT name FROM standort").fetchone()[0] == "Büro", "zweiter Start ändert nichts")
+def ohne_proxy(conn):
+    """Zurück auf die Tabelle standort vor Stand 7 (die Spalten kamen mit dem Standort-Proxy)"""
+    for spalte in ("proxy", "wg_ip", "wg_pub", "token_hash", "gekoppelt", "zuletzt"):
+        conn.execute(f"ALTER TABLE standort DROP COLUMN {spalte}")
+
+
+# Anlage ohne CME auf dem Stand vor den Postfächern
+x3 = a1.anlage()
+ohne_proxy(x3)
+x3.execute("INSERT INTO anschluss (nummer, name, standort) VALUES ('21', 'Flur', 1)")
+x3.execute("DROP TABLE postfach")
+x3.execute("PRAGMA user_version = 3")
+x3 = db.Db(alt).anlage()
+check(x3.execute("PRAGMA user_version").fetchone()[0] == 7 and x3.execute("SELECT count(*) FROM postfach").fetchone()[0] == 0
+      and x3.execute("SELECT name FROM anschluss").fetchone()[0] == "Flur", "Stand 3 → 7: Postfächer dazu, Daten bleiben")
+x3.execute("INSERT INTO postfach (nummer, pin) VALUES ('21', '0471')")
+check(tuple(x3.execute("SELECT * FROM postfach").fetchone()) == ("21", 1, "0471", 25, ""), "Vorgaben eines Postfachs")
+# Stand 4 (vor den Ansagemenüs): Tabelle menue kommt dazu, Daten bleiben
+x3.execute("DROP TABLE menue")
+ohne_proxy(x3)
+x3.execute("PRAGMA user_version = 4")
+x4 = db.Db(alt).anlage()
+check(x4.execute("PRAGMA user_version").fetchone()[0] == 7 and x4.execute("SELECT count(*) FROM menue").fetchone()[0] == 0
+      and x4.execute("SELECT pin FROM postfach").fetchone()[0] == "0471" and x4.execute("SELECT name FROM anschluss").fetchone()[0] == "Flur",
+      "Stand 4 → 7: Menüs dazu, Daten bleiben")
+x4.execute("INSERT INTO menue (nummer, name, inhalt) VALUES ('200', 'Haupt', '{}')")
+try:
+    x4.execute("INSERT INTO menue (nummer, name, inhalt) VALUES ('200', 'Doppelt', '{}')")
+    check(False, "Menü-Nummer doppelt")
+except sqlite3.IntegrityError:
+    check([tuple(r) for r in x4.execute("SELECT id, nummer FROM menue")] == [(1, "200")], "Menü-Nummer eindeutig, ID fortlaufend")
+x4.execute("DELETE FROM menue")
+x4.execute("INSERT INTO menue (nummer, name, inhalt) VALUES ('201', 'Neu', '{}')")
+check(x4.execute("SELECT id FROM menue").fetchone()[0] == 2, "ID eines gelöschten Menüs wird nicht wieder vergeben")
+
+# Stand 5 (vor den Konferenzräumen): Tabelle konferenz kommt dazu, Daten bleiben
+check(x4.execute("PRAGMA user_version").fetchone()[0] == 7 and x4.execute("SELECT count(*) FROM konferenz").fetchone()[0] == 0,
+      "frische Anlage: Stand 7 mit Tabelle konferenz")
+x4.execute("DROP TABLE konferenz")
+ohne_proxy(x4)
+x4.execute("PRAGMA user_version = 5")
+x5 = db.Db(alt).anlage()
+check(x5.execute("PRAGMA user_version").fetchone()[0] == 7 and x5.execute("SELECT count(*) FROM konferenz").fetchone()[0] == 0
+      and x5.execute("SELECT nummer FROM menue").fetchone()[0] == "201", "Stand 5 → 7: Räume dazu, Daten bleiben")
+x5.execute("INSERT INTO konferenz (nummer, name, inhalt) VALUES ('300', 'Team', '{}')")
+try:
+    x5.execute("INSERT INTO konferenz (nummer, name, inhalt) VALUES ('300', 'Doppelt', '{}')")
+    check(False, "Raum-Nummer doppelt")
+except sqlite3.IntegrityError:
+    check(True, "Raum-Nummer eindeutig")
+x5.execute("DELETE FROM konferenz")
+x5.execute("INSERT INTO konferenz (nummer, name, inhalt) VALUES ('301', 'Neu', '{}')")
+check(x5.execute("SELECT id FROM konferenz").fetchone()[0] == 2, "ID eines gelöschten Raums wird nicht wieder vergeben")
+
+# Stand 6 (vor dem Standort-Proxy): Spalten kommen dazu, der Standort bleibt, Vorgabe proxy = 0
+x5.execute("UPDATE standort SET name = 'Lager'")
+ohne_proxy(x5)
+x5.execute("PRAGMA user_version = 6")
+x6 = db.Db(alt).anlage()
+check(x6.execute("PRAGMA user_version").fetchone()[0] == 7 and tuple(x6.execute("SELECT name, proxy, wg_ip, token_hash FROM standort").fetchone())
+      == ("Lager", 0, None, None) and x6.execute("SELECT nummer FROM konferenz").fetchone()[0] == "301", "Stand 6 → 7: Proxy-Spalten dazu, Daten bleiben")
+
+# Datenbank einer neueren Fassung nicht anfassen
+neu = Path(tempfile.mkdtemp())
+db.Db(neu).connect().execute("PRAGMA user_version = 99")
+try:
+    db.Db(neu)
+    check(False, "neuere Datenbank")
+except RuntimeError as ex:
+    check("neuer" in str(ex), "neuere Datenbank wird abgelehnt")
+
+# Ordner (noch) nicht beschreibbar, z. B. Volume erst nach dem Start freigegeben: läuft an, liest die JSON-Dateien
+class Gesperrt(db.Db):
+    zu = True
+    def _writable(self):
+        return not self.zu
+sp = Path(tempfile.mkdtemp())
+(sp / "cme-users.json").write_text('{"users": {"a": {}}}')
+g = Gesperrt(sp)
+check(g.get("cme-users", {}) == {"users": {"a": {}}} and g.get("cme-conf", 7) == 7, "nicht beschreibbar: liest die Dateien")
+try:
+    g.put("cme-users", {})
+    check(False, "nicht beschreibbar: put")
+except OSError:
+    check(not (sp / "cme-web.db").exists(), "nicht beschreibbar: Speichern meldet einen Fehler")
+g.zu = False
+g.put("cme-conf", {"rooms": []})
+check(g.get("cme-users", {}) == {"users": {"a": {}}} and g.get("cme-conf", None) == {"rooms": []},
+      "danach beschreibbar: Dateien übernommen, Speichern geht")
+
+# einzelnes Surrogat (gültiges JSON): darf den Start nicht verhindern
+su = Path(tempfile.mkdtemp())
+(su / "cme-users.json").write_text('{"n": "\\ud83d"}')
+(su / "phonebook.json").write_text('{"entries": []}')
+check(db.Db(su).get("cme-users", {}) == {"n": "\ud83d"} and db.Db(su).get("phonebook", None) == {"entries": []}, "einzelnes Surrogat")
+check(db.export(su, su / "x") and json.loads((su / "x" / "cme-users.json").read_text()) == {"n": "\ud83d"}, "… auch im Export")
+
+# Volume voll beim Umstieg: läuft mit den Dateien weiter, übernimmt später alles oder nichts
+import sqlite3
+class Voll(db.Db):
+    voll = True
+    def _insert(self, c, name, value):
+        if self.voll and name == "phonebook":
+            raise sqlite3.OperationalError("database or disk is full")
+        super()._insert(c, name, value)
+vo = Path(tempfile.mkdtemp())
+(vo / "cme-users.json").write_text('{"users": {}}'); (vo / "phonebook.json").write_text('{"entries": [1]}')
+v = Voll(vo)
+check(v.get("phonebook", {}) == {"entries": [1]} and v.get("cme-users", {}) == {"users": {}}, "Volume voll: liest die Dateien")
+try:
+    v.put("cme-users", {"neu": 1}); check(False, "Volume voll: put")
+except OSError:
+    check(v.problems() != [], "Volume voll: Speichern abgelehnt, Meldung in der Oberfläche")
+v.voll = False
+check(v.get("phonebook", {}) == {"entries": [1]} and v.import_errors == [] and v.problems() == [], "danach übernommen")
+
+# Rückweg
+ziel = Path(tempfile.mkdtemp()) / "zurueck"
+def export(*a):
+    return subprocess.run([sys.executable, ROOT + "/db.py", "--export", *map(str, a)], capture_output=True, text=True)
+r = export(cfg, ziel)
+check(r.returncode == 0, f"Export {r.stderr}")
+check(all(json.loads((ziel / f"{n}.json").read_text()) == d.get(n, None) for n in ("cme-users", "phonebook", "cme-queues"))
+      and not (ziel / "cme-acme.json").exists(), "exportierte Dateien gleich dem Inhalt")
+check(oct(os.stat(ziel / "cme-users.json").st_mode)[-3:] == "600", "Export nur für cme-web lesbar")
+leer = Path(tempfile.mkdtemp())
+check(export(leer, ziel).returncode != 0 and not (leer / "cme-web.db").exists(), "Export ohne Datenbank: Fehler, nichts angelegt")
+
+# Die Tabellen für den Betrieb ohne CME kommen erst, wenn ihn jemand benutzt: Mit der CME muss die vorige Fassung von
+# cme-web die Datenbank weiter öffnen können (sie lehnt Stände über 1 ab)
+alt = Path(tempfile.mkdtemp())
+(alt / "cme-users.json").write_text('{"users": {}}')
+x = db.Db(alt)
+stand = lambda: x.connect().execute("PRAGMA user_version").fetchone()[0]
+check(stand() == 1, "Betrieb mit CME: Stand bleibt 1")
+check(x.anlage().execute("SELECT name FROM standort").fetchone()[0] == "Zentrale" and stand() == 7, "Betrieb ohne CME: Tabellen da")
+x.put("cme-conf", {"a": 1})
+y = db.Db(alt)
+check(y.get("cme-conf", {}) == {"a": 1} and y.anlage().execute("SELECT count(*) FROM standort").fetchone()[0] == 1 and stand() == 7,
+      "erneutes Öffnen ändert nichts")
+print("alles ok")

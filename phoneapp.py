@@ -20,6 +20,7 @@ Client-Schnittstelle fuer die Apps (/client/v1/..., Anmeldung mit "Authorization
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -30,6 +31,10 @@ import time
 from pathlib import Path
 
 from flask import Response, jsonify, request, send_file
+
+import auth
+import domains
+from db import open_db
 
 BASE = Path(__file__).resolve().parent
 RE_KEYID = re.compile(r"^[A-Z0-9]{10}$")
@@ -82,6 +87,15 @@ def harmless(line: str) -> bool:
     return "Error deleting flash:" in line or "jabber-config" in line
 
 
+def new_pw() -> str:
+    import string
+    abc = string.ascii_letters + string.digits
+    while True:
+        pw = "".join(secrets.choice(abc) for _ in range(12))
+        if re.search(r"\d", pw) and re.search(r"[A-Z]", pw) and re.search(r"[a-z]", pw):
+            return pw
+
+
 def tail(n: str) -> str:
     d = re.sub(r"\D", "", n or "")
     return d[-8:] if len(d) >= 8 else d
@@ -105,22 +119,77 @@ def _write(path: Path, text: str, mode: int = 0o600) -> None:
     tmp.replace(path)
 
 
+_RE_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def instanz_id(roh) -> str:
+    """+sip.instance der App -> Kleinbuchstaben-UUID ('"<urn:uuid:ABC…>"' -> 'abc…'), sonst ''.
+    Gleiche Regel wie pushenc.instanz_id im push-relay (dort sucht der Relay damit den Geräteschlüssel)."""
+    s = str(roh or "").strip().strip('"').strip().lower()
+    if s.startswith("<") and s.endswith(">"):
+        s = s[1:-1]
+    if s.startswith("urn:uuid:"):
+        s = s[len("urn:uuid:"):]
+    return s if _RE_UUID.fullmatch(s) else ""
+
+
+def _write_privat(path: Path, text: str) -> None:
+    """Atomar, Datei 0600 von Anfang an, Ordner 0700 (Schlüssel)"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    tmp = path.with_name("." + path.name + ".neu")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+RE_FCM_PROJECT = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
+
+
+def validate_fcm_key(raw: bytes) -> dict:
+    """Prüft die Dienstkonto-JSON aus Firebase (Projekteinstellungen → Dienstkonten → Privaten Schlüssel erzeugen).
+    Gibt Projekt-ID und Dienstkonto zurück, ohne den privaten Schlüssel zu zeigen."""
+    try:
+        d = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise AppError("Die Datei ist kein gültiges JSON.") from None
+    if not isinstance(d, dict) or d.get("type") != "service_account":
+        raise AppError("Das ist kein Dienstkonto-Schlüssel (type muss service_account sein). "
+                       "Firebase → Projekteinstellungen → Dienstkonten → Neuen privaten Schlüssel generieren.")
+    pk = str(d.get("private_key", ""))
+    if "BEGIN PRIVATE KEY" not in pk:
+        raise AppError("Im Schlüssel fehlt der private Schlüssel (private_key).")
+    email = str(d.get("client_email", ""))
+    if not email.endswith(".gserviceaccount.com"):
+        raise AppError("client_email fehlt oder ist kein Dienstkonto (.gserviceaccount.com).")
+    project = str(d.get("project_id", ""))
+    if not RE_FCM_PROJECT.match(project):
+        raise AppError("project_id fehlt oder ist ungültig.")
+    return {"project_id": project, "client_email": email}
+
+
 def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     data = Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push"))
     if demo:
         import tempfile
         data = Path(tempfile.gettempdir()) / "cme-web-demo-push"
-    store = cfgdir / "cme-phoneapp.json"
+    db = open_db(cfgdir)
     # SIP-Zugangsdaten der CME-Phone-Pools: der Router speichert Passwoerter verschluesselt (password 6/7),
     # die App braucht sie aber im Klartext -> cme-web merkt sie sich, wenn es sie setzt.
-    creds_path = cfgdir / "cme-phoneapp-creds.json"
     apns_dir = data / "apns"
     key_path, meta_path = apns_dir / "AuthKey.p8", apns_dir / "apns.json"
+    # Android: Dienstkonto-Schlüssel für FCM (der push-relay liest ihn aus demselben Volume)
+    fcm_dir = data / "fcm"
+    fcm_path, fcm_meta_path = fcm_dir / "firebase-sa.json", fcm_dir / "fcm.json"
     secret_path = data / "localpush-secret"
     lock = threading.Lock()
     team_default = os.environ.get("APNS_TEAM_ID", "").strip().upper()
     bundle_id = os.environ.get("APNS_BUNDLE_ID", "de.wiederhol.cmephone")
     host_ip = os.environ.get("VM_HOST_IP", "").strip()
+    ohne_cme = app.config["ANLAGE"].name != "cme"           # keine Pools, die Geräte kennt nur cme-web
+    cme_host = "" if ohne_cme else os.environ.get("CME_HOST", "").strip()
 
     # ---------------- Einstellungen ----------------
 
@@ -129,14 +198,11 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
              "gateway_port": int(os.environ.get("SIP_GW_PORT", "5062") or 5062),
              "localpush_port": int(os.environ.get("RELAY_LOCALPUSH_PORT", "5072") or 5072),
              "ssids": "", "sip_domains": []}
-        try:
-            s.update(json.loads(store.read_text()))
-        except (FileNotFoundError, ValueError):
-            pass
+        s.update(db.get("cme-phoneapp", {}))
         return s
 
     def save(s: dict) -> None:
-        _write(store, json.dumps(s, indent=1), 0o600)
+        db.put("cme-phoneapp", s)
 
     def exec_pw() -> str:
         """Passwort fuer die Telefon-Steuerung (CGI/Execute): nur Buchstaben/Ziffern, wie CME es verlangt."""
@@ -169,16 +235,13 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             return s
 
     def creds_all() -> dict:
-        try:
-            return json.loads(creds_path.read_text())
-        except (FileNotFoundError, ValueError):
-            return {}
+        return db.get("cme-phoneapp-creds", {})
 
     def creds_store(device: str, username: str, password: str) -> None:
         with lock:
             c = creds_all()
             c[device.upper()] = {"username": username, "password": password, "set": time.strftime("%Y-%m-%d %H:%M")}
-            _write(creds_path, json.dumps(c, indent=1), 0o600)
+            db.put("cme-phoneapp-creds", c)
 
     # fuer cme_web.py: Telefon anlegen/bearbeiten mit Passwort -> hier merken
     app.config["PHONEAPP_CREDS"] = creds_store
@@ -186,18 +249,86 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     # Mobilgeraete (iPhone, iPad, Vision Pro): melden sich nur an Flexisip an, jedes mit eigenem Namen
     # (z.B. MOBIphone) und Passwort, das cme-web prueft. Fuer CME bilden alle Mobilgeraete einer Nummer
     # EINEN Pool MOB<Nummer> (Ziel Flexisip), den sharedline.py anmeldet.
-    mobile_path = cfgdir / "cme-phoneapp-mobile.json"
-
     def mobiles() -> dict:
+        return db.get("cme-phoneapp-mobile", {})
+
+    # Abgemeldete Apps („Nicht stören“): bekommen keine Mitteilung „Übernehmen“. Auf der Platte, weil eine App sich
+    # nach einem Neustart von cme-web nicht noch einmal abmeldet.
+    signed_off_path = data / "app-abgemeldet.json"
+    signed_off_lock = threading.Lock()
+
+    def signed_off() -> set[str]:
         try:
-            return json.loads(mobile_path.read_text())
-        except (FileNotFoundError, ValueError):
-            return {}
+            return {str(n).lower() for n in json.loads(signed_off_path.read_text())}
+        except (FileNotFoundError, ValueError, TypeError):
+            return set()
+
+    def app_registered(device: str, on: bool) -> None:
+        """sharedline: App hat sich bei Kamailio an- oder abgemeldet"""
+        with signed_off_lock:
+            off = signed_off()
+            if (device.lower() in off) != on:
+                return
+            off ^= {device.lower()}
+            _write(signed_off_path, json.dumps(sorted(off)), 0o600)
 
     def mobile_save(m: dict) -> None:
-        _write(mobile_path, json.dumps(m, indent=1), 0o600)
+        db.put("cme-phoneapp-mobile", m)
         write_flexisip_passwd(m)
         write_sip_aliases()
+        write_geraete(m)
+
+    # Push-Schlüssel der Apps für den Relay (nur ohne CME, B4): {instanz: schluessel_base64}. Der Relay verschlüsselt
+    # damit Name und Nummer des Anrufers für Apps mit cme-enc=1 (push-relay/pushenc.py, GeraeteSchluessel).
+    geraete_path = data / "zentrale" / "geraete.json"
+
+    def write_geraete(m: dict | None = None) -> None:
+        if not ohne_cme:
+            return
+        m = mobiles() if m is None else m
+        inhalt = {v["instanz"]: v["push_key"] for _, v in sorted(m.items())
+                  if v.get("art") != "telefon" and v.get("instanz") and v.get("push_key")}
+        try:
+            _write_privat(geraete_path, json.dumps(inhalt, sort_keys=True))
+        except OSError as e:
+            print(f"Softphone: {geraete_path} nicht beschreibbar ({e})", flush=True)
+
+    def push_key_info(name: str) -> dict:
+        """/client/v1/info (ohne CME, nur Apps): push_key nur über TLS (Traefik, https) und mit gültiger Instanz –
+        beim ersten Mal erzeugt; push_key_id (erste 8 Hex-Zeichen von SHA-256 des Schlüssels), wenn einer da ist.
+        Die Instanz merkt sich cme-web auch ohne TLS: Beim Löschen des Geräts gibt der Auftrag „abmelden“ damit das
+        VoIP-Token bei der Zentrale frei (der Relay kennt es nur über die Instanz)."""
+        inst = instanz_id(request.args.get("instance", ""))
+        tls = bool(request.environ.get(auth.UEBER_TRAEFIK)) and request.scheme == "https"
+        with lock:
+            m = mobiles()
+            key = next((k for k in m if k.lower() == name.lower()), None)
+            if key is None or m[key].get("art") == "telefon":
+                return {}
+            v = m[key]
+            if inst:
+                changed = False
+                if tls and not v.get("push_key"):
+                    v["push_key"] = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+                    changed = True
+                if v.get("instanz") != inst:
+                    # eine Instanz gehört nur einem Gerät (z. B. Gerät in cme-web neu angelegt, App behalten)
+                    for k, w in m.items():
+                        if k != key and w.get("instanz") == inst:
+                            del w["instanz"]
+                    v["instanz"] = inst
+                    changed = True
+                if changed:
+                    mobile_save(m)
+                    if v.get("push_key"):
+                        print(f"Softphone: Push-Schlüssel für {key} ({inst})", flush=True)
+            schluessel = v.get("push_key", "")
+        if not schluessel:
+            return {}
+        out = {"push_key_id": hashlib.sha256(base64.b64decode(schluessel)).hexdigest()[:8]}
+        if tls and inst:
+            out["push_key"] = schluessel
+        return out
 
     # Passwortdatei für Flexisip (module::Authentication, db-implementation=file): Flexisip prüft damit die
     # Anfragen der Apps (INVITE, re-INVITE ...) per Digest. Gesucht wird nach User und Host des From und dem
@@ -230,7 +361,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             print(f"Softphone: {flexisip_passwd} nicht beschreibbar ({e})", flush=True)
 
     # Adressen für Anrufe von draußen (Kamailio: kamailio/passwd2htable.py --aliases): <name>@SIP_PUBLIC_DOMAIN aus den
-    # Benutzern (Tab Benutzer, cme-users.json: E-Mail-Adresse -> Rufnummern). Ziel ist die erste Rufnummer mit
+    # Benutzern (Tab Benutzer, cme-users: E-Mail-Adresse -> Rufnummern). Ziel ist die erste Rufnummer mit
     # CME Phone (Mobilgerät), sonst die erste, die kein Fax ist. Volume softphone-data, in Kamailio nur lesbar.
     aliases_path = data / "sip-aliases"
 
@@ -243,12 +374,11 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         doms = sip_domains()
         dom = doms[0] if doms else ""
         lines = ["version:1"] + [f"@d {d}" for d in doms[1:]]
+        # Domain-Regel (Tab Softphone): @m <modus>, @x <eintrag>; bei Modus "alle" oder ohne Dokument nichts
+        lines += domains.zeilen(db.get("domains", {"modus": "alle", "liste": []}))
         seen: set[str] = set()
         if dom:
-            try:
-                ud = json.loads((cfgdir / "cme-users.json").read_text())
-            except (OSError, ValueError):
-                ud = {}
+            ud = db.get("cme-users", {})
             users, seen_users = ud.get("users", {}), ud.get("seen", {})
             try:
                 faxnums = {x["number"] for x in (app.config.get("FAX") or {}).get("numbers", list)()}
@@ -276,6 +406,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
 
     app.config["SIP_ALIASES"] = write_sip_aliases
     app.config["SIP_DOMAINS"] = sip_domains
+    domains.register(app, db)
 
     def mobile_account(name: str) -> dict:
         """{"number", "password"} des Mobilgeraets (Gross-/Kleinschreibung egal) oder {}"""
@@ -283,6 +414,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
 
     def app_pools() -> list[dict]:
         """Pools mit Geraetename CSF... aus der Router-Konfiguration."""
+        if ohne_cme:
+            return []
         try:
             out = router.show("show running-config | section voice register pool")
         except Exception:  # noqa: BLE001
@@ -311,14 +444,6 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         return [p for p in pools if p["device"] and (p["type"].lower() == "jabber-csf-client"
                                                       or p["device"].startswith((DEVICE_PREFIX, MOBILE_PREFIX)))]
 
-    def new_pw() -> str:
-        import string
-        abc = string.ascii_letters + string.digits
-        while True:
-            pw = "".join(secrets.choice(abc) for _ in range(12))
-            if re.search(r"\d", pw) and re.search(r"[A-Z]", pw) and re.search(r"[a-z]", pw):
-                return pw
-
     def lp_secret() -> str:
         try:
             return secret_path.read_text().strip()
@@ -339,6 +464,14 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         except (OSError, ValueError):
             m = {}
         m["configured"] = key_path.exists() and bool(m.get("key_id"))
+        return m
+
+    def fcm_meta() -> dict:
+        try:
+            m = json.loads(fcm_meta_path.read_text())
+        except (OSError, ValueError):
+            m = {}
+        m["configured"] = fcm_path.exists() and bool(m.get("project_id"))
         return m
 
     def cme_url() -> str:
@@ -379,7 +512,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     def admin_status():
         s = ensure()
         m = apns_meta()
-        return jsonify(ok=True, relay=relay_status(), apns={
+        fm = fcm_meta()
+        return jsonify(ok=True, relay=relay_status(), fcm=fm, apns={
             "configured": m["configured"], "key_id": m.get("key_id", ""), "team_id": m.get("team_id", "") or team_default,
             "env": m.get("env", "auto"), "uploaded": m.get("uploaded", "")},
             token=s["token"], secret=lp_secret(), url=cme_url(), bundle_id=bundle_id,
@@ -419,6 +553,29 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     def admin_apns_delete():
         with lock:
             for p in (key_path, meta_path):
+                try:
+                    p.unlink()
+                except FileNotFoundError:
+                    pass
+        return jsonify(ok=True)
+
+    @app.post("/api/phoneapp/fcm")
+    def admin_fcm():
+        """multipart: keyfile – Dienstkonto-JSON aus Firebase (Android-Push)"""
+        f = request.files.get("keyfile")
+        if not (f and f.filename):
+            raise AppError("Bitte die JSON-Datei des Dienstkontos auswählen.")
+        raw = f.read(65536)
+        info = validate_fcm_key(raw)
+        with lock:
+            _write(fcm_path, raw.decode("utf-8"), 0o600)
+            _write(fcm_meta_path, json.dumps({**info, "uploaded": time.strftime("%Y-%m-%d %H:%M:%S")}), 0o600)
+        return jsonify(ok=True, project_id=info["project_id"])
+
+    @app.delete("/api/phoneapp/fcm")
+    def admin_fcm_delete():
+        with lock:
+            for p in (fcm_path, fcm_meta_path):
                 try:
                     p.unlink()
                 except FileNotFoundError:
@@ -478,7 +635,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         # Anmeldung an CME (Mac direkt, MOB-Pool über cme-web): show voice register pool all brief
         try:
             from cme_web import parse_pool_brief
-            brief = parse_pool_brief(router.show("show voice register pool all brief"))
+            brief = {} if ohne_cme else parse_pool_brief(router.show("show voice register pool all brief"))
         except Exception:  # noqa: BLE001
             brief = {}
         for p in app_pools():
@@ -490,6 +647,10 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                         "kind": "mobile" if p["device"].startswith(MOBILE_PREFIX) else "app"})
         # Rufnummern fuer "Mobilgeraete einrichten" (Pool MOB<Nummer>)
         numbers = []
+        if ohne_cme:
+            return jsonify(ok=True, devices=out, numbers=[{"tag": n["number"], "number": n["number"], "name": n["name"],
+                                                           "shared": True, "mobile": True}
+                                                          for n in app.config["ANLAGE"].numbers()])
         try:
             from cme_web import parse_voice_register_config
             dns, _ = parse_voice_register_config(router.show("show running-config | section voice register"))
@@ -524,79 +685,36 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         creds_store(pool["device"], username, pw)
         return jsonify(ok=True, username=username)
 
-    def configure_ok(lines: list[str], what: str) -> None:
-        out = router.configure(lines)
-        bad = [l for l in str(out).splitlines() if not harmless(l)
-               and (l.strip().startswith("%") or "is in use" in l or "Invalid" in l or "Error" in l)]
-        if bad:
-            raise AppError(f"Der Router hat {what} nicht übernommen:\n" + "\n".join(bad[:5]))
-        try:
-            router.save()
-        except Exception:  # noqa: BLE001
-            pass
-
-    def ensure_group_pool(tag_dn: str) -> str:
-        """Pool MOB<Nummer> fuer die Mobilgeraete dieser Rufnummer anlegen (oder fehlende Zugangsdaten setzen)."""
-        from cme_web import parse_voice_register_config
-        dns, pools = parse_voice_register_config(router.show("show running-config | section voice register"))
-        dn = dns.get(tag_dn)
-        if not dn or not dn.get("number"):
-            raise AppError("Unbekannte Rufnummer.")
-        device = (MOBILE_PREFIX + dn["number"].lstrip("+")).upper()
-        have = next((t for t, p in pools.items() if p["device_id"].upper() == device), None)
-        if have:
-            fix = []
-            if not pools[have].get("codec") and not pools[have].get("codec_list"):
-                # Ohne Codec-Angabe bietet CME G.729 an - das kann die App nicht (488 Not acceptable here)
-                fix.append(MOBILE_CODEC)
-            pw = None
-            if not device_credentials(device):
-                pw = new_pw()
-                fix.append(f" username {device} password {pw}")
-            if fix:
-                configure_ok([f"voice register pool {have}", *fix, "voice register global", " create profile"],
-                             "den Pool")
-            if pw:
-                creds_store(device, device, pw)
-            return device
-        tag = str(max([int(t) for t in pools] + [0]) + 1)
-        pw = new_pw()
-        lines = []
-        if not dn.get("shared"):
-            lines += [f"voice register dn {tag_dn}", " shared-line max-calls 5"]
-        lines += [f"voice register pool {tag}", f" id device-id-name {device}", " type Jabber-CSF-Client",
-                  f" number 1 dn {tag_dn}", f" username {device} password {pw}", " dtmf-relay rtp-nte sip-notify", MOBILE_CODEC,
-                  " description CME Mobil", "voice register global", " create profile"]
-        configure_ok(lines, "den Pool")
-        creds_store(device, device, pw)
-        return device
-
     RE_MOBNAME = re.compile(r"^[A-Za-z0-9]{3,20}$")
 
     @app.get("/api/phoneapp/mobiles")
     def admin_mobiles():
         return jsonify(ok=True, devices=[{"name": k, "number": v["number"], "set": v.get("set", ""),
+                                          "art": v.get("art", "app"),
                                           "push": bool(v.get("apns", {}).get("token"))}
                                          for k, v in sorted(mobiles().items())])
 
     @app.post("/api/phoneapp/mobiles")
     def admin_mobile_add():
         """{"name": "MOBIphone", "dn": "<tag>"} - Mobilgeraet anlegen (Passwort erzeugt cme-web)."""
-        from cme_web import parse_voice_register_config
         d = request.get_json(force=True) or {}
         name = str(d.get("name", "")).strip()
         if not RE_MOBNAME.match(name):
             raise AppError("Name: 3–20 Buchstaben/Ziffern, z. B. MOBIphone.")
         if mobile_account(name) or any(p["device"].lower() == name.lower() for p in app_pools()):
             raise AppError(f"Den Namen {name} gibt es schon.")
-        tag_dn = str(d.get("dn", "")).strip()
-        dns, _ = parse_voice_register_config(router.show("show running-config | section voice register"))
-        if tag_dn not in dns or not dns[tag_dn].get("number"):
-            raise AppError("Unbekannte Rufnummer.")
-        group = ensure_group_pool(tag_dn)
+        # telefon: Tischtelefon oder Basis, bekommt seine Zugangsdaten von Hand (nur ohne CME)
+        art = str(d.get("art") or "app")
+        if art not in (("app", "telefon") if ohne_cme else ("app",)):
+            raise AppError("Unbekannte Art des Geräts.")
+        ziel = str(d.get("dn", "")).strip()
+        number = app.config["ANLAGE"].device_number(ziel)
+        group = app.config["ANLAGE"].prepare_device(ziel)
         with lock:
             m = mobiles()
-            m[name] = {"number": dns[tag_dn]["number"], "password": new_pw(), "set": time.strftime("%Y-%m-%d %H:%M")}
+            m[name] = {"number": number, "password": new_pw(), "set": time.strftime("%Y-%m-%d %H:%M")}
+            if art != "app":
+                m[name]["art"] = art
             mobile_save(m)
         return jsonify(ok=True, name=name, pool=group)
 
@@ -607,9 +725,132 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             key = next((k for k in m if k.lower() == name.lower()), None)
             if key is None:
                 raise AppError("Unbekanntes Gerät.")
-            del m[key]
+            weg = m.pop(key)
             mobile_save(m)
+        if ohne_cme and weg.get("art") != "telefon":
+            # Tokens des Geräts beim zentralen Push-Dienst freigeben (der Relay erledigt das, auch verspätet)
+            tokens = [t for t in [str(weg.get("apns", {}).get("token", "")).lower()] if t]
+            if weg.get("instanz") or tokens:
+                job = {"time": time.time(), "art": "abmelden", "instanz": weg.get("instanz", ""), "tokens": tokens}
+                try:
+                    _write(outbox / f"{time.time_ns()}-{secrets.token_hex(3)}.json", json.dumps(job), 0o600)
+                except OSError as e:
+                    print(f"Softphone: Abmelden von {key} beim Push-Dienst nicht beauftragt ({e})", flush=True)
         return jsonify(ok=True)
+
+    @app.post("/api/phoneapp/mobiles/<name>/number")
+    def admin_mobile_number(name):
+        """{"dn": "<tag>"} - Rufnummer eines Mobilgeraets aendern. Passwort und Push-Tokens bleiben; den Pool
+        MOB<neue Nummer> legt cme-web an, falls er fehlt. Die App uebernimmt die Nummer beim naechsten Abruf
+        (/client/v1/info mit follow=1), sonst muss sie in der App geaendert werden."""
+        ziel = str((request.get_json(force=True) or {}).get("dn", "")).strip()
+        number = app.config["ANLAGE"].device_number(ziel)
+        if not mobile_account(name):
+            raise AppError("Unbekanntes Gerät.")
+        group = app.config["ANLAGE"].prepare_device(ziel)
+        with lock:
+            m = mobiles()
+            key = next((k for k in m if k.lower() == name.lower()), None)
+            if key is None:
+                raise AppError("Unbekanntes Gerät.")
+            old = m[key].get("number", "")
+            m[key]["number"] = number
+            m[key]["set"] = time.strftime("%Y-%m-%d %H:%M")
+            mobile_save(m)
+        print(f"Softphone: {key} von {old} auf {number} umgestellt (Pool {group})", flush=True)
+        return jsonify(ok=True, name=key, number=number, pool=group)
+
+    def onboarding_link(name: str, number: str) -> str:
+        """Einrichtungs-Link fuer den QR-Code: cme-web-Adresse, App-Schluessel, Nummer, Geraetename."""
+        from urllib.parse import urlencode
+        q = urlencode({"url": cme_url(), "key": ensure()["token"], "ext": number, "device": name})
+        return "cmephone://setup?" + q
+
+    def users_for_number(number: str) -> list[str]:
+        """E-Mail-Adressen der Benutzer (Tab Benutzer), denen die Rufnummer zugeordnet ist."""
+        users = db.get("cme-users", {}).get("users", {})
+        return sorted(k for k, u in users.items()
+                      if "@" in k and any(tail(n) == tail(number) for n in u.get("numbers", [])))
+
+    def send_onboarding_mail(to: list[str], name: str, number: str, link: str, png: bytes) -> None:
+        """Mail mit QR-Code (eingebettetes PNG) und Link über den SMTP-Zugang des Stacks (VM_SMTP_*)."""
+        import smtplib
+        from email.message import EmailMessage
+        from html import escape
+        host = os.environ.get("VM_SMTP_HOST", "").strip()
+        user = os.environ.get("VM_SMTP_USER", "").strip()
+        sender = os.environ.get("VM_SMTP_FROM", "").strip() or user
+        if not host or not user:
+            raise AppError("E-Mail-Versand ist nicht eingerichtet (VM_SMTP_HOST, VM_SMTP_USER).")
+        msg = EmailMessage()
+        msg["From"], msg["To"], msg["Subject"] = sender, ", ".join(to), f"CME Phone einrichten: {name}"
+        msg.set_content(
+            f"CME Phone für {name} ({number}) einrichten:\n\n"
+            "- iPhone/iPad: Kamera-App auf den QR-Code in dieser Mail richten und „In CME Phone öffnen“ tippen.\n"
+            "- Android: in der App Einstellungen → „QR-Code scannen“, dann „Speichern und anmelden“.\n"
+            "- Mac, Windows oder Mail auf dem Gerät selbst: diesen Link öffnen:\n"
+            f"  {link}\n\n"
+            "Die App fragt vor dem Übernehmen nach.\n"
+            "Der Code enthält den Zugang zur App. Mail bitte nicht weiterleiten und nach der Einrichtung löschen.\n")
+        msg.add_alternative(
+            f"<p>CME Phone für <b>{escape(name)}</b> ({escape(number)}) einrichten:</p>"
+            '<p><img src="cid:qr" alt="QR-Code" width="240" height="240"></p>'
+            "<ul><li><b>iPhone/iPad:</b> Kamera-App auf den Code richten und „In CME Phone öffnen“ tippen.</li>"
+            "<li><b>Android:</b> in der App <b>Einstellungen → QR-Code scannen</b>, dann <b>Speichern und anmelden</b>.</li>"
+            f'<li><b>Mac, Windows</b> oder Mail auf dem Gerät selbst: <a href="{escape(link)}">hier klicken</a>.</li></ul>'
+            "<p>Die App fragt vor dem Übernehmen nach. Der Code enthält den Zugang zur App. "
+            "Mail bitte nicht weiterleiten und nach der Einrichtung löschen.</p>",
+            subtype="html")
+        msg.get_payload()[1].add_related(png, maintype="image", subtype="png", cid="<qr>", filename="cmephone-qr.png")
+        port = int(os.environ.get("VM_SMTP_PORT", "587") or 587)
+        with (smtplib.SMTP_SSL(host, port, timeout=20) if port == 465 else smtplib.SMTP(host, port, timeout=20)) as smtp:
+            if port != 465:
+                smtp.starttls()
+            smtp.login(user, os.environ.get("VM_SMTP_PASSWORD", ""))
+            smtp.send_message(msg)
+
+    @app.post("/api/phoneapp/mobiles/<name>/onboarding")
+    def admin_mobile_onboarding(name):
+        """QR-Code (SVG) mit dem Einrichtungs-Link: die App scannt ihn und ist eingerichtet. Geht zusätzlich per Mail
+        an die Benutzer der Rufnummer. Enthaelt den App-Schluessel – nur auf Anfrage erzeugt, nicht gespeichert."""
+        m = mobiles()
+        key = next((k for k in m if k.lower() == name.lower()), None)
+        if key is None:
+            raise AppError("Unbekanntes Gerät.")
+        if m[key].get("art", "app") != "app":
+            raise AppError("Telefone werden mit Zugangsdaten eingerichtet, nicht mit einem QR-Code.")
+        number = m[key].get("number", "")
+        link = onboarding_link(key, number)
+        svg, png = "", b""
+        try:
+            import io as _io
+            import segno
+            qr = segno.make(link, error="m")
+            buf = _io.BytesIO()
+            qr.save(buf, kind="svg", scale=5, border=2, xmldecl=False, svgns=True)
+            svg = buf.getvalue().decode()
+            buf = _io.BytesIO()
+            qr.save(buf, kind="png", scale=6, border=2)
+            png = buf.getvalue()
+        except ImportError:
+            pass
+        to = users_for_number(number)
+        mail = {"to": to, "sent": False, "error": ""}
+        if not to:
+            mail["error"] = f"Kein Benutzer mit der Rufnummer {number} (Tab Benutzer)."
+        elif not png:
+            mail["error"] = "QR-Code nicht verfügbar (Paket segno fehlt)."
+        else:
+            sender = app.config.get("PHONEAPP_ONBOARDING_MAIL") or send_onboarding_mail
+            try:
+                sender(to, key, number, link, png)
+                mail["sent"] = True
+                print(f"Softphone: Einrichtungs-QR-Code für {key} per Mail an {len(to)} Benutzer", flush=True)
+            except AppError as e:
+                mail["error"] = str(e)
+            except Exception as e:  # noqa: BLE001
+                mail["error"] = f"Mail nicht verschickt: {e}"
+        return jsonify(ok=True, name=key, number=number, link=link, svg=svg, mail=mail)
 
     @app.post("/api/phoneapp/mobiles/<name>/password")
     def admin_mobile_password(name):
@@ -620,8 +861,27 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                 raise AppError("Unbekanntes Gerät.")
             m[key]["password"] = new_pw()
             m[key]["set"] = time.strftime("%Y-%m-%d %H:%M")
+            m[key].pop("gezeigt", None)
             mobile_save(m)
         return jsonify(ok=True)
+
+    @app.get("/api/phoneapp/mobiles/<name>/zugang")
+    def admin_mobile_zugang(name):
+        """Zugangsdaten eines Telefons zum Abtippen, nur einmal nach dem Anlegen oder nach einem neuen Kennwort"""
+        with lock:
+            m = mobiles()
+            key = next((k for k in m if k.lower() == name.lower()), None)
+            if key is None or m[key].get("art") != "telefon":
+                raise AppError("Zugangsdaten gibt es nur für Telefone.")
+            v = m[key]
+            if v.get("gezeigt"):
+                raise AppError("Das Kennwort wurde schon angezeigt. Bei Bedarf ein neues Kennwort erzeugen.")
+            v["gezeigt"] = True
+            db.put("cme-phoneapp-mobile", m)
+        r = jsonify(ok=True, server=host_ip, port=settings()["gateway_port"], domain=os.environ.get("SIP_DOMAIN", "").strip(),
+                    username=key, number=v["number"], password=v["password"])
+        r.headers["Cache-Control"] = "no-store"
+        return r
 
     @app.post("/api/phoneapp/renew")
     def admin_renew():
@@ -691,7 +951,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
 
     @app.before_request
     def client_guard():
-        if not request.path.startswith("/client/"):
+        # /client/v1/standort/: eigener Token je Standort-Proxy (standort_proxy.py), kein App-Schlüssel
+        if not request.path.startswith("/client/") or request.path.startswith("/client/v1/standort/"):
             return None
         try:
             client_auth()
@@ -708,7 +969,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         want = (prefix + ext.lstrip("+")).upper()
         pools = [p for p in allp if p["device"].startswith(prefix)
                  or (prefix == DEVICE_PREFIX and not p["device"].startswith(MOBILE_PREFIX))]
-        if any(p["device"] == want for p in pools):
+        if ohne_cme or any(p["device"] == want for p in pools):
             return want
         try:
             from cme_web import parse_voice_register_config
@@ -740,16 +1001,20 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         name = str(request.args.get("device", "")).strip()[:40]
         mob = mobile_account(name) if name else {}
         if mob and tail(mob["number"]) != tail(ext):
-            raise AppError(f"Das Gerät {name} gehört zu {mob['number']}, nicht zu {ext}.")
+            # Nummer in cme-web geaendert: Apps, die das koennen (follow=1, Android), uebernehmen sie
+            if request.args.get("follow") != "1":
+                raise AppError(f"Das Gerät {name} gehört zu {mob['number']}, nicht zu {ext}.")
+            ext = mob["number"]
         r = rec()
         # SIP-Domain der Apps: ein Name (Flexisip nimmt Anmeldungen mit fremder IP-Domain nicht an),
         # Flexisip leitet ihn per Route an CME_HOST weiter
         device = pool_device(ext, DEVICE_PREFIX, "" if mob else name)
         device_raw = next((p["name"] for p in app_pools() if p["device"] == device and p["name"]), device)
         return jsonify(ok=True, ext=ext, device_name=name if mob else device_raw,
-                       cme_host=os.environ.get("SIP_DOMAIN", "").strip() or os.environ.get("CME_HOST", ""),
+                       number=mob.get("number", "") if mob else "",
+                       cme_host=os.environ.get("SIP_DOMAIN", "").strip() or cme_host,
                        # direkte Anmeldung an CME (Mac, wie Jabber): Shared Line funktioniert nur ohne Flexisip
-                       cme_ip=os.environ.get("CME_HOST", "").strip(),
+                       cme_ip=cme_host,
                        # TLS nur für Apps, die es können (ab Build 322: Parameter tls=1)
                        gateway=gateway_info(s, request.args.get("tls") == "1"),
                        localpush={"host": s["gateway_host"], "port": s["localpush_port"], "secret": lp_secret(),
@@ -759,9 +1024,10 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                        # iPhone/iPad/Vision Pro: Anmeldung nur an Flexisip mit eigenem Namen und Passwort (leer = Gerät
                        # in cme-web nicht angelegt)
                        mobile_auth=({"username": next(k for k in mobiles() if k.lower() == name.lower()),
-                                     "password": mob["password"]} if mob else {}),
+                                     "password": mob["password"]} if mob and mob.get("art") != "telefon" else {}),
                        deskphone={"user": s.get("exec_user", "cmephone"), "password": s.get("exec_password", "")},
-                       recording={"available": bool(r), "mode": (r["settings"]().get("mode", "always") if r else "")})
+                       recording={"available": bool(r), "mode": (r["settings"]().get("mode", "always") if r else "")},
+                       **(push_key_info(name) if ohne_cme and mob else {}))
 
     @app.get("/client/v1/calls")
     def client_calls():
@@ -804,25 +1070,36 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         v = app.config.get("VOICEMAIL") or {}
         return v if v.get("enabled") and "msg_path" in v else {}    # enabled ist hier ein Wert (voicemail.py)
 
-    def my_box(ext: str) -> str:
-        """Postfach (mbid) der Nebenstelle oder "" """
+    def my_boxes(ext: str) -> list[str]:
+        """Postfächer (mbid) der Nebenstelle, ohne CME auch die ihrer Gruppen (postfach.py)"""
         v = vm()
         if not v:
-            return ""
+            return []
+        if "boxes" in v:
+            return v["boxes"](ext)
         box = next((n for n in v["settings"]()["mailboxes"] if tail(n) == tail(ext)), None)
-        return v["mbid"](box) if box else ""
+        return [v["mbid"](box)] if box else []
 
     def vm_check(ext: str, box: str, folder: str, file: str) -> dict:
-        if not (box and box == my_box(ext) and RE_VM_FOLDER.match(folder) and RE_VM_FILE.match(file)):
+        v = vm()
+        if not (box in my_boxes(ext) and RE_VM_FOLDER.match(folder) and v.get("kennung", RE_VM_FILE).fullmatch(file)):
             raise AppError("Nachricht nicht gefunden.")
-        return vm()
+        return v
 
     @app.get("/client/v1/voicemail")
     def client_voicemail():
         ext = ext_arg()
-        box = my_box(ext)
-        msgs = vm()["messages"](box) if box else []
-        return jsonify(ok=True, box=box, messages=[{**m, "box": box, "new": m["folder"] == "INBOX"} for m in msgs])
+        boxes, v, msgs = my_boxes(ext), vm(), []
+        for box in boxes:
+            gruppe = v["gruppe"](box) if "gruppe" in v else ""
+            for m in v["messages"](box):
+                if gruppe:
+                    wer = m["caller_name"] or m["caller"]
+                    m["caller_name"] = f"{gruppe}: {wer}" if wer else gruppe
+                msgs.append({**m, "box": box, "new": m["folder"] == "INBOX"})
+        if len(boxes) > 1:
+            msgs.sort(key=lambda m: -m["time"])
+        return jsonify(ok=True, box=boxes[0] if boxes else "", messages=msgs)
 
     @app.get("/client/v1/voicemail/<box>/<folder>/<file>/audio")
     def client_voicemail_audio(box, folder, file):
@@ -837,7 +1114,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         d = request.get_json(force=True) or {}
         v = vm_check(ext_arg(d), box, folder, file)
         to = "Old" if d.get("heard") else "INBOX"
-        if to != folder:
+        if to != folder or "kennung" in v:            # ohne CME zählt, wo die Nachricht wirklich liegt
             v["msg_action"](box, folder, file, {"Action": "VoicemailMove", "ToFolder": to})
         return jsonify(ok=True)
 
@@ -880,6 +1157,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     # ---------------- Mitteilungen an die Mobilgeräte (gehaltene Gespräche) ----------------
 
     RE_APNS_TOKEN = re.compile(r"^[0-9a-fA-F]{32,200}$")
+    RE_FCM_TOKEN = re.compile(r"^[A-Za-z0-9_:\-]{32,400}$")
     outbox = data / "outbox"
 
     @app.post("/client/v1/push")
@@ -888,48 +1166,63 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         (Mitteilungen; der VoIP-Token für Anrufe steckt in der Anmeldung bei Flexisip)."""
         d = request.get_json(force=True) or {}
         name = str(d.get("device", "")).strip()
+        fcm = str(d.get("fcm", "")).strip()
         token = str(d.get("token", "")).strip()
         env = "sandbox" if d.get("env") == "sandbox" else "prod"
-        if not RE_APNS_TOKEN.match(token):
+        if fcm:
+            # Android: {"device", "fcm": "<FCM-Token>"} – Mitteilungen per FCM über den push-relay
+            if not RE_FCM_TOKEN.match(fcm):
+                raise AppError("Ungültiger FCM-Token.")
+        elif not RE_APNS_TOKEN.match(token):
             raise AppError("Ungültiger Push-Token.")
         with lock:
             m = mobiles()
             key = next((k for k in m if k.lower() == name.lower()), None)
             if key is None:
                 raise AppError(f"{name or 'Das Gerät'} ist nicht als Mobilgerät angelegt.")
-            m[key]["apns"] = {"token": token.lower(), "env": env, "set": time.strftime("%Y-%m-%d %H:%M")}
+            if fcm:
+                m[key]["fcm"] = {"token": fcm, "set": time.strftime("%Y-%m-%d %H:%M")}
+            else:
+                m[key]["apns"] = {"token": token.lower(), "env": env, "set": time.strftime("%Y-%m-%d %H:%M")}
             mobile_save(m)
         return jsonify(ok=True)
 
     @app.post("/client/v1/held")
     def client_held():
         """{"device": "MOBiPhone", "held": "1"|"0", "callId", "localTag", "remoteTag", "remoteURI", "remoteName"}:
-        eine App hält ein Gespräch bzw. nicht mehr. Für die CME sind alle Apps einer Nummer EIN Pool (MOB…), sie
-        schickt dazu keine dialog-NOTIFYs – die übrigen Apps der Nummer bekommen hier die Mitteilung „Übernehmen“."""
+        eine App hält ein Gespräch bzw. nicht mehr. Was daraus folgt, entscheidet die Anlage (anlage.py, app_held)."""
         d = request.get_json(force=True) or {}
         name = str(d.get("device", "")).strip()
         m = mobiles()
         key = next((k for k in m if k.lower() == name.lower()), None)
+        print(f"Softphone: {key or f'unbekanntes Gerät {name[:40]!r}'} meldet "
+              f"{'gehalten' if str(d.get('held', '')).lower() in ('1', 'true') else 'nicht mehr gehalten'}", flush=True)
         if key is None:
             return jsonify(ok=True, sent=0)          # z. B. Mac an der CME: sieht die Shared Line selbst
         call_id = str(d.get("callId", "")).strip()
         if not call_id or len(call_id) > 200:
             raise AppError("Call-ID fehlt.")
         held = str(d.get("held", "")).lower() in ("1", "true")
-        dlg = {"call_id": call_id, "remote_name": str(d.get("remoteName", ""))[:80]}
+        dlg = {"remote_name": str(d.get("remoteName", ""))[:80]}
         if held:
             for k, f in (("local_tag", "localTag"), ("remote_tag", "remoteTag"), ("remote_uri", "remoteURI")):
                 dlg[k] = str(d.get(f, "")).strip()[:200]
             if not (dlg["local_tag"] and dlg["remote_tag"] and dlg["remote_uri"].startswith("sip:")):
                 raise AppError("Dialog-Daten fehlen.")
         number = m[key].get("number", "")
-        n = notify_held("held" if held else "end", number, dlg, key, exclude=key)
+        n = app.config["ANLAGE"].app_held(number, call_id, key, held, dlg)
         return jsonify(ok=True, sent=n)
 
     def queue_push(token: str, env: str, payload: dict, collapse: str = "", alert: bool = True) -> None:
         """Auftrag für den push-relay (gemeinsames Volume): er verschickt ihn per APNs und löscht die Datei."""
         job = {"time": time.time(), "token": token, "env": env, "payload": payload, "collapse": collapse,
                "type": "alert" if alert else "background"}
+        _write(outbox / f"{time.time_ns()}-{secrets.token_hex(3)}.json", json.dumps(job), 0o600)
+
+    def queue_fcm(token: str, data: dict) -> None:
+        """Auftrag für den push-relay: FCM-Datennachricht an ein Android-Gerät."""
+        job = {"time": time.time(), "provider": "fcm", "token": token,
+               "data": {k: str(v) for k, v in data.items()}}
         _write(outbox / f"{time.time_ns()}-{secrets.token_hex(3)}.json", json.dumps(job), 0o600)
 
     def notify_held(kind: str, number: str, d: dict, holder: str, exclude: str = "") -> int:
@@ -943,12 +1236,23 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                                   "remoteName": d.get("remote_name", ""), "holder": holder})
         else:
             notify_event(number, {"type": "heldEnd", "callId": d.get("call_id", "")})
-        targets = [v["apns"] for k, v in mobiles().items()
-                   if tail(v.get("number", "")) == tail(number) and v.get("apns", {}).get("token")
-                   and k.lower() != exclude.lower()]
-        if not targets:
-            return 0
+        off = signed_off()
+        same = [(k, v) for k, v in mobiles().items()
+                if tail(v.get("number", "")) == tail(number) and k.lower() != exclude.lower() and k.lower() not in off]
         call_id = d.get("call_id", "")
+        # Android: FCM-Datennachricht mit denselben Feldern wie das Long-Poll-Ereignis
+        fcm_targets = [v["fcm"]["token"] for _, v in same if v.get("fcm", {}).get("token")]
+        if kind == "held":
+            fdata = {"type": "held", "callId": call_id, "localTag": d.get("local_tag", ""),
+                     "remoteTag": d.get("remote_tag", ""), "remoteURI": d.get("remote_uri", ""),
+                     "remoteName": d.get("remote_name", ""), "holder": holder}
+        else:
+            fdata = {"type": "heldEnd", "callId": call_id}
+        for t in fcm_targets:
+            queue_fcm(t, fdata)
+        targets = [v["apns"] for _, v in same if v.get("apns", {}).get("token")]
+        if not targets:
+            return len(fcm_targets)
         collapse = "held-" + re.sub(r"[^\w-]", "", call_id)[:40]
         if kind == "held":
             other = d.get("remote_uri", "").removeprefix("sip:").split("@")[0]
@@ -964,10 +1268,15 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                 queue_push(t["token"], t.get("env", "prod"), payload, collapse)
             print(f"Softphone: gehalten {title} ({number}) -> Mitteilung an {len(targets)} Gerät(e)", flush=True)
         else:
-            payload = {"aps": {"content-available": 1}, "heldEnd": {"callId": call_id}}
+            # Einen stillen Push stellt iOS verspaetet oder gar nicht zu, "Übernehmen" blieb dann stehen. Deshalb ersetzt
+            # eine lautlose Mitteilung mit derselben Collapse-ID die alte; content-available weckt die App, die sie ganz
+            # entfernt. "held" ohne remoteURI: Die App findet die Mitteilung ueber die Call-ID, bietet aber nichts an.
+            payload = {"aps": {"alert": {"title": "Nicht mehr gehalten"}, "interruption-level": "passive",
+                               "thread-id": "held", "content-available": 1},
+                       "held": {"callId": call_id}, "heldEnd": {"callId": call_id}}
             for t in targets:
-                queue_push(t["token"], t.get("env", "prod"), payload, "", alert=False)
-        return len(targets)
+                queue_push(t["token"], t.get("env", "prod"), payload, collapse)
+        return len(targets) + len(fcm_targets)
 
     # Ereignisse für die Apps (z.B. „jemand wartet in der Lobby“): iOS per Push, Mac per Long-Poll auf /client/v1/events
     events: list[dict] = []
@@ -1016,11 +1325,12 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
 
     # fuer sharedline.py: Mobilgeraete-Pools anmelden, Passwoerter der Apps pruefen, gehaltene Gespräche melden
     app.config["PHONEAPP_MOBILE"] = {"prefix": MOBILE_PREFIX, "pools": app_pools, "credentials": device_credentials,
-                                     "account": mobile_account, "notify_held": notify_held,
+                                     "account": mobile_account, "notify_held": notify_held, "app_registered": app_registered,
                                      "notify_event": notify_event}
 
     if not demo:
         write_flexisip_passwd()
+        write_geraete()                      # ohne CME: Datei für den Relay (z. B. nach geleertem Volume)
         # erst nach dem Start aller Teile (Faxnummern aus vmapps)
         threading.Timer(5, write_sip_aliases).start()
         try:

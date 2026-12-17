@@ -2,9 +2,205 @@
 # Kamailio für CME Phone: Konfiguration aus der Vorlage, Passwörter der Apps aus cme-web, dann starten.
 set -eu
 
+# Standort-Proxy (KAMAILIO_ROLLE=standort, Stack installation/docker-compose.standort.yml): eigene Vorlage
+# standort.cfg.template. LAN: Adresse und Präfix der Schnittstelle der Standardroute (ip -4 route get), LAN_IP nur als
+# Überschreibung für Rechner mit mehreren Netzen. Tunneladressen aus standort.json (Kopplung, WG_DATA, schreibt T2 bzw.
+# die Testanlage). Kein Registrar, keine Kennwörter. Ohne Kopplung, Tunneladresse oder LAN wartet der Proxy; ändern
+# sich die Adressen in standort.json oder im LAN, beendet er sich (Docker startet ihn neu). Fehlt die Standardroute
+# nur kurz (DHCP), läuft er weiter. Notrufleitung für den Notbetrieb: notruf.json (Abruf) per RPC in die htable notruf,
+# bei jeder Änderung neu; das Kennwort steht nur dort im Speicher.
+if [ "${KAMAILIO_ROLLE:-}" = standort ]; then
+  IP_RE='^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$'
+  if [ -n "${LAN_IP:-}" ]; then
+    printf '%s\n' "$LAN_IP" | grep -Eq "$IP_RE" || { echo "kamailio: LAN_IP=$LAN_IP ungültig" >&2; exit 1; }
+  fi
+  # "<adresse> <präfix>" im LAN: LAN_IP oder Quelladresse der Standardroute, Präfix von der Schnittstelle
+  lan() {
+    a=${LAN_IP:-$(ip -4 -o route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')}
+    [ -n "$a" ] || return 1
+    ip -o -4 addr show | awk -v a="$a" '{split($4, x, "/"); if (x[1] == a) {print a, x[2]; f = 1; exit}} END {exit !f}'
+  }
+  WG_DATA="${WG_DATA:-/data/wg}"
+  DATA="${KAMAILIO_DATA:-/data/kamailio}"
+  DBDIR="$DATA/db"
+  LOG_LEVEL="${KAMAILIO_LOG_LEVEL:-2}"
+  RTPENGINE_NG_PORT="${RTPENGINE_NG_PORT:-2223}"
+  VORLAGE="${KAMAILIO_VORLAGE:-/usr/local/share/kamailio/standort.cfg.template}"
+  CTL=unix:/run/kamailio/kamailio_ctl
+  # "<wg_ip> <zentrale_wg_ip>" aus standort.json, nichts bei fehlender oder ungültiger Datei
+  kopplung() {
+    python3 - "$WG_DATA/standort.json" <<'PY' 2>/dev/null
+import ipaddress, json, sys
+try:
+    k = json.load(open(sys.argv[1], encoding="utf-8"))
+    a, z = (str(ipaddress.IPv4Address(k[f])) for f in ("wg_ip", "zentrale_wg_ip"))
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+print(a, z)
+PY
+  }
+  adresse_da() { ip -4 -o addr show 2>/dev/null | grep -q " inet $1/"; }
+  i=0
+  until K=$(kopplung) && adresse_da "${K%% *}" && L=$(lan); do
+    [ "${1:-}" = check ] || [ "${1:-}" = erzeugen ] && { echo "kamailio: standort.json in $WG_DATA fehlt, Tunneladresse fehlt oder LAN nicht ermittelt" >&2; exit 1; }
+    [ $((i % 30)) = 0 ] && echo "kamailio: Standort-Proxy wartet auf die Kopplung ($WG_DATA/standort.json), den Tunnel und das LAN${LAN_IP:+ ($LAN_IP)}"
+    i=$((i + 1))
+    sleep 2
+  done
+  WG_IP=${K%% *}
+  ZENTRALE=${K##* }
+  LAN_ADR=${L%% *}
+  LAN_NETZ=$(python3 -c 'import ipaddress, sys; print(ipaddress.ip_interface(sys.argv[1]).network)' "$LAN_ADR/${L##* }")
+  if [ -n "${LAN_IP:-}" ]; then HERKUNFT="aus LAN_IP"; else HERKUNFT="Schnittstelle der Standardroute"; fi
+  mkdir -p /run/kamailio "$DBDIR"
+  # expires darf leer sein (Einträge ohne eigene Gültigkeit), sonst schreibt htable.store nichts
+  for t in leitung_st lokal_st; do
+    [ -f "$DBDIR/$t" ] || printf 'key_name(str) key_type(int) value_type(int) key_value(str) expires(int,null)\n' > "$DBDIR/$t"
+  done
+  SERVER_ID=$(( $(od -An -N4 -tu4 /dev/urandom) % 2000000000 + 1 ))
+  # Geheimnis für den Prüfwert cme-nb (Gespräche des Notbetriebs): einmal erzeugt, bleibt über Neustarts
+  if ! grep -qE '^[0-9a-f]{32}$' "$DBDIR/nb_geheim" 2>/dev/null; then
+    (umask 077; od -An -N16 -tx1 /dev/urandom | tr -d ' \n' > "$DBDIR/nb_geheim")
+  fi
+  # Kamailio liest es aus der Tabelle geheim_st (db_text, nur unter /run, 0600; im Datenordner nur der Verweis), nie
+  # aus einer Befehlszeile oder aus kamailio.cfg
+  (umask 077; { printf 'key_name(str) key_type(int) value_type(int) key_value(str) expires(int,null)\nnb:0:0:'
+                tr -dc 0-9a-f < "$DBDIR/nb_geheim"; printf ':\n'; } > /run/kamailio/geheim_st)
+  ln -sf /run/kamailio/geheim_st "$DBDIR/geheim_st"
+  # Zentrale für dispatcher (Notbetrieb): Satz 1, über den Socket im Tunnel
+  printf '1 sip:%s:5060;transport=tcp 0 0 socket=tcp:%s:5060\n' "$ZENTRALE" "$WG_IP" > /run/kamailio/dispatcher.list
+  # Notrufleitung: Tabelle nur unter /run (0600), im Datenordner nur der Verweis; leer bis notruf_laden
+  rm -f /run/kamailio/notruf.stand
+  (umask 077; printf 'key_name(str) key_type(int) value_type(int) key_value(str) expires(int,null)\n' > /run/kamailio/notruf_st)
+  ln -sf /run/kamailio/notruf_st "$DBDIR/notruf_st"
+  sed -e "s|\${LAN_IP}|${LAN_ADR}|g" -e "s|\${LAN_NETZ}|${LAN_NETZ}|g" -e "s|\${WG_IP}|${WG_IP}|g" \
+      -e "s|\${ZENTRALE}|${ZENTRALE}|g" -e "s|\${DBDIR}|${DBDIR}|g" -e "s|\${LOG_LEVEL}|${LOG_LEVEL}|g" \
+      -e "s|\${RTPENGINE_NG_PORT}|${RTPENGINE_NG_PORT}|g" -e "s|\${SERVER_ID}|${SERVER_ID}|g" "$VORLAGE" > /run/kamailio/kamailio.cfg
+  if grep -n '\${' /run/kamailio/kamailio.cfg; then
+    echo "kamailio: Platzhalter nicht ersetzt (siehe oben)" >&2
+    exit 1
+  fi
+  echo "kamailio: Standort-Proxy im LAN ${LAN_ADR} (UDP/TCP 5060), Netz ${LAN_NETZ} (${HERKUNFT}), Zentrale ${ZENTRALE} über den Tunnel ${WG_IP}"
+  [ "${1:-}" = check ] && exec kamailio -c -f /run/kamailio/kamailio.cfg
+  [ "${1:-}" = erzeugen ] && exit 0
+  kamailio -DD -E -f /run/kamailio/kamailio.cfg &
+  KPID=$!
+  ablegen() {
+    for t in leitung lokal; do kamcmd -s "$CTL" htable.store "$t" >/dev/null 2>&1 || true; done
+    kamcmd -s "$CTL" db_text.dump >/dev/null 2>&1 || true      # db_text hält die Tabellen sonst nur im Speicher
+  }
+  # notruf.json -> /run/kamailio/notruf_st (db_text, 0600) -> htable.reload notruf, nur bei Änderung (Prüfsumme).
+  # Kennwort und Benutzer nie im Protokoll und nie in einer Befehlszeile. Ungültige Angaben: kein Notrufweg.
+  notruf_laden() {
+    python3 - "$WG_DATA/notruf.json" "$CTL" <<'PY' || true
+import hashlib, json, os, re, subprocess, sys, time
+from pathlib import Path
+datei, ctl = Path(sys.argv[1]), sys.argv[2]
+stand, tabelle = Path("/run/kamailio/notruf.stand"), Path("/run/kamailio/notruf_st")
+try:
+    roh = datei.read_bytes()
+except OSError:
+    roh = b""
+pruefsumme = hashlib.sha256(roh).hexdigest()
+if stand.exists() and stand.read_text() == pruefsumme:
+    sys.exit(0)
+werte, grund = {}, "notruf.json ohne Notrufleitung"
+try:
+    d = json.loads(roh) if roh else {}
+    n = d.get("notruf")
+    if n:
+        ziele = {str(k): str(v) for k, v in (n.get("ziele") or {}).items()}
+        absender = {str(k): str(v) for k, v in (d.get("absender") or {}).items()}
+        werte = {"host": str(n["host"]), "port": str(int(n["port"])), "transport": str(n["transport"]),
+                 "benutzer": str(n["benutzer"]), "kennwort": str(n.get("kennwort") or ""),
+                 "standard": str(n.get("standard") or "")}
+        ok = (re.fullmatch(r"[A-Za-z0-9.-]{1,253}", werte["host"]) and werte["transport"] in ("udp", "tcp")
+              and 0 < int(werte["port"]) < 65536 and werte["benutzer"]
+              and not any(c in werte["kennwort"] + werte["benutzer"] for c in "\r\n\0")
+              and all(re.fullmatch(r"[0-9*#+]{1,32}", x) for x in [*ziele, *ziele.values()])
+              and all(re.fullmatch(r"[0-9]{1,32}", k) and re.fullmatch(r"\+?[0-9]{0,32}", v) for k, v in absender.items())
+              and re.fullmatch(r"\+?[0-9]{0,32}", werte["standard"]))
+        if not ok:
+            werte, grund = {}, "notruf.json mit ungültigen Angaben"
+        else:
+            werte.update({f"z:{k}": v for k, v in ziele.items()})
+            werte.update({f"a:{k}": v for k, v in absender.items()})
+except (ValueError, AttributeError, TypeError, KeyError):
+    werte, grund = {}, "notruf.json ungültig"
+def esc(t):        # Maskierung von db_text
+    return t.replace("\\", "\\\\").replace(":", "\\:").replace("\t", "\\t")
+zeilen = ["key_name(str) key_type(int) value_type(int) key_value(str) expires(int,null)"]
+zeilen += [f"{esc(k)}:0:0:{esc(v)}:" for k, v in werte.items()]
+neu = tabelle.with_suffix(".neu")
+fd = os.open(neu, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    f.write("\n".join(zeilen) + "\n")
+# db_text liest die Datei nur bei neuerer Änderungszeit (Sekunden) neu: sonst bliebe ein Wechsel in derselben Sekunde
+# (Anlegen beim Start, gleich danach notruf.json) unbemerkt
+try:
+    alt = int(tabelle.stat().st_mtime)
+except OSError:
+    alt = 0
+zeit = max(int(time.time()), alt + 1)
+os.utime(neu, (zeit, zeit))
+os.replace(neu, tabelle)
+if subprocess.run(["kamcmd", "-s", ctl, "htable.reload", "notruf"], capture_output=True).returncode != 0:
+    print("kamailio: Notrufweg nicht geladen (htable.reload gescheitert), neuer Versuch in 20 s", flush=True)
+    sys.exit(0)
+stand.write_text(pruefsumme)
+if werte:
+    ziele = ", ".join(sorted(k[2:] for k in werte if k.startswith("z:")))
+    print(f"kamailio: Notrufweg über {werte['host']}:{werte['port']} ({werte['transport']}) geladen, Ziele {ziele}", flush=True)
+else:
+    print(f"kamailio: kein Notrufweg ({grund})", flush=True)
+PY
+  }
+  stop() {
+    ablegen
+    kill -TERM $KPID 2>/dev/null || true
+    wait $KPID || true
+    exit 0
+  }
+  trap stop TERM INT
+  i=0
+  until kamcmd -s "$CTL" core.uptime >/dev/null 2>&1 || [ "$i" -ge 30 ]; do sleep 1; i=$((i + 1)); done
+  notruf_laden
+  ROUTE_WEG=0
+  while kill -0 $KPID 2>/dev/null; do
+    sleep 20 &
+    wait $! || true
+    ablegen
+    notruf_laden
+    # Standardroute kurz weg (DHCP-Erneuerung): weiterlaufen, nur eine geänderte Adresse zählt
+    NEU_L=$(lan || true)
+    if [ -z "$NEU_L" ]; then
+      [ "$ROUTE_WEG" = 1 ] || echo "kamailio: Standardroute fehlt - LAN unverändert ${L%% *}, läuft weiter"
+      ROUTE_WEG=1
+      NEU_L=$L
+    else
+      ROUTE_WEG=0
+    fi
+    if [ "$(kopplung || true)" != "$K" ] || [ "$NEU_L" != "$L" ]; then
+      echo "kamailio: Kopplung ($WG_DATA/standort.json) oder LAN geändert - Neustart"
+      ablegen
+      kill -TERM $KPID 2>/dev/null || true
+      wait $KPID || true
+      exit 1
+    fi
+  done
+  wait $KPID || true
+  exit 1
+fi
+
 : "${HOST_IP:?HOST_IP = LAN-IP des Docker-Hosts setzen}"
 : "${CME_IP:?CME_IP (CME_HOST im Stack) = IP der Anlage setzen}"
-CME_PORT="${CME_PORT:-5060}"
+# ANLAGE=asterisk: Betrieb ohne CME, CME_IP ist dann die feste IP von Asterisk
+ANLAGE="${ANLAGE:-cme}"
+case "$ANLAGE" in
+  cme) CME_PORT="${CME_PORT:-5060}" ;;
+  asterisk) CME_PORT="${CME_PORT:-5080}" ;;
+  *) echo "kamailio: ANLAGE=$ANLAGE unbekannt (cme oder asterisk)" >&2; exit 1 ;;
+esac
 SIP_DOMAIN="${SIP_DOMAIN:-cme.local}"
 # Port der Apps (wie bisher Flexisip) und Port zur CME (Contact des Pools MOB<Nummer>, cme-web: B2BUA_PORT)
 APP_PORT="${SIP_PORT:-5062}"
@@ -40,6 +236,34 @@ ASTERISK_SIP="${ASTERISK_SIP:-${HOST_IP}:5060}"
 CONFERENCES="${CONFERENCES_FILE:-/data/push/conferences}"
 ACME_JSON="${ACME_JSON:-/data/acme/acme.json}"
 TLSDIR=/run/kamailio/tls
+VORLAGE="${KAMAILIO_VORLAGE:-/usr/local/share/kamailio/kamailio.cfg.template}"
+# Standort-Proxys (cme-web: Datei standorte, "<id> <wg_ip>"), nur ohne CME mit STANDORTE=1
+STANDORTE_DATEI="${STANDORTE_FILE:-/data/push/standorte}"
+
+# Standorte: Tunnel cme-wg (Dienst wg) mit ${WG_NETZ}.1. Kamailio hört dort auf TCP 5060 (Geräte und Leitungen hinter
+# den Standort-Proxys) und braucht die Adresse schon beim Start: bis WG_WARTEN (30) s warten. Kommt sie nicht, startet
+# Kamailio ohne Standorte und beendet sich, sobald sie da ist (Docker startet neu, dann mit Standorten).
+STANDORT=0
+WG_WARTET=0
+WG_NETZ_K=10.99.0
+if [ "$ANLAGE" = asterisk ] && [ "${STANDORTE:-}" = 1 ]; then
+  WG_NETZ_K="${WG_NETZ:-10.99.0}"
+  printf '%s\n' "$WG_NETZ_K" | grep -Eq '^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){2}$' || {
+    echo "kamailio: WG_NETZ=$WG_NETZ_K ungültig: genau drei Stellen 0–255, z. B. 10.99.0" >&2; exit 1; }
+fi
+WG_IP="$WG_NETZ_K.1"
+WG_NETZ_RE=$(printf '%s.' "$WG_NETZ_K" | sed 's/\./\\\\./g')
+wg_da() { ip -4 -o addr show 2>/dev/null | grep -q " inet $WG_IP/"; }
+if [ "$ANLAGE" = asterisk ] && [ "${STANDORTE:-}" = 1 ]; then
+  i=0
+  until wg_da || [ "$i" -ge "${WG_WARTEN:-30}" ]; do sleep 1; i=$((i + 1)); done
+  if wg_da; then
+    STANDORT=1
+  else
+    WG_WARTET=1
+    echo "kamailio: WARNUNG Tunneladresse $WG_IP fehlt (Dienst wg?) - zunächst ohne Standorte" >&2
+  fi
+fi
 
 mkdir -p /run/kamailio "$DBDIR"
 # db_text-Tabellen (usrloc, topos) beim ersten Start aus dem Paket
@@ -67,6 +291,8 @@ fi
 
 python3 /usr/local/bin/passwd2htable.py --aliases "$ALIASES" "$DBDIR" >/dev/null || true
 python3 /usr/local/bin/passwd2htable.py --conf "$CONFERENCES" "$DBDIR" >/dev/null || true
+python3 /usr/local/bin/passwd2htable.py --standorte "$STANDORTE_DATEI" "$DBDIR" >/dev/null || \
+  { [ -f "$DBDIR/standort_wg" ] || printf 'key_name(str) key_type(int) value_type(int) key_value(str) expires(int)\n' > "$DBDIR/standort_wg"; }
 # Rückruf-Kürzel für Anrufer draußen (htable xn): "XN:"-Zeilen aus dem Protokoll (siehe unten), 90 Tage
 CALLBACKS="$DATA/callbacks"
 python3 /usr/local/bin/passwd2htable.py --callbacks "$CALLBACKS" "$DBDIR" >/dev/null || \
@@ -111,26 +337,45 @@ require_certificate = no
 TLS
 
 HOST_IP_RE=$(printf '%s' "$HOST_IP" | sed 's/\./\\\\./g')
+# Domains klein (Kamailio vergleicht mit $(rd{s.tolower}), sonst sperrte „nur“ die eigene Domain bei SIP_PUBLIC_DOMAIN
+# mit Großbuchstaben). Das Zertifikat sucht cert_update weiter unter dem Namen wie gesetzt. SIP_DOMAIN bleibt: Sie ist
+# der Realm des Digest, cme-web rechnet die HA1 mit dem Wert wie gesetzt.
+PUBLIC_DOMAIN_K=$(printf '%s' "$PUBLIC_DOMAIN" | tr 'A-Z' 'a-z')
+EXT_NAME_K=$(printf '%s' "$EXT_NAME" | tr 'A-Z' 'a-z')
+case "$SIP_DOMAIN" in
+  *[A-Z]*) echo "kamailio: WARNUNG SIP_DOMAIN=$SIP_DOMAIN mit Großbuchstaben - Adressen und Domain-Regel vergleichen klein" >&2 ;;
+esac
 sed -e "s|\${HOST_IP}|${HOST_IP}|g" -e "s|\${HOST_IP_RE}|${HOST_IP_RE}|g" -e "s|\${CME_IP}|${CME_IP}|g" \
     -e "s|\${CME_PORT}|${CME_PORT}|g" -e "s|\${SIP_DOMAIN}|${SIP_DOMAIN}|g" -e "s|\${APP_PORT}|${APP_PORT}|g" \
     -e "s|\${CME_SIDE_PORT}|${CME_SIDE_PORT}|g" -e "s|\${RPC_PORT}|${RPC_PORT}|g" -e "s|\${WAIT_PORT}|${WAIT_PORT}|g" \
     -e "s|\${RELAY_PORT}|${RELAY_PORT}|g" -e "s|\${SHARED_LINE_PORT}|${SHARED_LINE_PORT}|g" -e "s|\${RTPENGINE_NG_PORT}|${RTPENGINE_NG_PORT}|g" \
     -e "s|\${APP_MEDIA}|${APP_MEDIA}|g" -e "s|\${LOG_LEVEL}|${LOG_LEVEL}|g" -e "s|\${DBDIR}|${DBDIR}|g" \
-    -e "s|\${USRLOC_DB_MODE}|${USRLOC_DB_MODE}|g" -e "s|\${PUBLIC_DOMAIN}|${PUBLIC_DOMAIN:-invalid}|g" \
-    -e "s|\${EXT_NAME}|${EXT_NAME:-invalid}|g" -e "s|\${EXT_TCP_PORT}|${EXT_TCP_PORT}|g" -e "s|\${EXT_TLS_PORT}|${EXT_TLS_PORT}|g" \
+    -e "s|\${USRLOC_DB_MODE}|${USRLOC_DB_MODE}|g" -e "s|\${PUBLIC_DOMAIN}|${PUBLIC_DOMAIN_K:-invalid}|g" \
+    -e "s|\${EXT_NAME}|${EXT_NAME_K:-invalid}|g" -e "s|\${EXT_TCP_PORT}|${EXT_TCP_PORT}|g" -e "s|\${EXT_TLS_PORT}|${EXT_TLS_PORT}|g" \
     -e "s|\${EXT_ADV_TCP}|${EXT_ADV_TCP}|g" -e "s|\${EXT_ADV_TLS}|${EXT_ADV_TLS}|g" -e "s|\${CME_EXT_PORT}|${CME_EXT_PORT}|g" \
     -e "s|\${EXT_UDP_PORT}|${EXT_UDP_PORT}|g" -e "s|\${EXT_ADV_UDP}|${EXT_ADV_UDP}|g" -e "s|\${CONF_PORT}|${CONF_PORT}|g" -e "s|\${ASTERISK_SIP}|${ASTERISK_SIP}|g" \
-    /usr/local/share/kamailio/kamailio.cfg.template > /run/kamailio/kamailio.cfg
+    -e "s|\${WG_IP}|${WG_IP}|g" -e "s|\${WG_NETZ_RE}|${WG_NETZ_RE}|g" \
+    "$VORLAGE" > /run/kamailio/kamailio.cfg
 # Zugang von außen einschalten (Präprozessor: #!ifdef WITH_EXT)
 [ "$EXT" = 1 ] && sed -i '1a #!define WITH_EXT' /run/kamailio/kamailio.cfg
+[ "$ANLAGE" = asterisk ] && sed -i '1a #!define WITH_ASTERISK' /run/kamailio/kamailio.cfg
+# Ohne CME: server_id bei jedem Start neu. rtpengine erkennt Befehle am Cookie "<server_id>_<pid>_<Zähler>" als
+# Wiederholung; nach einem Neustart im Container wiederholen sich pid und Zähler, rtpengine gab sonst die gespeicherte
+# Antwort eines alten Befehls zurück (Gespräch ohne Ton). Mit CME bleibt die Datei unverändert.
+[ "$ANLAGE" = asterisk ] && sed -i "1a server_id=$(( $(od -An -N4 -tu4 /dev/urandom) % 2000000000 + 1 ))" /run/kamailio/kamailio.cfg
+# Standorte (Präprozessor: #!ifdef WITH_STANDORTE, nur zusammen mit WITH_ASTERISK) und Socket im Tunnel
+[ "$STANDORT" = 1 ] && sed -i -e '1a #!define WITH_STANDORTE' -e "1a listen=tcp:${WG_IP}:5060" /run/kamailio/kamailio.cfg
 if grep -n '\${' /run/kamailio/kamailio.cfg; then
   echo "kamailio: Platzhalter nicht ersetzt (siehe oben)" >&2
   exit 1
 fi
 [ "$EXT" = 1 ] && echo "kamailio: von außen ${EXT_NAME} TCP ${EXT_TCP_PORT}/TLS ${EXT_TLS_PORT}/UDP ${EXT_UDP_PORT} (hier ${HOST_IP}), Adressen @${PUBLIC_DOMAIN}, zur CME über ${HOST_IP}:${CME_EXT_PORT}"
+[ "$STANDORT" = 1 ] && echo "kamailio: Standorte über den Tunnel ${WG_IP} TCP 5060"
 echo "kamailio: Apps ${HOST_IP}:${APP_PORT}, CME ${CME_IP}:${CME_PORT} über ${HOST_IP}:${CME_SIDE_PORT}, Konferenzen (Jitsi) über ${HOST_IP}:${CONF_PORT}, Medien zu den Apps: ${APP_MEDIA%% *}, Anmeldungen ${USRLOC_DB_MODE:+gespeichert (db_mode $USRLOC_DB_MODE)}"
 
 [ "${1:-}" = "check" ] && exec kamailio -c -f /run/kamailio/kamailio.cfg
+# nur die Datei erzeugen (tests/test_kamailio_cfg.py)
+[ "${1:-}" = "erzeugen" ] && exit 0
 
 # fail2ban: Fehlversuche aus dem Internet (Kamailio-Zeilen "F2B: … von <IP>", route F2B) – nach F2B_MAXRETRY
 # Versuchen in F2B_FINDTIME wird die Adresse für F2B_BANTIME an den Ports von draußen gesperrt (nftables, eigene
@@ -148,6 +393,8 @@ if [ "$F2B_ON" = 1 ]; then
   : > "$F2BLOG"
   rm -f /etc/fail2ban/jail.d/*.conf /etc/fail2ban/jail.d/*.local
   IGNORE="127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 ${HOST_IP} ${SIP_PUBLIC_IP:-} ${F2B_IGNOREIP:-}"
+  # Tunnel der Standorte nie sperren (sonst sperrt ein falsch eingestelltes Telefon den ganzen Standort)
+  [ "$STANDORT" = 1 ] && IGNORE="$IGNORE ${WG_NETZ_K}.0/24"
   cat > /etc/fail2ban/filter.d/cme-sip.conf <<'F2BF'
 [Definition]
 failregex = ^.*F2B: .* von <HOST>$
@@ -202,7 +449,11 @@ awk -W interactive -v f="$F2BLOG" -v on="$F2B_ON" -v cb="$CALLBACKS" \
   '{ print; fflush() } on == 1 && / F2B: / { print >> f; fflush(f) } / XN: / { print >> cb; fflush(cb) }' < "$LOGPIPE" &
 kamailio -DD -E -f /run/kamailio/kamailio.cfg > "$LOGPIPE" 2>&1 &
 KPID=$!
+# Anmeldungen (usrloc) und topos auf die Platte: db_text schreibt Änderungen sonst nicht von selbst zurück, nach
+# einem Neustart fehlten Apps und bekamen auch keinen Push mehr
+db_dump() { kamcmd -s unix:/run/kamailio/kamailio_ctl db_text.dump >/dev/null 2>&1 || true; }
 stop() {
+  db_dump
   kill -TERM $KPID 2>/dev/null || true
   wait $KPID || true
   [ "$F2B_ON" = 1 ] && fail2ban-client stop >/dev/null 2>&1 || true
@@ -214,6 +465,7 @@ trap stop TERM INT
 while kill -0 $KPID 2>/dev/null; do
   sleep 20 &
   wait $! || true
+  db_dump
   if out=$(python3 /usr/local/bin/passwd2htable.py "$PASSWD" "$DBDIR" 2>/dev/null) && [ "$out" = "changed" ]; then
     kamcmd -s unix:/run/kamailio/kamailio_ctl htable.reload ha1 >/dev/null 2>&1 || true
     kamcmd -s unix:/run/kamailio/kamailio_ctl htable.reload num >/dev/null 2>&1 || true
@@ -226,6 +478,19 @@ while kill -0 $KPID 2>/dev/null; do
   if out=$(python3 /usr/local/bin/passwd2htable.py --conf "$CONFERENCES" "$DBDIR" 2>/dev/null) && [ "$out" = "changed" ]; then
     kamcmd -s unix:/run/kamailio/kamailio_ctl htable.reload conf >/dev/null 2>&1 || true
     echo "kamailio: Konferenzräume (Jitsi) aktualisiert"
+  fi
+  if out=$(python3 /usr/local/bin/passwd2htable.py --standorte "$STANDORTE_DATEI" "$DBDIR" 2>/dev/null) && [ "$out" = "changed" ]; then
+    kamcmd -s unix:/run/kamailio/kamailio_ctl htable.reload standort >/dev/null 2>&1 || true
+    echo "kamailio: Standorte aktualisiert"
+  fi
+  # Tunneladresse kam erst nach dem Start: neu starten (Docker), dann mit Standorten
+  if [ "$WG_WARTET" = 1 ] && wg_da; then
+    echo "kamailio: Tunneladresse $WG_IP ist da - Neustart mit Standorten"
+    db_dump
+    kill -TERM $KPID 2>/dev/null || true
+    wait $KPID || true
+    [ "$F2B_ON" = 1 ] && fail2ban-client stop >/dev/null 2>&1 || true
+    exit 1
   fi
   # Datei für fail2ban klein halten (fail2ban merkt das Kürzen und liest von vorn)
   if [ "$F2B_ON" = 1 ] && [ "$(wc -c < "$F2BLOG")" -gt 1048576 ]; then : > "$F2BLOG"; fi

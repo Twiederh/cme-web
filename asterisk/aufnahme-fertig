@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""aufnahme-fertig <id> <richtung> <leitung> <intern> <extern> [<datei>]
+
+Ende einer Aufnahme (Betrieb ohne CME): MixMonitor ruft es nach dem Auflegen auf (Wählplan, Kontext aufzeichnen), bei
+Konferenzräumen record_command des Bridge-Profils. Es legt <id>.fertig im Eingang des Recorders an (Format: recorder/README.md,
+„Betrieb ohne CME“). Der Recorder liest den Eingang als uid 10001, Asterisk läuft mit derselben uid; die Rechte sind trotzdem
+offen genug (Dateien 0664), falls das mal nicht so ist.
+
+Gespräche (richtung in|out): Der Wählplan lässt MixMonitor je Seite eine Datei schreiben, <id>-r.sln16 (extern) und
+<id>-t.sln16 (intern), Format rt; Asterisk 20.6 kennt die Option D (Stereo in einer Datei, <id>.sln16) nicht. Liegt
+<id>.sln16 doch da, gilt Format D. Fehlen die Dateien, gab es nie ein Gespräch in einer Brücke (Voicemail, besetzt): nichts
+anlegen.
+
+Konferenzen (richtung conf): <id> ist hier konf-<raum>, kein Gesprächs-ID. ConfBridge schreibt record_file, hängt aber je nach
+Einstellung (record_file_timestamp) einen Zeitstempel an. Das optionale sechste Argument (${MIXMONITOR_FILENAME}) nennt die
+Datei (geprüft mit Asterisk 20.6: konf-<raum>-<epoch>.wav, Ablauf R7); sonst gilt die jüngste Datei konf-<raum>*.wav im Eingang. Sie wird auf eine ID im
+Format JJJJMMTT-HHMMSS-xxxxxx umbenannt (Zeit = Zeitstempel im Dateinamen, sonst Änderungszeit der Datei), erst danach kommt
+.fertig.
+
+Alle Werte sind schon vom Wählplan gefiltert und werden hier noch einmal geprüft. Der Eingang steht in AUFNAHME_EINGANG
+(Standard /var/spool/asterisk/aufnahme).
+"""
+import json
+import os
+import re
+import secrets
+import sys
+import time
+from pathlib import Path
+
+RE_ID = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
+RE_KONF = re.compile(r"^konf-[0-9]{1,9}$")
+
+
+def ziffern(wert: str) -> str:
+    return re.sub(r"[^0-9+]", "", wert)[:40]
+
+
+def jetzt_als_id(zeit: float) -> str:
+    return time.strftime("%Y%m%d-%H%M%S", time.localtime(zeit)) + "-" + secrets.token_hex(3)
+
+
+def ist_raumdatei(p: Path, name: str) -> bool:
+    """konf-<raum>.wav oder konf-<raum>-<Zeitstempel>.wav, nicht die eines anderen Raums (konf-44 gehört nicht zu konf-4)"""
+    return p.is_file() and re.fullmatch(re.escape(name) + r"(-[0-9.]+)?\.wav", p.name) is not None
+
+
+def konferenzdatei(eingang: Path, name: str, genannt: str) -> Path | None:
+    """Die wirkliche Aufnahme eines Raums: die genannte Datei (nur im Eingang), sonst die jüngste konf-<raum>*.wav"""
+    if genannt:
+        p = Path(genannt)
+        if p.parent == eingang and ist_raumdatei(p, name):
+            return p
+    kandidaten = [p for p in eingang.glob(f"{name}*.wav") if ist_raumdatei(p, name)]
+    return max(kandidaten, key=lambda p: p.stat().st_mtime, default=None)
+
+
+def beginn(p: Path, name: str) -> float:
+    """Zeitstempel im Dateinamen (konf-<raum>-<epoch>.wav), sonst Änderungszeit"""
+    m = re.fullmatch(re.escape(name) + r"-([0-9]{9,11})(?:\.[0-9]+)?\.wav", p.name)
+    return float(m.group(1)) if m else p.stat().st_mtime
+
+
+def schreibe(eingang: Path, rid: str, inhalt: dict) -> None:
+    tmp = eingang / f".{rid}.fertig.tmp"
+    tmp.write_text(json.dumps(inhalt, ensure_ascii=False), encoding="utf-8")
+    tmp.chmod(0o664)
+    tmp.replace(eingang / f"{rid}.fertig")       # .fertig kommt zuletzt und atomar
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 6:
+        print("aufnahme-fertig: <id> <richtung> <leitung> <intern> <extern> [<datei>]", file=sys.stderr)
+        return 2
+    rid, richtung, leitung, intern, extern = argv[1], argv[2], re.sub(r"\D", "", argv[3])[:9], ziffern(argv[4]), ziffern(argv[5])
+    genannt = argv[6] if len(argv) > 6 else ""
+    eingang = Path(os.environ.get("AUFNAHME_EINGANG", "").strip() or "/var/spool/asterisk/aufnahme")
+    os.umask(0o002)
+    if richtung == "conf":
+        if not RE_KONF.match(rid):
+            print(f"aufnahme-fertig: ungültiger Name {rid!r}", file=sys.stderr)
+            return 2
+        quelle = konferenzdatei(eingang, rid, genannt)
+        if quelle is None:
+            return 0                                     # niemand war im Raum
+        neu = jetzt_als_id(beginn(quelle, rid))
+        quelle.chmod(0o664)
+        quelle.rename(eingang / f"{neu}.wav")
+        schreibe(eingang, neu, {"richtung": "conf", "leitung": leitung, "intern": intern, "extern": extern, "format": "mono"})
+        return 0
+    if richtung not in ("in", "out") or not RE_ID.match(rid):
+        print(f"aufnahme-fertig: ungültige Angaben {rid!r} {richtung!r}", file=sys.stderr)
+        return 2
+    if (eingang / f"{rid}.sln16").is_file():
+        dateien, form = [eingang / f"{rid}.sln16"], "D"
+    else:
+        dateien, form = [p for p in (eingang / f"{rid}-r.sln16", eingang / f"{rid}-t.sln16") if p.is_file()], "rt"
+    if not dateien:
+        return 0                                         # nie in einer Brücke: Voicemail, besetzt, nicht angenommen
+    for p in dateien:
+        p.chmod(0o664)
+    schreibe(eingang, rid, {"richtung": richtung, "leitung": leitung, "intern": intern, "extern": extern, "format": form})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

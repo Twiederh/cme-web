@@ -31,6 +31,10 @@ enum ClientAPI {
         var deskphone: DeskAuth?
         /// IP der CME für die direkte Anmeldung (Mac, Jabber-Modus)
         var cmeIP: String?
+        /// Schlüssel für verschlüsselte Anrufer-Angaben im Push (nur ohne CME, nur über TLS); Base64 von 32 Byte
+        var pushKey: String?
+        /// Erste 8 Hex-Zeichen von SHA-256 des Schlüssels in cme-web – passt er nicht zum eigenen: löschen
+        var pushKeyID: String?
 
         enum CodingKeys: String, CodingKey {
             case ext, gateway, localpush, voicemail, recording, auth, deskphone
@@ -38,6 +42,8 @@ enum ClientAPI {
             case cmeIP = "cme_ip"
             case mobileAuth = "mobile_auth"
             case cmeHost = "cme_host"
+            case pushKey = "push_key"
+            case pushKeyID = "push_key_id"
         }
     }
 
@@ -140,6 +146,7 @@ enum ClientAPI {
         if !device.isEmpty { q["device"] = device }
         #if os(iOS)
         q["tls"] = "1"   // iPhone/iPad: über TLS zum Gateway (Kamailio), auch von unterwegs ohne VPN
+        q["instance"] = SIPManager.sipInstanceUUID   // ordnet den Push-Schlüssel diesem Gerät zu (+sip.instance)
         #endif
         return try await load(try request("/client/v1/info", query: q), as: Info.self)
     }
@@ -151,6 +158,13 @@ enum ClientAPI {
         var room: String?
         var name: String?
         var url: String?
+        // type "held"/"heldEnd": auf einem anderen Gerät gehaltenes Gespräch (Übernehmen per Replaces)
+        var callId: String?
+        var localTag: String?
+        var remoteTag: String?
+        var remoteURI: String?
+        var remoteName: String?
+        var holder: String?
     }
     struct EventsResponse: Decodable, Sendable { var events: [AppEvent]; var last: Int }
 
@@ -279,7 +293,8 @@ enum ClientAPI {
 enum Provisioning {
     private static var running = false
 
-    static func refresh() {
+    /// forceApply: Konto auch dann neu anmelden, wenn cme-web nichts Neues liefert (Einrichtungs-Link: andere Nummer)
+    static func refresh(forceApply: Bool = false) {
         let s = PhoneSettings.shared
         guard s.hasCmeWeb, !s.extensionNumber.isEmpty, !running else { return }
         running = true
@@ -287,8 +302,18 @@ enum Provisioning {
             defer { running = false }
             do {
                 let info = try await ClientAPI.info(ext: s.extensionNumber, device: s.deviceLabel)
+                #if os(iOS)
+                let hatteSchluessel = PushSchluessel.vorhanden
+                #endif
                 let changed = s.apply(info: info)
                 #if os(iOS)
+                let hatSchluessel = PushSchluessel.vorhanden
+                if !(info.pushKey ?? "").isEmpty && !hatSchluessel {
+                    SIPManager.shared.log("Push-Schlüssel nicht gespeichert")
+                } else if hatSchluessel != hatteSchluessel {
+                    SIPManager.shared.log(hatSchluessel ? "Push-Schlüssel erhalten (Anrufer verschlüsselt)"
+                                                        : "Push-Schlüssel gelöscht (cme-web kennt ihn nicht mehr)")
+                }
                 HeldCallNotifications.shared.sendToken()
                 #endif
                 s.provisioningStatus = "Von cme-web übernommen (\(Date().formatted(date: .omitted, time: .shortened)))"
@@ -299,7 +324,7 @@ enum Provisioning {
                         : "\(s.deviceLabel) ist in cme-web nicht als Mobilgerät angelegt (Tab Softphone → Mobilgeräte)"
                 }
                 SIPManager.shared.log("cme-web: Einstellungen übernommen, Gateway \(info.gateway.host):\(info.gateway.port)")
-                if changed { SIPManager.shared.applyAccount() }
+                if changed || forceApply { SIPManager.shared.applyAccount() }
                 #if os(iOS)
                 LocalPushController.shared.apply()
                 #endif

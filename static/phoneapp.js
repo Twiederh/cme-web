@@ -1,4 +1,5 @@
-// Tab "Softphone": CME Phone (eigene App fuer iPhone, iPad, Mac) - APNs-Schluessel, Local Push, App-Schluessel.
+// Tab "Softphone": CME Phone (eigene App fuer iPhone, iPad, Mac) - APNs-Schluessel, Local Push, App-Schluessel,
+// ohne CME zusaetzlich die Karte „Zentraler Push-Dienst“.
 // Eigene Karte; nutzt die Helfer aus index.html ($, esc, api, badge, showMsg). Server: phoneapp.py
 (() => {
   let card = document.getElementById("phoneapp-card");
@@ -10,6 +11,8 @@
   }
   card.innerHTML = `<h2>CME Phone (Softphone)</h2><div class="body" id="pa-body"><div class="empty">Lädt …</div></div>`;
   let reveal = false;
+  // Ohne CME (ANLAGE=asterisk) stehen die Geräte im Tab „Anlage“
+  const ohneCme = typeof META !== "undefined" && META.anlage === "asterisk";
 
   const ago = (t) => {
     if (!t) return "–";
@@ -33,30 +36,34 @@
       const info = ` <span class="muted">${esc(ago(a.time))}${a.ip ? ` · <span class="mono">${esc(a.ip)}</span>` : ""}${
         a.ua ? ` · ${esc(a.ua)}` : ""}</span>`;
       if (a.state === "angemeldet") return badge("ok", `angemeldet bis ${until(a.until)}`) + info;
-      return badge("bad", a.state === "abgemeldet" ? "abgemeldet" : `abgelaufen seit ${until(a.until)}`) + info;
+      if (a.state === "abgemeldet") return badge("warn", "abgemeldet („Nicht stören“ oder App beendet) – klingelt nicht") + info;
+      return badge("bad", `abgelaufen seit ${until(a.until)}`) + info;
     };
     const b = $("#pa-body");
     if (!j.ok) { b.innerHTML = `<div class="msg bad" style="display:block">${esc(j.error || "Fehler")}</div>`; return; }
     const r = j.relay || {}, a = j.apns || {}, devs = (r.localpush || {}).devices || [];
     const relay = r.online ? badge("ok", "läuft") : badge("bad", "keine Verbindung");
     const apns = a.configured ? badge("ok", `eingerichtet (${a.key_id})`) : badge("bad", "fehlt");
+    const fc = j.fcm || {};
+    const fcmBadge = fc.configured ? badge("ok", `eingerichtet (${esc(fc.project_id)})`) : badge("bad", "fehlt");
     const lp = r.last_push && r.last_push.time
       ? `${esc(r.last_push.from || "?")} – ${esc(r.last_push.via || "…")} (${ago(r.last_push.time)})` : '<span class="muted">noch keiner</span>';
     b.innerHTML = `
-      <div class="hint">Die App meldet sich über das SIP-Gateway (Kamailio) an CME an. Schläft die App, weckt sie der push-relay:
-        im Heim-WLAN direkt über Local Push, unterwegs über Apple (APNs). Am Router wird jede App als Telefon vom Typ
-        <b>CME Phone</b> angelegt (Gerätename <span class="mono">${esc(j.prefix)}&lt;Nebenstelle&gt;</span>, Tab Telefone).</div>
+      <div class="hint">${ohneCme ? "Geräte anlegen und einrichten: Tab <b>Anlage</b>. Schläft" : "Die App meldet sich über das SIP-Gateway (Kamailio) an CME an. Schläft"} die App, weckt sie der push-relay:
+        im Heim-WLAN direkt über Local Push, unterwegs über Apple (APNs).${ohneCme ? "" : ` Am Router wird jede App als Telefon vom Typ
+        <b>CME Phone</b> angelegt (Gerätename <span class="mono">${esc(j.prefix)}&lt;Nebenstelle&gt;</span>, Tab Telefone).`}</div>
 
       <h3>Status</h3>
       <div class="kv"><span class="muted">push-relay</span><span>${relay}</span></div>
       <div class="kv"><span class="muted">APNs-Schlüssel</span><span>${apns}</span></div>
+      <div class="kv"><span class="muted">FCM-Schlüssel (Android)</span><span>${fcmBadge}</span></div>
       <div class="kv"><span class="muted">Im WLAN verbunden (Local Push)</span><span>${devs.length
         ? devs.map(d => `<span class="mono">${esc(d.peer)}</span> <span class="muted">seit ${ago(d.since)}</span>`).join("<br>")
         : '<span class="muted">kein Gerät</span>'}</span></div>
       <div class="kv"><span class="muted">Letzter Anruf-Push</span><span>${lp}</span></div>
       <div class="kv"><span class="muted">Letzter APNs-Versand</span><span class="mono">${esc((r.apns || {}).last_result || "–")}</span></div>
 
-      <h3>Geräte (Pools vom Typ Softphone)</h3>
+      ${ohneCme ? "" : `<h3>Geräte (Pools vom Typ Softphone)</h3>
       <div class="hint">Der <b>Mac</b> meldet sich wie Cisco Jabber direkt an CME an – als Telefon vom Typ <b>Softphone</b>
         (Tab Telefone) mit frei wählbarem Gerätenamen, z. B. <span class="mono">SIPMacMini</span>; denselben Namen in der App eintragen.
         CME speichert Passwörter verschlüsselt, deshalb merkt cme-web sie sich; fehlt eins, hier <b>Zugangsdaten setzen</b>.</div>
@@ -74,7 +81,11 @@
       ${((mob && mob.devices) || []).map(m => `
         <div class="kv"><span><span class="mono">${esc(m.name)}</span> <span class="muted">${esc(m.number)}${m.push ? " · Mitteilungen an" : ""}</span>
           <br>${appState(m.name)}</span>
-          <span><button class="small" data-act="mob-pw" data-name="${esc(m.name)}">Neues Passwort</button>
+          <span>${(d && d.numbers && d.numbers.length > 1) ? `<select class="pa-mob-num" data-name="${esc(m.name)}">${d.numbers.map(n =>
+              `<option value="${esc(n.tag)}"${n.number === m.number ? " selected" : ""}>${esc(n.number)}</option>`).join("")}</select>
+            <button class="small" data-act="mob-num" data-name="${esc(m.name)}">Nummer ändern</button>` : ""}
+            <button class="small" data-act="mob-qr" data-name="${esc(m.name)}">QR-Code</button>
+            <button class="small" data-act="mob-pw" data-name="${esc(m.name)}">Neues Passwort</button>
             <button class="small" data-act="mob-del" data-name="${esc(m.name)}">Entfernen</button></span></div>`).join("")
         || '<div class="empty">Noch kein Mobilgerät.</div>'}
       ${((d && d.devices) || []).filter(x => x.kind === "mobile").map(x => `
@@ -88,19 +99,20 @@
           <input id="pa-mob-name" placeholder="MOBIphone" size="14">
           <select id="pa-mob-dn">${d.numbers.map(n =>
             `<option value="${esc(n.tag)}">${esc(n.number)}${n.shared ? "" : " (wird Shared Line)"}</option>`).join("")}</select>
-          <button class="small" data-act="mob-add">Hinzufügen</button></span></div>` : ""}
+          <button class="small" data-act="mob-add">Hinzufügen</button></span></div>` : ""}`}
 
       <h3>Einrichtung in der App</h3>
-      <div class="hint">iPhone/iPad: <b>Einstellungen → Apps → CME Phone</b>. Mac: Menüleiste → <b>Einstellungen</b>.
-        Mehr braucht die App nicht – den Rest (Gateway, CME, Local Push, Voicemail-Nummer) holt sie sich hier ab.</div>
+      <div class="hint">Am einfachsten: ${ohneCme ? "im Tab Anlage" : "unter Mobilgeräte"} beim Gerät <b>QR-Code</b> wählen (geht auch per Mail an den Benutzer).
+        Von Hand: iPhone/iPad <b>Einstellungen → Apps → CME Phone</b>. Mac: Menüleiste → <b>Einstellungen</b>.
+        Mehr braucht die App nicht – den Rest (Gateway, ${ohneCme ? "" : "CME, "}Local Push, Voicemail-Nummer) holt sie sich hier ab.</div>
       <div class="kv"><span class="muted">cme-web-Adresse</span><span class="mono">${esc(j.url)}</span></div>
       <div class="kv"><span class="muted">App-Schlüssel</span><span><span class="mono">${secretTxt(j.token)}</span>
         <button class="small" data-act="reveal">${reveal ? "Verbergen" : "Anzeigen"}</button>
         <button class="small" data-act="copy" data-v="${esc(j.token)}">Kopieren</button>
         <button class="small" data-act="renew" data-what="token">Neu erzeugen</button></span></div>
-      <div class="kv"><span class="muted">Nebenstelle</span><span>Rufnummer der ersten Leitung des Telefons</span></div>
+      <div class="kv"><span class="muted">Nebenstelle</span><span>${ohneCme ? "Nummer des Anschlusses" : "Rufnummer der ersten Leitung des Telefons"}</span></div>
 
-      <h3>Tischtelefon-Steuerung (Mac)</h3>
+      ${ohneCme ? "" : `<h3>Tischtelefon-Steuerung (Mac)</h3>
       <div class="hint">Der Mac steuert ein Cisco-Tischtelefon über dessen Webserver (CGI/Execute). Das Telefon prüft die
         Zugangsdaten über die <b>Authentication URL</b> – CMEs eigenes <span class="mono">authenticate.asp</span> kennt nur
         SCCP-Telefone, deshalb beantwortet cme-web die Abfrage. Die Mac-App übernimmt Benutzer und Passwort automatisch.
@@ -114,7 +126,7 @@ telephony-service
       <div class="kv"><span class="muted">Benutzer</span><span class="mono">${esc(j.exec_user)}</span></div>
       <div class="kv"><span class="muted">Passwort</span><span><span class="mono">${secretTxt(j.exec_password)}</span>
         <button class="small" data-act="copy" data-v="${esc(j.exec_password)}">Kopieren</button>
-        <button class="small" data-act="renew" data-what="exec">Neu erzeugen</button></span></div>
+        <button class="small" data-act="renew" data-what="exec">Neu erzeugen</button></span></div>`}
 
       <h3>Push-Gateway und Local Push</h3>
       <form id="f-pa-set">
@@ -142,6 +154,7 @@ telephony-service
         <div class="actions"><button class="primary" type="submit">Speichern</button></div>
         <div class="msg" id="m-pa-set"></div>
       </form>
+      ${ohneCme ? "" : '<div id="pa-domains"></div>'}
 
       <h3>APNs (Push über Apple, unterwegs)</h3>
       <form id="f-pa-apns">
@@ -163,7 +176,28 @@ telephony-service
         <div class="actions"><button class="primary" type="submit">Speichern</button>
           ${a.configured ? '<button type="button" class="danger" data-act="del-apns">Schlüssel löschen</button>' : ""}</div>
         <div class="msg" id="m-pa-apns"></div>
+      </form>
+
+      <h3>FCM (Push für Android)</h3>
+      <form id="f-pa-fcm">
+        <div class="hint">Firebase-Konsole → Projekteinstellungen → <b>Dienstkonten</b> → <b>Neuen privaten Schlüssel generieren</b>.
+          Die JSON-Datei enthält den Schlüssel; sie wird nur im Volume gespeichert und nicht angezeigt.
+          Paket der App: <span class="mono">de.wiederhol.cmephone</span>.</div>
+        <div class="row">
+          <div><label>Dienstkonto-Datei (.json)${fc.configured ? " – leer lassen, um nichts zu ändern" : ""}</label>
+            <input name="keyfile" type="file" accept=".json,application/json"></div>
+        </div>
+        ${fc.configured ? `<div class="hint">Projekt <span class="mono">${esc(fc.project_id)}</span>, Konto <span class="mono">${esc(fc.client_email)}</span>,
+          gespeichert am ${esc(fc.uploaded || "?")}. Der push-relay übernimmt die Datei sofort.</div>` : ""}
+        <div class="actions"><button class="primary" type="submit">Hochladen</button>
+          ${fc.configured ? '<button type="button" class="danger" data-act="del-fcm">Schlüssel löschen</button>' : ""}</div>
+        <div class="msg" id="m-pa-fcm"></div>
       </form>`;
+    const dk = $("#pa-domains");
+    if (dk) {
+      if (window.domainKarte) window.domainKarte(dk);
+      else { const sc = document.createElement("script"); sc.src = "/static/domains.js"; sc.onload = () => window.domainKarte(dk); document.body.appendChild(sc); }
+    }
     const f = $("#f-pa-apns");
     f.keyfile.addEventListener("change", () => {
       const m = (f.keyfile.files[0]?.name || "").toUpperCase().match(/([A-Z0-9]{10})\.P8$/);
@@ -191,7 +225,7 @@ telephony-service
     }
     const act = b.dataset.act;
     if (act === "reveal") { reveal = !reveal; return load(); }
-    if (act === "copy") { await navigator.clipboard?.writeText(b.dataset.v); b.textContent = "Kopiert"; return; }
+    if (act === "copy") { b.textContent = await kopieren(b.dataset.v) ? "Kopiert" : "Geht nicht"; return; }
     if (act === "renew") {
       const what = { token: "einen neuen App-Schlüssel (alle Apps müssen ihn neu eintragen)",
                      secret: "ein neues Local-Push-Secret",
@@ -220,9 +254,34 @@ telephony-service
       await api(`/api/phoneapp/mobiles/${encodeURIComponent(b.dataset.name)}`, { method: "DELETE" });
       return load();
     }
+    if (act === "mob-qr") {
+      b.disabled = true;
+      const r = await api(`/api/phoneapp/mobiles/${encodeURIComponent(b.dataset.name)}/onboarding`,
+        { method: "POST", body: "{}" });
+      b.disabled = false;
+      if (!r.ok) { alert(r.error || "Fehler"); return; }
+      showOnboarding(r);
+      return;
+    }
+    if (act === "mob-num") {
+      const sel = [...document.querySelectorAll(".pa-mob-num")].find(x => x.dataset.name === b.dataset.name);
+      const nr = sel.options[sel.selectedIndex].text;
+      if (!confirm(`${b.dataset.name} auf ${nr} umstellen? Die App meldet sich danach mit der neuen Nummer an ` +
+                   `(Android übernimmt sie selbst, iPhone/Mac: Nummer in der App ändern).`)) return;
+      b.disabled = true;
+      const r = await api(`/api/phoneapp/mobiles/${encodeURIComponent(b.dataset.name)}/number`, { method: "POST",
+        body: JSON.stringify({ dn: sel.value }) });
+      if (!r.ok) { alert(r.error || "Fehler"); b.disabled = false; return; }
+      return load();
+    }
     if (act === "mob-pw") {
       if (!confirm(`Neues Passwort für ${b.dataset.name}? Die App holt es sich beim nächsten Abruf.`)) return;
       await api(`/api/phoneapp/mobiles/${encodeURIComponent(b.dataset.name)}/password`, { method: "POST", body: "{}" });
+      return load();
+    }
+    if (act === "del-fcm") {
+      if (!confirm("FCM-Schlüssel löschen? Android-Apps klingeln dann nicht mehr, wenn sie geschlossen sind.")) return;
+      await api("/api/phoneapp/fcm", { method: "DELETE" });
       return load();
     }
     if (act === "del-apns") {
@@ -243,6 +302,11 @@ telephony-service
         gateway_host: f.gateway_host.value, gateway_port: f.gateway_port.value,
         localpush_port: f.localpush_port.value, ssids: f.ssids.value,
         ...(f.sip_domains.disabled ? {} : { sip_domains: f.sip_domains.value }) }) });
+    } else if (f.id === "f-pa-fcm") {
+      const fd = new FormData(f);
+      if (!f.keyfile.files.length) fd.delete("keyfile");
+      const r = await fetch("/api/phoneapp/fcm", { method: "POST", body: fd, headers: { "X-CME-Request": "1" } });
+      try { j = await r.json(); } catch { j = { ok: false, error: `HTTP ${r.status}` }; }
     } else if (f.id === "f-pa-apns") {
       const fd = new FormData(f);
       if (!f.keyfile.files.length) fd.delete("keyfile");
@@ -256,11 +320,138 @@ telephony-service
     showMsg(document.querySelector(`#${f.id} .msg`), true, "Gespeichert.");
   });
 
+  // ---------- Karte „Zentraler Push-Dienst“ (nur ohne CME; push_zentrale.py) ----------
+  // Sie erscheint nur, wenn GET /api/push-zentrale 200 liefert. Mit CME gibt es die Route nicht.
+  let zKarte = null;
+  async function ladeZentrale() {
+    if (!ohneCme) return;
+    let r, z;
+    try { r = await fetch("/api/push-zentrale"); } catch { return; }
+    if (r.status !== 200) { if (zKarte) zKarte.hidden = true; return; }
+    try { z = await r.json(); } catch { return; }
+    if (!z.ok) return;
+    if (!zKarte) {
+      zKarte = document.createElement("section");
+      zKarte.className = "card";
+      zKarte.id = "push-zentrale-card";
+      card.after(zKarte);
+      zKarte.addEventListener("submit", zentraleSpeichern);
+      zKarte.addEventListener("click", zentraleEntfernen);
+    }
+    zKarte.hidden = false;
+    const zz = z.zustand || {}, er = zz.erreichbar;
+    const zustand = !z.gesetzt ? badge("neutral", "kein Schlüssel eingetragen")
+      : zz.ok === true ? badge("ok", "erreichbar")
+      : zz.ok === false ? badge("bad", `${zz.fehler === "Schlüssel ungültig oder gesperrt" ? "Fehler" : "nicht erreichbar"} seit ${zz.seit ? new Date(zz.seit * 1000).toLocaleString("de-DE") : "?"}: ${zz.fehler || "unbekannt"}`)
+      : badge("neutral", "noch nicht geprüft");
+    let ports = '<span class="muted">–</span>';
+    if (er && er.ports) {
+      const zu = Object.keys(er.ports).filter(p => er.ports[p] !== true);
+      ports = (zu.length ? badge("warn", `nicht erreichbar: TCP ${zu.join(", ")}`) : badge("ok", `erreichbar: TCP ${Object.keys(er.ports).join(", ")}`))
+        + ` <span class="muted">von <span class="mono">${esc(er.ip)}</span>, ${esc(ago(er.zeit))}</span>`;
+    }
+    // .kv hat sonst kein Layout: Bezeichnung und Wert nebeneinander mit Abstand (nur diese Karte)
+    zKarte.innerHTML = `<style>#push-zentrale-card .kv{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline;margin:4px 0}
+      #push-zentrale-card .kv>span:first-child{min-width:140px}</style>
+      <h2>Zentraler Push-Dienst</h2><div class="body">
+      <div class="hint">Ohne eigenen APNs-Schlüssel weckt der zentrale Push-Dienst die iPhones für Anrufe.
+        Name und Nummer des Anrufers gehen dabei für neue Apps nur verschlüsselt hinaus. Ein eigener APNs-Schlüssel (oben) geht vor.</div>
+      <div class="kv"><span class="muted">Adresse</span><span class="mono">${z.url ? esc(z.url) : '<span class="muted">keine eingetragen</span>'}</span></div>
+      <div class="kv"><span class="muted">Name der Anlage</span><span>${z.gesetzt && z.name ? esc(z.name) : '<span class="muted">–</span>'}</span></div>
+      <div class="kv"><span class="muted">Zustand</span><span>${zustand}</span></div>
+      <div class="kv"><span class="muted">Ports von außen</span><span>${ports}</span></div>
+      <form id="f-pz" autocomplete="off">
+        <div class="row">
+          <div><label>Schlüssel${z.gesetzt ? " – leer lassen, um ihn zu behalten" : ""}</label>
+            <input name="schluessel" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" maxlength="100" class="mono"
+              placeholder="${z.gesetzt ? "eingetragen" : "cpz1.…"}"></div>
+          <div><label>Meldung an (E-Mail bei Ausfall; leer: Adresse aus dem Zertifikat)</label>
+            <input name="meldung_an" type="email" value="${esc(z.meldung_an)}" maxlength="200"></div>
+        </div>
+        <div class="actions"><button class="primary" type="submit">Speichern</button>
+          ${z.gesetzt ? '<button type="button" class="danger" data-act="pz-del">Entfernen</button>' : ""}</div>
+        <div class="msg"></div>
+      </form>
+      ${window.UMGEBUNG ? '<div data-umgebung="PUSH_ZENTRALE_URL" style="margin-top:16px;border-top:1px solid #e5e7eb;padding-top:12px"></div>' : ""}</div>`;
+    if (window.UMGEBUNG) window.UMGEBUNG.einbauen(zKarte);
+  }
+  async function zentraleSpeichern(e) {
+    if (e.target.id !== "f-pz") return;       // Feld der Adresse: umgebung.js
+    e.preventDefault();
+    const f = e.target, btn = f.querySelector("button[type=submit]"), m = f.querySelector(".msg");
+    const body = { meldung_an: f.meldung_an.value.trim() };
+    const sl = f.schluessel.value.trim();
+    if (sl) body.schluessel = sl;
+    btn.disabled = true;
+    if (sl) showMsg(m, true, "Prüfe den Schlüssel …");
+    const j = await api("/api/push-zentrale", { method: "PUT", body: JSON.stringify(body) });
+    btn.disabled = false;
+    if (!j.ok) { showMsg(m, false, j.error || "Fehler"); return; }
+    await ladeZentrale();
+    showMsg(zKarte.querySelector(".msg"), true, "Gespeichert.");
+  }
+  async function zentraleEntfernen(e) {
+    const b = e.target.closest("button[data-act=pz-del]");
+    if (!b) return;
+    if (!confirm("Schlüssel für den zentralen Push-Dienst entfernen? iPhones ohne eigenen APNs-Schlüssel klingeln dann nur noch bei laufender App.")) return;
+    b.disabled = true;
+    const j = await api("/api/push-zentrale", { method: "DELETE" });
+    if (!j.ok) { b.disabled = false; showMsg(zKarte.querySelector(".msg"), false, j.error || "Fehler"); return; }
+    await ladeZentrale();
+  }
+
   load();
+  ladeZentrale();
   // Status auffrischen, solange niemand im Formular arbeitet
   setInterval(() => {
-    const busy = card.contains(document.activeElement) && document.activeElement.matches("input, select")
+    const inKarte = (k) => k && k.contains(document.activeElement) && document.activeElement.matches("input, select");
+    const busy = inKarte(card) || inKarte(zKarte)
       || [...card.querySelectorAll("input[type=file]")].some(i => i.files.length);
-    if (!document.getElementById("tab-softphone")?.hidden && !busy) load();
+    if (!document.getElementById("tab-softphone")?.hidden && !busy) { load(); ladeZentrale(); }
   }, 15000);
 })();
+
+
+// In die Zwischenablage. navigator.clipboard gibt es nur mit https, deshalb sonst über ein markiertes Textfeld.
+async function kopieren(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* ohne https */ }
+  const t = document.createElement("textarea");
+  t.value = text;
+  t.style.cssText = "position:fixed;opacity:0";
+  document.body.appendChild(t);
+  t.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch { /* nicht erlaubt */ }
+  t.remove();
+  return ok;
+}
+
+// Onboarding: QR-Code mit cme-web-Adresse, App-Schlüssel, Rufnummer und Gerätename. Die App scannt ihn
+// (Android: Einstellungen → „QR-Code scannen“) und übernimmt alles. Der Code enthält den App-Schlüssel.
+function showOnboarding(r) {
+  const old = document.getElementById("pa-onboarding");
+  if (old) old.remove();
+  const box = document.createElement("div");
+  box.id = "pa-onboarding";
+  box.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;" +
+    "justify-content:center;z-index:1000";
+  const esc2 = v => String(v).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  box.innerHTML = `<div style="background:var(--bg,#fff);color:inherit;padding:20px;border-radius:10px;max-width:420px;text-align:center">
+      <h3 style="margin-top:0">${esc2(r.name)} einrichten</h3>
+      <div class="hint">iPhone/iPad: mit der Kamera-App scannen. Android: in der App <b>Einstellungen → QR-Code scannen</b>.
+        Mac/Windows: diese Seite auf dem Gerät selbst aufrufen und <b>Auf diesem Gerät öffnen</b> anklicken, oder den Link dorthin kopieren. Die App übernimmt cme-web-Adresse, App-Schlüssel, Rufnummer ${esc2(r.number)} und Gerätename.</div>
+      <div style="background:#fff;display:inline-block;padding:8px;margin:12px 0">${r.svg ||
+        '<div class="muted">QR-Code nicht verfügbar (Paket segno fehlt) – Link unten verwenden.</div>'}</div>
+      <div class="hint">Der Code enthält den App-Schlüssel. Nicht weitergeben oder abfotografieren lassen.</div>
+      <div class="hint">${r.mail && r.mail.sent ? `Per E-Mail verschickt an ${esc2(r.mail.to.join(", "))}.`
+        : `Keine E-Mail: ${esc2((r.mail && r.mail.error) || "unbekannt")}`}</div>
+      <div><a style="display:inline-block;color:var(--accent);font-weight:600;margin:0 8px 8px" id="pa-onb-open" href="${esc2(r.link)}">Auf diesem Gerät öffnen</a>
+        <button class="small" id="pa-onb-copy">Link kopieren</button>
+        <button class="small" id="pa-onb-close">Schließen</button></div></div>`;
+  document.body.appendChild(box);
+  box.addEventListener("click", e => { if (e.target === box) box.remove(); });
+  box.querySelector("#pa-onb-close").onclick = () => box.remove();
+  box.querySelector("#pa-onb-copy").onclick = async (e) => {
+    e.target.textContent = await kopieren(r.link) ? "Kopiert" : "Geht nicht, bitte den Link daneben öffnen";
+  };
+}

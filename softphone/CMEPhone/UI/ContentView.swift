@@ -22,20 +22,19 @@ struct ContentView: View {
     @Environment(\.horizontalSizeClass) private var hSize
     @State private var dtmf = ""
     @AppStorage("lastDialed") private var lastDialed = ""
+    /// Sichtbare Höhe ohne Status- und Titelleiste: danach richtet sich die Größe der Ziffernfelder
+    @State private var visibleHeight: CGFloat = 0
+
+    /// Tonwahl auf dem iPhone: Kopf und Fußzeile weg, kleinere Knöpfe. Sonst läge „Auflegen“ unter dem Bildschirmrand.
+    private var compactDTMF: Bool {
+        showDTMF && sip.calls.first?.isEstablished == true && visibleHeight < 850
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 18) {
-                    VStack(spacing: 4) {
-                        Text(settings.extensionNumber.isEmpty ? "CME Phone" : "Nebenstelle \(settings.extensionNumber)")
-                            .font(.headline)
-                        RegistrationBadge(status: sip.registration)
-                        if !settings.provisioningStatus.isEmpty {
-                            Text(settings.provisioningStatus).font(.caption2).foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                        }
-                    }
+                    if !compactDTMF { header }
 
                     if let call = sip.calls.first {
                         callCard(call)
@@ -44,35 +43,14 @@ struct ContentView: View {
                         dialpad
                     }
 
-                    // Voicemail und Gesprächsaufnahmen der Nebenstelle (cme-web) und dieses Geräts
-                    HStack(spacing: 10) {
-                        NavigationLink {
-                            CallHistoryView(onCall: { dial($0) }).navigationTitle("Anrufe")
-                        } label: {
-                            Label("Anrufe", systemImage: "clock")
-                        }
-                        NavigationLink {
-                            MediaListView(source: .voicemail, onCall: { dial($0) }).navigationTitle("Voicemail")
-                        } label: {
-                            Label(media.newVoicemails > 0 ? "Voicemail (\(media.newVoicemails))" : "Voicemail",
-                                  systemImage: media.newVoicemails > 0 ? "recordingtape.circle.fill" : "recordingtape")
-                        }
-                        NavigationLink {
-                            MediaListView(source: .recordings, onCall: { dial($0) }).navigationTitle("Aufnahmen")
-                        } label: {
-                            Label("Aufnahmen", systemImage: "waveform")
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .font(.callout)
-
-                    // Build-Nummer, Git-Hash ("+" = mit uncommitteten Änderungen) und Bauzeit, z.B. für Tests
-                    Text(BuildInfo.text).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
+                    if !compactDTMF { footer }
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 12)
                 .frame(maxWidth: .infinity)
+                .fitHeight(visibleHeight)
             }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { visibleHeight = $0 }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
@@ -102,6 +80,54 @@ struct ContentView: View {
             media.refresh()
             heldCalls.reloadDelivered()
         }
+    }
+
+    private var header: some View {
+        VStack(spacing: 4) {
+            Text(settings.extensionNumber.isEmpty ? "CME Phone" : "Nebenstelle \(settings.extensionNumber)")
+                .font(.headline)
+            RegistrationBadge(status: sip.registration)
+            Toggle(isOn: Binding(get: { sip.doNotDisturb }, set: { sip.setDoNotDisturb($0) })) {
+                Label("Nicht stören", systemImage: sip.doNotDisturb ? "moon.fill" : "moon")
+            }
+            .toggleStyle(.button)
+            .font(.callout)
+            .tint(.indigo)
+            .padding(.vertical, 4)
+            if !settings.provisioningStatus.isEmpty {
+                Text(settings.provisioningStatus).font(.caption2).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder private var footer: some View {
+        // Voicemail und Gesprächsaufnahmen der Nebenstelle (cme-web) und dieses Geräts
+        HStack(spacing: 10) {
+            NavigationLink {
+                CallHistoryView(onCall: { dial($0) }).navigationTitle("Anrufe")
+            } label: {
+                Label("Anrufe", systemImage: "clock")
+            }
+            NavigationLink {
+                MediaListView(source: .voicemail, onCall: { dial($0) }).navigationTitle("Voicemail")
+            } label: {
+                Label(media.newVoicemails > 0 ? "Voicemail (\(media.newVoicemails))" : "Voicemail",
+                      systemImage: media.newVoicemails > 0 ? "recordingtape.circle.fill" : "recordingtape")
+            }
+            NavigationLink {
+                MediaListView(source: .recordings, onCall: { dial($0) }).navigationTitle("Aufnahmen")
+            } label: {
+                Label("Aufnahmen", systemImage: "waveform")
+            }
+        }
+        .buttonStyle(.bordered)
+        .font(.callout)
+        .lineLimit(1).minimumScaleFactor(0.6)
+
+        // Build-Nummer, Git-Hash ("+" = mit uncommitteten Änderungen) und Bauzeit, z.B. für Tests
+        Text(BuildInfo.text).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
     }
 
     // MARK: Wähltastatur
@@ -152,32 +178,45 @@ struct ContentView: View {
             }
             .frame(height: 44)
 
-            if !addressMode {
-                DialKeypad(shape: .circle, keySize: CGSize(width: 78, height: 78), spacing: 18) { number.append($0) }
-            }
-
-            Button {
-                // Leer + Anrufen = Wahlwiederholung (wie am Telefon: Nummer erst anzeigen)
-                if number.isEmpty { number = lastDialed; if DialInput.isAddress(lastDialed) { addressMode = true }; return }
-                dial(number)
-            } label: {
-                Image(systemName: "phone.fill").font(.title).foregroundStyle(.white)
-                    .frame(width: 78, height: 78).background(Color.green, in: Circle())
-            }
-            .buttonStyle(.plain)
-            .disabled(number.isEmpty && lastDialed.isEmpty)
-            .accessibilityLabel(number.isEmpty ? "Wahlwiederholung" : "Anrufen")
-            .overlay(alignment: .trailing) {
-                // Videoanruf (nur mit Nummer)
-                if settings.videoEnabled && !number.isEmpty {
-                    Button { dial(number, video: true) } label: {
-                        Image(systemName: "video.fill").font(.title3).foregroundStyle(.white)
-                            .frame(width: 52, height: 52).background(Color.green.opacity(0.85), in: Circle())
+            if addressMode {
+                callButton(scale: 1)
+            } else {
+                // Ziffernfeld und Anrufknopf passen sich der Bildschirmhöhe an (Tasten 78 pt, mindestens 44)
+                ScalingBlock(height: DialKeypad.height(key: 78, spacing: 18) + 14 + 78, minScale: 44 / 78) { f in
+                    VStack(spacing: 14 * f) {
+                        DialKeypad(shape: .circle, keySize: CGSize(width: 78 * f, height: 78 * f), spacing: 18 * f) {
+                            number.append($0)
+                        }
+                        callButton(scale: f)
                     }
-                    .buttonStyle(.plain)
-                    .offset(x: 78)
-                    .accessibilityLabel("Videoanruf")
                 }
+            }
+        }
+    }
+
+    private func callButton(scale f: CGFloat) -> some View {
+        Button {
+            // Leer + Anrufen = Wahlwiederholung (wie am Telefon: Nummer erst anzeigen)
+            if number.isEmpty { number = lastDialed; if DialInput.isAddress(lastDialed) { addressMode = true }; return }
+            dial(number)
+        } label: {
+            Image(systemName: "phone.fill").font(f < 0.85 ? .title2 : .title).foregroundStyle(.white)
+                .frame(width: 78 * f, height: 78 * f).background(Color.green, in: Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(number.isEmpty && lastDialed.isEmpty)
+        .accessibilityLabel(number.isEmpty ? "Wahlwiederholung" : "Anrufen")
+        .overlay(alignment: .trailing) {
+            // Videoanruf (nur mit Nummer)
+            if settings.videoEnabled && !number.isEmpty {
+                let size = max(44, 52 * f)
+                Button { dial(number, video: true) } label: {
+                    Image(systemName: "video.fill").font(.title3).foregroundStyle(.white)
+                        .frame(width: size, height: size).background(Color.green.opacity(0.85), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .offset(x: size + 26)
+                .accessibilityLabel("Videoanruf")
             }
         }
     }
@@ -212,7 +251,7 @@ struct ContentView: View {
 
     private func callCard(_ call: SIPManager.CallInfo) -> some View {
         let ph = phase(call)
-        return VStack(spacing: ph == .active && call.hasVideo ? 10 : 16) {
+        return VStack(spacing: ph == .active && (call.hasVideo || compactDTMF) ? 10 : 16) {
             VStack(spacing: ph == .active && call.hasVideo ? 2 : 4) {
                 Text(call.displayName.isEmpty ? call.remote : call.displayName)
                     .font(.title2.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.6)
@@ -279,14 +318,17 @@ struct ContentView: View {
                     CallKitProvider.shared.requestEnd(callId: call.id)
                 }
             case .active:
-                let small = call.hasVideo    // mit Video kleinere Knöpfe, damit alles auf das iPhone passt
+                // mit Video oder Tonwahl kleinere Knöpfe, damit alles auf das iPhone passt
+                let small = call.hasVideo || compactDTMF
                 if showDTMF {
                     Text(dtmf.isEmpty ? " " : dtmf).font(.title2.monospacedDigit()).lineLimit(1).truncationMode(.head)
-                    DialKeypad(shape: .circle, keySize: CGSize(width: 70, height: 70), spacing: 14) { key in
-                        // "+" gibt es als Tonwahl nicht
-                        guard key != "+" else { return }
-                        dtmf.append(key)
-                        CallKitProvider.shared.requestDTMF(callId: call.id, digits: key)
+                    ScalingBlock(height: DialKeypad.height(key: 70, spacing: 14), minScale: 44 / 70) { f in
+                        DialKeypad(shape: .circle, keySize: CGSize(width: 70 * f, height: 70 * f), spacing: 14 * f) { key in
+                            // "+" gibt es als Tonwahl nicht
+                            guard key != "+" else { return }
+                            dtmf.append(key)
+                            CallKitProvider.shared.requestDTMF(callId: call.id, digits: key)
+                        }
                     }
                 }
                 HStack(spacing: small ? 14 : 22) {
@@ -301,7 +343,7 @@ struct ContentView: View {
                                 size: small ? 50 : 64) {
                         sip.toggleSpeaker()
                     }
-                    if small {
+                    if call.hasVideo {
                         RoundButton(symbol: "video.slash.fill", color: .gray, label: "Video aus", enabled: true, size: 50) {
                             sip.setVideo(callId: call.id, enabled: false)
                         }
@@ -328,7 +370,9 @@ struct ContentView: View {
                     }
                     .buttonStyle(.bordered)
                 }
-                if !rec.available, !rec.help.isEmpty { Text(rec.help).font(.caption).foregroundStyle(.secondary) }
+                if !rec.available, !rec.help.isEmpty { 
+                    Text(rec.help).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .padding(ph == .active && call.hasVideo ? 12 : 18)
@@ -485,6 +529,7 @@ struct RegistrationBadge: View {
         case .ok: return .green
         case .progress: return .orange
         case .failed: return .red
+        case .doNotDisturb: return .indigo
         default: return .gray
         }
     }

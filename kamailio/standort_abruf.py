@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Standort-Proxy: holt alle 60 s die Daten des Standorts von der Zentrale (Notrufleitung, Absender je Anschluss).
+
+GET <zentrale_url>/client/v1/standort/daten mit Authorization: Bearer <token>; beides steht in WG_DATA/standort.json
+(Kopplung). Bei Erfolg: WG_DATA/notruf.json (0600, Antwort der Zentrale) und WG_DATA/abruf.ok (Zeit des Abrufs),
+beide atomar. Bei Fehler bleibt die alte Datei stehen, der Notbetrieb arbeitet mit dem letzten Stand.
+Der Token und die Zugangsdaten der Notrufleitung erscheinen nie im Protokoll. Nur Standardbibliothek.
+"""
+import http.client
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+WG_DATA = Path(os.environ.get("WG_DATA", "/data/wg"))
+TAKT = 60
+ZEITLIMIT = 15
+
+
+class _KeineUmleitung(urllib.request.HTTPRedirectHandler):
+    """Den Token nie an eine andere Adresse mitschicken"""
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_OEFFNER = urllib.request.build_opener(_KeineUmleitung)
+
+
+def _schreiben(pfad: Path, inhalt: bytes, rechte: int) -> None:
+    tmp = pfad.with_name(f".{pfad.name}.tmp")
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, rechte)
+    with os.fdopen(fd, "wb") as f:
+        f.write(inhalt)
+        f.flush()
+        os.fsync(f.fileno())           # erst auf der Platte, dann umbenennen: nach Stromausfall keine leere Datei
+    tmp.replace(pfad)
+
+
+def abrufen() -> None:
+    """Ein Abruf; wirft bei jedem Fehler eine Ausnahme mit Text ohne Geheimnisse"""
+    try:
+        kopplung = json.loads((WG_DATA / "standort.json").read_text(encoding="utf-8"))
+        url, token = kopplung["zentrale_url"].rstrip("/"), kopplung["token"]
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        raise RuntimeError("standort.json fehlt oder ist unvollständig") from None
+    anfrage = urllib.request.Request(url + "/client/v1/standort/daten", headers={"Authorization": f"Bearer {token}"})
+    try:
+        with _OEFFNER.open(anfrage, timeout=ZEITLIMIT) as antwort:
+            koerper = antwort.read(1024 * 1024)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"{url}: HTTP {e.code}") from None
+    except (OSError, ValueError, http.client.HTTPException) as e:   # HTTPException: abgebrochene Antwort u. Ä.
+        raise RuntimeError(f"{url}: {type(e).__name__} {getattr(e, 'reason', '')}".rstrip()) from None
+    try:
+        daten = json.loads(koerper)
+    except ValueError:
+        raise RuntimeError(f"{url}: Antwort ist kein JSON") from None
+    if not isinstance(daten, dict) or daten.get("ok") is not True:
+        raise RuntimeError(f"{url}: Antwort ohne ok")
+    _schreiben(WG_DATA / "notruf.json", koerper, 0o600)
+    _schreiben(WG_DATA / "abruf.ok", f"{time.strftime('%Y-%m-%d %H:%M:%S')}\n".encode(), 0o644)
+
+
+def main() -> int:
+    letzter = None                     # Wechsel ins Protokoll, nicht jeden Fehlversuch
+    while True:
+        try:
+            abrufen()
+            meldung = "Abruf ok"
+        except RuntimeError as e:
+            meldung = f"Abruf fehlgeschlagen: {e}"
+        except Exception as e:         # nie den Abruf beenden; nur der Typ, der Text könnte Geheimnisse enthalten
+            meldung = f"Abruf fehlgeschlagen: unerwarteter Fehler {type(e).__name__}"
+        if meldung != letzter:
+            print(f"standort_abruf: {meldung}", flush=True)
+            letzter = meldung
+        time.sleep(TAKT)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

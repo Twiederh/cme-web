@@ -24,7 +24,7 @@
   const fmtDur = (s) => { s = Math.round(s || 0); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
   const fmtSize = (b) => b > 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.round((b || 0) / 1024)} KB`;
   const numName = (num) => { const n = (R.numbers || []).find(x => x.number === num); return n && n.name ? `${num} (${n.name})` : num; };
-  const DIR = { in: "↘ eingehend", out: "↗ ausgehend" };
+  const DIR = { in: "↘ eingehend", out: "↗ ausgehend", conf: "☎ Konferenz" };
   const DEFAULT_NOTICE = "Dieses Gespräch wird aufgezeichnet. Wenn Sie damit nicht einverstanden sind, beenden Sie bitte jetzt den Anruf.";
 
   function render() {
@@ -34,9 +34,10 @@
         im Stack <span class="mono">VM_HOST_IP</span> und <span class="mono">VM_AMI_SECRET</span> setzen.</div></div>`;
       return;
     }
-    const st = R.router, s = R.settings, rc = R.recorder;
+    const A = !!R.anlage;      // Betrieb ohne CME: Leitungen statt Router
+    const st = R.router || { peers: [] }, s = R.settings, rc = R.recorder;
     $("#c-rec").textContent = R.recordings.length ? `(${R.recordings.length})` : "";
-    $("#rec-version").textContent = rc.online ? `cme-recorder ${rc.version}` : "";
+    $("#rec-version").textContent = rc.online && rc.version ? `cme-recorder ${rc.version}` : "";
     const active = (rc.active || []).length;
     const tabN = document.getElementById("n-recording");
     if (tabN) tabN.innerHTML = active ? ` ${badge("bad", "● läuft")}` : "";
@@ -46,55 +47,41 @@
       <div class="body">
         <div class="actions" style="flex-wrap:wrap;gap:6px;margin-bottom:10px">
           ${rc.online ? badge("ok", `Recorder läuft${active ? ` · ${active} Gespräch${active > 1 ? "e" : ""} aktiv` : ""}`) : badge("bad", "Recorder nicht erreichbar")}
-          ${st.configured ? badge("ok", `Router: Aufzeichnung an Dial-Peer ${recPeers.map(p => p.tag).join(", ") || "–"}`) : badge("warn", "Router noch nicht eingerichtet")}
+          ${A ? (s.leitungen?.length ? badge("ok", `${s.leitungen.length} Leitung${s.leitungen.length > 1 ? "en" : ""} gewählt`) : badge("warn", "Keine Leitung gewählt"))
+            : st.configured ? badge("ok", `Router: Aufzeichnung an Dial-Peer ${recPeers.map(p => p.tag).join(", ") || "–"}`) : badge("warn", "Router noch nicht eingerichtet")}
           ${s.enabled ? "" : badge("warn", "pausiert")}
           ${s.notice ? (R.notice.exists ? badge("ok", "Ansage vorhanden") : badge("warn", "Ansage fehlt")) : badge("neutral", "ohne Ansage")}
         </div>
-        ${rc.online ? "" : `<div class="hint">Der Container <b>cme-recorder</b> meldet sich nicht. Er braucht auf dem Docker-Host
-          UDP/TCP ${R.host_ip}:5070 und UDP 10100–10139 (im Stack enthalten, nach dem Update neu deployen).</div>`}
+        ${rc.online ? "" : (A ? `<div class="hint">Der Recorder meldet sich nicht. Gespräche werden dann zwar aufgenommen, aber erst ausgewertet,
+          wenn er wieder läuft.</div>` : `<div class="hint">Der Container <b>cme-recorder</b> meldet sich nicht. Er braucht auf dem Docker-Host
+          UDP/TCP ${R.host_ip}:5070 und UDP 10100–10139 (im Stack enthalten, nach dem Update neu deployen).</div>`)}
         ${R.router_error ? `<div class="msg bad" style="display:block">${esc(R.router_error)}</div>` : ""}
-        <div class="hint">Der Router kopiert die Sprache der Gespräche über die gewählten Dial-Peers zum Provider (SIPREC) und schickt
+        ${A ? `<div class="hint">Asterisk zeichnet die Gespräche über die gewählten Leitungen auf. Aufgezeichnet werden eingehende und ausgehende
+          Gespräche nach draußen sowie Konferenzräume mit dem Häkchen „Aufzeichnen“ (Tab Anlage); interne Gespräche und Notrufe nie.
+          Jede Aufnahme ist Stereo: links die interne Seite, rechts die Gegenseite.
+          <br><b>Rechtlich:</b> Gespräche dürfen nur mit Einwilligung aller Beteiligten aufgezeichnet werden (§ 201 StGB).</div>` : `<div class="hint">Der Router kopiert die Sprache der Gespräche über die gewählten Dial-Peers zum Provider (SIPREC) und schickt
           sie an den Recorder. Aufgezeichnet werden damit alle externen Gespräche, interne Gespräche und Anrufe an Voicemail/IVR nicht.
           Jede Aufnahme ist Stereo: links die interne Seite, rechts die Gegenseite.
-          <br><b>Rechtlich:</b> Gespräche dürfen nur mit Einwilligung aller Beteiligten aufgezeichnet werden (§ 201 StGB).</div>
+          <br><b>Rechtlich:</b> Gespräche dürfen nur mit Einwilligung aller Beteiligten aufgezeichnet werden (§ 201 StGB).</div>`}
       </div>
 
       ${activePart()}
 
-      ${h2("Einrichtung am Router")}
-      <div class="body">
-        <table><thead><tr><th></th><th>Dial-Peer</th><th>Beschreibung</th><th>Ziel / eingehend</th><th>Status</th></tr></thead><tbody>
-          ${st.peers.map(p => `<tr><td><input type="checkbox" name="rec-peer" value="${esc(p.tag)}"
-              ${p.recorded || (!st.configured && /sipgate|trunk|provider|telekom|easybell/i.test(`${p.desc} ${p.target}`)) ? "checked" : ""}></td>
-            <td class="mono">${esc(p.tag)}</td><td>${esc(p.desc) || '<span class="muted">–</span>'}</td>
-            <td class="mono">${esc(p.target || p.pattern || "")}${p.incoming ? `<br><span class="muted">${esc(p.incoming)}</span>` : ""}</td>
-            <td>${p.recorded ? badge("ok", "wird aufgezeichnet") : (p.media_class ? badge("neutral", `media-class ${p.media_class}`) : "")}</td></tr>`).join("")
-            || `<tr><td colspan="5" class="empty">Keine VoIP-Dial-Peers gefunden.</td></tr>`}
-        </tbody></table>
-        <div class="hint" style="margin-top:8px">Die Dial-Peers zum Provider auswählen (meist der sipgate-Trunk für eingehende und ausgehende Gespräche).
-          Die Seite legt an: einen Dial-Peer zum Recorder${st.rec_peer ? ` (${st.rec_peer})` : ""}, <span class="mono">media profile recorder</span> und
-          <span class="mono">media class … siprec</span>, einen Dial-Peer für Anrufe von Asterisk${st.ast_peer ? ` (${st.ast_peer})` : ""}
-          (damit Gespräche über Asterisk nicht doppelt aufgezeichnet werden)${s.notice ? ` und den Dial-Peer <span class="mono">${esc(s.prefix)}T</span> → Asterisk für die Ansage` : ""}.</div>
-        <div class="actions" style="margin-top:10px">
-          <button class="primary" id="rec-setup">${st.configured ? "Router-Einstellungen erneut setzen" : "Am Router einrichten"}</button>
-          ${st.configured ? `<button class="danger" id="rec-remove">Aufzeichnung am Router entfernen</button>` : ""}
-        </div>
-        <div class="msg" id="m-rec-router"></div>
-      </div>
-
+      ${A ? leitungenPart() : routerPart()}
       ${h2("Einstellungen")}
       <div class="body">
         <form id="f-recset">
           <div class="row">
-            <div><label class="check"><input type="checkbox" name="enabled" ${s.enabled ? "checked" : ""}> Aufzeichnen (aus = pausiert, der Router bleibt eingerichtet)</label>
+            <div><label class="check"><input type="checkbox" name="enabled" ${s.enabled ? "checked" : ""}> Aufzeichnen (aus = pausiert${A ? "" : ", der Router bleibt eingerichtet"})</label>
               <label style="margin-top:6px">Aufnahme je Gespräch</label>
               <select name="mode">
                 <option value="always" ${s.mode !== "demand" ? "selected" : ""}>immer – läuft ab Gesprächsbeginn, lässt sich ausschalten</option>
                 <option value="demand" ${s.mode === "demand" ? "selected" : ""}>nur auf Wunsch – startet aus, wird bei Bedarf eingeschaltet</option>
               </select>
               <label class="check" style="margin-top:6px"><input type="checkbox" name="transcript" ${s.transcript ? "checked" : ""}> Abschrift erstellen (Whisper, lokal)</label>
+              ${A ? `<div class="hint" style="margin:0 0 6px 24px">Ohne den Whisper-Dienst entsteht keine Abschrift; die Aufnahme selbst bleibt erhalten.</div>` : ""}
               <label class="check"><input type="checkbox" name="mail" ${s.mail ? "checked" : ""} ${R.mail_ready ? "" : "disabled"}> Aufnahme per E-Mail schicken
-                ${R.mail_ready ? "" : '<span class="muted">(VM_SMTP_USER fehlt)</span>'}</label></div>
+                ${R.mail_ready ? "" : '<span class="muted">(E-Mail-Versand nicht eingerichtet)</span>'}</label></div>
             <div class="row" style="margin:0">
               <div><label>Aufbewahren (Tage, 0 = immer)</label><input name="retention_days" type="number" min="0" max="3650" value="${esc(s.retention_days)}"></div>
               <div><label>Kürzer als (s) verwerfen</label><input name="min_secs" type="number" min="0" max="60" value="${esc(s.min_secs)}"></div>
@@ -120,7 +107,7 @@
           <label style="margin-top:14px">Ansage vor eingehenden Gesprächen</label>
           <div class="row">
             <div><label class="check"><input type="checkbox" name="notice" ${s.notice ? "checked" : ""}> Anrufer von außen hören vor dem Klingeln den Hinweis</label></div>
-            <div><label>Vorangestellte Nummer</label><input name="prefix" class="mono" value="${esc(s.prefix)}" pattern="[0-9]{2,6}"></div>
+            ${A ? "<div></div>" : `<div><label>Vorangestellte Nummer</label><input name="prefix" class="mono" value="${esc(s.prefix)}" pattern="[0-9]{2,6}"></div>`}
           </div>
           <div class="actions"><button class="primary" type="submit">Einstellungen speichern</button></div>
           <div class="msg" id="m-recset"></div>
@@ -154,6 +141,46 @@
     q.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => { query = q.value; load(true); }, 400); });
   }
 
+  // Mit CME: Einrichtung am Router (SIPREC)
+  function routerPart() {
+    const st = R.router, s = R.settings;
+    return `${h2("Einrichtung am Router")}
+      <div class="body">
+        <table><thead><tr><th></th><th>Dial-Peer</th><th>Beschreibung</th><th>Ziel / eingehend</th><th>Status</th></tr></thead><tbody>
+          ${st.peers.map(p => `<tr><td><input type="checkbox" name="rec-peer" value="${esc(p.tag)}"
+              ${p.recorded || (!st.configured && /sipgate|trunk|provider|telekom|easybell/i.test(`${p.desc} ${p.target}`)) ? "checked" : ""}></td>
+            <td class="mono">${esc(p.tag)}</td><td>${esc(p.desc) || '<span class="muted">–</span>'}</td>
+            <td class="mono">${esc(p.target || p.pattern || "")}${p.incoming ? `<br><span class="muted">${esc(p.incoming)}</span>` : ""}</td>
+            <td>${p.recorded ? badge("ok", "wird aufgezeichnet") : (p.media_class ? badge("neutral", `media-class ${p.media_class}`) : "")}</td></tr>`).join("")
+            || `<tr><td colspan="5" class="empty">Keine VoIP-Dial-Peers gefunden.</td></tr>`}
+        </tbody></table>
+        <div class="hint" style="margin-top:8px">Die Dial-Peers zum Provider auswählen (meist der sipgate-Trunk für eingehende und ausgehende Gespräche).
+          Die Seite legt an: einen Dial-Peer zum Recorder${st.rec_peer ? ` (${st.rec_peer})` : ""}, <span class="mono">media profile recorder</span> und
+          <span class="mono">media class … siprec</span>, einen Dial-Peer für Anrufe von Asterisk${st.ast_peer ? ` (${st.ast_peer})` : ""}
+          (damit Gespräche über Asterisk nicht doppelt aufgezeichnet werden)${s.notice ? ` und den Dial-Peer <span class="mono">${esc(s.prefix)}T</span> → Asterisk für die Ansage` : ""}.</div>
+        <div class="actions" style="margin-top:10px">
+          <button class="primary" id="rec-setup">${st.configured ? "Router-Einstellungen erneut setzen" : "Am Router einrichten"}</button>
+          ${st.configured ? `<button class="danger" id="rec-remove">Aufzeichnung am Router entfernen</button>` : ""}
+        </div>
+        <div class="msg" id="m-rec-router"></div>
+      </div>`;
+  }
+
+  // Ohne CME: Leitungen, die aufgezeichnet werden
+  function leitungenPart() {
+    const l = R.leitungen || [];
+    return `${h2("Leitungen")}
+      <div class="body">
+        <table><thead><tr><th></th><th>Leitung</th></tr></thead><tbody>
+          ${l.map(x => `<tr><td><input type="checkbox" name="rec-leitung" value="${esc(x.id)}" ${x.aktiv ? "checked" : ""}></td>
+            <td>${esc(x.name)}</td></tr>`).join("") || `<tr><td colspan="2" class="empty">Noch keine Leitung angelegt (Tab Anlage).</td></tr>`}
+        </tbody></table>
+        <div class="hint" style="margin-top:8px">Gewählt wird, über welche Leitungen Gespräche aufgezeichnet werden. Die Auswahl gilt mit „Einstellungen speichern“.</div>
+      </div>
+
+      `;
+  }
+
   // Laufende Gespraeche: Aufnahme ein-/ausschalten
   function activePart() {
     const list = R.active || [];
@@ -168,19 +195,20 @@
             ${a.recording ? "Aufnahme stoppen" : "Aufnahme starten"}</button></td></tr>`).join("")}
       </tbody></table>
       <div class="body" style="padding-top:6px"><div class="hint">Ausgeschaltete Abschnitte werden in der Aufnahme zu Stille.
-        Am Telefon geht das auch: Taste <b>Dienste</b> → „Aufnahme … ein/aus“ (Telefondienst wie bei der Visual Voicemail).</div></div>`;
+        ${R.anlage ? "" : "Am Telefon geht das auch: Taste <b>Dienste</b> → „Aufnahme … ein/aus“ (Telefondienst wie bei der Visual Voicemail)."}</div></div>`;
   }
 
   function noticePart() {
     const s = R.settings, t = s.notice_tts || {}, p = esc(s.prefix);
     return `${h2("Ansage")}
       <div class="body">
-        <div class="hint"><b>So funktioniert es:</b> Die Seite stellt die aufgezeichneten eingehenden Dial-Peers auf eine Kopie ihres
+        ${R.anlage ? `<div class="hint"><b>So funktioniert es:</b> Eingehende Anrufe von draußen hören vor dem Klingeln den Hinweis. Die Ansage ist ein Text,
+          den die Anlage vorliest; ein eigenes Hochladen gibt es hier nicht. Ohne Ansage gehen Anrufe ohne Hinweis durch.</div>` : `<div class="hint"><b>So funktioniert es:</b> Die Seite stellt die aufgezeichneten eingehenden Dial-Peers auf eine Kopie ihres
           Übersetzungsprofils um (<span class="mono">&lt;profil&gt;-rec</span>), die vor die Zielnummer <span class="mono">${p}</span> setzt.
           Der Router gibt den Anruf dann an Asterisk, das spielt die Ansage (ohne den Anruf anzunehmen) und verbindet zur Nummer dahinter.
           Faxe gehen ohne Ansage durch. Ändert sich die Originalregel, wird die Kopie automatisch nachgezogen; ohne Ansage oder beim
           Entfernen der Aufzeichnung bekommen die Dial-Peers ihr ursprüngliches Profil zurück.
-          ${R.notice_sync && R.notice_sync.ok === false ? `<br>${badge("bad", "Abgleich fehlgeschlagen")} ${esc(R.notice_sync.error || "")}` : ""}</div>
+          ${R.notice_sync && R.notice_sync.ok === false ? `<br>${badge("bad", "Abgleich fehlgeschlagen")} ${esc(R.notice_sync.error || "")}` : ""}</div>`}
         <div class="actions" style="margin:10px 0">${R.notice.exists ? `<button type="button" class="small" id="rec-notice-play">▶ Aktuelle Ansage anhören</button>
           <button type="button" class="small danger" id="rec-notice-del">Ansage löschen</button>` : '<span class="muted">Noch keine Ansage – Anrufe gehen ohne Hinweis durch.</span>'}</div>
         ${R.tts?.available ? `<form id="f-rec-tts">
@@ -196,11 +224,11 @@
             <button type="submit" class="primary" id="rec-tts-save">Als Ansage speichern</button></div>
           <div class="msg" id="m-rec-tts"></div>
         </form>` : ""}
-        <form id="f-rec-notice" style="margin-top:12px">
+        ${R.anlage ? "" : `<form id="f-rec-notice" style="margin-top:12px">
           <div class="row"><div><label>… oder eigene Aufnahme hochladen</label><input type="file" name="file" accept="audio/*" required></div><div></div></div>
           <div class="actions"><button type="submit">Hochladen</button></div>
           <div class="msg" id="m-rec-notice"></div>
-        </form>
+        </form>`}
       </div>`;
   }
 
@@ -229,7 +257,9 @@
       f.querySelectorAll("input[name^='email:']").forEach(i => { if (i.value.trim()) emails[i.name.slice(6)] = i.value.trim(); });
       const body = { enabled: f.enabled.checked, transcript: f.transcript.checked, mail: f.mail.checked,
                      retention_days: f.retention_days.value, min_secs: f.min_secs.value, emails, mode: f.mode.value,
-                     default_email: f.default_email.value, notice: f.notice.checked, prefix: f.prefix.value };
+                     default_email: f.default_email.value, notice: f.notice.checked };
+      if (R.anlage) body.leitungen = [...card.querySelectorAll("input[name=rec-leitung]:checked")].map(i => Number(i.value));
+      else body.prefix = f.prefix.value;
       const j = await api("/api/recording/settings", { method: "PUT", body: JSON.stringify(body) });
       if (!j.ok) { showMsg($("#m-recset"), false, j.error || "Fehler"); return; }
       await load();
@@ -306,7 +336,8 @@
       const f = $("#f-rec-tts"), m = $("#m-rec-tts");
       t.disabled = true; showMsg(m, true, "Wird gesprochen …");
       try {
-        const r = await fetch("/api/vmapps/tts/preview", { method: "POST", headers: { "Content-Type": "application/json" },
+        // ohne CME gibt es vmapps nicht, die Sprachausgabe der Anlage nimmt denselben Inhalt
+        const r = await fetch(R.anlage ? "/api/anlage/sprache/probe" : "/api/vmapps/tts/preview", { method: "POST", headers: { "Content-Type": "application/json" },
                                                            body: JSON.stringify(ttsBody(f)) });
         if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || `HTTP ${r.status}`); }
         play(URL.createObjectURL(await r.blob()));

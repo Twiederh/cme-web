@@ -32,6 +32,11 @@ check(a[-1] == "run" and a.count("--domains") == 2 and "--dns.resolvers" in a an
 check(A.lego_args("/d", "x@example.de", "allinkl", ["a.example.de"], "", False, True)[-4:] == ["renew", "--days", "30", "--no-random-sleep"],
       "Aufruf renew")
 
+a = A.lego_args("/d", "x@example.de", "allinkl", ["a.example.de"], "", False, False, 90)
+check(a[a.index("--dns.propagation-wait") + 1] == "90s" and a[-1] == "run", "Wartezeit vor der Prüfung")
+check("--dns.propagation-wait" not in A.lego_args("/d", "x@example.de", "allinkl", ["a.example.de"], "", False, False, 0),
+      "0 = lego prüft selbst")
+
 # Ablauf mit Attrappe: lego schreibt Zertifikat und Schlüssel, cme-web legt sie für Kamailio ab
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -48,31 +53,34 @@ c = (x509.CertificateBuilder().subject_name(n).issuer_name(n).public_key(k.publi
 (d / "src.key").write_bytes(k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
 lego = d / "lego"
 lego.write_text(f"""#!/bin/sh
+ALLE="$*"
 # Attrappe: Pfad aus --path, Geheimnis im Protokoll
 while [ $# -gt 0 ]; do [ "$1" = --path ] && P=$2; shift; done
+echo "$ALLE" > {d}/aufruf
 echo "login $ALL_INKL_PASSWORD"
 mkdir -p "$P/certificates" && cp {d}/src.crt "$P/certificates/sip-gw.example.de.crt" && cp {d}/src.key "$P/certificates/sip-gw.example.de.key"
 """)
 os.chmod(lego, 0o755)
 A.LEGO = str(lego)
 import flask
-app = flask.Flask()
+from db import open_db
+app = flask.Flask("test_acme")
 cfg, data = d / "cfg", d / "data"
 cfg.mkdir(); data.mkdir()
 A.register(app, True, cfg, data)
-r = flask.request
-r._json = {"domains": "sip-gw.example.de, example.net", "provider": "allinkl", "email": "x@example.de",
+web = app.test_client()
+body = {"domains": "sip-gw.example.de, example.net", "provider": "allinkl", "email": "x@example.de",
            "env": "ALL_INKL_LOGIN=w123\nALL_INKL_PASSWORD=geheim99", "resolver": "1.1.1.1:53"}
-check(app.routes[("POST", "/api/acme")]()["ok"], "gespeichert")
-check(oct((cfg / "cme-acme.json").stat().st_mode)[-3:] == "600", "Einstellungen nur für cme-web lesbar")
-st = app.routes[("GET", "/api/acme")]()
+check(web.post("/api/acme", json=body).get_json()["ok"], "gespeichert")
+check(oct((cfg / "cme-web.db").stat().st_mode)[-3:] == "600", "Einstellungen nur für cme-web lesbar")
+st = web.get("/api/acme").get_json()
 check("geheim99" not in json.dumps(st) and "ALL_INKL_PASSWORD=" + A.MASK in st["settings"]["env"], "Passwort nicht in der Oberfläche")
-r._json = {**r._json, "env": "ALL_INKL_LOGIN=w123\nALL_INKL_PASSWORD=" + A.MASK}
-app.routes[("POST", "/api/acme")]()
-check(json.loads((cfg / "cme-acme.json").read_text())["env"]["ALL_INKL_PASSWORD"] == "geheim99", "Passwort bleibt beim Speichern")
-app.routes[("POST", "/api/acme/issue")]()
+body = {**body, "env": "ALL_INKL_LOGIN=w123\nALL_INKL_PASSWORD=" + A.MASK}
+web.post("/api/acme", json=body)
+check(open_db(cfg).get("cme-acme", {})["env"]["ALL_INKL_PASSWORD"] == "geheim99", "Passwort bleibt beim Speichern")
+web.post("/api/acme/issue")
 for _ in range(50):
-    st = app.routes[("GET", "/api/acme")]()
+    st = web.get("/api/acme").get_json()
     if not st["state"]["running"]:
         break
     time.sleep(0.1)
@@ -81,4 +89,12 @@ check("geheim99" not in st["state"]["log"] and A.MASK in st["state"]["log"], "Pa
 check((data / "tls" / "cert.pem").read_bytes() == (d / "src.crt").read_bytes()
       and oct((data / "tls" / "key.pem").stat().st_mode)[-3:] == "600", "für Kamailio abgelegt")
 check(st["cert"]["names"] == ["sip-gw.example.de", "example.net"] and 88 <= st["cert"]["days"] <= 90, "Zertifikat erkannt")
+check(st["settings"]["wait"] == 120 and "--dns.propagation-wait 120s" in (d / "aufruf").read_text(),
+      "ohne Angabe 120 s, auch bei Einstellungen von früher")
+for falsch in ("x", -1, 901, 1.5, True):
+    check(web.post("/api/acme", json={**body, "wait": falsch}).status_code == 400, f"Wartezeit abgelehnt: {falsch!r}")
+web.post("/api/acme", json={**body, "wait": "300"})
+check(web.get("/api/acme").get_json()["settings"]["wait"] == 300, "Wartezeit gespeichert")
+web.post("/api/acme", json=body)
+check(web.get("/api/acme").get_json()["settings"]["wait"] == 300, "ohne Angabe bleibt die Wartezeit")
 print("alles ok")

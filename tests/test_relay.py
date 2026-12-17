@@ -41,6 +41,13 @@ async def main():
     await runner.cleanup(); srv.close()
 asyncio.run(main())
 
+# Anzeigename von Kamailio: hexadezimal, mit Anführungszeichen, wie er im From steht
+for roh, soll in (('"Küche"', "Küche"), ('"Thomas Müller "', "Thomas Müller"), ("Keller", "Keller"), ("", ""),
+                  (r'"Haus \"Süd\" C:\\x"', r'Haus "Süd" C:\x'), ('"', '"')):
+    ist = relay.anrufername(roh.encode().hex())
+    assert ist == soll, (roh, ist)
+assert relay.anrufername("keinhex") == "" and relay.anrufername("ff22") == '\ufffd"'
+
 # VoIP-Push wie Flexisip: liblinphone sucht "call-id" und "uuid" in "aps"
 pl = relay.voip_payload({"call-id": "92BB@192.168.11.4", "from-uri": "sip:0179@192.168.11.4", "display-name": "Thomas",
                          "uuid": '"<urn:uuid:5b007447>"'})

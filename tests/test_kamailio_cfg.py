@@ -1,0 +1,339 @@
+"""Kamailio-Vorlage: Betrieb mit der CME unverändert, Betrieb ohne CME mit den nötigen Sperren."""
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+NEU = (ROOT / "kamailio/kamailio.cfg.template").read_text()
+VORHER = (ROOT / "tests/daten/kamailio-vorher.cfg").read_text()
+
+
+def auswerten(text: str, gesetzt: set) -> list:
+    """#!ifdef/#!ifndef/#!else/#!endif wie Kamailio auswerten; Ergebnis ohne Kommentare und Leerzeilen"""
+    out, stapel = [], []
+    for zeile in text.splitlines():
+        z = zeile.strip()
+        if m := re.match(r"#!(ifdef|ifndef)\s+(\w+)", z):
+            stapel.append((m.group(2) in gesetzt) == (m.group(1) == "ifdef"))
+        elif z.startswith("#!else"):
+            stapel[-1] = not stapel[-1]
+        elif z.startswith("#!endif"):
+            stapel.pop()
+        elif all(stapel) and z and not z.startswith("#"):
+            out.append(re.sub(r"\s+# .*", "", z))
+    assert not stapel, "#!endif fehlt"
+    return out
+
+
+def routen(zeilen: list) -> dict:
+    out, name = {}, ""
+    for z in zeilen:
+        if m := re.match(r"(\w*route(?:\[[\w:]+\])?) \{", z):
+            name = m.group(1)
+            out[name] = []
+        elif name:
+            out[name].append(z)
+    return out
+
+
+# --- Betrieb mit der CME: genau die Vorlage wie vorher ---
+for gesetzt in (set(), {"WITH_EXT"}):
+    assert auswerten(NEU, gesetzt) == auswerten(VORHER, gesetzt), f"CME-Betrieb geändert: {gesetzt}"
+
+# --- Betrieb ohne CME ---
+for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}):
+    zeilen = auswerten(NEU, gesetzt)
+    text, r = "\n".join(zeilen), routen(zeilen)
+    app, dlg, cme = (r[f"route[{n}]"] for n in ("FROM_APP", "WITHINDLG", "FROM_CME"))
+
+    assert '"own=>' in text and '"adr=>' in text
+    assert 'change_reply_status("100"' not in text, "180 wird unterdrückt (S14)"
+    assert "Remote-Party-ID: <sip:$fU@" not in text and "Remote-Party-ID: <sip:$tU@" not in text
+
+    # Identität der Geräte: nie übernehmen, auch nicht in Folgeanfragen (S13)
+    weg = r["route[GERAET_HDR]"]
+    for h in ("P-Asserted-Identity", "P-Preferred-Identity", "Remote-Party-ID", "Diversion", "X-CME-Geraet"):
+        assert f'remove_hf("{h}");' in weg, h
+    assert "route(GERAET_HDR);" in app and "route(GERAET_HDR);" in dlg
+    for name, inhalt in r.items():
+        for i, z in enumerate(inhalt):
+            if z.startswith('append_hf("X-CME-Geraet'):
+                davor = inhalt[:i]
+                assert 'remove_hf("X-CME-Geraet");' in davor or "route(GERAET_HDR);" in davor, name
+
+    # Übernehmen nur bei eigener Nummer (S6): vor dem Weiterleiten geprüft
+    assert app.index("route(NUR_EIGENE);") < app.index("route(RELAY);")
+    assert "route(REFER_PRUEFEN);" in dlg
+    assert "$sht(own=>$ci) = $fU;" in app and "$sht(own=>$ci) = $rU;" in cme
+
+    # Knopf „Voicemail“ (302): für alle Geräte, auch geweckte, die noch nicht angemeldet sind
+    antwort = "\n".join(r["onreply_route[TO_APP]"])
+    assert 'change_reply_status("603", "Decline");' in antwort
+    assert antwort.count("route(PUSH_CANCEL);") == 2
+
+    # Push (B4): cme-enc der App geht an den Relay, nur im Weckruf, nicht im Abbruch-Push
+    assert 'if ($(var(addr){uri.param,cme-enc}) == "1") { $var(url) = $var(url) + "&enc=1"; }' in r["route[PUSH]"]
+    assert not any('"&enc=" +' in z for z in r["route[PUSH]"])     # nie der rohe Wert der App
+    assert not any("&enc=" in z for z in r["route[PUSH_CANCEL]"])
+
+    # Konferenzen von draußen und Rückruf über das *9-Kürzel gibt es ohne CME nicht: zuerst die Ablehnung
+    for n in ("FROM_EXT_CONF", "CME_TO_EXT") if "WITH_EXT" in gesetzt else ():
+        assert r[f"route[{n}]"][0].startswith('sl_send_reply("403"'), n
+        assert r[f"route[{n}]"][1] == "exit;", n
+
+    # GERAET_HDR entfernt auch die Kopfzeilen für Adressen (nur Kamailio setzt sie, Review-Fokus 1)
+    for h in ("X-CME-Ziel", "X-CME-Adresse"):
+        assert f'remove_hf("{h}");' in weg, h
+    # Asterisk -> Gerät: Adresse des Anrufers draußen als From für die Apps, Kopfzeile nicht weitergeben
+    assert 'remove_hf("X-CME-Adresse");' in cme
+    i = cme.index('remove_hf("X-CME-Adresse");')
+    assert any(z.startswith("uac_replace_from(") for z in cme[i:]), "From aus X-CME-Adresse"
+    # das Gerät setzt X-CME-Geraet erst nach der Entscheidung „nach draußen“: geht nie hinaus
+    assert app.index('append_hf("X-CME-Geraet: $var(geraet)\\r\\n");') > max(
+        j for j, z in enumerate(app) if "route(TO_EXT_OUT);" in z) if "WITH_EXT" in gesetzt else True
+
+    # SIP-Adressen von draußen und nach draußen (WITH_EXT): über Asterisk bzw. direkt hinaus
+    if "WITH_EXT" in gesetzt:
+        aus = r["route[FROM_OUTSIDE]"]
+        ext = r["route[FROM_EXT]"]
+        out = r["route[TO_EXT_OUT]"]
+        for inhalt, n in ((ext, "FROM_EXT"), (out, "TO_EXT_OUT")):
+            assert not inhalt[0].startswith('sl_send_reply("403"'), n
+            assert not any("Adressen von draussen sind abgeschaltet" in z for z in inhalt), n
+        # FROM_OUTSIDE: Kopfzeilen des Anrufers weg, bevor es zu Asterisk geht
+        g = aus.index("route(GERAET_HDR);")
+        assert g < aus.index("route(FROM_EXT);")
+        assert g > max(j for j, z in enumerate(aus) if z == "route(DOMAIN_PRUEFEN);"), "erst die Domain"
+        # FROM_EXT: feste Extension adresse bei Asterisk, Ziel und Adresse in Kopfzeilen
+        text_ext = "\n".join(ext)
+        assert '$ru = "sip:adresse@${CME_IP}:${CME_PORT}";' in ext
+        assert any(z.startswith('append_hf("X-CME-Ziel: ') for z in ext)
+        assert any(z.startswith('append_hf("X-CME-Adresse: ') for z in ext)
+        assert '$du = "sip:${CME_IP}:${CME_PORT};transport=udp";' in ext
+        assert 't_on_failure("FROM_APP");' in ext and "route(RELAY);" in ext
+        assert "direction=ext direction=int" in text_ext
+        assert "remove_hf(\"Replaces\");" in ext and "record_route();" in ext
+        # Ziel nur Ziffern, Adresse nur aus harmlosen Zeichen (wird zum From für die Apps)
+        assert '$var(num) =~ "^[0-9]+$"' in text_ext
+        # kein *9-Kürzel und kein XN: ohne CME
+        for n in ("FROM_EXT", "FROM_CME", "FROM_APP"):
+            assert not any("XN:" in z or '"*9"' in z or "\\*9" in z or "*9" in z for z in r[f"route[{n}]"]), n
+        # nach draußen: interne Kopfzeilen weg, sonst wie mit CME (Domain-Prüfung, Absender, TLS)
+        for h in ("X-CME-Geraet", "X-CME-Ziel", "X-CME-Adresse", "Diversion"):
+            assert f'remove_hf("{h}");' in out, h
+        assert out.index("route(DOMAIN_PRUEFEN);") < out.index("route(EXT_OUT_ID);") < out.index("route(RELAY);")
+        # Anrufer draußen (Adresse) darf nicht verbinden (REFER): Asterisk wählte sonst für das Gerät neu
+        assert any("is_method(\"REFER\") && $var(extsock)" in z for z in dlg)
+        # … auch nicht die Gegenstelle eines Anrufs NACH draußen (ext 3, Absender nicht die App in xo): sonst wählte
+        # ein Tischtelefon, das Blind Transfer befolgt, mit eigenen Rechten (Leitungen, 110). Vor REFER_PRUEFEN.
+        sperre = [z + " " + dlg[i + 1] for i, z in enumerate(dlg) if z.startswith('if (is_method("REFER") && $var(extsock)')]
+        assert len(sperre) == 1, sperre
+        assert "$sht(ext=>$ci) != 3)" not in sperre[0], sperre[0]
+        assert "$var(gip) != $sht(xo=>$ci)" in sperre[0], sperre[0]
+        assert min(i for i, z in enumerate(dlg) if z.startswith('if (is_method("REFER") && $var(extsock)')) < dlg.index(
+            "route(REFER_PRUEFEN);")
+        # Adressanruf von draußen klingelt so lange wie intern (Asterisk bestimmt die Klingeldauer), nicht 30 s
+        assert "t_set_fr(125000, 5000);" in ext and ext.index("t_set_fr(125000, 5000);") < ext.index("route(RELAY);")
+        # eigene Domain mit Punkt am Ende (anna@anlage.test.) geht nicht hinaus: 404 vor der Domain-Regel
+        assert 'sl_send_reply("404", "Nicht gefunden");' in out
+        assert out.index('sl_send_reply("404", "Nicht gefunden");') < out.index("route(DOMAIN_PRUEFEN);")
+
+# --- Domain-Regeln (alle Betriebsarten mit Zugang von außen) ---
+for gesetzt in ({"WITH_EXT"}, {"WITH_ASTERISK", "WITH_EXT"}, set(), {"WITH_ASTERISK"}):
+    zeilen = auswerten(NEU, gesetzt | {"WITH_EXT"})
+    r = routen(zeilen)
+    pr = r["route[DOMAIN_PRUEFEN]"]
+    assert "route(F2B);" not in pr
+    text = "\n".join(pr)
+    assert '$var(dok) = 1;' in text and '$sht(alias=>@m) == $null' in text
+    assert "{s.tolower}" in text and "{re.subst,/\\.$//}" in text, "Eingabe normalisieren"
+    assert '"${PUBLIC_DOMAIN}"' in text and '"${EXT_NAME}"' in text and '"@d="' in text, "eigene Domains"
+    assert '"@x="' in text and '"@x=*."' in text and text.count("while (") == 1
+
+    def pruefe(route, vor, domain):
+        inhalt = r[f"route[{route}]"]
+        aufrufe = [i for i, z in enumerate(inhalt) if z == "route(DOMAIN_PRUEFEN);"]
+        assert aufrufe, route
+        for i in aufrufe:
+            assert inhalt[i - 1] == f"$var(pdom) = {domain};", (route, inhalt[i - 1])
+            assert inhalt[i + 1] == "if ($var(dok) == 0) {", route
+            block = inhalt[i + 1:inhalt.index("}", i + 1)]
+            assert 'sl_send_reply("403", "Domain nicht erlaubt");' in block and "exit;" in block, route
+            assert "route(F2B);" not in block, route
+            assert not any("$fU" in z or "$rU" in z or "$fu" in z or "$ru" in z for z in block), "nur die Domain"
+        for v in vor:
+            for j, z in enumerate(inhalt):
+                if z == v:
+                    assert any(i < j for i in aufrufe), (route, v)
+        return aufrufe
+
+    pruefe("FROM_OUTSIDE", ("route(FROM_EXT);", "route(FROM_EXT_CONF);"), "$fd")
+    pruefe("TO_EXT_OUT", ("route(EXT_OUT_ID);",), "$rd")
+    if "WITH_ASTERISK" not in gesetzt:
+        cte = r["route[CME_TO_EXT]"]
+        a = pruefe("CME_TO_EXT", ("route(EXT_OUT_ID);", "route(RELAY);", "record_route();"),
+                   "$(var(to){s.select,1,@})")
+        assert cte.index("$var(to) = $sht(xn=>$var(tk));") < a[0]
+
+# entrypoint.sh schaltet um
+sh = (ROOT / "kamailio/entrypoint.sh").read_text()
+assert "#!define WITH_ASTERISK" in sh
+# Domains als Makros klein (M3), SIP_DOMAIN (Realm) wie gesetzt; Kleinbuchstaben ergeben dieselbe Datei wie vorher
+assert '${PUBLIC_DOMAIN_K:-invalid}' in sh and '${EXT_NAME_K:-invalid}' in sh and '"s|\\${SIP_DOMAIN}|${SIP_DOMAIN}|g"' in sh
+import subprocess
+klein = subprocess.run(["sh", "-c", 'printf %s "$1" | tr "A-Z" "a-z"', "-", "Sip-GW.Example.DE"], capture_output=True, text=True)
+assert klein.stdout == "sip-gw.example.de", klein.stdout
+
+# --- Standorte (STANDORTE=1, nur ohne CME): entrypoint.sh erzeugt die Datei, ohne Kamailio zu starten ---
+import os
+import sys
+import tempfile
+
+TMP = Path(tempfile.mkdtemp())
+(TMP / "bin").mkdir()
+# Attrappe für "ip": meldet ADRESSE (Standard 10.99.0.1) an cme-wg nur, wenn ADRESSE_DA=1
+(TMP / "bin/ip").write_text('#!/bin/sh\n[ "$ADRESSE_DA" = 1 ] && echo "9: cme-wg    inet ${ADRESSE:-10.99.0.1}/24 scope global cme-wg"\nexit 0\n')
+(TMP / "bin/ip").chmod(0o755)
+
+
+def erzeugen(**env) -> str:
+    umg = {"PATH": f"{TMP}/bin:" + os.environ["PATH"], "HOST_IP": "172.30.78.20", "CME_IP": "172.30.78.10",
+           "KAMAILIO_VORLAGE": str(ROOT / "kamailio/kamailio.cfg.template"), "KAMAILIO_DATA": str(TMP / "data"),
+           "WG_WARTEN": "1", **env}
+    r = subprocess.run(["sh", str(ROOT / "kamailio/entrypoint.sh"), "erzeugen"], env=umg, capture_output=True, text=True)
+    assert r.returncode == 0, (env, r.stdout, r.stderr)
+    return Path("/run/kamailio/kamailio.cfg").read_text()
+
+
+mit = erzeugen(ANLAGE="asterisk", STANDORTE="1", WG_NETZ="10.99.0", ADRESSE_DA="1")
+assert "listen=tcp:10.99.0.1:5060" in mit and "#!define WITH_STANDORTE" in mit
+assert "${" not in mit
+assert "10\\.99\\.0\\." in mit, "Tunnelnetz als regulärer Ausdruck"
+ohne = erzeugen(ANLAGE="asterisk", ADRESSE_DA="1")
+assert "listen=tcp:10.99.0.1:5060" not in ohne and "#!define WITH_STANDORTE" not in ohne
+assert "#!define WITH_ASTERISK" in ohne
+# mit CME nie, auch mit STANDORTE=1
+cme = erzeugen(ANLAGE="cme", STANDORTE="1", ADRESSE_DA="1")
+assert "#!define WITH_STANDORTE" not in cme and "listen=tcp:10.99.0.1" not in cme
+assert "#!define WITH_ASTERISK" not in cme
+# server_id je Start zufällig (rtpengine-Cookie), nur ohne CME
+ids = [re.search(r"^server_id=([0-9]+)$", erzeugen(ANLAGE="asterisk", ADRESSE_DA="1"), re.M) for _ in range(2)]
+assert all(ids) and ids[0].group(1) != ids[1].group(1), ids
+assert "server_id" not in cme
+# Adresse kommt nicht (wg läuft nicht): ohne Standorte starten, nicht hängen bleiben
+spaet = erzeugen(ANLAGE="asterisk", STANDORTE="1", ADRESSE_DA="0")
+assert "#!define WITH_STANDORTE" not in spaet and "listen=tcp:10.99.0.1:5060" not in spaet
+# anderes Netz
+andere = erzeugen(ANLAGE="asterisk", STANDORTE="1", WG_NETZ="10.98.7", ADRESSE_DA="1", ADRESSE="10.98.7.1")
+assert "listen=tcp:10.98.7.1:5060" in andere and "#!define WITH_STANDORTE" in andere
+assert "10\\.98\\.7\\." in andere and "10.99.0" not in andere
+falsch = erzeugen(ANLAGE="asterisk", STANDORTE="1", WG_NETZ="10.98.7", ADRESSE_DA="1")   # nur 10.99.0.1 da
+assert "listen=tcp:10.98.7.1:5060" not in falsch and "#!define WITH_STANDORTE" not in falsch
+# ungültiges Netz: Abbruch
+r = subprocess.run(["sh", str(ROOT / "kamailio/entrypoint.sh"), "erzeugen"], capture_output=True, text=True,
+                   env={"PATH": os.environ["PATH"], "HOST_IP": "1.2.3.4", "CME_IP": "1.2.3.5", "ANLAGE": "asterisk",
+                        "STANDORTE": "1", "WG_NETZ": "10.99|0", "KAMAILIO_DATA": str(TMP / "data"),
+                        "KAMAILIO_VORLAGE": str(ROOT / "kamailio/kamailio.cfg.template")})
+assert r.returncode != 0 and "WG_NETZ" in r.stdout + r.stderr
+
+# Datei standorte (cme-web) -> htable standort (Schlüssel <id> -> wg_ip, ip=<wg_ip> -> id)
+(TMP / "standorte").write_text("2 10.99.0.2\n3 10.99.0.3\nkaputt\n4 10.99.0.4; x\n")
+r = subprocess.run([sys.executable, "-I", str(ROOT / "kamailio/passwd2htable.py"), "--standorte", str(TMP / "standorte"),
+                    str(TMP / "db")], capture_output=True, text=True)
+assert r.returncode == 0 and r.stdout.strip() == "changed", r
+tab = (TMP / "db/standort_wg").read_text().splitlines()
+assert tab[1:] == ["2:0:0:10.99.0.2:0", "3:0:0:10.99.0.3:0", "ip=10.99.0.2:0:0:2:0", "ip=10.99.0.3:0:0:3:0"], tab
+r = subprocess.run([sys.executable, "-I", str(ROOT / "kamailio/passwd2htable.py"), "--standorte", str(TMP / "fehlt"),
+                    str(TMP / "db")], capture_output=True, text=True)
+assert r.returncode == 0 and r.stdout.strip() == "changed" and (TMP / "db/standort_wg").read_text().count("\n") == 1
+
+# Vorlage mit Standorten: Geräteadresse, Path, Leitungen am Standort, Tunnel nie für fail2ban
+for gesetzt in ({"WITH_ASTERISK", "WITH_STANDORTE"}, {"WITH_ASTERISK", "WITH_STANDORTE", "WITH_EXT"}):
+    zeilen = auswerten(NEU, gesetzt)
+    text, r = "\n".join(zeilen), routen(zeilen)
+    haupt = r["request_route"]
+    # Geräteadresse ganz am Anfang, vor allem, was ein Gerät an der Adresse erkennt
+    i = haupt.index("route(GERAET_ADR);")
+    for z in ("route(AST_CONTACT);", "route(WITHINDLG);", "route(REGISTER);", "route(FROM_APP);"):
+        assert i < haupt.index(z), z
+    if "WITH_EXT" in gesetzt:
+        assert i < haupt.index("route(EXT_CHECK);")
+    ga = "\n".join(r["route[GERAET_ADR]"])
+    assert '$var(gadr) = $si + ":" + $sp;' in ga and "$var(gip) = $si;" in ga
+    assert '$Ri == "${WG_IP}"' in ga and "${WG_NETZ_RE}" in ga
+    assert 'remove_hf("X-CME-Quelle");' in ga and 'remove_hf("X-CME-Leitung");' in ga
+    assert 'sl_send_reply("403", "Standort unbekannt");' in ga
+    # Tunnel-Socket nur aus dem Tunnelnetz; Anfragen aus dem Tunnel ohne Quelle (außer Leitung, Dialog, ACK/CANCEL,
+    # OPTIONS an Kamailio) abgelehnt
+    assert '$Ri == "${WG_IP}" && !($si =~ "^${WG_NETZ_RE}[0-9]+$")' in ga and 'sl_send_reply("403", "Nur aus dem Tunnel");' in ga
+    assert '$var(quelle) != 1 && $var(leitung) == "" && !has_totag()' in ga and 'sl_send_reply("403", "Quelle fehlt");' in ga
+    # gleiche LAN-Adressen an zwei Standorten: Standort vor der Geräteadresse, Rohadresse getrennt
+    assert '$var(gadr) = "st" + $var(standort) + "/" + $var(qadr);' in ga
+    assert '$var(gip) = "st" + $var(standort) + "/" + $var(qip);' in ga
+    sel = "\n".join(r["route[SELBST]"])
+    assert "$var(za) = $var(zpre) + $var(za);" in sel
+    tz = r["route[TUNNEL_ZIEL]"]
+    assert tz.index('$var(zpre) = "";') < tz.index("if (!($(var(ziel){uri.host}) =~ \"^${WG_NETZ_RE}[0-9]+$\")) return;")
+    assert "route(ST_PRAEFIX);" in tz
+    sp = "\n".join(r["route[ST_PRAEFIX]"])
+    assert '$var(zpre) = "st" + $sht(standort=>$var(tk)) + "/";' in sp
+    assert "route(PATH_PRAEFIX);" in r["route[ANDERE]"] and "route(PATH_PRAEFIX);" in r["route[PUSH_CANCEL]"]
+    assert "route(PATH_PRAEFIX);" in r["route[PUSH]"]
+    assert any("$var(zpre) + $(var(addr){uri.host}) == $var(pc_keep)" in z for z in r["route[PUSH_CANCEL]"])
+    otp = "\n".join(r["onreply_route[TO_APP]"])
+    assert "$var(gip) = $var(zpre) + $(var(q){s.select,0,:});" in otp and "$var(gip) = $var(zpre) + $(ct{nameaddr.uri}{uri.host});" in otp
+    assert any("$var(za) = $var(zpre) + $(var(ziel){uri.host})" in z for z in r["branch_route[TO_TELEFON]"])
+    assert "$var(za) = $var(zpre) + $var(za);" in r["branch_route[TO_APP]"]
+    assert '$avp(RECEIVED) = "sip:" + $var(qadr);' in r["route[REGISTER]"]
+    # abgelehnte/abgebrochene Anrufe an Geräte: rtpengine-Sitzung freigeben (sonst laufen die Ports voll)
+    fa = r["failure_route[TO_APP]"]
+    assert fa.index("rtpengine_delete();") < fa.index("if (t_is_canceled()) {")
+    # alle Stellen aus Spec 5.1 mit der Geräteadresse
+    reg = r["route[REGISTER]"]
+    assert "$sht(adr=>$(au{s.tolower})) = $var(gadr);" in reg
+    assert "$sht(adr=>$(var(geraet){s.tolower})) = $var(gadr);" in r["route[FROM_APP]"]
+    assert any("X-CME-Source: \" + $var(qsrc)" in z for z in reg)
+    # cme-web zeigt Geräte am Standort mit Port (Adresse ohne Standort), alle anderen wie bisher nur mit IP
+    assert "$var(qsrc) = $var(qip);" in reg and "if ($var(quelle) == 1) $var(qsrc) = $var(qadr);" in reg
+    assert "$sht(halt=>$ci) = $var(gadr);" in r["route[WITHINDLG]"]
+    assert r["onreply_route[TO_APP]"].count("$var(pc_keep) = $var(gip);") == 2
+    assert not any("$si" in z and ("adr=>" in z or "halt=>" in z or "pc_keep" in z or "xo=>" in z)
+                   for n, inhalt in r.items() for z in inhalt if n != "route[CME_TO_EXT]"), "noch $si"
+    # Bereinigung: Tunneladressen nie als Gerät, gleiche private Adresse nur über denselben Weg
+    treg = "\n".join(reg)
+    assert '$var(qip) =~ "^(10\\.|192\\.168\\.' in treg and "ulc(r=>path)" in treg
+    # REGISTER: Path nur aus dem Tunnel, Quelle aus dem Tunnel Pflicht
+    assert 'modparam("registrar", "use_path", 1)' in text and 'modparam("registrar", "path_mode", 2)' in text
+    assert any('is_present_hf("Path")' in z for z in haupt + reg)
+    # Asterisk -> Leitung am Standort (Route-Parameter cme-st), Tunnel -> Leitung (line, X-CME-Leitung)
+    zst = "\n".join(r["route[ZU_STANDORT]"])
+    assert '$si != "${CME_IP}"' in zst and "cme-st" in zst and 'sl_send_reply("404", "Standort unbekannt");' in zst
+    assert 'force_send_socket(tcp:${WG_IP}:5060);' in zst and "direction=int direction=tunnel" in zst
+    assert ':5060;transport=tcp"' in zst
+    vsl = "\n".join(r["route[VON_STANDORT_LEITUNG]"])
+    assert '$du = "sip:${CME_IP}:${CME_PORT};transport=udp";' in vsl and "direction=tunnel direction=int" in vsl
+    assert haupt.index("route(ZU_STANDORT);") < haupt.index("route(REGISTER);")
+    assert haupt.index("route(VON_STANDORT_LEITUNG);") < haupt.index("route(REGISTER);")
+    # Geräte hinter einem Proxy: Medien über "tunnel", Socket des Tunnels, echte Adresse für SELBST/Hinweis
+    assert "direction=tunnel direction=int" in "\n".join(r["route[FROM_APP]"])
+    assert "direction=int direction=tunnel" in "\n".join(r["branch_route[TO_APP]"])
+    assert "route(TUNNEL_ZIEL);" in r["branch_route[TO_APP]"] and "route(TUNNEL_ZIEL);" in r["branch_route[TO_TELEFON]"]
+    assert any("force_send_socket(tcp:${WG_IP}:5060);" in z for z in r["route[WITHINDLG]"])
+    # fail2ban nie für den Tunnel
+    f2b = r["route[F2B]"]
+    assert f2b[0] == 'if ($si =~ "^${WG_NETZ_RE}[0-9]+$") return;', f2b[0]
+    if "WITH_EXT" in gesetzt:
+        ec = r["route[EXT_CHECK]"]
+        assert ec.index('if ($Ri == "${WG_IP}") return;') < ec.index("$var(extsock) = 1;")
+        assert "direction=tunnel direction=ext" in "\n".join(r["route[TO_EXT_OUT]"])
+    assert 'modparam("htable", "htable", "standort=>size=4;dbtable=standort_wg;")' in text
+
+# ohne Standorte (nur WITH_ASTERISK): kein Tunnel, aber line aus Anfragen an Asterisk immer entfernt (Leitungen
+# werden seit Task 2 am line-Parameter erkannt, sonst käme ein Gerät mit dem Token in den Kontext einer Leitung)
+for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}):
+    zeilen = auswerten(NEU, gesetzt)
+    text, r = "\n".join(zeilen), routen(zeilen)
+    assert "WG_" not in text and "tunnel" not in text and "X-CME-Quelle" not in text
+    ga = "\n".join(r["route[GERAET_ADR]"])
+    assert "{re.subst,/;line" in ga and 'sl_send_reply("403", "Parameter line nicht erlaubt");' in ga
+    assert r["request_route"].index("route(GERAET_ADR);") < r["request_route"].index("route(WITHINDLG);")
+print("ok")

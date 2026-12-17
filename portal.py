@@ -11,7 +11,7 @@ Zwei Rollen:
       - Gespraechsaufzeichnungen, an denen eine der eigenen Rufnummern beteiligt war (anhoeren, herunterladen)
 
 Welche Rufnummern (Durchwahlen, Faxnummern) zu welchem Benutzer gehoeren, legt der Administrator fest
-(Tab Benutzer). Ablage: <VM_CONFIG_DIR>/cme-users.json.
+(Tab Benutzer). Ablage: Datenbank (db.py, cme-users).
 
 Die Benutzerseite nutzt fuer Aktionen die vorhandenen API-Aufrufe; guard() laesst fuer Benutzer nur diese
 zu und prueft, dass Postfach, Fax oder Telefon zu den eigenen Rufnummern gehoert.
@@ -27,6 +27,8 @@ from pathlib import Path
 
 from flask import jsonify, redirect, request, send_file
 
+from db import open_db
+
 BASE = Path(__file__).resolve().parent
 RE_NUM = re.compile(r"^\+?[0-9*#]{1,32}$")
 
@@ -36,23 +38,17 @@ class PortalError(ValueError):
 
 
 def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
-    store = cfgdir / "cme-users.json"
+    db = open_db(cfgdir)
     lock = threading.Lock()
 
     def load() -> dict:
-        try:
-            d = json.loads(store.read_text())
-        except (FileNotFoundError, ValueError):
-            d = {}
+        d = db.get("cme-users", {})
         d.setdefault("users", {})
         d.setdefault("seen", {})
         return d
 
     def save(d: dict) -> None:
-        store.parent.mkdir(parents=True, exist_ok=True)
-        tmp = store.with_name("." + store.name + ".tmp")
-        tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False))
-        tmp.replace(store)
+        db.put("cme-users", d)
         # Adressen für Anrufe von draußen (phoneapp.write_sip_aliases) neu schreiben
         f = app.config.get("SIP_ALIASES")
         if f:
@@ -84,12 +80,18 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     def rec():
         return app.config.get("RECORDING") or {}
 
-    def my_boxes(nums: list[str]) -> set[str]:
+    def box_numbers(nums: list[str]) -> list[str]:
+        """Nummern mit Postfach, ohne CME auch die Gruppen des Benutzers (postfach.py)"""
         v = vm()
         if not v:
-            return set()
+            return []
+        if "boxes" in v:
+            return list(dict.fromkeys(b for n in nums for b in v["boxes"](n)))
         boxes = v["settings"]()["mailboxes"]
-        return {v["mbid"](n) for n in nums if n in boxes}
+        return [n for n in nums if n in boxes]
+
+    def my_boxes(nums: list[str]) -> set[str]:
+        return {vm()["mbid"](n) for n in box_numbers(nums)}
 
     def my_pools(nums: list[str]) -> list[dict]:
         try:
@@ -132,9 +134,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         return True
 
     RULES = [
-        ("GET", r"/api/voicemail/audio/(\d+)/[A-Za-z]+/msg\d{4}", chk_box),
-        ("DELETE", r"/api/voicemail/messages/(\d+)/[A-Za-z]+/msg\d{4}", chk_box),
-        ("POST", r"/api/voicemail/messages/(\d+)/[A-Za-z]+/msg\d{4}/move", chk_box),
+        ("GET", r"/api/voicemail/audio/(\d+)/[A-Za-z]+/(?:msg\d{4}|m\d+-[0-9a-f]+)", chk_box),
+        ("DELETE", r"/api/voicemail/messages/(\d+)/[A-Za-z]+/(?:msg\d{4}|m\d+-[0-9a-f]+)", chk_box),
+        ("POST", r"/api/voicemail/messages/(\d+)/[A-Za-z]+/(?:msg\d{4}|m\d+-[0-9a-f]+)/move", chk_box),
         ("GET", r"/api/vmapps/fax/files/([0-9A-Za-z._\-]{1,80})\.pdf", chk_fax_in),
         ("DELETE", r"/api/vmapps/fax/files/([0-9A-Za-z._\-]{1,80})", chk_fax_in),
         ("POST", r"/api/vmapps/fax/send", chk_fax_send),
@@ -225,7 +227,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         v = vm()
         dns = {}
         try:
-            dns = {n["number"]: n for n in v["numbers"]()} if v else {}
+            dns = {n["number"]: n for n in app.config["ANLAGE"].numbers()}
         except Exception as e:
             out["error"] = f"Router: {type(e).__name__}: {e}"
         f = fax()
@@ -236,12 +238,12 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             out["numbers"].append({"number": n, "name": name, "kind": kind})
         if v and v.get("enabled"):
             boxes = v["settings"]()["mailboxes"]
-            for n in nums:
-                if n in boxes:
-                    msgs = v["messages"](v["mbid"](n))
-                    out["voicemail"].append({"number": n, "id": v["mbid"](n), "name": (dns.get(n) or {}).get("name", ""),
-                                             "email": boxes[n].get("email", ""), "messages": msgs,
-                                             "new": sum(m["folder"] == "INBOX" for m in msgs)})
+            for n in box_numbers(nums):
+                msgs = v["messages"](v["mbid"](n))
+                name = v["name"](n) if "name" in v else (dns.get(n) or {}).get("name", "")
+                out["voicemail"].append({"number": n, "id": v["mbid"](n), "name": name,
+                                         "email": boxes[n].get("email", ""), "messages": msgs,
+                                         "new": sum(m["folder"] == "INBOX" for m in msgs)})
         if f and f.get("enabled"):
             mine = set(nums)
             out["fax"] = {"enabled": True,
@@ -268,9 +270,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     @app.get("/api/users")
     def users_get():
         d = load()
-        v, f = vm(), fax()
+        f = fax()
         try:
-            dns = [{"number": n["number"], "name": n["name"], "kind": "phone"} for n in (v["numbers"]() if v else [])]
+            dns = [{**n, "kind": "phone"} for n in app.config["ANLAGE"].numbers()]
         except Exception:
             dns = []
         faxes = [{"number": x["number"], "name": x.get("name", ""), "kind": "fax"} for x in (f["numbers"]() if f else [])]

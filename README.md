@@ -156,6 +156,100 @@ cp .env.example .env     # Werte eintragen
 docker compose up -d --build
 ```
 
+## Betrieb ohne CME
+
+cme-web kann auch ohne Cisco-Router arbeiten: Asterisk ist dann die Telefonanlage, Kamailio nimmt die Geräte an.
+Das ist ein eigener Stack, `docker-compose.anlage.yml`. Am Betrieb mit CME ändert er nichts.
+
+1. Neben `docker-compose.anlage.yml` eine Datei `.env` anlegen:
+
+| Variable | Bedeutung |
+|---|---|
+| `HOST_IP` | LAN-Adresse des Docker-Hosts |
+| `AMI_SECRET` | beliebiges langes Kennwort zwischen cme-web und Asterisk |
+| `CME_WEB_USER`, `CME_WEB_PASS` | Anmeldung an der Oberfläche |
+| `SIP_DOMAIN` | SIP-Domain der Geräte (Vorgabe `anlage.local`) |
+| `APNS_TEAM_ID` | Apple-Team-ID für Push an iOS (optional) |
+| `NETZ` | erste drei Stellen des internen Netzes, falls `172.30.77` belegt ist |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | Mailserver für Sprachnachrichten und QR-Codes (optional, Port 587 = STARTTLS, 465 = TLS) |
+| `WHISPER_URL` | Whisper-Dienst für die Abschrift in der E-Mail, z. B. `http://whisper:9000` (optional) |
+
+2. `docker compose -f docker-compose.anlage.yml up -d`
+3. `http://<HOST_IP>:8080` öffnen und im Tab **Anlage** einrichten:
+   - **Standort** mit Ortsvorwahl, ohne sie gehen Ortsnummern ohne Vorwahl nicht
+   - **Anschlüsse** (interne Nummern), **Gruppen** und **Geräte**
+   - **Leitung** zum Anbieter, zur Fritz!Box oder zu einer TK-Anlage
+   - **Rufnummern** mit ihrem Ziel und je Anschluss die Nummer, die beim Angerufenen erscheint
+   - **Notrufleitung** je Standort
+
+Oben im Tab stehen Hinweise, solange etwas fehlt, zum Beispiel eine Notrufleitung.
+
+- **Anrufe von draußen kommen nicht an, obwohl die Leitung angemeldet ist:** Manche Anbieter nennen nur den Namen des
+  Kontos statt der gerufenen Nummer. Dann an der Leitung „Gerufene Nummer bei Anrufen von draußen“ auf „Nur der
+  Kontoname“ stellen. Die Leitung kann dann nur eine Rufnummer haben.
+- **Grenzen je Leitung:** Minuten pro Tag, gleichzeitige Gespräche, Ausland und teure Sondernummern nur mit Freigabe.
+  110 und 112 gehen immer.
+- **Halten:** Hält ein Gerät ein Gespräch, können die anderen Geräte der Nummer es übernehmen, Tischtelefone durch
+  Abheben beim kurzen Klingeln oder mit `*8`.
+- **Voicemail:** Beim Anschluss oder bei der Gruppe unter „Bearbeiten“ den Haken **Postfach** setzen und eine PIN vergeben.
+  Anrufe gehen nach der Klingelzeit ins Postfach, sofort bei besetzt, abgelehnt oder wenn kein Gerät angemeldet ist. Abhören
+  in der App, auf der Benutzerseite oder am Telefon: `*98` öffnet das eigene Postfach ohne PIN, `*98<Nummer>` ein anderes
+  mit PIN, etwa `*9830` das der Gruppe 30. Eigene Ansagen nimmt man über `*98` auf. Mitglieder sehen die Nachrichten ihrer
+  Gruppen; was einer löscht, ist für alle weg. Solange jemand ein Postfach am Telefon abhört, lässt sich dort sonst nichts
+  löschen. Tischtelefone zeigen neue Nachrichten an, wenn sie das können. Die Nachrichten liegen im Volume `spool`. Höchstens 3 Minuten je Nachricht und
+  100 je Postfach.
+- **Geprüft** ist bisher ein Anbieter (Deutsche Giganetz). Fritz!Box, TK-Anlage, andere Anbieter und der Notruf liefen nur
+  gegen ein simuliertes Amt, TCP und TLS zum Anbieter noch gar nicht.
+- **Fehlt noch:** Aufzeichnung, Ansagemenüs und Konferenzen ohne CME.
+
+## Installation auf einem eigenen Server
+
+Stand B4 (16.12.): Ein Befehl richtet die Anlage ohne CME auf einem leeren Server ein, mit Traefik, Zertifikat, zweitem Faktor für die Verwaltung von außen, einem Assistenten bis zum ersten Anruf und Push für iPhones über einen zentralen Dienst.
+
+```
+curl -fsSL https://raw.githubusercontent.com/Twiederh/cme-web/main/installation/install.sh | sudo bash
+```
+
+**Voraussetzungen:** Debian 12 oder 13, Ubuntu 22.04 oder 24.04, x86-64, mindestens 2 GB RAM, 10 GB frei unter `/opt`. Docker aus der Distribution (`docker.io`) ohne Compose v2, Snap-Docker und `podman-docker` lehnt das Skript ab; es nennt, was zu entfernen ist. Ohne Docker holt es Docker CE aus dem offiziellen Repository.
+
+**Was das Skript tut:**
+1. Prüft System, Platz und Ports. Belegte Ports nennt es mit dem Prozess und bricht ab: TCP 80, 443, 5060, 5061, 5062, 8080 (bzw. `WEB_PORT`), 8092; UDP 5060, 5062, 5064, 5066, 5067, 5068, 5074, 5080; 40000–40399. Liefert `ss` keine Liste (zu alt), bricht es ab, statt „Ports frei“ zu melden.
+2. Wählt den neuesten Stand von `main`, für den alle Images unter `ghcr.io/twiederh` da sind (Tag = Commit-SHA, nie `latest`).
+3. Legt `/opt/cme-anlage` an (`CME_ZIEL` ändert den Ort): `docker-compose.yml`, `.env` (Zufallsgeheimnisse, Rechte 0600), `version`.
+4. Zieht die Images, legt das Einmal-Passwort ab und startet den Stack (Projekt `cme`, Container `cme-anlage-*`). Es wartet bis zu 5 min auf `/healthz`.
+
+**Erste Anmeldung:** Am Ende nennt das Skript die Adresse (`http://<Server-IP>:8080`; bei einer öffentlichen Adresse stattdessen den SSH-Tunnel, siehe unten) und das Einmal-Passwort (12 Zeichen). Benutzer ist `admin`. Nach der Anmeldung verlangt die Seite ein neues Passwort (mindestens 10 Zeichen); danach ist das Einmal-Passwort ungültig und die Datei gelöscht. Bis dahin sind alle Abfragen außer der Anmeldung gesperrt. Das Passwort steht auch im Protokoll `/var/log/cme-anlage-install.log` (Rechte 0600). Nach der ersten Anmeldung löschen: `rm /var/log/cme-anlage-install.log`.
+
+**Web, Zertifikat und Zugriff (B2):** Traefik nimmt TCP 80 und 443 (nur IPv4) an. Bis ein Zertifikat da ist, läuft die Verwaltung über HTTP; `http://<Server-IP>:8080` bleibt als Rückfallweg im LAN.
+- **Zugriffsregeln:** `/client/v1/` (die Apps) ist von überall erreichbar. Die Verwaltung nur aus `VERWALTUNG_NETZE` (Standard: private Netze, `127.0.0.0/8`; leer = Standard, änderbar in `.env`) und von der eigenen Adresse des Servers (`HOST_IP`, immer, auch bei ungültiger Liste). Der Docker-Host selbst gilt über 80/443 als „außen“, dort `WEB_PORT` benutzen. Von öffentlichen Adressen nimmt cme-web die Verwaltung nur über Traefik mit HTTPS an (Port 443); direkt an `WEB_PORT` oder über HTTP (Port 80) antwortet es 403 „Von außen nur über HTTPS“. Über Port 80 bleibt die Verwaltung immer auf `VERWALTUNG_NETZE` beschränkt. IPv6 von außen wird noch nicht bedient.
+- **Zertifikat:** Tab Anlage, Karte Zertifikat. Methode „HTTP (Port 80)“ braucht einen A-Eintrag des Namens auf diesen Server und offenen Port 80 aus dem Internet. „DNS-Anbieter“ geht auch ohne offenen Port. Nach der Ausstellung setzt cme-web den Namen als SIP-Gateway: Kamailio und cme-web starten einmal neu, Kamailio hört dann auch auf TCP 5060, TLS 5061 und UDP 5067 (Firewall freigeben). Erneuerung läuft selbst, ohne Neustart. Klappt die Ausstellung nicht, bleiben altes Zertifikat und Einstellungen und die Karte zeigt den Fehler. rtpengine bekommt `SIP_GW_NAME`/`SIP_PUBLIC_DOMAIN` ebenfalls und schreibt die öffentliche Adresse (A-Eintrag des Namens über 1.1.1.1) ins SDP; löst der Name dort nicht auf, `SIP_PUBLIC_IP=<Adresse>` von Hand in `.env` eintragen und `docker compose -p cme up -d rtpengine`.
+- **Verwaltung von außen:** Karte „Anmeldung und Zugriff“. Aus (Standard) lehnt cme-web Anmeldungen von öffentlichen Adressen ab. Einschalten geht nur mit Zertifikat, eingerichtetem zweitem Faktor (Authenticator-App, TOTP, 6 Ziffern) und Passwort. Dann braucht jede Anmeldung von außen Passwort und Code; ein Code gilt nur einmal. Nach 10 falschen Passwörtern oder 5 falschen Codes von außen ist die Anmeldung von außen 15 min gesperrt (für alle, das LAN nie). Sitzungen über OIDC gelten von außen nie. Über HTTPS trägt das Sitzungs-Cookie `Secure`. Ein neues Passwort beendet alle anderen Sitzungen von außen. Anmeldungen von außen laufen über einen eigenen Traefik-Router `/auth/` mit Ratenbegrenzung 10/40; während der Sperre antwortet cme-web sofort mit 429, die Pause von 1 s nach einem Fehlversuch gibt es für höchstens 4 Anfragen gleichzeitig.
+- **Ports neu:** TCP 80, 443 (Traefik), TCP 5060, 5061, UDP 5067 (Kamailio, erst nach dem ersten Zertifikat).
+
+**Assistent, Module und Status (B3):** Nach dem eigenen Passwort öffnet die Anlage `/einrichtung`. Der Assistent führt durch sechs Schritte, jeder lässt sich überspringen und später wiederholen:
+1. **Name und Zertifikat:** Name, DNS-Prüfung, Zertifikat ausstellen (wie die Karte Zertifikat).
+2. **Anbindung:** Leitung zu einem Anbieter oder nur intern.
+3. **Nummern und Benutzer:** Anschlüsse, Rufnummern, Benutzer.
+4. **Module:** ein oder aus, siehe unten.
+5. **Push:** eigener APNs-Schlüssel (Tab Softphone) oder Schlüssel für den zentralen Push-Dienst, siehe unten.
+6. **Testanruf:** Der Assistent legt ein Gerät samt Zugang an (bei einer App als QR-Code). Ist das Telefon schon eingerichtet, genügt `*43`; „Neues Kennwort erzeugen“ macht einen neuen Zugang. Nach der Anmeldung (bis zu 20 Sekunden) `*43` wählen: Man hört sich selbst, der Assistent erkennt den Anruf und schließt ab. `*43` gibt es auch später als Echotest an jedem Gerät mit Anschluss.
+
+Der Tab **Module** schaltet Voicemail, Ansagemenü, Konferenzen und Telefonbuch (Daten bleiben beim Ausschalten, Karten verschwinden; was noch benutzt wird, lässt sich nicht ausschalten) sowie Spracherkennung, Aufzeichnung und Abschrift (eigene Container, über den Agent, mit Angabe von RAM und Platz). Der Tab **Einrichtung** zeigt den Stand aller Schritte (Zertifikat, DNS, Ports, Leitung, Notruf, Push, Mail, Agent, Platz; mit Schlüssel für den zentralen Push-Dienst zusätzlich dessen Zustand). Die Ports von außen (TCP 80, 443, 5060, 5061) prüft der zentrale Push-Dienst; ohne Schlüssel bleibt die Zeile aus.
+
+**Push über den zentralen Dienst (B4):** iPhones klingeln nur über Apples Push (APNs). Wer keinen eigenen APNs-Schlüssel hat, trägt im Assistenten oder im Tab Softphone (Karte „Zentraler Push-Dienst“) einen Schlüssel für den zentralen Push-Dienst ein (`cpz1.…`, vergibt der Betreiber des Dienstes). Der örtliche Relay reicht die Pushes dann dorthin weiter. Der Dienst sieht nur Geräte-Token, Anrufkennung und verschlüsselte Daten: Name und Nummer des Anrufers verschlüsselt die Anlage je Gerät (AES-256-GCM), den Schlüssel bekommt die App nur über HTTPS bei der Einrichtung. Ältere Apps und App-Einrichtungen über HTTP bekommen sie weiter im Klartext, ebenso Mitteilungen wie „Gehalten“. Die Anlage prüft den Dienst alle 5 Minuten, zeigt Ausfälle auf der Statusseite und schickt nach 10 Minuten Ausfall eine Mail (an „Meldung an“, sonst an die Adresse aus der Zertifikatskarte; nur mit eingerichtetem Mailversand). Adresse des Dienstes: `PUSH_ZENTRALE_URL` in `.env` (Standard `https://push.wiederhol.de`), danach `docker compose -p cme up -d relay web`. Zieht ein iPhone zu einer neu installierten Anlage um, nimmt der Dienst sein Token erst an, wenn die alte Anlage das Gerät gelöscht hat oder ihr Schlüssel gesperrt ist. Der zentrale Dienst selbst (`push-zentrale/docker-compose.yml`) ist noch nicht in Betrieb.
+
+**Die Verwaltung gehört nicht ins offene Internet.** Port 8080 in der Firewall des Anbieters gesperrt lassen. Auf einem Server mit öffentlicher Adresse (VPS) per SSH-Tunnel arbeiten: `ssh -L 8080:<HOST_IP>:8080 <benutzer>@<server>`, dann im Browser `http://localhost:8080`. Die Anfragen kommen dann von `HOST_IP` und zählen als Verwaltungsnetz. Das Skript nennt den Befehl bei einer öffentlichen Adresse.
+
+**Zweiter Lauf:** Das Skript lässt sich jederzeit erneut starten. Es repariert und ergänzt (auch einen Ordner `traefik/traefik.yml`, den Docker anlegt, wenn Traefik ohne die Datei startete), ändert aber weder Geheimnisse in `.env` noch Daten und sucht keine neue Version. Ist das Einmal-Passwort noch nicht ersetzt, nennt es dasselbe erneut. Solange der Dienste-Agent einen Auftrag (Update, Zurück, Sicherung) ausführt, bricht es ab.
+
+**Updates:** Im Tab Anlage, Karte „Dienste und Updates“. Sie zeigt die Version, neuere Stände von `main` (bis zu 10 min alt, „Nach Updates suchen“ fragt neu), die Dienste (Neustart, Protokoll) und die Sicherungen.
+- „Update auf diese Version“ sichert zuerst, spielt dann die neuen Images ein und prüft `/healthz`. Wird die Anlage nicht binnen 5 min gesund, geht sie selbst mit der Sicherung auf die alte Version zurück.
+- „Zurück zur vorigen Version“ spielt die Sicherung von vor dem Update ein. **Was seitdem geändert wurde (Anschlüsse, Nachrichten, Einstellungen), geht dabei verloren. Auch das Passwort von `admin` ist danach wieder das von damals.**
+- Sicherungen liegen in `/opt/cme-anlage/sicherungen/<Datum>-<Zeit>-<sha7>.tar.gz` (Volumes `config softphone kamailio asterisk spool`, dazu `.env` und `docker-compose.yml`; keine Aufnahmen). Die letzten 5 bleiben, dazu die Sicherung des letzten Updates (für „Zurück“). Sie enthalten alle Geheimnisse aus `.env` und sind nur für root lesbar (Ordner 0700, Dateien 0600).
+- Module mit eigenem Container (Spracherkennung, Aufzeichnung, Abschrift) schaltet der Agent über Compose-Profile, im Tab „Module“.
+
+Laufende Gespräche brechen bei einem Update ab.
+
 ## Ohne Docker (zum Testen auf dem Mac)
 
 ```
@@ -500,6 +594,7 @@ Kamailio und Asterisk brauchen. Jede Zeile zeigt „ok“, „prüfen“, „feh
 - **DNS:** Fehlen SRV-Einträge (`_sip._tcp`, `_sip._udp`, `_sips._tcp`) einer SIP-Domain ganz, legt „Einrichten“ sie beim
   DNS-Anbieter an. Anbieter und Zugangsdaten kommen aus „Zertifikat für das SIP-Gateway“ (Tab Softphone), wie für lego.
   Selbst anlegen kann cme-web bisher nur bei All-Inkl (KAS-API); falsche Einträge ändert es nicht.
+- **Adressen nach draußen (Domain-Regeln):** Karte „Adressen nach draußen“ (Tab Anlage ohne CME, Tab Softphone mit CME). Modus „alle“ (Standard), „nur“ (nur die Liste) oder „außer“ (alle außer der Liste); Einträge `example.com` oder `*.example.com` (nur Unterdomains). Eigene Domains sind immer erlaubt. Gesperrte Anrufe bekommen `403 Domain nicht erlaubt`. Ohne CME gehen Adressanrufe direkt über Kamailio nach draußen (ohne Aufzeichnung und Minutengrenzen) und von draußen nur an interne Anschlüsse, Gruppen, Menüs und Räume. Das Absenderfeld ist fälschbar, die Regel ist eine Richtlinie.
 - Voicemail, Aufzeichnung (`media-class` an den Trunks) und Jitsi richten ihre eigenen Tabs ein; die Statusseite zeigt nur
   den Zustand und führt dorthin.
 - Router, Reverse Proxy, VPN und den OIDC-Client gibt es nur als Anleitung.

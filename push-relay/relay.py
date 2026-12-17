@@ -21,6 +21,8 @@ Verwaltet wird der Relay in cme-web (Tab "Softphone"). Beide teilen sich das Vol
   apns/AuthKey.p8, apns/apns.json   APNs-Schlüssel (schreibt cme-web, liest der Relay bei jeder Änderung neu)
   localpush-secret                  Secret für den Local-Push-Kanal (schreibt cme-web; sonst RELAY_LOCALPUSH_SECRET)
   status.json                       Lebenszeichen, verbundene Geräte, letzter APNs-Versand (schreibt der Relay)
+  zentrale/                         Weiterleitung an den zentralen Push-Dienst ohne eigenen APNs-Schlüssel
+                                    (weiterleitung.py; zentrale.json und geraete.json schreibt cme-web)
 
 Konfiguration über Umgebungsvariablen (siehe docker-compose.yml).
 """
@@ -32,6 +34,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -42,6 +45,10 @@ import jwt
 from aiohttp import web
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+import pushenc
+import weiterleitung
+import zentrale
 
 log = logging.getLogger("relay")
 
@@ -67,6 +74,22 @@ class Config:
     lp_ack_timeout: float = float(os.getenv("RELAY_LOCALPUSH_ACK_TIMEOUT", "2.0"))
     # Gemeinsames Volume mit cme-web (Schlüssel, Secret, Status)
     data_dir: str = os.getenv("RELAY_DATA_DIR", "/data")
+    # Android: FCM über die HTTP-v1-API mit einem Dienstkonto (Datei read-only eingebunden)
+    # Leer = <RELAY_DATA_DIR>/fcm/firebase-sa.json (cme-web legt die Datei dort ab, wie den APNs-Schlüssel)
+    fcm_sa_path: str = os.getenv("FCM_SERVICE_ACCOUNT", "")
+    fcm_project: str = os.getenv("FCM_PROJECT", "softphone-3f8d8")
+    # Rolle: "oertlich" (wie bisher, neben Kamailio) oder "zentral" (zentraler Push-Dienst, zentrale.py)
+    rolle: str = os.getenv("RELAY_ROLLE", "") or "oertlich"
+    # Zentraler Push-Dienst, an den der oertliche Relay ohne eigenen APNs-Schluessel weiterreicht
+    zentrale_url: str = os.getenv("PUSH_ZENTRALE_URL", "")
+    # Nur fuer Tests: APNs-Attrappe statt der Apple-Hosts (leer = Apple)
+    apns_url: str = os.getenv("APNS_URL", "")
+    # Rolle zentral: Pushes je Installation und gleitender Minute, Tage bis ein Token ohne Push frei wird
+    limit_minute: int = int(os.getenv("RELAY_LIMIT_MINUTE", "120"))
+    token_tage: int = int(os.getenv("RELAY_TOKEN_TAGE", "90"))
+    # Rolle zentral: Absender, deren X-Forwarded-For gilt (Reverse-Proxy davor)
+    proxy_netze: list = field(default_factory=lambda: [n.strip() for n in os.getenv(
+        "RELAY_PROXY_NETZE", "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8").split(",") if n.strip()])
 
     def secret(self) -> str:
         """Local-Push-Secret: aus cme-web (Datei im Volume), sonst aus der Umgebung."""
@@ -214,6 +237,8 @@ def voip_payload(call: dict) -> dict:
         "display-name": call.get("display-name", ""),
         "pn_ttl": 30,
         "customPayload": {},
+        # verschluesselter Name und Nummer (pushenc); from-uri, display-name und loc-args sind dann leer
+        **({"enc": call["enc"]} if call.get("enc") else {}),
         # zusaetzlich oben (aeltere Auswertungen)
         "call-id": call["call-id"],
         # Video angeboten: CallKit meldet einen Videoanruf (iOS holt die App nach dem Annehmen nach vorn)
@@ -221,6 +246,17 @@ def voip_payload(call: dict) -> dict:
         # Anruf ist woanders angenommen bzw. abgebrochen (CANCEL der CME): App beendet den CallKit-Anruf
         **({"cancel": True} if call.get("cancel") else {}),
     }
+
+
+def anrufername(hexa: str) -> str:
+    """Anzeigename aus dem From, von Kamailio hexadezimal übergeben: noch mit Anführungszeichen und \\ davor"""
+    try:
+        name = bytes.fromhex(hexa).decode("utf-8", "replace").strip()
+    except ValueError:
+        return ""
+    if len(name) > 1 and name[0] == name[-1] == '"':
+        name = re.sub(r"\\(.)", r"\1", name[1:-1])
+    return name.strip()
 
 
 def voip_token(raw: str) -> str | None:
@@ -339,6 +375,78 @@ class LocalPushHub:
 # ---------------------------------------------------------------------------
 
 
+FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
+
+
+def fcm_body(token: str, data: dict[str, str]) -> dict:
+    """Nachricht für FCM v1. Nur Datenfelder (Strings), hohe Priorität, 30 s gültig: die App zeigt den Anruf selbst."""
+    return {
+        "message": {
+            "token": token,
+            "data": {k: str(v) for k, v in data.items()},
+            "android": {"priority": "high", "ttl": "30s"},
+        }
+    }
+
+
+class FCMSender:
+    """Sendet Anrufe an Android-Geräte (pn-provider=fcm). Zugangsdaten: Dienstkonto-JSON aus Firebase."""
+
+    def __init__(self, cfg: Config):
+        self.path = cfg.fcm_sa_path or str(Path(cfg.data_dir) / "fcm" / "firebase-sa.json")
+        self._sa: dict | None = None
+        self._mtime: float = 0.0
+        self._access: str = ""
+        self._exp: float = 0.0
+        self.last_result = ""
+
+    def _account(self) -> dict | None:
+        """Dienstkonto laden; bei geänderter Datei neu einlesen (Upload in cme-web wirkt ohne Neustart)."""
+        try:
+            mtime = os.path.getmtime(self.path)
+        except OSError:
+            self._sa, self._mtime, self._access = None, 0.0, ""
+            return None
+        if self._sa is None or mtime != self._mtime:
+            with open(self.path) as f:
+                sa = json.load(f)
+            ok = sa.get("type") == "service_account" and sa.get("private_key") and sa.get("client_email")
+            self._sa = sa if ok else None
+            self._mtime = mtime
+            self._access = ""
+        return self._sa
+
+    @property
+    def configured(self) -> bool:
+        return self._account() is not None
+
+    async def _access_token(self, client: httpx.AsyncClient) -> str:
+        now = time.time()
+        if self._access and now < self._exp - 300:
+            return self._access
+        sa = self._account()
+        aud = sa.get("token_uri", "https://oauth2.googleapis.com/token")
+        assertion = jwt.encode(
+            {"iss": sa["client_email"], "scope": FCM_SCOPE, "aud": aud, "iat": int(now), "exp": int(now) + 3600},
+            sa["private_key"], algorithm="RS256")
+        r = await client.post(aud, data={"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                                          "assertion": assertion})
+        if r.status_code != 200:
+            raise RuntimeError(f"OAuth {r.status_code}: {r.text[:200]}")
+        j = r.json()
+        self._access = j["access_token"]
+        self._exp = now + int(j.get("expires_in", 3600))
+        return self._access
+
+    async def send(self, token: str, project: str, data: dict[str, str]) -> tuple[int, str]:
+        async with httpx.AsyncClient(timeout=10) as client:
+            access = await self._access_token(client)
+            r = await client.post(
+                f"https://fcm.googleapis.com/v1/projects/{project}/messages:send",
+                headers={"Authorization": f"Bearer {access}"}, json=fcm_body(token, data))
+            return r.status_code, r.text
+
+
 class APNs:
     def __init__(self, cfg: Config, keys: "KeyStore | None" = None):
         self.cfg = cfg
@@ -375,11 +483,15 @@ class APNs:
         self._jwt = (now, self.keys.version, tok)
         return tok
 
+    def _basis(self, sandbox: bool) -> str:
+        if self.cfg.apns_url:
+            return self.cfg.apns_url.rstrip("/")
+        return "https://api.sandbox.push.apple.com" if sandbox else "https://api.push.apple.com"
+
     async def send_voip(self, token: str, call: dict, sandbox: bool) -> tuple[int, str]:
-        host = "api.sandbox.push.apple.com" if sandbox else "api.push.apple.com"
         payload = voip_payload(call)
         r = await self.client.post(
-            f"https://{host}/3/device/{token}",
+            f"{self._basis(sandbox)}/3/device/{token}",
             json=payload,
             headers={
                 "authorization": f"bearer {self._token()}",
@@ -394,7 +506,6 @@ class APNs:
     async def send_app(self, token: str, payload: dict, sandbox: bool, alert: bool = True,
                        collapse: str = "") -> tuple[int, str]:
         """Normaler Push an die App (Topic = Bundle-ID): Mitteilung (alert) oder still (background)."""
-        host = "api.sandbox.push.apple.com" if sandbox else "api.push.apple.com"
         headers = {
             "authorization": f"bearer {self._token()}",
             "apns-topic": self.cfg.apns_bundle_id,
@@ -404,7 +515,7 @@ class APNs:
         }
         if collapse:
             headers["apns-collapse-id"] = collapse[:64]
-        r = await self.client.post(f"https://{host}/3/device/{token}", json=payload, headers=headers)
+        r = await self.client.post(f"{self._basis(sandbox)}/3/device/{token}", json=payload, headers=headers)
         return r.status_code, r.text
 
 
@@ -413,8 +524,11 @@ class APNs:
 # ---------------------------------------------------------------------------
 
 
-async def outbox_loop(cfg: Config, apns: APNs, every: float = 1.0) -> None:
+async def outbox_loop(cfg: Config, apns: APNs, every: float = 1.0, fcm: "FCMSender | None" = None,
+                      weiter: "weiterleitung.Zentrale | None" = None) -> None:
     box = Path(cfg.data_dir) / "outbox"
+    weiter = weiter or weiterleitung.Zentrale(cfg.zentrale_url, Path(cfg.data_dir) / "zentrale")
+    abmeldungen: set[asyncio.Task] = set()   # laufen nebenher, Mitteilungen warten nicht darauf
     while True:
         await asyncio.sleep(every)
         try:
@@ -426,15 +540,44 @@ async def outbox_loop(cfg: Config, apns: APNs, every: float = 1.0) -> None:
                 job = json.loads(f.read_text())
             except (OSError, ValueError):
                 job = None
+            abmelden = isinstance(job, dict) and job.get("art") == "abmelden"
+            if abmelden and _zahl(job.get("ab")) > time.time():
+                continue                        # Wiederholung noch nicht fällig: liegen lassen
             try:
                 f.unlink()
             except OSError:
                 pass
-            if not job or time.time() - float(job.get("time", 0)) > 60 or not apns.configured:
+            if abmelden:
+                # Gerät in cme-web gelöscht: Tokens bei der Zentrale freigeben (eilt nicht, gilt auch verspätet)
+                t = asyncio.create_task(abmelden_auftrag(weiter, job, box))
+                abmeldungen.add(t)
+                t.add_done_callback(abmeldungen.discard)
+                continue
+            if not job or time.time() - float(job.get("time", 0)) > 60:
+                continue
+            if job.get("provider") == "fcm":
+                # Android (gehaltene Gespraeche): Datennachricht per FCM
+                if fcm is None or not fcm.configured:
+                    log.warning("Mitteilung per FCM nicht moeglich: kein FCM-Schluessel")
+                    continue
+                tok = str(job.get("token", ""))
+                try:
+                    status, text = await fcm.send(tok, cfg.fcm_project, job.get("data", {}))
+                    log.info("Mitteilung (FCM, %s) an %s… -> %s %s", job.get("data", {}).get("type", ""),
+                             tok[:10], status, text[:120])
+                except Exception as e:  # noqa: BLE001
+                    log.warning("Mitteilung per FCM an %s… fehlgeschlagen: %s", tok[:10], e)
                 continue
             token = str(job.get("token", ""))
             alert = job.get("type") != "background"
             sandbox = job.get("env") == "sandbox"
+            if not apns.configured:
+                if weiter.aktiv:
+                    status, _ = await weiter.app(token, job.get("payload", {}), "sandbox" if sandbox else "prod",
+                                                 alert, job.get("collapse", ""))
+                    log.info("Mitteilung (%s) über die Zentrale an %s… -> %s", "alert" if alert else "still",
+                             token[:10], status)
+                continue
             try:
                 status, text = await apns.send_app(token, job.get("payload", {}), sandbox, alert, job.get("collapse", ""))
                 if status == 400 and "BadDeviceToken" in text:
@@ -447,13 +590,85 @@ async def outbox_loop(cfg: Config, apns: APNs, every: float = 1.0) -> None:
                 log.warning("Mitteilung an %s… fehlgeschlagen: %s", token[:10], e)
 
 
+ENC_HOECHSTENS = 1024        # Grenze der Zentrale für "enc"
+TEXT_HOECHSTENS = 200        # Grenze der Zentrale für call-id, display-name und from-uri
+
+
+def verschluesselt(gkey: bytes, call: dict) -> dict:
+    """Anruf mit Name und Nummer nur in "enc". Gekürzt, damit die Zentrale ihn annimmt: Call-ID (zugleich AAD)
+    und Texte auf 200 Zeichen, bei vielen Mehrbyte-Zeichen weiter, bis "enc" höchstens 1024 Zeichen hat."""
+    cid = call["call-id"][:TEXT_HOECHSTENS]
+    name, uri = call["display-name"][:TEXT_HOECHSTENS], call["from-uri"][:TEXT_HOECHSTENS]
+    while True:
+        enc = pushenc.verschluesseln(gkey, cid, {"display-name": name, "from-uri": uri})
+        if len(enc) <= ENC_HOECHSTENS or not (name or uri):
+            break
+        if len(name.encode()) >= len(uri.encode()):
+            name = name[:len(name) * 4 // 5]
+        else:
+            uri = uri[:len(uri) * 4 // 5]
+    return {**call, "call-id": cid, "from-uri": "", "display-name": "", "enc": enc}
+
+
+ABMELDEN_PAUSEN = (60, 300, 1800, 1800)   # vor dem 2. bis 5. Versuch; danach aufgeben
+
+
+def _zahl(wert) -> float:
+    try:
+        return float(wert or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _auftrag_schreiben(box: Path, job: dict) -> None:
+    box.mkdir(parents=True, exist_ok=True)
+    ziel = box / f"abmelden-{time.time_ns()}-{secrets.token_hex(3)}.json"
+    tmp = ziel.with_suffix(".tmp")
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(job, f)
+    tmp.replace(ziel)
+
+
+async def abmelden_auftrag(weiter: "weiterleitung.Zentrale", job: dict, box: Path) -> None:
+    """{"art": "abmelden", "instanz", "tokens"}: zugestellte VoIP-Tokens der Instanz und die übergebenen Tokens
+    (Mitteilungen) bei der Zentrale abmelden. Erledigt ist ein Token mit 200 (abgemeldet) oder 403 (gehört einer
+    anderen Installation); die übrigen kommen als neuer Auftrag mit "versuch" und "ab" zurück in die Outbox
+    (höchstens 5 Versuche). Ohne Zentrale nichts zu tun."""
+    instanz = pushenc.instanz_id(str(job.get("instanz", ""))) or str(job.get("instanz", ""))
+    if not weiter.aktiv:
+        weiter.vergessen(instanz)
+        return
+    tokens = weiter.tokens_von(instanz)
+    for t in job.get("tokens") or []:
+        if isinstance(t, str) and (t := t.strip().lower()) and t not in tokens and zentrale.TOKEN_RE.fullmatch(t):
+            tokens.append(t)
+    offen = [t for t in tokens if await weiter.abmelden(t) not in (200, 403)]
+    weiter.vergessen(instanz)
+    if not offen:
+        return
+    versuch = int(_zahl(job.get("versuch"))) + 1
+    if versuch >= 1 + len(ABMELDEN_PAUSEN):
+        log.warning("Abmelden bei der Zentrale aufgegeben nach %d Versuchen: %d Token(s), z. B. %s…",
+                    versuch, len(offen), offen[0][:8])
+        return
+    _auftrag_schreiben(box, {"time": time.time(), "art": "abmelden", "instanz": instanz, "tokens": offen,
+                             "versuch": versuch, "ab": time.time() + ABMELDEN_PAUSEN[versuch - 1]})
+    log.info("Abmelden bei der Zentrale: %d Token(s) offen, Versuch %d in %d s", len(offen), versuch + 1,
+             ABMELDEN_PAUSEN[versuch - 1])
+
+
 # ---------------------------------------------------------------------------
 # HTTP (Flexisip external-push-uri)
 # ---------------------------------------------------------------------------
 
 
-def build_app(cfg: Config, hub: LocalPushHub, apns: APNs) -> web.Application:
+def build_app(cfg: Config, hub: LocalPushHub, apns: APNs, fcm: "FCMSender | None" = None,
+              weiter: "weiterleitung.Zentrale | None" = None) -> web.Application:
     app = web.Application()
+    fcm = fcm or FCMSender(cfg)
+    weiter = weiter or weiterleitung.Zentrale(cfg.zentrale_url, Path(cfg.data_dir) / "zentrale")
+    laufend: set[asyncio.Task] = set()     # Weiterleitungen, die ein Abbruch des Aufrufers nicht stoppen darf
+    geraete = pushenc.GeraeteSchluessel(Path(cfg.data_dir) / "zentrale" / "geraete.json")
 
     async def push(request: web.Request) -> web.Response:
         q = dict(request.query)
@@ -463,7 +678,17 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs) -> web.Application:
                 q.update({k: str(v) for k, v in body.items()})
             except Exception:  # noqa: BLE001
                 pass
-        log.info("push-request: %s", {k: (v[:16] + "…" if k == "token" and len(v) > 16 else v) for k, v in q.items()})
+        if hexa := q.pop("from-name-hex", ""):
+            q["from-name"] = anrufername(hexa)
+        # verschluesselt (App meldet cme-enc=1 und cme-web hat ihren Schluessel): Name und Nummer nicht ins Protokoll
+        gkey = None
+        if q.get("enc", "") == "1" and not q.get("cancel", ""):
+            gkey = geraete.fuer(pushenc.instanz_id(q.get("uid", "")))
+        log.info("push-request: %s", {k: (v[:16] + "…" if k == "token" and len(v) > 16 else v)
+                                      for k, v in q.items() if not (gkey and k in ("from-uri", "from-name"))})
+
+        if q.get("pn-provider", "") == "fcm":
+            return await fcm_push(q)
 
         token = voip_token(q.get("token", "") or q.get("pn-prid", ""))
         if not token:
@@ -480,7 +705,8 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs) -> web.Application:
         if cancel:
             call["cancel"] = True
 
-        hub.last_push = {"time": int(time.time()), "from": call["display-name"] or call["from-uri"], "via": ""}
+        hub.last_push = {"time": int(time.time()), "via": "",
+                         "from": "" if gkey else call["display-name"] or call["from-uri"]}
 
         # 1) Local Push (nur Anrufe; den Abbruch kennt die Extension nicht, er geht über APNs)
         if not cancel and await hub.notify(token, call):
@@ -488,10 +714,10 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs) -> web.Application:
             log.info("Anruf %s per Local Push zugestellt", call["call-id"][:12])
             return web.json_response({"delivered": "local-push"})
 
-        # 2) APNs
-        if not apns.configured:
-            log.error("APNs nicht konfiguriert – Anruf %s nicht zustellbar", call["call-id"][:12])
-            return web.json_response({"error": "apns not configured"}, status=503)
+        # Ab hier nach aussen (APNs): mit Geraeteschluessel Name und Nummer nur verschluesselt
+        call_aussen = call
+        if gkey and not cancel:
+            call_aussen = verschluesselt(gkey, call)
 
         env = apns.env
         if env == "auto":
@@ -499,18 +725,72 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs) -> web.Application:
             sandbox = ".dev" in hint or "dev" == q.get("env", "")
         else:
             sandbox = env == "sandbox"
-        status, text = await apns.send_voip(token, call, sandbox)
+
+        # 2) APNs; ohne eigenen Schlüssel über den zentralen Push-Dienst
+        if not apns.configured:
+            if weiter.aktiv:
+                return await an_zentrale(token, call_aussen, sandbox, env == "auto")
+            log.error("APNs nicht konfiguriert – Anruf %s nicht zustellbar", call["call-id"][:12])
+            return web.json_response({"error": "apns not configured"}, status=503)
+
+        status, text = await apns.send_voip(token, call_aussen, sandbox)
         log.info("APNs (%s) -> %s %s", "sandbox" if sandbox else "prod", status, text[:200])
         if status == 400 and "BadDeviceToken" in text and env == "auto":
             # Token gehört zur anderen Umgebung (Debug-Build vs. TestFlight/Ad-hoc)
             sandbox = not sandbox
-            status, text = await apns.send_voip(token, call, sandbox)
+            status, text = await apns.send_voip(token, call_aussen, sandbox)
             log.info("APNs-Retry (%s) -> %s %s", "sandbox" if sandbox else "prod", status, text[:200])
         apns.last_result = f"{time.strftime('%H:%M:%S')} {'sandbox' if sandbox else 'production'}: {status} {text[:120]}"
         hub.last_push["via"] = f"apns {status}"
         if status == 200:
             return web.json_response({"delivered": "apns"})
         return web.json_response({"error": "apns", "status": status, "body": text}, status=502)
+
+    async def an_zentrale(token: str, call: dict, sandbox: bool, wechseln: bool) -> web.Response:
+        async def senden() -> tuple[int, str]:
+            status, text = await weiter.voip(token, call, "sandbox" if sandbox else "prod", wechseln)
+            if status == 200 and not call.get("cancel"):
+                weiter.merken(pushenc.instanz_id(call.get("uuid", "")), token)
+            hub.last_push["via"] = f"zentrale {status}"
+            return status, text
+
+        # Kamailio wartet nur 2 s; bricht es ab, läuft die Weiterleitung trotzdem zu Ende (bis 5 s)
+        auftrag = asyncio.ensure_future(senden())
+        laufend.add(auftrag)
+        auftrag.add_done_callback(laufend.discard)
+        status, text = await asyncio.shield(auftrag)
+        log.info("Zentrale (%s) -> %s %s", "sandbox" if sandbox else "prod", status, text[:200])
+        if status == 200:
+            return web.json_response({"delivered": "zentrale"})
+        return web.json_response({"error": "zentrale", "status": status, "body": text[:300]}, status=502)
+
+    async def fcm_push(q: dict) -> web.Response:
+        """Android: Datennachricht an das Gerät (pn-prid = FCM-Token, app-id = Firebase-Projekt)."""
+        tok = (q.get("pn-prid") or q.get("token") or "").strip()
+        if not tok:
+            return web.json_response({"error": "no fcm token"}, status=400)
+        if not fcm.configured:
+            log.error("FCM nicht konfiguriert (%s fehlt) – Anruf nicht zustellbar", cfg.fcm_sa_path)
+            return web.json_response({"error": "fcm not configured"}, status=503)
+        cancel = q.get("cancel", "") == "1"
+        data = {
+            "call-id": q.get("call-id", ""),
+            "from-uri": q.get("from-uri", ""),
+            "display-name": q.get("from-name", ""),
+            "video": "1" if q.get("video", "") == "1" else "0",
+            "cancel": "1" if cancel else "0",
+        }
+        project = q.get("app-id", "") or cfg.fcm_project
+        try:
+            status, text = await fcm.send(tok, project, data)
+        except Exception as e:  # noqa: BLE001 – Netz oder Anmeldung; der Anrufer soll nicht hängen
+            log.error("FCM-Fehler: %s", e)
+            return web.json_response({"error": "fcm", "detail": str(e)[:200]}, status=502)
+        log.info("FCM (%s) -> %s %s", project, status, text[:200])
+        fcm.last_result = f"{time.strftime('%H:%M:%S')} {status} {text[:120]}"
+        if status == 200:
+            return web.json_response({"delivered": "fcm"})
+        return web.json_response({"error": "fcm", "status": status, "body": text[:300]}, status=502)
 
     async def health(_: web.Request) -> web.Response:
         return web.json_response({"ok": True, "local_devices": len(hub.devices), "apns": apns.configured})
@@ -535,7 +815,7 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs) -> web.Application:
 # ---------------------------------------------------------------------------
 
 
-def status_dict(cfg: Config, hub: LocalPushHub, apns: APNs) -> dict:
+def status_dict(cfg: Config, hub: LocalPushHub, apns: APNs, weiter: "weiterleitung.Zentrale | None" = None) -> dict:
     cur = None
     try:
         cur = apns.keys.current()
@@ -551,16 +831,19 @@ def status_dict(cfg: Config, hub: LocalPushHub, apns: APNs) -> dict:
                       "devices": [{"token": d.token[:10] + "…", "peer": d.peer, "since": int(d.since),
                                    "last_seen": int(d.last_seen)} for d in hub.devices.values()]},
         "last_push": hub.last_push,
+        "zentrale": {"aktiv": bool(weiter and weiter.aktiv), "url": weiter.url if weiter else "",
+                     "letztes": weiter.letztes if weiter else ""},
     }
 
 
-async def write_status(cfg: Config, hub: LocalPushHub, apns: APNs, every: float = 5.0) -> None:
+async def write_status(cfg: Config, hub: LocalPushHub, apns: APNs, every: float = 5.0,
+                       weiter: "weiterleitung.Zentrale | None" = None) -> None:
     path = Path(cfg.data_dir) / "status.json"
     while True:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(status_dict(cfg, hub, apns)))
+            tmp.write_text(json.dumps(status_dict(cfg, hub, apns, weiter)))
             tmp.replace(path)
         except OSError as e:
             log.warning("status.json nicht schreibbar: %s", e)
@@ -572,24 +855,36 @@ async def main():
         level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
     cfg = Config()
-    hub = LocalPushHub(cfg)
     apns = APNs(cfg)
+    if cfg.rolle == "zentral":
+        if not apns.configured:
+            log.warning("APNs nicht konfiguriert – der zentrale Dienst antwortet bis dahin mit 503.")
+        await zentrale.dienst(cfg, apns)
+        return
+    hub = LocalPushHub(cfg)
 
     if not cfg.secret():
         log.warning("Kein Local-Push-Secret – jeder im Netz kann sich als Gerät anmelden! (cme-web, Tab Softphone)")
+    weiter = weiterleitung.Zentrale(cfg.zentrale_url, Path(cfg.data_dir) / "zentrale")
     if not apns.configured:
-        log.warning("APNs nicht konfiguriert – Schlüssel in cme-web (Tab Softphone) hochladen. Bis dahin nur Local Push.")
+        if weiter.aktiv:
+            log.info("Kein eigener APNs-Schlüssel – Pushes gehen über den zentralen Push-Dienst %s", weiter.url)
+        else:
+            log.warning("APNs nicht konfiguriert – Schlüssel in cme-web (Tab Softphone) hochladen. Bis dahin nur Local Push.")
 
     lp_server = await asyncio.start_server(hub.handle, cfg.lp_host, cfg.lp_port)
-    runner = web.AppRunner(build_app(cfg, hub, apns))
+    fcm = FCMSender(cfg)
+    runner = web.AppRunner(build_app(cfg, hub, apns, fcm, weiter))
     await runner.setup()
     await web.TCPSite(runner, cfg.http_host, cfg.http_port).start()
     log.info("HTTP %s:%s, Local Push %s:%s", cfg.http_host, cfg.http_port, cfg.lp_host, cfg.lp_port)
-    asyncio.create_task(write_status(cfg, hub, apns))
-    asyncio.create_task(outbox_loop(cfg, apns))
+    asyncio.create_task(write_status(cfg, hub, apns, weiter=weiter))
+    asyncio.create_task(outbox_loop(cfg, apns, fcm=fcm, weiter=weiter))
     async with lp_server:
         await lp_server.serve_forever()
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["installation"]:
+        sys.exit(zentrale.cli(sys.argv[1:], Config()))
     asyncio.run(main())

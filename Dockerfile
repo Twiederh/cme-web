@@ -17,12 +17,29 @@ RUN apt-get update \
 COPY requirements.txt .
 RUN pip install -r requirements.txt \
  && useradd --system --uid 10001 --create-home cme \
- && mkdir -p /data/push && chown cme /data/push
+ && mkdir -p /data/push /data/traefik && chown cme /data/push /data/traefik
+
+# Spracherkennung (sprache_dienst.py, Ansagemenüs): kleines deutsches Vosk-Modell (Apache 2.0, 16 kHz, ~45 MB),
+# beim Bau geladen und gegen die SHA-256 geprüft. Zur Laufzeit braucht der Dienst kein Internet.
+ARG VOSK_MODELL=https://alphacephei.com/vosk/models/vosk-model-small-de-0.15.zip
+ARG VOSK_SHA256=b7e53c90b1f0a38456f4cd62b366ecd58803cd97cd42b06438e2c131713d5e43
+RUN python -c "import hashlib, io, sys, urllib.request, zipfile; \
+d = urllib.request.urlopen(sys.argv[1], timeout=120).read(); \
+h = hashlib.sha256(d).hexdigest(); \
+assert h == sys.argv[2], 'Vosk-Modell: SHA-256 ' + h; \
+zipfile.ZipFile(io.BytesIO(d)).extractall('/opt/vosk')" "$VOSK_MODELL" "$VOSK_SHA256" \
+ && mv /opt/vosk/vosk-model-small-de-0.15 /opt/vosk/de
 
 COPY --from=lego /lego-bin /usr/local/bin/lego
+# Docker-CLI mit Compose-Plugin für den Dienste-Agent (agent.py, nur im Dienst agent der Installation benutzt)
+COPY --from=docker:27.5.1-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker:27.5.1-cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
+RUN docker --version && docker compose version
 COPY *.py ./
 COPY static ./static
 COPY jigasi_g722 ./jigasi_g722
+# Vorlage für den Dienste-Agent: legt traefik/traefik.yml der Installation an, wenn sie fehlt (Update von B1)
+COPY installation/traefik/traefik.yml ./installation/traefik/traefik.yml
 
 USER cme
 EXPOSE 8080 8081

@@ -33,18 +33,29 @@
     const certTxt = c
       ? `${badge(c.days > 30 ? "ok" : c.days > 7 ? "warn" : "bad", `gültig bis ${day(c.until)} (${c.days} Tage)`)}
          <span class="mono">${esc(c.names.join(", "))}</span> <span class="muted">${esc(c.issuer)}</span>`
-      : badge("neutral", "noch keins von cme-web – Kamailio nutzt das Zertifikat von Traefik");
+      : badge("neutral", A.http_moeglich ? "noch keins" : "noch keins von cme-web – Kamailio nutzt das Zertifikat von Traefik");
+    // HTTP-Prüfung nur in der Installation (eigener Traefik auf Port 80, TRAEFIK_IP gesetzt)
+    const http = A.http_moeglich && s.methode === "http";
+    const haken = st.haken ? `<div class="msg bad" style="display:block">Warnung: Das Zertifikat ist da, aber die Nachbearbeitung
+      (Traefik, SIP-Gateway) meldete: ${esc(st.haken)}. Sie wird beim nächsten Start von cme-web und alle 6 Stunden wiederholt.</div>` : "";
     const run = st.running ? badge("warn", `${esc(st.action)} läuft …`)
       : st.ok === true ? badge("ok", "zuletzt erfolgreich") : st.ok === false ? badge("bad", "zuletzt fehlgeschlagen") : "";
     b.innerHTML = `
       <div>Zertifikat: ${certTxt}</div>
-      <div class="hint">Kamailio nimmt es für TLS (Port 5061) unter dem Gateway-Namen und den SIP-Domains. Ausgestellt wird per DNS-Challenge:
-        cme-web legt beim DNS-Anbieter kurz einen TXT-Eintrag <span class="mono">_acme-challenge</span> an – dafür sind keine Ports nötig.
-        Alle Namen müssen beim selben Anbieter liegen. Kamailio übernimmt ein neues Zertifikat binnen 20 s, verlängert wird
+      ${haken}
+      <div class="hint">Kamailio nimmt es für TLS (Port 5061) unter dem Gateway-Namen und den SIP-Domains${A.http_moeglich ? ", Traefik für die Verwaltung über HTTPS (Port 443)" : ""}.
+        <span id="ac-weg"></span> Kamailio übernimmt ein neues Zertifikat binnen 20 s, verlängert wird
         automatisch 30 Tage vor Ablauf.</div>
       <form id="f-ac">
-        <div><label>Namen im Zertifikat (kommagetrennt, Platzhalter wie *.example.de erlaubt)</label>
+        <div><label>Namen im Zertifikat (kommagetrennt, Platzhalter wie *.example.de erlaubt). Der erste Name wird der Name des SIP-Gateways.</label>
           <input name="domains" class="mono" value="${esc(s.domains.join(", "))}" placeholder="${esc(A.suggest.join(", "))}"></div>
+        ${A.http_moeglich ? `<div><label>Prüfung</label><select name="methode">
+          <option value="http" ${http ? "selected" : ""}>HTTP (Port 80)</option>
+          <option value="dns" ${http ? "" : "selected"}>DNS-Anbieter</option></select>
+          <div class="hint">HTTP: Let's Encrypt ruft die Anlage über Port 80 ab; der Name muss auf diese Anlage zeigen und Port 80
+            muss von außen ankommen. Keine Platzhalter-Namen, keine Zugangsdaten. DNS-Anbieter: kein offener Port nötig.</div></div>`
+          : `<input type="hidden" name="methode" value="dns">`}
+        <div id="ac-dns">
         <div class="row">
           <div><label>DNS-Anbieter</label><select name="provider">
             ${Object.entries(A.providers).map(([k, p]) => `<option value="${esc(k)}" ${k === s.provider ? "selected" : ""}>${esc(p.name)}</option>`).join("")}
@@ -60,6 +71,11 @@
           <div><label>E-Mail-Adresse für das Konto bei Let's Encrypt</label><input name="email" type="email" value="${esc(s.email)}"></div>
           <div><label>DNS-Server für die Prüfung</label><input name="resolver" class="mono" value="${esc(s.resolver)}" placeholder="1.1.1.1:53">
             <div class="hint">Öffentlicher Server – der interne DNS kennt die Zone selbst und sähe den TXT-Eintrag nicht.</div></div>
+          <div><label>Wartezeit nach dem DNS-Eintrag (Sekunden)</label>
+            <input name="wait" type="number" min="0" max="900" value="${esc(s.wait)}">
+            <div class="hint">Je Name. So lange hat der Eintrag Zeit, bei allen DNS-Servern anzukommen. Meldet Let's Encrypt
+              „No TXT record found“ oder „Incorrect TXT record“, den Wert erhöhen. 0: lego prüft selbst.</div></div>
+        </div>
         </div>
         <label class="check"><input type="checkbox" name="staging" ${s.staging ? "checked" : ""}> Testumgebung von Let's Encrypt (Zertifikat ist nicht vertrauenswürdig, zum Ausprobieren)</label>
         <label class="check"><input type="checkbox" name="auto" ${s.auto ? "checked" : ""}> automatisch verlängern</label>
@@ -75,18 +91,30 @@
       $("#ac-other").style.display = f.provider.value ? "none" : "";
       if (f.provider.value && !/=\S/.test(f.env.value)) f.env.value = template(f.provider.value);
     };
-    const body = () => ({ domains: f.domains.value, provider: f.provider.value || f.other.value.trim().toLowerCase(),
-      env: f.env.value, email: f.email.value.trim(), resolver: f.resolver.value.trim(), staging: f.staging.checked, auto: f.auto.checked });
+    const dnsFelder = () => {
+      const h = f.methode.value === "http";
+      $("#ac-dns").style.display = h ? "none" : "";
+      $("#ac-weg").textContent = h
+        ? "Ausgestellt wird per HTTP-Challenge: Let's Encrypt ruft über Port 80 eine Datei unter /.well-known/acme-challenge/ ab, Traefik reicht sie an cme-web weiter. Jeder Name muss auf diese Anlage zeigen."
+        : "Ausgestellt wird per DNS-Challenge: cme-web legt beim DNS-Anbieter kurz einen TXT-Eintrag _acme-challenge an – dafür sind keine Ports nötig. Alle Namen müssen beim selben Anbieter liegen.";
+    };
+    f.methode.onchange = dnsFelder;
+    dnsFelder();
+    const body = () => ({ methode: f.methode.value, domains: f.domains.value, provider: f.provider.value || f.other.value.trim().toLowerCase(),
+      env: f.env.value, email: f.email.value.trim(), resolver: f.resolver.value.trim(), wait: f.wait.value, staging: f.staging.checked, auto: f.auto.checked });
     f.onsubmit = async (e) => {
       e.preventDefault();
       const r = await post("/api/acme", body());
-      showMsg($("#m-ac"), r.ok, r.ok ? "Gespeichert." : r.error);
+      showMsg($("#m-ac"), r.ok, r.ok ? "Gespeichert." + ((r.warnung ? " Achtung: " + r.warnung : "") + (r.hinweis ? " Hinweis: " + r.hinweis : "")) : r.error);
       if (r.ok) setTimeout(load, 800);
     };
     $("#ac-issue").onclick = async () => {
       let r = await post("/api/acme", body());
+      const warn = (r.ok && r.warnung ? ` Achtung: ${r.warnung}` : "") + (r.ok && r.hinweis ? ` Hinweis: ${r.hinweis}` : "");
       if (r.ok) r = await post("/api/acme/issue", {});
-      showMsg($("#m-ac"), r.ok, r.ok ? "Läuft – das kann ein, zwei Minuten dauern (DNS-Eintrag muss sich verbreiten)." : r.error);
+      const dauer = f.methode.value === "http" ? "etwa eine Minute"
+        : `etwa ${Math.ceil((+f.wait.value * f.domains.value.split(/[,;\s]+/).filter(Boolean).length + 60) / 60)} Minuten (der DNS-Eintrag muss sich verbreiten)`;
+      showMsg($("#m-ac"), r.ok, r.ok ? `Läuft – dauert ${dauer}.${warn}` : r.error);
       if (r.ok) setTimeout(load, 1500);
     };
   }

@@ -22,7 +22,7 @@ final class SIPManager: ObservableObject {
     static let shared = SIPManager()
 
     enum RegistrationStatus: Equatable {
-        case none, progress, ok, failed(String), cleared
+        case none, progress, ok, failed(String), cleared, doNotDisturb
         var label: String {
             switch self {
             case .none: return "Nicht angemeldet"
@@ -30,6 +30,7 @@ final class SIPManager: ObservableObject {
             case .ok: return "Angemeldet"
             case .failed(let m): return "Fehler: \(m)"
             case .cleared: return "Abgemeldet"
+            case .doNotDisturb: return "Nicht stören – abgemeldet"
             }
         }
     }
@@ -72,6 +73,19 @@ final class SIPManager: ObservableObject {
 
     @Published private(set) var registration: RegistrationStatus = .none
     @Published private(set) var calls: [CallInfo] = []
+    /// „Nicht stören“: Konto ohne Anmeldung (regint 0). Kamailio hat dann keinen Contact dieses Geräts, es kommen
+    /// weder Push noch INVITE. Selbst anrufen und Gehaltenes übernehmen geht weiter.
+    @Published private(set) var doNotDisturb = UserDefaults.standard.bool(forKey: "doNotDisturb")
+    /// Während eines Gesprächs umgeschaltet: Konto erst danach neu setzen (das Entfernen beendet Gespräche)
+    private var applyAfterCalls = false
+    /// Abmeldung steht noch aus: erst über eine frische Verbindung anmelden, dann abmelden. Nötig, wenn das Gerät beim
+    /// Einschalten nicht angemeldet war, und auf iOS immer: Nach dem Aufwachen ist die alte Verbindung oft tot, ohne
+    /// dass baresip es merkt. Die Abmeldung ging dann verloren, die Anmeldung (bis zu 7 Tage gültig) blieb bei
+    /// Kamailio stehen, und das Gerät klingelte per Push weiter (13.12.). Gespeichert, falls iOS die App vorher beendet.
+    private var signOffPending = UserDefaults.standard.bool(forKey: "signOffPending") {
+        didSet { UserDefaults.standard.set(signOffPending, forKey: "signOffPending") }
+    }
+    private var registerZero: Bool { doNotDisturb && !signOffPending }
     @Published private(set) var micMuted = false
     @Published private(set) var speakerOn = false
     @Published private(set) var voipToken: String?
@@ -226,6 +240,10 @@ final class SIPManager: ObservableObject {
         forbiddenRetry?.cancel(); forbiddenRetry = nil
         let wasRegistered = accountActive && (registration == .ok || registration == .progress)
         registration = .none
+        #if os(iOS)
+        // Ab- und Anmeldung über eine frische Verbindung, über die alte kam nach dem Ruhezustand „Broken pipe“
+        if accountActive, entries.isEmpty { _ = cmesip_reset_transports() }
+        #endif
         // CME kennt pro Pool nur EINE Anmeldung: erst die alte abmelden lassen, dann neu anmelden
         if accountActive {
             cmesip_remove_account()
@@ -300,9 +318,9 @@ final class SIPManager: ObservableObject {
         }
         #if os(iOS)
         // Über das Gateway mit Push: die Anmeldung muss bis zum nächsten Öffnen gelten (Kamailio max_expires 7 Tage)
-        aor += ";regint=\(settings.jabberMode ? Self.jabberExpires : 7 * 24 * 3600)"
+        aor += ";regint=\(registerZero ? 0 : settings.jabberMode ? Self.jabberExpires : 7 * 24 * 3600)"
         #else
-        aor += ";regint=\(settings.jabberMode ? Self.jabberExpires : 600)"
+        aor += ";regint=\(registerZero ? 0 : settings.jabberMode ? Self.jabberExpires : 600)"
         #endif
         #if os(macOS)
         // Mac über Kamailio (TCP): RFC 5626 – baresip hält die Verbindung mit Keepalives offen und meldet sich nach
@@ -337,13 +355,15 @@ final class SIPManager: ObservableObject {
                 let provider = "apns"
                 #endif
                 uriParams = "cme-srtp=1;pn-provider=\(provider);pn-prid=\(tok):voip;pn-param=\(Self.teamID).de.wiederhol.cmephone.voip"
+                // Mit Push-Schlüssel (nur ohne CME): Name und Nummer im Push verschlüsselt (push-relay, Kamailio liest cme-enc)
+                if PushSchluessel.vorhanden { uriParams! += ";cme-enc=1" }
             } else {
                 log("Noch kein VoIP-Token – Anmeldung ohne Push")
             }
         }
         #endif
 
-        registration = .progress
+        registration = doNotDisturb ? .doNotDisturb : .progress
         let err = cmesip_set_account(aor, uriParams, hdrParams, regHdr)
         if err != 0 {
             log("Konto-Fehler: \(Self.errText(err))")
@@ -357,6 +377,36 @@ final class SIPManager: ObservableObject {
     }
 
     func refreshRegistration() { _ = cmesip_register() }
+
+    func setDoNotDisturb(_ on: Bool) {
+        guard on != doNotDisturb else { return }
+        doNotDisturb = on
+        UserDefaults.standard.set(on, forKey: "doNotDisturb")
+        log("Nicht stören \(on ? "an – Gerät wird abgemeldet" : "aus – Gerät wird angemeldet")")
+        #if os(iOS)
+        let fresh = on && accountActive && entries.isEmpty
+        signOffPending = on && (fresh || registration != .ok)
+        if on { HeldCallNotifications.shared.clearAll() }
+        #else
+        signOffPending = on && registration != .ok
+        if on { clearHeldOnLine() }
+        #endif
+        guard started else { return }
+        #if os(iOS)
+        if fresh {
+            // Nach der Bestätigung (CMESIP_REGISTER_OK) meldet applyAccount ab; scheitert die Anmeldung, wird sie wiederholt
+            registration = .progress
+            ensureRegistered()
+            return
+        }
+        #endif
+        if entries.isEmpty {
+            applyAccount()
+        } else {
+            applyAfterCalls = true
+            if on { _ = cmesip_unregister() }
+        }
+    }
 
     func reRegister() {
         log("Neu anmelden (von Hand)")
@@ -446,6 +496,28 @@ final class SIPManager: ObservableObject {
             log("Shared Line: gehalten auf anderem Gerät: \(list.map { "\($0.remoteURI) (\($0.holder))" }.joined(separator: ", "))")
         }
     }
+
+    #if os(macOS)
+    /// „gehalten“/„nicht mehr gehalten“ von cme-web (Long-Poll, LobbyWatcher). Über Kamailio hat der Mac kein eigenes
+    /// Abo auf die Shared Line; direkt an der CME (jabberMode) kommt dasselbe per dialog-NOTIFY (handleLineNotify).
+    func handleHeldEvent(_ e: ClientAPI.AppEvent) {
+        guard !settings.jabberMode, let callId = e.callId, !callId.isEmpty else { return }
+        var list = heldOnLine.filter { $0.callId != callId }
+        if e.type == "held", !doNotDisturb, let uri = e.remoteURI, !uri.isEmpty,
+           let lt = e.localTag, !lt.isEmpty, let rt = e.remoteTag, !rt.isEmpty,
+           entries[callId]?.established == nil,        // eigenes Gespräch
+           (e.holder ?? "").caseInsensitiveCompare(settings.deviceLabel) != .orderedSame {
+            list.append(HeldLineCall(callId: callId, localTag: lt, remoteTag: rt, remoteURI: uri,
+                                     remoteName: e.remoteName ?? "", holder: e.holder ?? ""))
+            log("Gehalten auf anderem Gerät: \(uri) (\(e.holder ?? ""))")
+        }
+        if list != heldOnLine { heldOnLine = list }
+    }
+
+    func clearHeldOnLine() {
+        if !heldOnLine.isEmpty { heldOnLine = [] }
+    }
+    #endif
 
     /// Übernehmen wie ein Cisco-Telefon: INVITE an die Gegenstelle mit
     /// "Replaces: <call-id>;to-tag=<Tag des haltenden Geräts>;from-tag=<Tag der CME>"
@@ -574,6 +646,15 @@ final class SIPManager: ObservableObject {
     private func dial(_ uri: String, from: String?, replaces: String?, remote: String, name: String,
                       video: Bool = false) -> String? {
         var buf = [CChar](repeating: 0, count: 256)
+        #if os(iOS)
+        // Nach dem Ruhezustand oder einem Neustart des Servers ist die Verbindung der Anmeldung oft tot. Das Senden klappt
+        // trotzdem, der Anruf hing dann ohne Klingeln und ohne Fehler. Ohne laufendes Gespräch deshalb immer über eine
+        // frische Verbindung wählen. (Test: third_party/tests/run_stale_conn_test.sh)
+        if entries.isEmpty, accountActive {
+            let e = registerZero ? cmesip_reset_transports() : cmesip_network_changed()
+            if e != 0 { log("Frische Verbindung zum Wählen: \(Self.errText(e))") }
+        }
+        #endif
         let err = cmesip_dial(uri, from, replaces, video, &buf, buf.count)
         guard err == 0 else { log("Anruf fehlgeschlagen: \(Self.errText(err))"); return nil }
         let id = String(cString: buf)
@@ -879,7 +960,7 @@ final class SIPManager: ObservableObject {
         guard started else { start(); return }
         guard accountActive else { log("Neu anmelden übersprungen: kein Konto aktiv"); return }
         let err = cmesip_network_changed()
-        log("Verbindungen neu aufgebaut, Anmeldung läuft\(err == 0 ? "" : " (Fehler \(Self.errText(err)))")")
+        log("Verbindungen neu aufgebaut, \(registerZero ? "Nicht stören: keine Anmeldung" : "Anmeldung läuft")\(err == 0 ? "" : " (Fehler \(Self.errText(err)))")")
     }
 
     /// Von Local Push: Anmeldung erneuern, damit Kamailio das INVITE zustellt
@@ -938,8 +1019,18 @@ final class SIPManager: ObservableObject {
     fileprivate func incomingPush(_ payload: [AnyHashable: Any]) {
         let aps = payload["aps"] as? [String: Any] ?? [:]
         let callId = aps["call-id"] as? String ?? payload["call-id"] as? String ?? UUID().uuidString
-        let from = payload["from-uri"] as? String ?? ""
-        let name = payload["display-name"] as? String ?? ""
+        var from = payload["from-uri"] as? String ?? ""
+        var name = payload["display-name"] as? String ?? ""
+        if let enc = payload["enc"] as? String, !enc.isEmpty {
+            // Verschlüsselt (cme-enc=1): Scheitert es (veralteter Schlüssel), trotzdem melden – als „Unbekannt“,
+            // sonst beendet iOS die App
+            if let klar = PushSchluessel.entschluesseln(enc, callId: callId) {
+                from = klar.fromURI; name = klar.name
+            } else {
+                from = ""; name = ""
+                log("Push nicht entschlüsselbar (\(callId.prefix(8)))")
+            }
+        }
         let handle = from.isEmpty ? "Unbekannt" : Self.user(of: from)
         let cancel = (aps["cancel"] as? Bool ?? false) || (payload["cancel"] as? Bool ?? false)
         // iOS verlangt zu jedem VoIP-Push einen CallKit-Anruf – auch zum Abbruch (gleiche UUID: kein zweiter Anruf)
@@ -969,6 +1060,13 @@ final class SIPManager: ObservableObject {
             return
         }
         if entries[callId] != nil { return }   // INVITE war schneller
+        if doNotDisturb {
+            // Abmeldung noch nicht bei Kamailio angekommen: nicht klingeln
+            log("Nicht stören – Push für \(callId.prefix(8)) wird nicht angezeigt")
+            CallCenter.shared.reportEnded(callId: callId, failed: false)
+            CallCenter.shared.forget(callId: callId)
+            return
+        }
         // Zweiter Push zum selben Anruf (weitere Anmeldung desselben Geräts bei Kamailio): nicht noch einmal
         // neu anmelden – jede Anmeldung lässt Kamailio das INVITE erneut zustellen
         if pushPending[callId] != nil { return }
@@ -1006,6 +1104,14 @@ final class SIPManager: ObservableObject {
         case CMESIP_REGISTER_OK:
             forbiddenRetry?.cancel(); forbiddenRetry = nil
             connectFailures = 0
+            // Antwort auf das Abmelden während eines Gesprächs (setDoNotDisturb)
+            if doNotDisturb {
+                let signOff = signOffPending
+                signOffPending = false
+                registration = signOff ? .progress : .doNotDisturb      // .progress: applyAccount meldet zuerst ab
+                if signOff { if entries.isEmpty { applyAccount() } else { applyAfterCalls = true; _ = cmesip_unregister() } }
+                return
+            }
             if registration != .ok { log("Registrierung: Ok \(e.text)") }
             registration = .ok
             subscribeOwnLine()
@@ -1038,7 +1144,7 @@ final class SIPManager: ObservableObject {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
             }
         case CMESIP_UNREGISTERED:
-            registration = .cleared
+            registration = doNotDisturb ? .doNotDisturb : .cleared
         case CMESIP_NOTIFY:
             if let id = Int(e.callId) { subHandlers[id]?.notify(e.text) }
         case CMESIP_SUB_CLOSED:
@@ -1127,6 +1233,10 @@ final class SIPManager: ObservableObject {
                     self.order.removeAll { $0 == id }
                     self.refreshCalls()
                     callKit.forget(callId: id)
+                    if self.applyAfterCalls, self.entries.isEmpty {
+                        self.applyAfterCalls = false
+                        self.applyAccount()
+                    }
                 }
             }
         }
@@ -1218,12 +1328,17 @@ final class SIPManager: ObservableObject {
         String(cString: strerror(err)) + " (\(err))"
     }
 
-    static var sipInstanceUUID: String {
-        let key = "sipInstanceUUID"
-        if let u = UserDefaults.standard.string(forKey: key) { return u }
-        let u = UUID().uuidString.lowercased()
-        UserDefaults.standard.set(u, forKey: key)
-        return u
+    /// Sperre: zwei gleichzeitige Aufrufer (Start, Provisionierung) dürfen nie zwei verschiedene UUIDs anlegen
+    private nonisolated static let instanceLock = OSAllocatedUnfairLock()
+
+    nonisolated static var sipInstanceUUID: String {
+        instanceLock.withLock {
+            let key = "sipInstanceUUID"
+            if let u = UserDefaults.standard.string(forKey: key) { return u }
+            let u = UUID().uuidString.lowercased()
+            UserDefaults.standard.set(u, forKey: key)
+            return u
+        }
     }
 
     func log(_ line: String) {

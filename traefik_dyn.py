@@ -1,0 +1,184 @@
+"""Dynamische Traefik-Konfiguration für die Installation (Datei cme.yml im Ordner dyn).
+Inhalt ist JSON (gültiges YAML); Traefiks File-Provider liest nur .yml/.yaml/.toml, eine .json-Datei ignoriert er still."""
+import ipaddress
+import json
+import os
+from pathlib import Path
+
+STANDARD_NETZE = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,fc00::/7"
+DATEI = "cme.yml"
+
+
+def _pruefen(netze):
+    out = []
+    for n in netze:
+        n = str(n).strip()
+        if not n:
+            continue
+        ipaddress.ip_network(n, strict=False)   # ValueError bei Unsinn
+        out.append(n)
+    if not out:
+        raise ValueError("keine Netze")
+    return out
+
+
+def netze_aus_env():
+    """VERWALTUNG_NETZE (Kommas); leer oder nicht gesetzt = Standardnetze; ungültige Einträge: ValueError."""
+    wert = os.environ.get("VERWALTUNG_NETZE", "")
+    if not wert.replace(",", "").strip():
+        wert = STANDARD_NETZE
+    return _pruefen(wert.split(","))
+
+
+def host_netz():
+    """HOST_IP als einzelnes Netz (HOST_IP/32), oder None, wenn nicht gesetzt oder keine Adresse. Absender HOST_IP
+    kann nur vom Server selbst kommen (Linux verwirft Pakete mit lokaler Quelladresse von außen), z. B. über einen
+    SSH-Tunnel `ssh -L 8080:<HOST_IP>:8080 server`; sie zählt deshalb immer als Verwaltungsnetz (VPS mit öffentlicher
+    HOST_IP)."""
+    try:
+        a = ipaddress.ip_address(os.environ.get("HOST_IP", "").strip())
+    except ValueError:
+        return None
+    return f"{a}/{a.max_prefixlen}"
+
+
+def verwaltung_netze():
+    """netze_aus_env() plus host_netz(); ungültige Einträge in VERWALTUNG_NETZE: ValueError."""
+    netze = netze_aus_env()
+    h = host_netz()
+    if h and h not in netze:
+        netze.append(h)
+    return netze
+
+
+def zertifikat_da(datadir=None):
+    """Liegt ein Zertifikat (cert.pem und key.pem) in <datadir>/tls (PHONEAPP_DATA_DIR)?"""
+    tls = Path(datadir or os.environ.get("PHONEAPP_DATA_DIR", "/data/push")) / "tls"
+    return (tls / "cert.pem").is_file() and (tls / "key.pem").is_file()
+
+
+def gateway(netz):
+    """Adresse des Docker-Gateways (<netz>.1). Über sie kommen Verbindungen des docker-proxy an (z. B. IPv6-Clients
+    auf veröffentlichten Ports); sie gilt nie als Verwaltungsnetz."""
+    return f"{netz}.1"
+
+
+def _ohne(liste, ip):
+    """Netze ohne die einzelne Adresse ip (address_exclude zerlegt das betroffene Netz)."""
+    a = ipaddress.ip_address(ip)
+    out = []
+    for n in liste:
+        net = ipaddress.ip_network(n, strict=False)
+        if a.version == net.version and a in net:
+            out += [str(x) for x in sorted(net.address_exclude(ipaddress.ip_network(f"{a}/{a.max_prefixlen}")))]
+        else:
+            out.append(n)
+    if not out:                 # leere sourceRange darf nie entstehen
+        raise ValueError("nach Ausschluss des Gateways keine Netze")
+    return out
+
+
+def erzeugen(netz, verwaltung_netze, extern, zertifikat):
+    """netz = erste drei Oktette (z. B. 172.31.0). zertifikat = False oder (Zertifikat-PEM, Schlüssel-PEM) als Text.
+    Traefik beobachtet PEM-Dateien nicht, nur die dynamische Datei; der Inhalt steht deshalb in ihr selbst, so ändert
+    jede Erneuerung den Text. Gibt den JSON-Text zurück."""
+    liste = _ohne(_pruefen(verwaltung_netze), gateway(netz))
+    web = f"http://{netz}.11:8080"
+    acme = f"http://{netz}.11:8089"
+    kopf = {"contentTypeNosniff": True, "frameDeny": True, "referrerPolicy": "same-origin"}
+    if zertifikat:
+        kopf["stsSeconds"] = 31536000
+    mw = {
+        "cme-kopf": {"headers": kopf},
+        "cme-rate": {"rateLimit": {"average": 10, "burst": 40}},
+        # Verwaltung lädt beim Seitenaufbau Dutzende Skripte und Abfragen: großzügiger. Anmeldungen (/auth/) haben
+        # die strenge Begrenzung, dazu bremst cme-web Fehlversuche von außen selbst (Fehlversuchssperre).
+        "cme-rate-web": {"rateLimit": {"average": 50, "burst": 200}},
+        "cme-lan": {"ipAllowList": {"sourceRange": liste}},
+    }
+
+    def kette(rate, offen):
+        return ([] if offen else ["cme-lan"]) + [rate, "cme-kopf"]
+    # (Regel, Priorität, Middlewares HTTPS, Middlewares HTTP). Über HTTP (Port 80) gilt die Liste der Netze immer, auch
+    # mit „Verwaltung von außen“: Passwörter nie unverschlüsselt aus dem Internet (mit Zertifikat bedient Port 80 ohnehin
+    # nur ACME und die Umleitung). /auth/ (Anmeldung) mit der strengen Ratenbegrenzung.
+    basis = {
+        "cme-app": ("PathPrefix(`/client/v1/`)", 100, ["cme-rate", "cme-kopf"], ["cme-rate", "cme-kopf"]),
+        "cme-anmeldung": ("PathPrefix(`/auth/`)", 50, kette("cme-rate", extern), kette("cme-rate", False)),
+        "cme-web": ("PathPrefix(`/`)", 1, kette("cme-rate-web", extern), kette("cme-rate-web", False)),
+    }
+    routers = {"cme-acme": {"rule": "PathPrefix(`/.well-known/acme-challenge/`)", "priority": 200,
+                            "entryPoints": ["web"], "service": "cme-acme"}}
+    for name, (regel, prio, mw_tls, mw_web) in basis.items():
+        r = {"rule": regel, "priority": prio, "service": "cme-web"}
+        # HTTPS immer (Traefiks eigenes Zertifikat, solange keins da ist)
+        routers[name + "-tls"] = dict(r, middlewares=mw_tls, entryPoints=["websecure"], tls={})
+        if not zertifikat:
+            routers[name] = dict(r, middlewares=mw_web, entryPoints=["web"])   # HTTP normal bedienen (LAN)
+    if zertifikat:
+        routers["cme-umleitung"] = {"rule": "PathPrefix(`/`)", "priority": 1, "entryPoints": ["web"],
+                                    "middlewares": ["cme-https"], "service": "noop@internal"}
+        mw["cme-https"] = {"redirectScheme": {"scheme": "https", "permanent": True}}
+    http = {
+        "routers": routers,
+        "middlewares": mw,
+        "services": {
+            "cme-web": {"loadBalancer": {"servers": [{"url": web}]}},
+            "cme-acme": {"loadBalancer": {"servers": [{"url": acme}]}},
+        },
+    }
+    doc = {"http": http}
+    if zertifikat:
+        doc["tls"] = {"certificates": [{"certFile": zertifikat[0], "keyFile": zertifikat[1]}]}
+    return json.dumps(doc, sort_keys=True, indent=2) + "\n"
+
+
+def schreiben(ziel, **kw):
+    """Schreibt atomar nach ziel (Datei). True, wenn sich der Inhalt geändert hat."""
+    ziel = Path(ziel)
+    text = erzeugen(**kw)
+    try:
+        if ziel.read_text() == text:
+            return False
+    except FileNotFoundError:
+        pass
+    ziel.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ziel.with_name(ziel.name + ".neu")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)   # enthält den privaten Schlüssel
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, ziel)
+    return True
+
+
+def aktualisieren(cfgdir, wurzel=None, datadir=None):
+    """Schreibt die dynamische Datei neu aus Umgebung und DB. Nur in der Installation (Ordner `wurzel`, Standard
+    /data/traefik, ist das Volume traefik) und mit TRAEFIK_IP; sonst None, es ändert sich nichts (Testanlage, CME-Stack).
+    Zertifikat = cert.pem und key.pem in <datadir>/tls (PHONEAPP_DATA_DIR). Gibt True zurück, wenn sich die Datei
+    geändert hat. Ungültige Netze in VERWALTUNG_NETZE: Fehler im Protokoll, die Datei bleibt unverändert (None)."""
+    wurzel = Path(wurzel or "/data/traefik")
+    ip = os.environ.get("TRAEFIK_IP", "").strip()
+    if not ip or not wurzel.is_dir():
+        return None
+    try:
+        ipaddress.IPv4Address(ip)
+    except ValueError:
+        print(f"Traefik: TRAEFIK_IP ist keine IPv4-Adresse ({ip!r}), dynamische Datei nicht geschrieben", flush=True)
+        return None
+    netz = ".".join(ip.split(".")[:3])
+    datadir = Path(datadir or os.environ.get("PHONEAPP_DATA_DIR", "/data/push"))
+    from db import open_db
+    extern = bool(open_db(cfgdir).get("zugriff", {}).get("extern", False))
+    zertifikat = False
+    if zertifikat_da(datadir):
+        try:
+            zertifikat = ((datadir / "tls" / "cert.pem").read_text(), (datadir / "tls" / "key.pem").read_text())
+        except (OSError, ValueError) as e:
+            print(f"Traefik: Zertifikat nicht lesbar ({e}), es gilt Traefiks eigenes", flush=True)
+    try:
+        return schreiben(wurzel / "dyn" / DATEI, netz=netz, verwaltung_netze=verwaltung_netze(), extern=extern,
+                         zertifikat=zertifikat)
+    except (ValueError, OSError) as e:      # cme-web darf beim Start nie daran scheitern
+        print(f"Traefik: dynamische Datei nicht geschrieben ({e})", flush=True)
+        return None

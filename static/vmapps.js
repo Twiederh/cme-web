@@ -4,7 +4,6 @@
   const vmCard = document.getElementById("voicemail-card");
   if (!vmCard || document.getElementById("vmapps")) return;
   let A = { enabled: false, fax: [], received: [], ivrs: [], numbers: [], mailboxes: [], keys: [], queues: [] };
-  let player = null;
 
   const ACTION_LABEL = { "": "–", dial: "Durchstellen zu", ivr: "Untermenü", queue: "Warteschlange", conf: "Konferenzraum", voicemail: "Voicemail", repeat: "Ansage wiederholen", hangup: "Auflegen" };
   const h2 = (t, id) => `<h2 style="font-size:14px;margin:0;padding:12px 16px;border-top:1px solid var(--line);border-bottom:1px solid var(--line)">${t}
@@ -145,120 +144,24 @@
       <div class="body" style="border-top:1px solid var(--line)" id="ivr-editor" hidden></div>`;
   }
 
-  function dialList() {   // Vorschläge einmal im body, damit sie beim Neuzeichnen einer Zeile nicht verschwinden
-    let dl = document.getElementById("vmapps-dial");
-    if (!dl) { dl = document.createElement("datalist"); dl.id = "vmapps-dial"; document.body.appendChild(dl); }
-    dl.innerHTML = (A.dial_targets || A.numbers).map(n =>
-      `<option value="${esc(n.number)}">${esc(n.number)}${n.name ? " – " + esc(n.name) : ""}</option>`).join("");
-    return "";
-  }
-
-  function targetField(action, value, ownId) {
-    if (action === "dial") return `<input name="target" list="vmapps-dial" value="${esc(value)}" placeholder="Rufnummer"
-      title="Jede Nummer, die die CME wählen kann (Telefone, Jitsi-Räume, Dial-Peers)" style="width:100%">${dialList()}`;
-    if (action === "ivr") return `<select name="target">${A.ivrs.filter(i => i.id !== ownId).map(i =>
-      `<option value="${i.id}" ${String(i.id) === value ? "selected" : ""}>${esc(i.name)}</option>`).join("")
-      || '<option value="">(kein anderes Menü)</option>'}</select>`;
-    if (action === "queue") return `<select name="target">${(A.queues || []).map(q =>
-      `<option value="${esc(q.id)}" ${q.id === value ? "selected" : ""}>${esc(q.name)}</option>`).join("")
-      || '<option value="">(keine Warteschlange)</option>'}</select>`;
-    if (action === "conf") return `<select name="target">${(A.confs || []).map(c =>
-      `<option value="${esc(c.id)}" ${c.id === value ? "selected" : ""}>${esc(c.name)} (${esc(c.number)})</option>`).join("")
-      || '<option value="">(kein Konferenzraum)</option>'}</select>`;
-    if (action === "voicemail") return `<select name="target">${A.mailboxes.map(b =>
-      `<option value="${esc(b.number)}" ${b.number === value ? "selected" : ""}>${esc(b.number)}</option>`).join("")
-      || '<option value="">(kein Postfach)</option>'}</select>`;
-    return `<span class="muted">–</span>`;
-  }
-  function actionRow(label, name, a, ownId, allowRepeat = true) {
-    const acts = Object.keys(ACTION_LABEL).filter(k => allowRepeat || k !== "repeat");
-    const cur = a?.action || "";
-    return `<div class="ln" data-act="${esc(name)}"><span style="width:130px">${label}</span>
-      <select name="action" style="width:auto">${acts.map(k => `<option value="${k}" ${k === cur ? "selected" : ""}>${esc(ACTION_LABEL[k])}</option>`).join("")}</select>
-      <span class="tgt" style="width:auto;flex:1">${targetField(cur, a?.target || "", ownId)}</span></div>`;
-  }
-
-  function openEditor(ivr) {
-    const ed = $("#ivr-editor");
-    const id = ivr ? ivr.id : null;
-    const v = ivr || { name: "", number: "", timeout: 5, repeats: 2, direct: false, keys: {},
-                       on_timeout: { action: "hangup" }, on_invalid: { action: "repeat" } };
-    ed.innerHTML = `
-      <form id="f-ivr" data-id="${id ?? ""}">
-        <label style="font-weight:600;color:var(--text);font-size:13px;margin-bottom:8px">${ivr ? `Menü „${esc(ivr.name)}“ bearbeiten` : "Neues Sprachmenü"}</label>
-        <div class="row">
-          <div><label>Name *</label><input name="name" required maxlength="40" value="${esc(v.name)}" placeholder="Hauptmenü"></div>
-          <div><label>Nummer (leer = Untermenü)</label><input name="number" class="mono" value="${esc(v.number || "")}" placeholder="4961874191280"></div>
-        </div>
-        <div class="row">
-          <div class="row" style="margin:0">
-            <div><label>Warten auf Eingabe (s)</label><input name="timeout" type="number" min="1" max="30" value="${esc(v.timeout)}"></div>
-            <div><label>Ansage höchstens (mal)</label><input name="repeats" type="number" min="1" max="5" value="${esc(v.repeats)}"></div>
-          </div>
-          <div><label class="check" style="margin-top:18px"><input type="checkbox" name="direct" ${v.direct ? "checked" : ""}>
-            Durchwahl: Anrufer darf interne Rufnummern direkt wählen</label></div>
-        </div>
-        <label>Tasten</label>
-        <div class="lines">${A.keys.map(k => actionRow(`Taste ${keyLabel(k)}`, `key:${k}`, v.keys[k], id)).join("")}</div>
-        <label>Wenn nach den Wiederholungen …</label>
-        <div class="lines">${actionRow("keine Eingabe", "on_timeout", v.on_timeout, id, false)}
-          ${actionRow("falsche Eingabe", "on_invalid", v.on_invalid?.action === "repeat" ? { action: "hangup" } : v.on_invalid, id, false)}</div>
-        <div class="hint">Bei falscher Eingabe sagt Asterisk „ungültig“ und spielt die Ansage noch einmal, bis die Höchstzahl erreicht ist.</div>
-        <div class="actions"><button class="primary" type="submit">${ivr ? "Änderungen speichern" : "Anlegen"}</button>
-          <button type="button" class="small" id="ivr-close">Schließen</button></div>
-        <div class="msg" id="m-ivr"></div>
-      </form>
-      ${ivr ? `<div style="margin-top:14px;border-top:1px solid var(--line);padding-top:12px">
-        <label style="font-weight:600;color:var(--text);font-size:13px;margin-bottom:8px">Ansage</label>
-        <div class="actions" style="margin-bottom:10px">${ivr.greeting ? `<button type="button" class="small" data-ivr-play="${id}">▶ Aktuelle Ansage anhören</button>
-          <button type="button" class="small danger" id="ivr-greet-del">Ansage löschen</button>` : '<span class="muted">Noch keine Ansage – es ertönt nur ein Piepton.</span>'}</div>
-      </div>
-      ${A.tts?.available ? `<form id="f-ivr-tts">
-        <label>Text vorlesen lassen</label>
-        <textarea name="text" rows="4" maxlength="1500" style="width:100%;font:inherit;padding:8px;border:1px solid var(--line);border-radius:7px;background:var(--bg2, transparent);color:inherit"
-          placeholder="Willkommen bei … Für … drücken Sie die 1. Für … drücken Sie die 2.">${esc(ivr.tts?.text || "")}</textarea>
-        <div class="row" style="margin-top:8px">
-          <div><label>Stimme</label><select name="voice">${A.tts.voices.map(v =>
-            `<option value="${esc(v.id)}" ${v.id === (ivr.tts?.voice || "de_DE-thorsten-medium") ? "selected" : ""}>${esc(v.label)}${v.installed ? "" : " – wird beim ersten Mal geladen"}</option>`).join("")}</select></div>
-          <div><label>Tempo: <span id="tts-speed-v">${Math.round((ivr.tts?.speed || 1) * 100)} %</span></label>
-            <input name="speed" type="range" min="0.7" max="1.4" step="0.05" value="${ivr.tts?.speed || 1}" style="width:100%"></div>
-        </div>
-        <div class="hint">Satzzeichen steuern die Pausen. Zahlen und Abkürzungen am besten ausschreiben („eins“, „zum Beispiel“).
-          Beim ersten Gebrauch einer Stimme lädt der Server sie einmalig herunter (60–110 MB), das dauert etwas.</div>
-        <div class="actions"><button type="button" id="tts-preview">▶ Probehören</button>
-          <button type="submit" class="primary" id="tts-save">Als Ansage speichern</button></div>
-        <div class="msg" id="m-ivr-tts"></div>
-      </form>` : '<div class="hint">Die Sprachausgabe ist auf dem Server nicht installiert (piper-tts). Nach dem nächsten Neubau von cme-web ist sie da.</div>'}
-      <form id="f-ivr-greet" style="margin-top:14px;border-top:1px solid var(--line);padding-top:12px">
-        <div class="row">
-          <div><label>… oder eigene Aufnahme hochladen (MP3, WAV, M4A …)</label><input type="file" name="file" accept="audio/*" required></div>
-          <div></div>
-        </div>
-        <div class="actions"><button type="submit" id="ivr-greet-submit">Hochladen</button></div>
-        <div class="msg" id="m-ivr-greet"></div>
-      </form>` : '<div class="hint" style="margin-top:12px">Die Ansage kannst du nach dem Anlegen hochladen.</div>'}`;
-    ed.hidden = false;
-    const sp = ed.querySelector("#f-ivr-tts [name=speed]");
-    if (sp) sp.addEventListener("input", () => { $("#tts-speed-v").textContent = `${Math.round(sp.value * 100)} %`; });
-    ed.querySelectorAll(".ln[data-act] select[name=action]").forEach(sel => sel.addEventListener("change", () => {
-      sel.closest(".ln").querySelector(".tgt").innerHTML = targetField(sel.value, "", id);
-    }));
-    ed.scrollIntoView({ behavior: "smooth", block: "start" });
-  }
-
-  function readIvr(f) {
-    const act = (ln) => ({ action: ln.querySelector("[name=action]").value, target: ln.querySelector("[name=target]")?.value || "" });
-    const body = { name: f.name.value, number: f.number.value, timeout: f.timeout.value, repeats: f.repeats.value,
-                   direct: f.direct.checked, keys: {} };
-    f.querySelectorAll(".ln[data-act]").forEach(ln => {
-      const n = ln.dataset.act;
-      if (n.startsWith("key:")) body.keys[n.slice(4)] = act(ln);
-      else body[n] = act(ln);
+  function openEditor(ivr) {   // der Editor selbst steht in static/menue.js (gemeinsam mit dem Tab ohne CME)
+    MenueEditor.oeffnen($("#ivr-editor"), {
+      menue: ivr,
+      menues: A.ivrs.map(i => ({ id: i.id, name: i.name })),
+      ziele: { dial: A.dial_targets || A.numbers, voicemail: A.mailboxes, queue: A.queues || [], conf: A.confs || [] },
+      freieNummer: true, tasten: A.keys, sprache: A.tts, hochladen: true, nummerPflicht: false,
+      aktionen: ["dial", "ivr", "queue", "conf", "voicemail", "repeat", "hangup"],
+      urls: {
+        speichern: (id) => id ? `/api/vmapps/ivr/${id}` : "/api/vmapps/ivr",
+        ansageText: (id) => `/api/vmapps/ivr/${id}/greeting/tts`,
+        ansageDatei: (id) => `/api/vmapps/ivr/${id}/greeting`,
+        anhoeren: (id) => `/api/vmapps/ivr/${id}/greeting`,
+        probe: "/api/vmapps/tts/preview",
+        ansageLoeschen: (id) => `/api/vmapps/ivr/${id}/greeting`,
+      },
+      nachSpeichern: (id) => loadApps(id),
     });
-    return body;
   }
-
-  const ttsBody = (f) => ({ text: f.text.value, voice: f.voice.value, speed: f.speed.value });
 
   // ---------------- Laden ----------------
 
@@ -316,58 +219,11 @@
       if (!j.ok) { showMsg(m, false, j.error || "Fehler"); await loadApps(); showMsg($("#m-faxsend"), false, j.error || "Fehler"); return; }
       await loadApps();
       showMsg($("#m-faxsend"), true, `Fax an ${j.job.to} (${j.job.pages} Seite${j.job.pages === 1 ? "" : "n"}) wird gesendet.`);
-    } else if (f.id === "f-ivr") {
-      const m = $("#m-ivr"), id = f.dataset.id;
-      const j = id ? await api(`/api/vmapps/ivr/${id}`, { method: "PUT", body: JSON.stringify(readIvr(f)) })
-                   : await api("/api/vmapps/ivr", { method: "POST", body: JSON.stringify(readIvr(f)) });
-      if (!j.ok) { showMsg(m, false, j.error || "Fehler"); return; }
-      await loadApps(j.id);
-      showMsg($("#m-ivr"), true, "Gespeichert." + (j.config?.length ? `\n\n${j.config.join("\n")}` : "") +
-        (id ? "" : "\n\nJetzt kannst du unten die Ansage hochladen."));
-    } else if (f.id === "f-ivr-tts") {
-      const m = $("#m-ivr-tts"), id = +$("#f-ivr").dataset.id, btn = $("#tts-save");
-      btn.disabled = true;
-      showMsg(m, true, "Wird gesprochen …");
-      const j = await api(`/api/vmapps/ivr/${id}/greeting/tts`, { method: "POST", body: JSON.stringify(ttsBody(f)) });
-      btn.disabled = false;
-      if (!j.ok) { showMsg(m, false, j.error || "Fehler"); return; }
-      await loadApps(id);
-      showMsg($("#m-ivr-tts"), true, "Ansage gespeichert.");
-    } else if (f.id === "f-ivr-greet") {
-      const m = $("#m-ivr-greet"), id = +$("#f-ivr").dataset.id, btn = $("#ivr-greet-submit");
-      btn.disabled = true;
-      showMsg(m, true, "Wird umgerechnet …");
-      let j;
-      try {
-        const r = await fetch(`/api/vmapps/ivr/${id}/greeting`, { method: "POST", body: new FormData(f), headers: { "X-CME-Request": "1" } });
-        j = r.status === 413 ? { ok: false, error: "Datei zu groß (höchstens 30 MB)." } : await r.json();
-      } catch (err) { j = { ok: false, error: err.message }; }
-      btn.disabled = false;
-      if (!j.ok) { showMsg(m, false, j.error || "Fehler"); return; }
-      await loadApps(id);
-      showMsg($("#m-ivr-greet"), true, "Ansage gespeichert.");
     }
   });
 
   box.addEventListener("click", async (e) => {
     const d = e.target.dataset || {};
-    if (e.target.id === "tts-preview") {
-      const f = $("#f-ivr-tts"), m = $("#m-ivr-tts");
-      e.target.disabled = true;
-      showMsg(m, true, "Wird gesprochen …");
-      try {
-        const r = await fetch("/api/vmapps/tts/preview", { method: "POST", headers: { "Content-Type": "application/json" },
-                                                           body: JSON.stringify(ttsBody(f)) });
-        if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || `HTTP ${r.status}`); }
-        const url = URL.createObjectURL(await r.blob());
-        if (player) player.pause();
-        player = new Audio(url);
-        m.className = "msg";
-        await player.play();
-      } catch (err) { showMsg(m, false, err.message); }
-      e.target.disabled = false;
-      return;
-    }
     if (d.faxEdit) {
       const fx = A.fax.find(x => x.number === d.faxEdit), f = $("#f-fax");
       f.edit.value = fx.number; f.number.value = fx.number; f.name.value = fx.name; f.email.value = fx.email;
@@ -399,8 +255,6 @@
       loadApps();
     } else if (e.target.id === "ivr-new") {
       openEditor(null);
-    } else if (e.target.id === "ivr-close") {
-      $("#ivr-editor").hidden = true;
     } else if (d.ivrEdit) {
       openEditor(A.ivrs.find(i => String(i.id) === d.ivrEdit));
     } else if (d.ivrDel) {
@@ -410,15 +264,7 @@
       if (!j.ok) { alert(j.error || "Fehler"); return; }
       loadApps();
     } else if (d.ivrPlay) {
-      if (player) player.pause();
-      player = new Audio(`/api/vmapps/ivr/${d.ivrPlay}/greeting?t=${Date.now()}`);
-      player.play().catch(() => alert("Abspielen nicht möglich."));
-    } else if (e.target.id === "ivr-greet-del") {
-      const id = +$("#f-ivr").dataset.id;
-      if (!confirm("Ansage löschen?")) return;
-      const j = await api(`/api/vmapps/ivr/${id}/greeting`, { method: "DELETE" });
-      if (!j.ok) { alert(j.error || "Fehler"); return; }
-      loadApps(id);
+      MenueEditor.abspielen(`/api/vmapps/ivr/${d.ivrPlay}/greeting?t=${Date.now()}`).catch(() => alert("Abspielen nicht möglich."));
     }
   });
 

@@ -15,8 +15,6 @@ Am Router richtet es ein:
 
 from __future__ import annotations
 
-import configparser
-import json
 import math
 import os
 import re
@@ -30,14 +28,17 @@ from pathlib import Path
 
 from flask import jsonify, request, send_file
 
+import nachrichten
+from db import open_db
+from nachrichten import NachrichtFehler, list_messages, read_msg, resequence
+
 BASE = Path(__file__).resolve().parent
 RE_NUM = re.compile(r"^\+?[0-9*#]{1,32}$")
 RE_PIN = re.compile(r"^[0-9]{4,10}$")
 RE_EMAIL = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
-FOLDERS = {"INBOX": "Neu", "Old": "Gehört"}
 
 
-class VMError(ValueError):
+class VMError(NachrichtFehler):
     pass
 
 
@@ -136,59 +137,13 @@ class DemoAMI:
         return out
 
 
-def resequence(folder: Path) -> None:
-    msgs = sorted({f.stem for f in folder.glob("msg*.*")})
-    for i, stem in enumerate(msgs):
-        new = f"msg{i:04d}"
-        if stem != new:
-            for f in folder.glob(stem + ".*"):
-                f.rename(folder / (new + f.suffix))
-
-
-# --------------------------------------------------------------------------
-# Spool lesen
-# --------------------------------------------------------------------------
-
-def read_msg(txt: Path) -> dict:
-    cp = configparser.ConfigParser(interpolation=None, strict=False)
-    try:
-        cp.read_string(txt.read_text(encoding="utf-8", errors="replace"))
-        return dict(cp["message"]) if cp.has_section("message") else {}
-    except Exception:
-        return {}
-
-
-def parse_callerid(cid: str) -> tuple[str, str]:
-    m = re.match(r'^\s*"?([^"<]*?)"?\s*<([^>]*)>\s*$', cid or "")
-    if m:
-        return m.group(1).strip(), m.group(2).strip()
-    return "", (cid or "").strip()
-
-
-def list_messages(spool: Path, mailbox: str) -> list[dict]:
-    out = []
-    for folder in FOLDERS:
-        d = spool / "default" / mailbox / folder
-        if not d.is_dir():
-            continue
-        for txt in sorted(d.glob("msg*.txt")):
-            info = read_msg(txt)
-            wav = txt.with_suffix(".wav")
-            name, number = parse_callerid(info.get("callerid", ""))
-            out.append({"folder": folder, "file": txt.stem, "id": info.get("msg_id", ""),
-                        "time": int(info.get("origtime") or 0), "duration": int(info.get("duration") or 0),
-                        "caller_name": name, "caller": number, "audio": wav.exists()})
-    out.sort(key=lambda m: -m["time"])
-    return out
-
-
 def demo_seed(spool: Path, cfgdir: Path) -> None:
-    if (cfgdir / "cme-voicemail.json").exists():
+    db = open_db(cfgdir)
+    if db.get("cme-voicemail", None) is not None:
         return
-    cfgdir.mkdir(parents=True, exist_ok=True)
-    (cfgdir / "cme-voicemail.json").write_text(json.dumps({
+    db.put("cme-voicemail", {
         "pilot": "8000", "maxsecs": 180, "maxmsg": 50, "skip_pin": True,
-        "mailboxes": {"101": {"pin": "1234", "timeout": 20, "busy": True}}}, indent=2))
+        "mailboxes": {"101": {"pin": "1234", "timeout": 20, "busy": True}}})
     d = spool / "default" / "101" / "INBOX"
     d.mkdir(parents=True, exist_ok=True)
     now = int(time.time())
@@ -223,15 +178,13 @@ def register(app, router, apply, demo: bool) -> None:
         ami = AMI(os.environ.get("VM_AMI_HOST", "asterisk"), int(os.environ.get("VM_AMI_PORT", "5038")),
                   os.environ.get("VM_AMI_USER", "cmeweb"), secret) if secret else None
     enabled = ami is not None and bool(host_ip)
+    db = open_db(cfgdir)
     # E-Mail-Versand eingerichtet (SMTP-Zugang im Stack)?
     mail_ready = demo or bool(os.environ.get("VM_SMTP_USER"))
 
     def settings() -> dict:
         s = {"pilot": "8000", "maxsecs": 180, "maxmsg": 100, "skip_pin": True, "mailboxes": {}}
-        try:
-            s.update(json.loads((cfgdir / "cme-voicemail.json").read_text()))
-        except FileNotFoundError:
-            pass
+        s.update(db.get("cme-voicemail", {}, strict=True))
         return s
 
     def mbid(number: str) -> str:
@@ -280,8 +233,8 @@ def register(app, router, apply, demo: bool) -> None:
                 f"VMR_{vm_key(r)}={mbid(number)}\nVMRP_{vm_key(r)}={0 if b.get('remote_pin') is False else 1}\n"
                 for number, b in sorted(boxes.items()) for r in b.get("remote", [])) + "".join(
                 f"VMA_{mbid(member)}={mbid(number)}\n" for member, number in sorted(alias.items())),
-            "cme-voicemail.json": json.dumps(s, indent=2),
         }
+        db.put("cme-voicemail", s)
         try:
             mwi_changed = (cfgdir / "pjsip_mwi.conf").read_text() != files["pjsip_mwi.conf"]
         except FileNotFoundError:
@@ -427,7 +380,7 @@ def register(app, router, apply, demo: bool) -> None:
 
     # ---------------- API ----------------
 
-    @app.errorhandler(VMError)
+    @app.errorhandler(NachrichtFehler)
     def on_err(e):
         return jsonify(ok=False, error=str(e)), 400
 
@@ -652,9 +605,10 @@ def register(app, router, apply, demo: bool) -> None:
         return jsonify(res), (200 if res["ok"] else 400)
 
     def msg_path(box: str, folder: str, file: str) -> Path:
-        if not re.fullmatch(r"\d{1,32}", box) or folder not in FOLDERS or not re.fullmatch(r"msg\d{4}", file):
-            raise VMError("Ungueltige Nachricht")
-        return spool / "default" / box / folder / file
+        return nachrichten.msg_path(spool, box, folder, file)
+
+    def msg_action(box: str, folder: str, file: str, action: dict) -> dict:
+        return nachrichten.msg_action(ami, spool, box, folder, file, action)
 
     @app.get("/api/voicemail/audio/<box>/<folder>/<file>")
     def audio(box, folder, file):
@@ -665,19 +619,6 @@ def register(app, router, apply, demo: bool) -> None:
         return send_file(p, mimetype="audio/wav", max_age=0,
                          as_attachment=request.args.get("download") == "1",
                          download_name=f"voicemail-{box}-{file}.wav")
-
-    def msg_action(box: str, folder: str, file: str, action: dict) -> dict:
-        info = read_msg(msg_path(box, folder, file).with_suffix(".txt"))
-        if not info.get("msg_id"):
-            raise VMError("Nachricht nicht gefunden.")
-        r = ami.run({**action, "Context": "default", "Mailbox": box, "Folder": folder, "ID": info["msg_id"]})[0]
-        if r.get("Response") != "Success":
-            raise VMError(f"Asterisk: {r.get('Message', 'Fehler')}")
-        try:
-            ami.run({"Action": "VoicemailRefresh", "Context": "default", "Mailbox": box})
-        except Exception:
-            pass
-        return {"ok": True}
 
     @app.delete("/api/voicemail/messages/<box>/<folder>/<file>")
     def delete_msg(box, folder, file):

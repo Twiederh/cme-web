@@ -1,4 +1,4 @@
-# Asterisk nur als Voicemail-Server fuer Cisco CME (Ansagen deutsch)
+# Asterisk als Voicemail-Server fuer Cisco CME (Ansagen deutsch) oder als eigene Anlage (ANLAGE=asterisk)
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive TZ=Europe/Berlin
@@ -6,6 +6,7 @@ ENV DEBIAN_FRONTEND=noninteractive TZ=Europe/Berlin
 RUN apt-get update \
  && apt-get install -y --no-install-recommends asterisk asterisk-modules asterisk-core-sounds-en \
       asterisk-prompt-de iproute2 tzdata python3 ca-certificates libtiff-tools \
+      asterisk-moh-opsound-wav \
  && rm -rf /var/lib/apt/lists/* \
  && OLD_UID=$(id -u asterisk) && OLD_GID=$(id -g asterisk) \
  && groupmod -g 10001 asterisk && usermod -u 10001 -g 10001 asterisk \
@@ -34,9 +35,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl unzip && r
  && apt-get purge -y unzip && apt-get autoremove -y
 
 COPY etc/ /opt/cme-asterisk/
+# Betrieb ohne CME (ANLAGE=asterisk): ersetzt gleichnamige Dateien aus etc/
+COPY etc-anlage/ /opt/cme-anlage/
 COPY entrypoint.sh /entrypoint.sh
-COPY vm-mail.py fax-mail.py /usr/local/bin/
-RUN chmod 755 /usr/local/bin/vm-mail.py /usr/local/bin/fax-mail.py
+COPY vm-mail.py fax-mail.py aufnahme-fertig /usr/local/bin/
+RUN chmod 755 /usr/local/bin/vm-mail.py /usr/local/bin/fax-mail.py /usr/local/bin/aufnahme-fertig
 
 EXPOSE 5060/udp 10000-10049/udp
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s CMD asterisk -rx "core show uptime" >/dev/null || exit 1

@@ -15,6 +15,8 @@ Mit --aliases <datei> <db_text-verzeichnis>: Adressen für Anrufe von draußen (
     <name> <rufnummer> [Anzeigename]   Anzeigename zusätzlich unter "n=<name>" (P-Asserted-Identity nach draußen),
                               Rückrichtung "r=<rufnummer>" -> <name> (Absender bei Anrufen der Apps nach draußen)
     @d <domain>               weitere Domain (Schlüssel "@d=<domain>"): name@<domain> wie name@SIP_PUBLIC_DOMAIN
+    @m nur|ausser             Domain-Regel für fremde Domains (Schlüssel "@m"; fehlt bei "alle")
+    @x <domain>|*.<domain>    Eintrag der Regel (Schlüssel "@x=<eintrag>", Wert 1)
     @e <name> <domain>        Domain der E-Mail-Adresse, falls nicht SIP_PUBLIC_DOMAIN (Schlüssel "e=<name>"):
                               Identität nach draußen <name>@<domain>
 in die Tabelle sip_alias (htable "alias", Schlüssel = Name in Kleinbuchstaben).
@@ -33,6 +35,10 @@ entrypoint.sh hängt sie an <datei> an). Beim Start: Tabelle ext_callback (htabl
 letzten 90 Tage (letzter gilt), <datei> wird auf diese Einträge gekürzt.
     *912345678   -> name@domain
     l*912345678  -> angerufener Name (Absender beim Rückruf)
+
+Mit --standorte <datei> <db_text-verzeichnis>: Standorte mit Proxy (cme-web, standort_proxy.kamailio_standorte)
+    <id> <wg_ip>               eine Zeile je Standort, ohne Kopfzeile; fehlt die Datei: keine Standorte
+in die Tabelle standort_wg (htable "standort"): <id> -> wg_ip, ip=<wg_ip> -> id. Ungültige Zeilen fallen weg.
 """
 import re
 import sys
@@ -44,6 +50,8 @@ HEADER = "key_name(str) key_type(int) value_type(int) key_value(str) expires(int
 
 ALIAS = re.compile(r"^([A-Za-z0-9._+-]{1,64}) (\+?[0-9]{2,32})(?: ([\w .'-]{1,60}))?$")
 ALIAS_DOM = re.compile(r"^@d ([a-z0-9.-]{4,200})$")   # weitere Domain: name@<domain> wie name@SIP_PUBLIC_DOMAIN
+ALIAS_MODUS = re.compile(r"^@m (nur|ausser)$")   # Domain-Regel: Modus (fehlt bei "alle")
+ALIAS_X = re.compile(r"^@x (?![0-9.]+$)((?:\*\.)?[a-z0-9.-]{3,253})$")   # Eintrag der Regel; nur Zeichen, keine IP
 ALIAS_EMAIL = re.compile(r"^@e ([a-z0-9._+-]{1,64}) ([a-z0-9.-]{4,200})$")   # Domain der E-Mail-Adresse
 
 
@@ -81,6 +89,12 @@ def aliases(src: Path, dbdir: Path) -> int:
         m = ALIAS_DOM.match(raw.strip().lower())
         if m:
             data["@d=" + m.group(1)] = "1"
+        m = ALIAS_MODUS.match(raw.strip().lower())
+        if m:
+            data["@m"] = m.group(1)
+        m = ALIAS_X.match(raw.strip().lower())
+        if m:
+            data["@x=" + m.group(1)] = "1"
         m = ALIAS_EMAIL.match(raw.strip().lower())
         if m:
             data["e=" + m.group(1)] = m.group(2)
@@ -104,6 +118,25 @@ def conf(src: Path, dbdir: Path) -> int:
         if m:
             data[m.group(1).lower()] = m.group(2)
     print("changed" if write_tables(dbdir, [("conf_room", data)]) else "unchanged")
+    return 0
+
+
+STANDORT = re.compile(r"^([0-9]{1,9}) ((?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}"
+                      r"(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9]))$")
+
+
+def standorte(src: Path, dbdir: Path) -> int:
+    try:
+        lines = src.read_text().splitlines()
+    except OSError:
+        lines = []
+    data = {}
+    for raw in lines:
+        m = STANDORT.match(raw.strip())
+        if m:
+            data[m.group(1)] = m.group(2)
+            data[f"ip={m.group(2)}"] = m.group(1)
+    print("changed" if write_tables(dbdir, [("standort_wg", data)]) else "unchanged")
     return 0
 
 
@@ -144,6 +177,8 @@ def callbacks(src: Path, dbdir: Path, now=None) -> int:
 def main() -> int:
     if sys.argv[1] == "--callbacks":
         return callbacks(Path(sys.argv[2]), Path(sys.argv[3]))
+    if sys.argv[1] == "--standorte":
+        return standorte(Path(sys.argv[2]), Path(sys.argv[3]))
     if sys.argv[1] == "--conf":
         return conf(Path(sys.argv[2]), Path(sys.argv[3]))
     if sys.argv[1] == "--aliases":

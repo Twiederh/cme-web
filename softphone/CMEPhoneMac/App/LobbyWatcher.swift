@@ -4,6 +4,7 @@ import AppKit
 /// „Anna wartet in der Lobby von team“: cme-web meldet Gäste in der Lobby eines Jitsi-Raums (Tab Jitsi →
 /// Benachrichtigen). Der Mac hat keinen Push, deshalb fragt die App per Long-Poll (/client/v1/events). Ein Klick
 /// auf die Mitteilung öffnet den Raum im Browser.
+/// Auf demselben Weg kommt „auf einem anderen Gerät gehalten“ (held/heldEnd) für den Toast „Übernehmen“.
 @MainActor
 final class LobbyWatcher: NSObject {
     static let shared = LobbyWatcher()
@@ -28,17 +29,28 @@ final class LobbyWatcher: NSObject {
         var since = 0
         var ext = ""
         var failures = 0
+        var lastOk = Date()
         while !Task.isCancelled {
             let s = PhoneSettings.shared
             let now = s.extensionNumber.trimmingCharacters(in: .whitespaces)
-            if now != ext { ext = now; since = 0 }
+            if now != ext { ext = now; since = 0; SIPManager.shared.clearHeldOnLine() }
             guard s.hasCmeWeb, !ext.isEmpty else {
                 try? await Task.sleep(for: .seconds(30)); continue
             }
             do {
                 let r = try await ClientAPI.events(ext: ext, since: since, wait: since == 0 ? 0 : 25)
                 if since == 0 { SIPManager.shared.log("Lobby: warte auf Mitteilungen für \(ext)") }
-                for e in r.events where e.type == "lobby" { show(e) }
+                // cme-web bewahrt Ereignisse 10 min auf. Nach einer längeren Lücke (Ruhezustand) kann ein "heldEnd"
+                // fehlen, der Toast bliebe sonst stehen.
+                if Date().timeIntervalSince(lastOk) > 540 { SIPManager.shared.clearHeldOnLine() }
+                lastOk = Date()
+                for e in r.events {
+                    switch e.type {
+                    case "lobby": show(e)
+                    case "held", "heldEnd": SIPManager.shared.handleHeldEvent(e)
+                    default: break
+                    }
+                }
                 since = max(r.last, 1)
                 failures = 0
             } catch {

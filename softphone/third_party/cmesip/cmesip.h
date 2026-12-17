@@ -61,6 +61,8 @@ int  cmesip_unregister(void);
 void cmesip_remove_account(void);
 /* Netz gewechselt (WLAN/Mobilfunk, VPN): Transporte neu aufbauen und neu anmelden */
 int  cmesip_network_changed(void);
+/* Ebenso, aber ohne neue Anmeldung: die nächste Anfrage geht über eine frische Verbindung */
+int  cmesip_reset_transports(void);
 
 /* Anruf. from_uri: eigener From (NULL = Konto), replaces: "call-id;to-tag=..;from-tag=.." oder NULL.
  * call_id: Puffer für die Call-ID des neuen Gesprächs. */

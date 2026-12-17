@@ -13,9 +13,15 @@
   const anchor = document.getElementById("raw-out")?.closest("section.card");
   (anchor ? anchor.parentNode.insertBefore(card, anchor) : document.querySelector("main").appendChild(card));
   // Fax und Sprachmenues (static/vmapps.js) haengen sich in diese Karte ein
-  const apps = document.createElement("script");
-  apps.src = "/static/vmapps.js";
-  document.body.appendChild(apps);
+  // (der Editor der Sprachmenues, static/menue.js, muss davor da sein)
+  const editor = document.createElement("script");
+  editor.src = "/static/menue.js";
+  editor.onload = () => {
+    const apps = document.createElement("script");
+    apps.src = "/static/vmapps.js";
+    document.body.appendChild(apps);
+  };
+  document.body.appendChild(editor);
   // Gespraechsaufzeichnung: eigene Karte (Tab "Aufzeichnung"), static/recording.js fuellt sie
   const recCard = document.createElement("section");
   recCard.className = "card";
