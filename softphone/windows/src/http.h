@@ -32,9 +32,15 @@ HttpResult DeleteVoicemail(const std::string &box, const std::string &folder, co
 HttpResult Recordings();                                 // {"recordings":[{"id","start","duration",...}]}
 HttpResult RecordingAudio(const std::string &id);
 HttpResult DeleteRecording(const std::string &id);
+HttpResult Put(const std::string &path, const std::string &jsonBody, int timeoutMs = 6000);
 
 HttpResult Info();                                  // Einstellungen für die App
-HttpResult Events(long long since, int wait);       // Long-Poll (gehalten, Lobby, ...)
+// Long-Poll (gehalten, Lobby, ...). Mit withPraesenz endet das Warten auch bei Änderungen der Besetztanzeige
+// (Parameter praesenz = zuletzt bekannter Stand, -1 = unbekannt); ohne bleibt die Anfrage wie früher.
+HttpResult Events(long long since, int wait, bool withPraesenz = false, long long praesenzStand = -1);
+HttpResult Praesenz();                              // Besetztanzeige „Kollegen“
+HttpResult SetUnsichtbar(bool an);                  // 409 = vom Administrator festgelegt
+HttpResult SetAuswahl(const std::string &jsonBody); // ausgeblendet/Reihenfolge (Körper: kollegen::AuswahlJson)
 HttpResult ReportHeld(bool held, const std::string &callId, const std::string &localTag,
                       const std::string &remoteTag, const std::string &remoteURI, const std::string &remoteName);
 }

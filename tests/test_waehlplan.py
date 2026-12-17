@@ -31,13 +31,19 @@ def kontexte(text):
 
 k = kontexte(extensions(daten()))
 nummern = [m.group(1) for z in k["von-geraet"] if (m := re.match(r"exten => ([^,]+),1,", z))]
-check(sorted(nummern) == sorted(["21", "22", "30", "*8", "uebernehmen", "adresse", "110", "112", "*98", "_*98X!", "*43", "_+X.", "_0X.", "_[1-9]XXXX!", "_11X"]), f"je Nummer ein Eintrag: {nummern}")
+check(sorted(nummern) == sorted(["21", "22", "30", "**21", "**22", "*8", "uebernehmen", "adresse", "110", "112", "*98", "_*98X!", "*43", "_+X.", "_0X.", "_[1-9]XXXX!", "_11X"]), f"je Nummer ein Eintrag: {nummern}")
 t = "\n".join(k["von-geraet"])
 check("Dial(PJSIP/21@kamailio,60," in t, "Anschluss klingelt an allen Geräten über Kamailio")
 check("Dial(PJSIP/21@kamailio&PJSIP/22@kamailio,25," in t, "Gruppe klingelt gemeinsam, eigene Dauer")
 for z in k["von-geraet"]:
     if re.match(r"exten => (21|22|30),1,", z):
         check(z.endswith("Gosub(anrufer,s,1)"), "zuerst wird der Anrufer geprüft: " + z)
+check("exten => **21,1,Gosub(anrufer,s,1)" in k["von-geraet"] and " same => n,Pickup(21@PICKUPMARK)" in k["von-geraet"], "**<Nummer> holt einen Anschluss heran")
+check("**30" not in t, "keine Gruppe zum Heranholen")
+for ctx, zeilen_ in k.items():
+    if ctx != "von-geraet":
+        check(not any("**" in z or "Pickup" in z for z in zeilen_), f"[{ctx}] erreicht **<n> nicht")
+check(" same => n,UserEvent(AnlageNr,Nummer: 21)" in k["anschluss"], "Anschluss meldet seine Nummer")
 a = k["anschluss"]
 check("exten => _X!,1,Hangup(21)" in a, "unbekannter Anrufer wird abgelehnt")
 check(any("CALLERID(name)=Küche" in z for z in a), "Anzeigename aus dem Anschluss")

@@ -3,6 +3,7 @@
 #include "app.h"
 #include "http.h"
 #include "json.h"
+#include "kollegen.h"
 #include "settings.h"
 #include "cmesip.h"
 #include "features.h"
@@ -780,13 +781,18 @@ void Sip::StartEventPoll()
 	std::thread([gen] {
 		long long since = 0;
 		int failures = 0;
+		// Zuletzt gemeldeter Stand der Besetztanzeige, unabhängig davon, ob das Laden der Liste klappte
+		// (sonst Dauerabfrage). Nur relevant, solange das Fenster „Kollegen“ sichtbar ist.
+		long long pStand = -1;
 		while (g_pollRunning && g_pollGeneration == gen) {
 			Settings s = SettingsCopy();
 			if (!s.hasCmeWeb() || s.extensionNumber.empty()) {
 				Sleep(5000);
 				continue;
 			}
-			HttpResult r = ClientAPI::Events(since, since > 0 ? 25 : 0);
+			bool praesenz = KollegenAktiv();   // ohne sichtbares Fenster: Anfrage wie früher, ohne `praesenz`
+			ULONGLONG begin = GetTickCount64();
+			HttpResult r = ClientAPI::Events(since, since > 0 ? 25 : 0, praesenz, pStand);
 			if (!r.ok()) {
 				failures++;
 				Sleep((DWORD)std::min(60000, 2000 * failures));
@@ -794,12 +800,21 @@ void Sip::StartEventPoll()
 			}
 			failures = 0;
 			long long last = r.json["last"].i(since);
+			if (praesenz && r.json.has("praesenz")) {
+				long long p = r.json["praesenz"].i(-1);
+				if (p != KollegenStand())
+					KollegenLaden();
+				pStand = p;
+			}
 			if (since > 0) {
 				for (const Json &e : r.json["events"].arr) {
 					Json copy = e;
 					RunOnMain([copy] { g_sip.OnAppEvent(copy); });
 				}
 			}
+			// Absicherung: eine sofortige Antwort ohne Ereignisse darf nie zur Dauerabfrage werden
+			if (r.json["events"].arr.empty() && (since > 0 || last == 0) && GetTickCount64() - begin < 1000)
+				Sleep(2000);
 			since = last;
 		}
 	}).detach();

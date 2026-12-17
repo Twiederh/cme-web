@@ -7,6 +7,7 @@
 #include "features.h"
 #include "settings.h"
 #include "sip.h"
+#include "kollegen.h"
 #include <shellapi.h>
 #include <shlobj.h>
 #include <commctrl.h>
@@ -186,6 +187,7 @@ void TrayBalloon(const std::wstring &title, const std::wstring &text)
 
 enum {
 	ID_STATUS = 100, ID_DIALPAD, ID_HISTORY, ID_MEDIA, ID_SETTINGS, ID_LOG, ID_REREGISTER, ID_AUTOSTART, ID_QUIT,
+	ID_KOLLEGEN,
 	ID_HELD_BASE = 200,
 };
 
@@ -202,6 +204,7 @@ static void TrayMenu()
 	AppendMenuW(m, MF_STRING, ID_HISTORY, L"Anrufliste");
 	int vmNew = MediaNewVoicemails();
 	AppendMenuW(m, MF_STRING, ID_MEDIA, vmNew ? (L"Nachrichten (" + std::to_wstring(vmNew) + L" neu)").c_str() : L"Nachrichten (Voicemail, Aufnahmen)");
+	AppendMenuW(m, MF_STRING, ID_KOLLEGEN, L"Kollegen");
 	const auto &held = g_sip.heldOnLine();
 	for (size_t i = 0; i < held.size() && i < 10; i++) {
 		const auto &h = held[i];
@@ -231,6 +234,7 @@ static void TrayMenu()
 	case ID_DIALPAD: ShowDialpad(); break;
 	case ID_HISTORY: ShowHistory(); break;
 	case ID_MEDIA: ShowMedia(); break;
+	case ID_KOLLEGEN: ShowKollegen(); break;
 	case ID_SETTINGS: ShowSettings(); break;
 	case ID_LOG: ShowLog(); break;
 	case ID_REREGISTER:

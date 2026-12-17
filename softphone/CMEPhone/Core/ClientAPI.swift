@@ -166,7 +166,8 @@ enum ClientAPI {
         var remoteName: String?
         var holder: String?
     }
-    struct EventsResponse: Decodable, Sendable { var events: [AppEvent]; var last: Int }
+    /// `praesenz`: aktueller Stand der Besetztanzeige (fehlt bei älterem cme-web)
+    struct EventsResponse: Decodable, Sendable { var events: [AppEvent]; var last: Int; var praesenz: Int? }
 
     private static let pollSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -177,12 +178,33 @@ enum ClientAPI {
     }()
 
     /// Neue Ereignisse seit `since` (0: nur den aktuellen Stand holen); wartet serverseitig bis zu `wait` s.
-    static func events(ext: String, since: Int, wait: Int = 25) async throws -> EventsResponse {
-        let req = try request("/client/v1/events", query: ["ext": ext, "since": String(since), "wait": String(wait)])
+    /// Mit `praesenz` (letzter bekannter Stand) endet das Warten auch bei Änderungen der Besetztanzeige.
+    static func events(ext: String, since: Int, wait: Int = 25, praesenz: Int? = nil) async throws -> EventsResponse {
+        var q = ["ext": ext, "since": String(since), "wait": String(wait)]
+        if let praesenz { q["praesenz"] = String(praesenz) }
+        let req = try request("/client/v1/events", query: q)
         let (data, resp) = try await send(req, on: pollSession)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard code == 200 else { throw APIError.http(code, "") }
         do { return try JSONDecoder().decode(EventsResponse.self, from: data) } catch { throw APIError.invalid }
+    }
+
+    // MARK: Besetztanzeige „Kollegen“
+
+    static func praesenz(ext: String) async throws -> PraesenzAntwort {
+        try await load(try request("/client/v1/praesenz", query: ["ext": ext]), as: PraesenzAntwort.self)
+    }
+
+    /// 409: vom Administrator festgelegt
+    static func setUnsichtbar(ext: String, an: Bool) async throws {
+        _ = try await load(try request("/client/v1/praesenz/unsichtbar", method: "PUT",
+                                       body: ["ext": ext, "an": an]), as: ErrorResponse.self)
+    }
+
+    static func setAuswahl(ext: String, aus: [String], reihenfolge: [String]) async throws {
+        _ = try await load(try request("/client/v1/praesenz/auswahl", method: "PUT",
+                                       body: ["ext": ext, "aus": aus, "reihenfolge": reihenfolge]),
+                           as: ErrorResponse.self)
     }
 
     static func calls(ext: String) async throws -> [RecCall] {

@@ -2,6 +2,7 @@
 #include "http.h"
 #include "app.h"
 #include "settings.h"
+#include "kollegen_logik.h"
 #include <winhttp.h>
 #include <atomic>
 #include <cctype>
@@ -293,6 +294,11 @@ HttpResult DeleteRecording(const std::string &id)
 	return Delete("/client/v1/recordings/" + UrlEncode(id), { { "ext", Ext() } });
 }
 
+HttpResult Put(const std::string &path, const std::string &jsonBody, int timeoutMs)
+{
+	return Request(path, L"PUT", jsonBody, timeoutMs);
+}
+
 HttpResult Info()
 {
 	Settings st = SettingsCopy();
@@ -303,11 +309,29 @@ HttpResult Info()
 	return Get("/client/v1/info", q);
 }
 
-HttpResult Events(long long since, int wait)
+HttpResult Events(long long since, int wait, bool withPraesenz, long long praesenzStand)
 {
-	return Get("/client/v1/events", { { "ext", SettingsCopy().extensionNumber }, { "since", std::to_string(since) },
-	                                  { "wait", std::to_string(wait) } },
-	           (wait + 15) * 1000);
+	std::vector<std::pair<std::string, std::string>> q = { { "ext", SettingsCopy().extensionNumber },
+	                                                       { "since", std::to_string(since) },
+	                                                       { "wait", std::to_string(wait) } };
+	if (withPraesenz)
+		q.push_back({ "praesenz", std::to_string(praesenzStand) });
+	return Get("/client/v1/events", q, (wait + 15) * 1000);
+}
+
+HttpResult Praesenz()
+{
+	return Get("/client/v1/praesenz", { { "ext", SettingsCopy().extensionNumber } });
+}
+
+HttpResult SetUnsichtbar(bool an)
+{
+	return Put("/client/v1/praesenz/unsichtbar", kollegen::UnsichtbarJson(SettingsCopy().extensionNumber, an));
+}
+
+HttpResult SetAuswahl(const std::string &jsonBody)
+{
+	return Put("/client/v1/praesenz/auswahl", jsonBody);
 }
 
 HttpResult ReportHeld(bool held, const std::string &callId, const std::string &localTag, const std::string &remoteTag,

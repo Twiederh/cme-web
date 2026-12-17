@@ -30,6 +30,7 @@ import socket
 import string
 import threading
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from flask import jsonify, request, send_file
@@ -42,6 +43,7 @@ EXPIRES = 600
 # Anmeldungen der Apps (iPhone/iPad) bei Flexisip: im Hintergrund erneuert iOS sie nicht – sie müssen bis zum
 # nächsten Öffnen der App gelten, sonst antwortet Flexisip auf Anrufe mit 404 und es gibt keinen Push.
 APP_MAX_EXPIRES = 7 * 24 * 3600
+GESPRAECH_MAX = 8 * 3600     # Gespräche an Adressen ohne gemeldetes Ende werden danach vergessen
 CHECK_EVERY = 60          # so oft wird die Router-Konfiguration verglichen
 MISSING_ROUNDS = 2        # erst abonnieren, wenn das Gerät so oft hintereinander als Teilnehmer fehlt
 # Diese Geräte abonnieren selbst (Cisco-Telefone; Jabber/CME Phone haben Gerätenamen CSF…)
@@ -79,6 +81,29 @@ def parse_dialogs(body: str) -> tuple[str, list[dict]]:
             "remote_name": (re.search(r'display="([^"]*)"', rem.group(1)) or [None, ""])[1].strip() if rem else "",
         })
     return entity, out
+
+
+PIDF_RPID = "urn:ietf:params:xml:ns:pidf:status:rpid"
+
+
+def parse_presence(body: str) -> str | None:
+    """presence-NOTIFY der CME (PIDF) -> "spricht" (on-the-phone) | "frei" (Open) | None (nicht lesbar oder Closed).
+
+    Die CME liefert nur diese zwei Zustände (Klingeln und Halten sind nicht zu erkennen, Halten bleibt "spricht").
+    Die Activities werden über den Namensraum gesucht, das Präfix wechselt.
+    """
+    try:
+        root = ET.fromstring((body or "").strip())
+    except ET.ParseError:
+        return None
+    if not root.tag.endswith("}presence"):
+        return None
+    basic = [(e.text or "").strip().lower() for e in root.iter() if e.tag.endswith("}basic")]
+    if not basic or any(b != "open" for b in basic):
+        return None                     # Closed: Telefon nicht angemeldet -> nichts bekannt
+    if any(e.tag == f"{{{PIDF_RPID}}}on-the-phone" for e in root.iter()):
+        return "spricht"
+    return "frei"
 
 
 def _headers(msg: str, name: str) -> list[str]:
@@ -149,12 +174,31 @@ def wanted(dns: dict, pools: dict, brief: dict, users: dict[str, set[str]]) -> l
     return out
 
 
+def praesenz_cme_aktiv() -> bool:
+    """Schalter PRAESENZ_CME (Standard an): 0/nein/aus = keine presence-Abos an die CME."""
+    return os.environ.get("PRAESENZ_CME", "1").strip().lower() not in ("0", "nein", "aus", "false", "off")
+
+
+def presence_nummern(anlage, dns: dict, aktiv: bool) -> set[str]:
+    """DNs, deren Gesprächszustand per presence-Abo bei der CME beobachtet wird (leer = keine Abos)."""
+    if not aktiv:
+        return set()
+    try:
+        return {n["number"] for n in anlage.numbers() if n.get("number")}
+    except Exception:  # noqa: BLE001
+        return {d["number"] for d in dns.values() if d.get("number")}
+
+
 class Sub:
     def __init__(self, number: str, ip: str, pool: str):
         self.number, self.ip, self.pool = number, ip, pool
         self.call_id, self.tag = _rnd(16), _rnd(9)
         self.to_tag, self.cseq, self.target = "", 20, ""
         self.state, self.error, self.since, self.next = "neu", "", 0.0, 0.0
+        self.von = ""               # From-URI, sonst sip:<nummer>@<ip>
+        self.event, self.accept = "dialog", "application/dialog-info+xml"
+        self.contact = ""           # Contact-URI, sonst sip:<nummer>@<eigene Adresse>:<Port> (wie die Shared-Line-Geräte)
+        self.zustand = None         # nur presence: letzter gelesener Zustand ("frei" | "spricht"), None = noch keiner
 
     @property
     def key(self) -> tuple[str, str]:
@@ -186,6 +230,13 @@ class Agent:
         # Mobilgerät (Anmeldename, klein) -> {name, number, time, expires, ip, ua}; für die Anzeige in cme-web
         self.app_devices: dict[str, dict] = {}
         self.subs: dict[tuple[str, str], Sub] = {}
+        # presence-Abos je DN (Gesprächszustand für die Besetztanzeige); eigene Sperre, weil die NOTIFYs während
+        # des Abonnierens im Empfangsthread ausgewertet werden
+        self.pres: dict[str, Sub] = {}
+        self.plock = threading.Lock()
+        self.on_cme_gespraech = None   # (nummer, "spricht" | "frei" | "unbekannt" | None = Abo entfernt)
+        self.on_cme_quelle = None      # (bool): mindestens ein Abo liefert einen Zustand
+        self._cme_quelle = None
         self.missing: dict[tuple[str, str], int] = {}
         self.lock = threading.Lock()
         self.waiting: dict[tuple[str, int], tuple[threading.Event, list]] = {}
@@ -194,6 +245,9 @@ class Agent:
         self.on_held = None
         self.on_held_end = None
         self.on_app_reg = None      # (gerät, angemeldet): App bei Kamailio an- oder abgemeldet
+        # Gespräche der Apps an Adressen (Kamailio meldet Beginn und Ende): Call-ID -> (Nummer, Beginn)
+        self.gespraeche: dict[str, tuple[str, float]] = {}
+        self.on_gespraech = None    # (nummer, call_id, "spricht" | None)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("0.0.0.0", port))
         threading.Thread(target=self._recv_loop, daemon=True, name="sharedline-recv").start()
@@ -232,6 +286,22 @@ class Agent:
                 self._reply_ok(msg, addr)
                 if addr[0] in (self.host, "127.0.0.1") or addr[0].startswith("172."):
                     self._app_registered(msg)
+            elif msg.startswith("NOTIFY") and _header(msg, "Event").lower() == "x-cme-gespraech":
+                # Kamailio meldet Beginn/Ende eines Gesprächs einer App an eine Adresse (läuft an Asterisk/CME vorbei)
+                self._reply_ok(msg, addr)
+                if addr[0] in (self.host, "127.0.0.1") or addr[0].startswith("172."):
+                    try:
+                        self._gespraech(msg)
+                    except Exception as e:  # noqa: BLE001
+                        print(f"sharedline: Gespräch melden: {type(e).__name__}", flush=True)
+            elif msg.startswith("NOTIFY") and _header(msg, "Event").lower().startswith("presence"):
+                # Antwort und NOTIFY kommen von einer anderen Adresse als der der CME (z. B. der des Routers):
+                # zugeordnet wird über Call-ID und Tags, nicht über die Absenderadresse
+                self._reply_ok(msg, addr)
+                try:
+                    self._presence_notify(msg)
+                except Exception as e:  # noqa: BLE001
+                    print(f"sharedline: presence auswerten: {type(e).__name__}", flush=True)
             elif msg.strip():
                 # NOTIFY (Event: dialog, service-control), REFER, OPTIONS u. a. bestätigen – ohne die Bestätigung
                 # des ersten NOTIFY nimmt CME das Gerät nicht in die Shared Line auf
@@ -352,6 +422,30 @@ class Agent:
         if self.on_app_reg:
             self.on_app_reg(name, expires > 0)
 
+    def _gespraech(self, msg: str) -> None:
+        """Beginn oder Ende eines Gesprächs einer App an eine Adresse (X-CME-Number/-Call/-Zustand)."""
+        number = _header(msg, "X-CME-Number").strip()
+        call_id = _header(msg, "X-CME-Call").strip()
+        zustand = _header(msg, "X-CME-Zustand").strip().lower()
+        if not number or not call_id or zustand not in ("beginn", "ende"):
+            return
+        self.gespraeche_abraeumen()
+        if zustand == "beginn":
+            self.gespraeche[call_id] = (number, time.time())
+        else:
+            # Ende meldet die Nummer des Beginns, falls bekannt (sonst die gemeldete)
+            number = (self.gespraeche.pop(call_id, None) or (number, 0.0))[0]
+        if self.on_gespraech:
+            self.on_gespraech(number, call_id, "spricht" if zustand == "beginn" else None)
+
+    def gespraeche_abraeumen(self) -> None:
+        """Gespräche ohne Ende (Kamailio neu gestartet, BYE verloren) nach 8 h vergessen."""
+        grenze = time.time() - GESPRAECH_MAX
+        for cid in [c for c, (_n, t) in list(self.gespraeche.items()) if t < grenze]:
+            nummer = self.gespraeche.pop(cid)[0]
+            if self.on_gespraech:
+                self.on_gespraech(nummer, cid, None)
+
     def app_status(self) -> list[dict]:
         """Anmeldungen der Mobilgeräte bei Flexisip: angemeldet (gültig), abgelaufen oder abgemeldet."""
         now = time.time()
@@ -444,15 +538,15 @@ class Agent:
         msg = "\r\n".join([
             f"SUBSCRIBE {target} SIP/2.0",
             f"Via: SIP/2.0/UDP {self.host}:{self.port};branch=z9hG4bK{_rnd()};rport",
-            f"From: <sip:{s.number}@{s.ip}>;tag={s.tag}",
+            f"From: <{s.von or f'sip:{s.number}@{s.ip}'}>;tag={s.tag}",
             f"To: {to}",
             f"Call-ID: {s.call_id}",
             f"CSeq: {s.cseq} SUBSCRIBE",
             "Max-Forwards: 70",
-            "Event: dialog",
-            "Accept: application/dialog-info+xml",
+            f"Event: {s.event}",
+            f"Accept: {s.accept}",
             f"Expires: {expires}",
-            f"Contact: <sip:{s.number}@{self.host}:{self.port};transport=udp>",
+            f"Contact: <{s.contact or f'sip:{s.number}@{self.host}:{self.port}'};transport=udp>",
             "Allow: ACK,BYE,CANCEL,INVITE,NOTIFY,OPTIONS,REFER,REGISTER,UPDATE,SUBSCRIBE",
             "User-Agent: cme-web-shared-line",
             "Content-Length: 0", "", ""])
@@ -495,6 +589,80 @@ class Agent:
         if s.to_tag:
             self._subscribe(s, 0)
 
+    # ---------- presence (Gesprächszustand je DN) ----------
+
+    def _presence_notify(self, msg: str) -> None:
+        call_id = _header(msg, "Call-ID")
+        body = msg.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in msg else ""
+        with self.plock:
+            s = next((x for x in self.pres.values() if x.call_id == call_id), None)
+            if s is None:
+                return
+            m = re.search(r";\s*tag=([^;>\s]+)", _header(msg, "From"))
+            if m and s.to_tag and m.group(1) != s.to_tag:
+                return                      # anderer Dialog
+            nummer = s.number
+            if re.match(r"\s*terminated", _header(msg, "Subscription-State"), re.I):
+                # Abo von der CME beendet (z. B. Neustart): sofort beim nächsten check() neu abonnieren
+                s.zustand, s.state, s.next = None, "beendet", 0.0
+                s.call_id, s.tag, s.to_tag, s.target = _rnd(16), _rnd(9), "", ""
+                z = "unbekannt"
+            else:
+                z = parse_presence(body)
+                if z is None:
+                    print(f"sharedline: presence-NOTIFY für {nummer} nicht lesbar oder Closed", flush=True)
+                    z = "unbekannt"
+                s.zustand = None if z == "unbekannt" else z
+        if self.on_cme_gespraech:
+            self.on_cme_gespraech(nummer, z)
+        self._quelle_pruefen()
+
+    def _quelle_pruefen(self) -> None:
+        with self.plock:
+            da = any(s.zustand is not None for s in self.pres.values())
+        if da != self._cme_quelle:
+            self._cme_quelle = da
+            if self.on_cme_quelle:
+                self.on_cme_quelle(da)
+
+    def beobachten(self, nummern: set[str]) -> None:
+        """Abonniert den Gesprächszustand (Event: presence) dieser DNs, beendet Abos übriger DNs und erneuert fällige."""
+        now = time.time()
+        with self.plock:
+            weg = [n for n in self.pres if n not in nummern]
+            alt = [self.pres.pop(n) for n in weg]
+            neu = []
+            for n in sorted(nummern):
+                if n not in self.pres:
+                    s = Sub(n, self.host, "presence")
+                    neu.append(n)
+                    # From und Contact wie in tools/cme_praesenz_probe.py (gegen die echte CME geprüft); der Contact
+                    # darf nicht der eines Shared-Line-Teilnehmers (sip:<DN>@host:port) sein
+                    s.von = f"sip:cme-web@{self.host}"
+                    s.contact = f"sip:cme-web@{self.host}:{self.port}"
+                    s.event, s.accept = "presence", "application/pidf+xml"
+                    self.pres[n] = s
+            faellig = [s for s in self.pres.values() if now >= s.next]
+        for n in neu:                       # bis zur ersten NOTIFY nichts bekannt (nie frei)
+            if self.on_cme_gespraech:
+                self.on_cme_gespraech(n, "unbekannt")
+        for s in alt:
+            self.stop(s)
+            if self.on_cme_gespraech:
+                self.on_cme_gespraech(s.number, None)
+        for s in faellig:
+            self.start(s)
+            if s.state != "aktiv":
+                s.zustand = None
+                if self.on_cme_gespraech:
+                    self.on_cme_gespraech(s.number, "unbekannt")
+        self._quelle_pruefen()
+
+    def presence_status(self) -> list[dict]:
+        with self.plock:
+            return [{"number": s.number, "state": s.state, "error": s.error, "zustand": s.zustand}
+                    for s in self.pres.values()]
+
     # ---------- Abgleich ----------
 
     def sync(self, want: list[dict], users: dict[str, set[str]]) -> None:
@@ -533,6 +701,8 @@ class Agent:
             for s in self.subs.values():
                 self.stop(s)
             self.subs.clear()
+        self.beobachten(set())
+        with self.lock:
             for r in self.regs.values():
                 self._register(r, 0)
             self.regs.clear()
@@ -558,6 +728,23 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
 
     def mobile_cfg() -> dict:
         return app.config.get("PHONEAPP_MOBILE") or {}
+
+    def gespraech_melden(nummer: str, call_id: str, zustand) -> None:
+        """Gespräch einer App an eine Adresse -> Besetztanzeige (Quelle kamailio, nur Ergänzung)."""
+        pz = app.config.get("PRAESENZ")
+        if pz:
+            pz.gespraech("kamailio", nummer, call_id, zustand)
+
+    def cme_gespraech(nummer: str, zustand) -> None:
+        """Gesprächszustand einer DN von der CME (presence): spricht, unbekannt oder kein Kanal (= frei)."""
+        pz = app.config.get("PRAESENZ")
+        if pz:
+            pz.gespraech("cme", nummer, nummer, zustand if zustand in ("spricht", "unbekannt") else None)
+
+    def cme_quelle(da: bool) -> None:
+        pz = app.config.get("PRAESENZ")
+        if pz:
+            pz.quelle_status("cme", da)
 
     def credentials(name: str) -> dict:
         """Mobilgerät (z.B. MOBIphone) -> {number, password}"""
@@ -605,6 +792,12 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
             return
         agent.sync_regs(mobile_pools(dns, pools))
         agent.sync(want if settings()["enabled"] else [], users)
+        # Gesprächszustand je DN für die Besetztanzeige (Abos Event: presence, unabhängig von den dialog-Abos)
+        # (Schalter PRAESENZ_CME; hängt wie die dialog-Abos am Schalter „enabled“ der Shared Line)
+        if app.config.get("PRAESENZ") and settings()["enabled"]:
+            agent.beobachten(presence_nummern(app.config["ANLAGE"], dns, praesenz_cme_aktiv()))
+        else:
+            agent.beobachten(set())
 
     def loop() -> None:
         while True:
@@ -616,9 +809,14 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                         a.on_held = lambda number, d, holder: notify("held", number, d, holder)
                         a.on_held_end = lambda number, call_id: notify("held_end", number, {"call_id": call_id}, "")
                     a.on_app_reg = mobile_cfg().get("app_registered")
+                    a.on_gespraech = gespraech_melden
+                    a.on_cme_gespraech = cme_gespraech
+                    a.on_cme_quelle = cme_quelle
                     info["agent"] = a
                 check()
                 a = info["agent"]
+                if a:
+                    a.gespraeche_abraeumen()
                 if a and a.app_devices != info.get("apps_saved"):
                     info["apps_saved"] = json.loads(json.dumps(a.app_devices))
                     db.put("cme-sharedline-apps", info["apps_saved"])

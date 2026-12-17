@@ -120,6 +120,7 @@ class AMI:
             finally:
                 with self._lock:
                     self._sock = None
+                self._events.put({"Event": "CMEVerbindungVerloren"})   # Mithörer lassen ihren Stand fallen
 
     def _block(self, block: str) -> None:
         m: dict[str, str] = {}
