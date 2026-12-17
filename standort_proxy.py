@@ -288,9 +288,13 @@ def peers_conf(conn, wg_netz: str) -> str:
 
 
 def kamailio_standorte(conn) -> str:
-    """Zeilen "<id> <wg_ip>", Datei standorte neben sip-aliases"""
-    return "".join(f"{r['id']} {r['wg_ip']}\n"
-                   for r in conn.execute("SELECT id, wg_ip FROM standort WHERE proxy = 1 AND wg_ip IS NOT NULL ORDER BY id"))
+    """Datei standorte neben sip-aliases: Zeilen "<id> <wg_ip>" je Standort mit Proxy, dann "L<leitung> <id>" je
+    Leitung an einem dieser Standorte (Kamailio nimmt eine Leitung aus dem Tunnel nur von ihrem Standort an)"""
+    mit_proxy = "SELECT id, wg_ip FROM standort WHERE proxy = 1 AND wg_ip IS NOT NULL ORDER BY id"
+    return ("".join(f"{r['id']} {r['wg_ip']}\n" for r in conn.execute(mit_proxy))
+            + "".join(f"L{r['id']} {r['standort']}\n" for r in conn.execute(
+                "SELECT l.id, l.standort FROM leitung l JOIN standort s ON s.id = l.standort "
+                "WHERE s.proxy = 1 AND s.wg_ip IS NOT NULL ORDER BY l.id")))
 
 
 def _schreiben(pfad: Path, text: str, rechte: int) -> bool:

@@ -109,6 +109,10 @@ check(standort_proxy.kamailio_standorte(conn) == f"{s2} 10.99.0.3\n", "Datei sta
 PW = "Streng;Geheim-4711"
 l1 = put("leitung", "neu", name="Box", art="fritzbox", standort=s2, host="192.168.178.1", benutzer="620", kennwort=PW)["id"]
 l2 = put("leitung", "neu", name="Amt", art="provider", standort=1, host="sip.example.net", benutzer="konto1", kennwort="x" + PW)["id"]
+# Leitungen an Standorten mit Proxy: Zeile L<leitung> <standort> (Kamailio prüft, dass sie nur von dort kommen);
+# Leitung 2 an der Zentrale (ohne Proxy) fehlt
+check(standort_proxy.kamailio_standorte(conn) == f"{s2} 10.99.0.3\nL{l1} {s2}\n", f"standorte mit Leitung: {standort_proxy.kamailio_standorte(conn)!r}")
+check((Path(d) / "push" / "standorte").read_text() == f"{s2} 10.99.0.3\nL{l1} {s2}\n", "Datei standorte nach dem Anlegen der Leitung neu")
 put("anschluss", "21", neu=True, name="Anna", standort=s2)
 put("anschluss", "22", neu=True, name="Bert", standort=s2)
 put("anschluss", "30", neu=True, name="Zentrale Chef", standort=1)
@@ -168,12 +172,12 @@ check(ort["proxy"] == 1 and ort["wg_ip"] == "10.99.0.3" and ort["zuletzt"] and "
       "Standortliste zeigt proxy, wg_ip, zuletzt, nie token_hash")
 
 # --- Dateien ---
-check((dat / "standorte").read_text() == f"{s2} 10.99.0.3\n", "Datei standorte geschrieben")
+check((dat / "standorte").read_text() == f"{s2} 10.99.0.3\nL{l1} {s2}\n", "Datei standorte geschrieben, mit Leitung")
 pc = dat / "wg" / "peers.conf"
 check(pc.stat().st_mode & 0o777 == 0o600 and f"PublicKey = {schluessel(9)}" in pc.read_text(), "peers.conf 0600")
 check(c.delete("/api/anlage/standort/99/proxy").status_code == 200, "DELETE unbekannter Standort harmlos")
 check(c.delete(f"/api/anlage/standort/{s2}/proxy").status_code == 200 and (dat / "standorte").read_text() == ""
-      and "[Peer]" not in pc.read_text(), "DELETE entkoppelt, Dateien leer")
+      and "[Peer]" not in pc.read_text(), "DELETE entkoppelt, Dateien leer (auch ohne Zeile der Leitung)")
 check(c.get("/client/v1/standort/daten", headers={"Authorization": f"Bearer {j['token']}"}).status_code == 401, "Token nach DELETE tot")
 # Standort mit Proxy lässt sich nicht löschen
 standort_proxy.einrichten(conn, s3, schluessel(7))
@@ -355,7 +359,7 @@ r = koppeln(code_ui, schluessel(21))
 j = r.get_json()
 check(r.status_code == 200 and j["wg_ip"] == "10.99.0.2" and j["standort"] == s2 and j["endpunkt"] == "anlage.test:51820"
       and r.headers.get("Cache-Control") == "no-store", f"Kopplung: 200 {r.status_code}")
-check(f"PublicKey = {schluessel(21)}" in pc.read_text() and (dat / "standorte").read_text() == f"{s2} 10.99.0.2\n",
+check(f"PublicKey = {schluessel(21)}" in pc.read_text() and (dat / "standorte").read_text() == f"{s2} 10.99.0.2\nL{l1} {s2}\n",
       "peers.conf und standorte nach der Kopplung")
 check(koppeln(code_ui, schluessel(22), ip="203.0.113.6").status_code == 403, "derselbe Code noch einmal: 403")
 tok = j["token"]

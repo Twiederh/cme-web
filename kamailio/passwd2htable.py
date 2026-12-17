@@ -38,7 +38,9 @@ letzten 90 Tage (letzter gilt), <datei> wird auf diese Einträge gekürzt.
 
 Mit --standorte <datei> <db_text-verzeichnis>: Standorte mit Proxy (cme-web, standort_proxy.kamailio_standorte)
     <id> <wg_ip>               eine Zeile je Standort, ohne Kopfzeile; fehlt die Datei: keine Standorte
-in die Tabelle standort_wg (htable "standort"): <id> -> wg_ip, ip=<wg_ip> -> id. Ungültige Zeilen fallen weg.
+    L<leitung> <id>            eine Zeile je Leitung an einem dieser Standorte
+in die Tabelle standort_wg (htable "standort"): <id> -> wg_ip, ip=<wg_ip> -> id, ln=<leitung> -> id.
+Ungültige Zeilen fallen weg.
 """
 import re
 import sys
@@ -123,6 +125,7 @@ def conf(src: Path, dbdir: Path) -> int:
 
 STANDORT = re.compile(r"^([0-9]{1,9}) ((?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}"
                       r"(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9]))$")
+STANDORT_LEITUNG = re.compile(r"^L([0-9]{1,9}) ([0-9]{1,9})$")
 
 
 def standorte(src: Path, dbdir: Path) -> int:
@@ -136,6 +139,8 @@ def standorte(src: Path, dbdir: Path) -> int:
         if m:
             data[m.group(1)] = m.group(2)
             data[f"ip={m.group(2)}"] = m.group(1)
+        elif m := STANDORT_LEITUNG.match(raw.strip()):
+            data[f"ln={m.group(1)}"] = m.group(2)
     print("changed" if write_tables(dbdir, [("standort_wg", data)]) else "unchanged")
     return 0
 

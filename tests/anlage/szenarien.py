@@ -3312,12 +3312,27 @@ def fritz_gesehen() -> list[list[str]]:
     return [w.split("|") for _, w in sorted((int(k), w.strip()) for k, _, w in (z.partition(":") for z in zeilen if z))]
 
 
+def fritz_leitung() -> int:
+    """Fritz!Box-Leitung am Standort (einrichten.fritz_leitung) und warten, bis Kamailio der Zentrale sie dem Standort
+    zuordnet (htable standort, ln=<id>; lädt alle 20 s): vorher lehnt es ihre Anrufe aus dem Tunnel mit 403 ab"""
+    lid = einr.fritz_leitung(einr.STANDORT_ID)
+
+    def bekannt() -> bool:
+        try:
+            r = kamailio_rpc("htable.get", "standort", f"ln={lid}") or {}
+            return str(r.get("item", {}).get("value")) == str(einr.STANDORT_ID)
+        except OSError:
+            return False
+    warten(bekannt, f"Kamailio der Zentrale ordnet Leitung {lid} nicht dem Standort zu", 45)
+    return lid
+
+
 @scenario
 def p5_fritzbox(lab):
     """Fritz!Box-Leitung am Standort über den Proxy: Anmeldung, Anruf herein (Kontext von-leitung-<id>), hinaus,
     herein nach einem Neustart des Proxys (Leitungskürzel aus der Datei)"""
     leitungen_anlegen()                          # Leitungen 1 und 2 zuerst: die Abläufe A rechnen mit diesen IDs
-    lid = einr.fritz_leitung(einr.STANDORT_ID)
+    lid = fritz_leitung()
     warten(lambda: zustand(lid) == "angemeldet", f"Fritz!Box-Leitung: {zustand(lid)}", 60)
     s1 = lab.phone("LABs1")
     fritz(f"Action: Originate\r\nChannel: PJSIP/fritz1@fritz1\r\nApplication: Echo\r\nAsync: true\r\n"
@@ -3489,7 +3504,7 @@ def p7_notruf_vor_ort(lab):
     """Notbetrieb: LABs3 (21) wählt NOTRUF_TEST, die Fritz!Box-Attrappe bekommt das INVITE mit Digest (Konto fritz1),
     From = Nummer der Notrufleitung im Format der Leitung, Ton beidseitig; ebenso ohne Anmeldung von Asterisk"""
     leitungen_anlegen()
-    lid = einr.fritz_leitung(einr.STANDORT_ID)
+    lid = fritz_leitung()
     ruf("PUT", f"/api/anlage/standort/{einr.STANDORT_ID}",
         {"name": einr.STANDORT_NAME, "vorwahl": "6181", "notruf_leitung": lid})
 
@@ -3624,7 +3639,7 @@ def p10_faelschungen(lab):
     Fritz!Box-Leitung mit Route-Parameter cme-st/cme-ln (nicht von-leitung, nicht zur Attrappe); line einer Leitung an
     der Zentrale (Amt) geht weiter"""
     leitungen_anlegen()
-    lid = einr.fritz_leitung(einr.STANDORT_ID)
+    lid = fritz_leitung()
     warten(lambda: zustand(lid) == "angemeldet", f"Fritz!Box-Leitung: {zustand(lid)}", 60)
     a, c = lab.phone("LABa"), lab.phone("LABc")
     pfad = f"Path: <sip:10.99.0.2;lr;received=sip:{STANDORT_NETZ}.20:5060>"
@@ -3841,7 +3856,7 @@ def p15_line_im_to(lab):
     Leitung (sonst liefe der Anruf im Kontext von-leitung-<id> zu 41). Ein echter Anruf der Fritz!Box (To mit Kürzel)
     geht danach weiter."""
     leitungen_anlegen()
-    lid = einr.fritz_leitung(einr.STANDORT_ID)
+    lid = fritz_leitung()
     warten(lambda: zustand(lid) == "angemeldet", f"Fritz!Box-Leitung: {zustand(lid)}", 60)
     aor = "Action: Command\r\nCommand: pjsip show aor fritz1"
     warten(lambda: line_kuerzel(fritz(aor)), "Attrappe kennt kein line-Kürzel", 130)
@@ -3866,13 +3881,42 @@ def p16_fritz_legt_auf(lab):
     """Fritz!Box am Standort ruft an und legt vor dem Annehmen auf: Das CANCEL kommt über den Proxy (tm baut es ohne
     X-CME-Leitung, der To trägt das Kürzel) und muss an der Zentrale durchgehen, LABs1 hört auf zu klingeln"""
     leitungen_anlegen()
-    lid = einr.fritz_leitung(einr.STANDORT_ID)
+    lid = fritz_leitung()
     warten(lambda: zustand(lid) == "angemeldet", f"Fritz!Box-Leitung: {zustand(lid)}", 60)
     s1 = lab.phone("LABs1")
     fritz(f"Action: Originate\r\nChannel: PJSIP/fritz1@fritz1\r\nApplication: Echo\r\nAsync: true\r\n"
           "Timeout: 20000\r\nCallerID: <01701234567>")
     ruf_abgebrochen(s1, lid, lambda: fritz("Action: Command\r\nCommand: channel request hangup all"),
                     "Fritz!Box legt auf")
+
+
+@scenario
+def p17_leitung_vom_falschen_standort(lab):
+    """Anfrage aus dem Tunnel (Quelle = Tunneladresse des Proxys) gibt sich mit X-CME-Leitung und line-Kürzel als
+    Leitung an der Zentrale (Amt, Leitung 1) aus: 403 von der Zentrale, kein Kanal der Leitung, beim Amt kommt nichts
+    an; das Protokoll nennt Standort und Leitung, nicht das Kürzel. Gegenprobe: P5 (Fritz!Box am Standort)"""
+    leitungen_anlegen()
+    warten(lambda: line_kuerzel(amt_befehl("pjsip show aor konto1")), "Amt kennt kein line-Kürzel von konto1", 30)
+    k = line_kuerzel(amt_befehl("pjsip show aor konto1"))
+    a = lab.phone("LABa")                        # 21: Ziel von NR1, klänge der Anruf im Kontext von-leitung-1
+    vorher_amt, vorher_log = len(gesehen()), len(zentrale_log("gehört nicht zu Standort"))
+    asterisk = os.environ["ASTERISK"]
+    (STANDORT_WG / "anfrage.ein").write_text(json.dumps({
+        "ruri": f"sip:{NR1}@{asterisk}:5080;line={k}", "to": f"<sip:{NR1}@{asterisk}:5080>",
+        "kopf": [f"X-CME-Quelle: {STANDORT_NETZ}.20:5060", "X-CME-Leitung: 1"]}))
+    antwort = los_sh("TUNNELANFRAGE", "anfrage", 30).strip()
+    r = a.wait_incoming(2)
+    kanal = leitungskanal(1)
+    if r:
+        r.reject(486, "Besetzt")
+    check(antwort == "SIP/2.0 403 Leitung gehört nicht zu diesem Standort", f"Antwort: {antwort!r}")
+    check(not kanal and not r, f"Kanal {kanal!r}, LABa klingelt: {bool(r)}")
+    check(len(gesehen()) == vorher_amt, f"beim Amt angekommen: {gesehen()[vorher_amt:]}")
+    zeilen = zentrale_log("gehört nicht zu Standort")
+    check(len(zeilen) > vorher_log and f"Leitung 1 gehört nicht zu Standort {einr.STANDORT_ID}" in zeilen[-1],
+          f"Protokoll der Zentrale: {zeilen[-1:]}")
+    check(k not in zeilen[-1], "Kürzel im Protokoll")
+    return f"ok, {antwort}"
 
 
 def los_sh(befehl: str, datei: str, sekunden: float = 60) -> str:

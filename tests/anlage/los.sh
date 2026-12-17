@@ -95,21 +95,35 @@ tunnel_pruefen() {
   dc exec -T standort-wg sh -c '{ if ping -c1 -W2 10.99.0.1 >/dev/null 2>&1; then echo ping=ok; else echo ping=fehler; fi
     echo "handshake=$(wg show cme-wg latest-handshakes | awk "{print \$2}")"; echo "port=$(wg show cme-wg listen-port)"; } >/data/wg/.pruefung.tmp && mv /data/wg/.pruefung.tmp /data/wg/pruefung'
 }
-# Anfrage aus dem Tunnel ohne X-CME-Quelle (Ablauf P13): neues INVITE über TCP an die Zentrale, erste endgültige Antwort
+# Anfrage aus dem Tunnel (Abläufe P13, P17): neues INVITE über TCP an die Zentrale, erste endgültige Antwort
 tunnel_anfrage() {
   dc exec -T standort-wg python3 -c '
-import json, re, socket, secrets
+import json, os, re, socket, secrets
 k = json.load(open("/data/wg/standort.json"))
+# Ablauf P17 legt vorher anfrage.ein ab: R-URI, To und zusätzliche Kopfzeilen (sonst INVITE an 22 ohne Quelle, P13)
+ein = {}
+try:
+    ein = json.load(open("/data/wg/anfrage.ein"))
+    os.unlink("/data/wg/anfrage.ein")
+except OSError:
+    pass
+ruri = ein.get("ruri", "sip:22@%s" % k["sip_domain"])
+to = ein.get("to", "<sip:22@%s>" % k["sip_domain"])
+kopf = "".join(z + "\r\n" for z in ein.get("kopf", []))
 s = socket.create_connection((k["zentrale_wg_ip"], 5060), 5)
+s.settimeout(15)
 ich = s.getsockname()
-s.sendall(("INVITE sip:22@%s SIP/2.0\r\nVia: SIP/2.0/TCP %s:%d;branch=z9hG4bK%s\r\nMax-Forwards: 70\r\n"
-           "From: <sip:24@%s>;tag=%s\r\nTo: <sip:22@%s>\r\nCall-ID: %s\r\nCSeq: 1 INVITE\r\n"
+s.sendall(("INVITE %s SIP/2.0\r\nVia: SIP/2.0/TCP %s:%d;branch=z9hG4bK%s\r\nMax-Forwards: 70\r\n"
+           "From: <sip:24@%s>;tag=%s\r\nTo: %s\r\nCall-ID: %s\r\nCSeq: 1 INVITE\r\n%s"
            "Contact: <sip:24@%s:%d;transport=tcp>\r\nContent-Length: 0\r\n\r\n" % (
-           k["sip_domain"], ich[0], ich[1], secrets.token_hex(6), k["sip_domain"], secrets.token_hex(4),
-           k["sip_domain"], secrets.token_hex(8), ich[0], ich[1])).encode())
+           ruri, ich[0], ich[1], secrets.token_hex(6), k["sip_domain"], secrets.token_hex(4),
+           to, secrets.token_hex(8), kopf, ich[0], ich[1])).encode())
 puffer, antwort = b"", ""
 while not antwort:
-    teil = s.recv(65536)
+    try:
+        teil = s.recv(65536)
+    except socket.timeout:
+        break
     if not teil:
         break
     puffer += teil
@@ -144,7 +158,7 @@ print("offen=%d ids=%s" % (len(ids), ",".join(ids)) if "2:ok" in a else "offen=f
 }
 # Protokoll der Zentrale-Kamailio für die Abläufe (Abbruch-Push in P12) in das Volume, das der Test liest
 kamailio_log() {
-  dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep -a -E "Push an|F2B|Quelle|Parameter line" |
+  dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep -a -E "Push an|F2B|Quelle|Parameter line|nicht zu Standort" |
     dc exec -T standort-wg sh -c 'cat >/data/wg/.zentrale.log && mv /data/wg/.zentrale.log /data/wg/zentrale.log'
 }
 # Anmeldungen, die sich der Proxy für den Notbetrieb merkt (htable lokal, Abläufe P6–P10): Tabelle samt Ablaufzeit

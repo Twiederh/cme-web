@@ -268,13 +268,14 @@ r = subprocess.run(["sh", str(ROOT / "kamailio/entrypoint.sh"), "erzeugen"], cap
                         "KAMAILIO_VORLAGE": str(ROOT / "kamailio/kamailio.cfg.template")})
 assert r.returncode != 0 and "WG_NETZ" in r.stdout + r.stderr
 
-# Datei standorte (cme-web) -> htable standort (Schlüssel <id> -> wg_ip, ip=<wg_ip> -> id)
-(TMP / "standorte").write_text("2 10.99.0.2\n3 10.99.0.3\nkaputt\n4 10.99.0.4; x\n")
+# Datei standorte (cme-web) -> htable standort (Schlüssel <id> -> wg_ip, ip=<wg_ip> -> id, ln=<leitung> -> id)
+(TMP / "standorte").write_text("2 10.99.0.2\n3 10.99.0.3\nkaputt\n4 10.99.0.4; x\nL7 2\nL8\nLx 2\nL9 2; x\n")
 r = subprocess.run([sys.executable, "-I", str(ROOT / "kamailio/passwd2htable.py"), "--standorte", str(TMP / "standorte"),
                     str(TMP / "db")], capture_output=True, text=True)
 assert r.returncode == 0 and r.stdout.strip() == "changed", r
 tab = (TMP / "db/standort_wg").read_text().splitlines()
-assert tab[1:] == ["2:0:0:10.99.0.2:0", "3:0:0:10.99.0.3:0", "ip=10.99.0.2:0:0:2:0", "ip=10.99.0.3:0:0:3:0"], tab
+assert tab[1:] == ["2:0:0:10.99.0.2:0", "3:0:0:10.99.0.3:0", "ip=10.99.0.2:0:0:2:0", "ip=10.99.0.3:0:0:3:0",
+                  "ln=7:0:0:2:0"], tab
 r = subprocess.run([sys.executable, "-I", str(ROOT / "kamailio/passwd2htable.py"), "--standorte", str(TMP / "fehlt"),
                     str(TMP / "db")], capture_output=True, text=True)
 assert r.returncode == 0 and r.stdout.strip() == "changed" and (TMP / "db/standort_wg").read_text().count("\n") == 1
@@ -299,6 +300,10 @@ for gesetzt in ({"WITH_ASTERISK", "WITH_STANDORTE"}, {"WITH_ASTERISK", "WITH_STA
     # OPTIONS an Kamailio) abgelehnt
     assert '$Ri == "${WG_IP}" && !($si =~ "^${WG_NETZ_RE}[0-9]+$")' in ga and 'sl_send_reply("403", "Nur aus dem Tunnel");' in ga
     assert '$var(quelle) != 1 && $var(leitung) == "" && !has_totag()' in ga and 'sl_send_reply("403", "Quelle fehlt");' in ga
+    # Leitung nur von ihrem Standort (htable standort, ln=<leitung>), geprüft bevor sie als Leitung gilt
+    assert '$var(lk) = "ln=" + $var(ln);' in ga
+    assert 'sl_send_reply("403", "Leitung gehört nicht zu diesem Standort");' in ga
+    assert ga.index('sl_send_reply("403", "Leitung gehört nicht zu diesem Standort");') < ga.index("$var(leitung) = $var(ln);")
     # gleiche LAN-Adressen an zwei Standorten: Standort vor der Geräteadresse, Rohadresse getrennt
     assert '$var(gadr) = "st" + $var(standort) + "/" + $var(qadr);' in ga
     assert '$var(gip) = "st" + $var(standort) + "/" + $var(qip);' in ga

@@ -1128,6 +1128,14 @@ route[GERAET_ADR] {
 		if (is_present_hf("X-CME-Leitung")) $var(ln) = $(hdr(X-CME-Leitung){s.trim});
 		if ($hdrc(X-CME-Leitung) == 1 && $var(ln) =~ "^[0-9]{1,9}$" && !has_totag()
 		    && $(ru{uri.param,line}) =~ "^[A-Za-z0-9]+$") {
+			# Nur Leitungen dieses Standorts (cme-web: Zeile L<leitung> <standort> in standorte), sonst gäbe sich ein
+			# Proxy mit dem Kürzel einer fremden Leitung (z. B. Amt an der Zentrale) als deren Anbieter aus
+			$var(lk) = "ln=" + $var(ln);
+			if ($sht(standort=>$var(lk)) == $null || $sht(standort=>$var(lk)) != $var(standort)) {
+				xlog("L_WARN", "$rm aus dem Tunnel: Leitung $var(ln) gehört nicht zu Standort $var(standort)\n");
+				sl_send_reply("403", "Leitung gehört nicht zu diesem Standort");
+				exit;
+			}
 			$var(leitung) = $var(ln);
 		}
 		# Anfragen eines Geräts ohne Quelle: es gäbe keine Geräteadresse (adr, halt, xo …), nur die des Proxys.
