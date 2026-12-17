@@ -135,6 +135,13 @@ final class KollegenModell: ObservableObject {
         speichern(neu)
     }
 
+    /// Verschieben per Ziehen (iOS-Liste, `onMove`), in der vollen Liste
+    func verschiebe(von: IndexSet, nach: Int) {
+        var neu = kollegen
+        neu.move(fromOffsets: von, toOffset: nach)
+        speichern(neu)
+    }
+
     private func speichern(_ neu: [Kollege]) {
         let ext = PhoneSettings.shared.extensionNumber.trimmingCharacters(in: .whitespaces)
         let vorher = kollegen

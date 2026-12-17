@@ -1,11 +1,30 @@
 import SwiftUI
 import UIKit
 
+/// Wurzel: Tab „Telefon“ (bisheriger Startbildschirm) und Tab „Kollegen“ (Besetztanzeige).
+struct ContentView: View {
+    private enum Reiter { case telefon, kollegen }
+    @State private var reiter = Reiter.telefon
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        TabView(selection: $reiter) {
+            TelefonView()
+                .tabItem { Label("Telefon", systemImage: "phone") }
+                .tag(Reiter.telefon)
+            // Abfragen nur bei sichtbarem Tab und aktiver App
+            KollegenView(aktiv: reiter == .kollegen && scenePhase == .active)
+                .tabItem { Label("Kollegen", systemImage: "person.2") }
+                .tag(Reiter.kollegen)
+        }
+    }
+}
+
 /// Startbildschirm: Wähltastatur (langes Drücken der 0 = "+") und während eines Gesprächs die Knöpfe wie im
 /// Toast der Mac-App (Annehmen/Ablehnen/Voicemail, Stumm, Tastatur, Lautsprecher, Aufnahme, Halten, Auflegen).
 /// Gehaltene Gespräche anderer Geräte (Mitteilung von cme-web) lassen sich hier übernehmen.
 /// Telefonieren geht weiterhin auch über die Telefon-App (CallKit, „Zuletzt“, Kontakte, Siri, tel:-Links).
-struct ContentView: View {
+struct TelefonView: View {
     @EnvironmentObject private var sip: SIPManager
     @EnvironmentObject private var settings: PhoneSettings
     @ObservedObject private var rec = RecordingController.shared
