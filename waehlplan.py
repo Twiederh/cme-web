@@ -15,6 +15,12 @@ import konferenz
 import menue
 
 WIEDERHOLEN = 30    # Sekunden bis zum nächsten Anmeldeversuch, wenn die Gegenstelle nicht antwortet
+
+
+def pausen(l: dict) -> tuple[int, int]:
+    """(Sekunden ohne Antwort, Sekunden nach Ablehnung) bis zum nächsten Anmeldeversuch. Fritz!Box und TK-Anlage stehen im
+    eigenen Netz und sperren nicht wegen vieler Versuche: Dort heilt eine Ablehnung nach 30 s, bei Providern erst nach 300 s."""
+    return (10, 30) if l.get("art") in ("fritzbox", "trunk") else (WIEDERHOLEN, 300)
 KLINGELN = 60       # Sekunden, einzelner Anschluss ohne Postfach
 KOPF = "; von cme-web erzeugt, Änderungen gehen verloren\n"
 
@@ -333,6 +339,6 @@ def pjsip(d: Daten, host_ip: str) -> str:
                 n, type="registration", transport=transport, outbound_auth=auth, server_uri=server, outbound_proxy=proxy,
                 client_uri=f"sip:{konto}@{l['host']}", contact_user=konto, line="yes", endpoint=n, expiration=120,
                 max_random_initial_delay=1,       # sonst wartet Asterisk nach Start und Änderung bis zu 10 s
-                retry_interval=WIEDERHOLEN, forbidden_retry_interval=300, fatal_retry_interval=300, max_retries=1000000,
+                retry_interval=pausen(l)[0], forbidden_retry_interval=pausen(l)[1], fatal_retry_interval=pausen(l)[1], max_retries=1000000,
                 auth_rejection_permanent="yes"))
     return "\n".join(out)

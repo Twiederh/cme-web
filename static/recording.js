@@ -81,7 +81,7 @@
               <label class="check" style="margin-top:6px"><input type="checkbox" name="transcript" ${s.transcript ? "checked" : ""}> Abschrift erstellen (Whisper, lokal)</label>
               ${A ? `<div class="hint" style="margin:0 0 6px 24px">Ohne den Whisper-Dienst entsteht keine Abschrift; die Aufnahme selbst bleibt erhalten.</div>` : ""}
               <label class="check"><input type="checkbox" name="mail" ${s.mail ? "checked" : ""} ${R.mail_ready ? "" : "disabled"}> Aufnahme per E-Mail schicken
-                ${R.mail_ready ? "" : '<span class="muted">(VM_SMTP_USER fehlt)</span>'}</label></div>
+                ${R.mail_ready ? "" : '<span class="muted">(E-Mail-Versand nicht eingerichtet)</span>'}</label></div>
             <div class="row" style="margin:0">
               <div><label>Aufbewahren (Tage, 0 = immer)</label><input name="retention_days" type="number" min="0" max="3650" value="${esc(s.retention_days)}"></div>
               <div><label>Kürzer als (s) verwerfen</label><input name="min_secs" type="number" min="0" max="60" value="${esc(s.min_secs)}"></div>

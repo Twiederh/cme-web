@@ -1,4 +1,4 @@
-// Karte „Anmeldung und Zugriff“ im Tab Anlage (Server: zugriff.py, nur mit Anmeldung per eigenem Passwort;
+// Karte „Anmeldung und Zugriff“ im Tab Einstellungen (Server: zugriff.py, nur mit Anmeldung per eigenem Passwort;
 // sonst gibt es die API nicht und die Karte bleibt weg): zweiter Faktor (TOTP) und „Verwaltung von außen“.
 (() => {
   const karte = $("#zugriff-card");
@@ -36,8 +36,10 @@
       ${Z.zertifikat ? "" : `<div class="hint">Erst ein Zertifikat ausstellen (Karte Zertifikat).</div>`}
       <p>Verwaltungsnetze (ohne Code, auch wenn „von außen“ aus ist): <span class="mono">${esc((Z.verwaltung_netze || []).join(", "))}</span></p>
       ${Z.netze_fehler ? `<div class="msg bad">${esc(Z.netze_fehler)}</div>` : ""}
+      ${window.UMGEBUNG ? '<div data-umgebung="VERWALTUNG_NETZE"></div>' : ""}
       <div class="hint">Die App-Schnittstelle (/client/v1/) ist immer von überall erreichbar.</div>
       ${meldung ? `<div class="msg ${meldung.ok ? "ok" : "bad"}">${esc(meldung.text)}</div>` : ""}</div>`;
+    if (window.UMGEBUNG) window.UMGEBUNG.einbauen(karte);
   }
 
   async function laden() {

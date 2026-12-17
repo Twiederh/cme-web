@@ -153,10 +153,13 @@ x = mit(leitung(1), leitung(2, art="fritzbox", transport="tcp", absender="konto"
         leitung(3, art="sip", transport="tls", port=5061, absender="from"),
         leitung(4, art="trunk", anmelden=0, benutzer="", kennwort=None, host="10.0.0.5", gerufen="ruri", absender="from"))
 check({n for n, t in x if t == "registration"} == {"leitung-1", "leitung-2", "leitung-3"}, "Anmeldung nur, wo verlangt")
+check(__import__("waehlplan").pausen({"art": "trunk"}) == (10, 30) and __import__("waehlplan").pausen({"art": "sip"}) == (30, 300), "Pausen je Art")
 for i in (1, 2, 3):
     r = x[(f"leitung-{i}", "registration")]
     check(r["line"] == "yes" and r["endpoint"] == r["outbound_auth"] == f"leitung-{i}", f"Anmeldung {i} gehört zu ihrer Leitung")
-    check(int(r["fatal_retry_interval"]) == int(r["forbidden_retry_interval"]) == 300 and r["auth_rejection_permanent"] == "yes" and int(r["max_retries"]) > 1000, "gibt nach Ablehnung nicht auf")
+    pause, ohne = (30, 10) if i == 2 else (300, 30)        # 2 = Fritz!Box im eigenen Netz
+    check(int(r["fatal_retry_interval"]) == int(r["forbidden_retry_interval"]) == pause and int(r["retry_interval"]) == ohne
+          and r["auth_rejection_permanent"] == "yes" and int(r["max_retries"]) > 1000, f"gibt nach Ablehnung nicht auf, Pause {pause} s")
     check(r["max_random_initial_delay"] == "1", "meldet sich nach Start und Änderung sofort an")
 for i in range(1, 5):
     e = x[(f"leitung-{i}", "endpoint")]
@@ -398,6 +401,9 @@ fest = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../asteris
 def fester(name):
     m = re.search(r"^\[" + name + r"\]\n(.*?)(?=^\[|\Z)", fest, re.M | re.S)
     return m.group(1)
+# Minuten je Tag: Asterisk zählt den Ortstag wie cme-web (anlage_asterisk.verbraucht, time.strftime), nicht UTC
+minuten_tage = re.findall(r"minuten/\$\{LEITUNG\}/\$\{STRFTIME\(\$\{(?:EPOCH|BEGINN)\},(.*?),%Y%m%d\)\}", fest)
+check(minuten_tage == ["${ENV(TZ)}"] * 2, f"Minuten im Ortstag: {minuten_tage}")
 check("aufzeichnen" not in fester("notruf") and "aufnahme" not in fester("notruf").lower(), "notruf zeichnet nie auf")
 check("Gosub(aufzeichnen,s,1(out))" in fester("amt-kanal"), "amt-kanal ruft aufzeichnen mit out")
 her = fester("herein")

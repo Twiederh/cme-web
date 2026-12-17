@@ -1,5 +1,5 @@
 // Startseite im Betrieb ohne CME (ANLAGE=asterisk, static/anlage.html): Helfer für die übrigen Karten, Reiter und
-// der Tab „Anlage“ mit Anschlüssen, Geräten, Gruppen, Leitungen, Rufnummern und Standorten. Server: anlage_asterisk.py, Geräte phoneapp.py
+// der Tab „Anlage“ mit Anschlüssen, Geräten, Gruppen, Leitungen, Rufnummern, im Tab „Einstellungen“ die Standorte. Server: anlage_asterisk.py, Geräte phoneapp.py
 const META = { anlage: "asterisk" };
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -29,9 +29,9 @@ async function api(path, opts = {}) {
     nav.tabs button.active { color: var(--accent); border-bottom-color: var(--accent); }
     .geraet { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 4px 0; }
     #hinweise-card li { display: flex; gap: 10px; align-items: baseline; padding: 4px 0; }
-    #tab-anlage details { margin: 4px 0 12px; } #tab-anlage summary { cursor: pointer; color: var(--muted); margin-bottom: 10px; }
+    :is(#tab-anlage, #tab-einstellungen) details { margin: 4px 0 12px; } :is(#tab-anlage, #tab-einstellungen) summary { cursor: pointer; color: var(--muted); margin-bottom: 10px; }
     .zugang td { padding: 4px 12px 4px 0; border: none; }
-    @media (max-width: 600px) { #tab-anlage form .row { grid-template-columns: minmax(0, 1fr); } #tab-anlage form { max-width: calc(100vw - 84px); } }`;
+    @media (max-width: 600px) { :is(#tab-anlage, #tab-einstellungen) form .row { grid-template-columns: minmax(0, 1fr); } :is(#tab-anlage, #tab-einstellungen) form { max-width: calc(100vw - 84px); } }`;
   document.head.appendChild(style);
   const panels = [...document.querySelectorAll("section.tab-panel")], nav = $("nav.tabs");
   nav.innerHTML = panels.map(p => `<button type="button" data-tab="${p.id.slice(4)}">${esc(p.dataset.label)}</button>`).join("");
@@ -68,7 +68,7 @@ async function api(path, opts = {}) {
 
 // ---------- Tab „Anlage“ ----------
 (() => {
-  let D = null, APPS = {}, offen = "";          // offen: welche Zeile ein Formular zeigt, z. B. "anschluss/21"
+  let D = null, APPS = {}, offen = "", kopie = null;   // offen: welche Zeile ein Formular zeigt, z. B. "anschluss/21"; kopie: Werte für „Leitung anlegen“ nach „Kopieren“
   const url = (art, key) => `/api/anlage/${art}/${encodeURIComponent(key)}`;
   const geraetUrl = (name, was = "") => `/api/phoneapp/mobiles/${encodeURIComponent(name)}${was}`;
   const zeit = (t) => new Date(t * 1000).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
@@ -197,6 +197,7 @@ async function api(path, opts = {}) {
 
   const knoepfe = (art, key) => `<div class="actions">
       <button class="small" data-act="auf" data-id="${art}/${esc(key)}">${offen === `${art}/${key}` ? "Schließen" : "Bearbeiten"}</button>
+      ${art === "leitung" ? `<button class="small" data-act="kopie" data-key="${esc(key)}" title="Neue Leitung mit denselben Einstellungen, ohne Benutzername und Kennwort">Kopieren</button>` : ""}
       <button class="small danger" data-act="weg" data-art="${art}" data-key="${esc(key)}">Löschen</button></div>`;
   const neu = (art, text, form) => `<div class="body" style="border-top:1px solid var(--line)">${offen === `${art}/neu`
       ? form() + `<button class="small" data-act="auf" data-id="${art}/neu" style="margin-top:8px">Abbrechen</button>`
@@ -240,7 +241,7 @@ async function api(path, opts = {}) {
         <td>${zustandLeitung(l)}</td><td>${Math.ceil(l.verbraucht / 60)} von ${esc(l.minuten)} min</td><td>${knoepfe("leitung", l.id)}</td></tr>
         ${offen === `leitung/${l.id}` ? `<tr><td colspan="6">${formLeitung(l)}</td></tr>` : ""}`).join("")
         || `<tr><td colspan="6" class="empty">Noch keine Leitung.</td></tr>`}</tbody></table>
-      ${neu("leitung", "Leitung anlegen", formLeitung)}`;
+      ${neu("leitung", "Leitung anlegen", () => kopie ? formLeitung(null, kopie) : formLeitung())}`;
     renderMenues();
     renderKonferenzen();
     $("#rufnummer-card").innerHTML = `<h2>Rufnummern <span class="count">(${D.rufnummern.length})</span></h2>
@@ -374,11 +375,23 @@ async function api(path, opts = {}) {
     if (r.ok) showOnboarding(r); else alert(r.error || "Fehler");
   }
 
-  $("#tab-anlage").addEventListener("click", async (e) => {
+  // Karten von anlage.js stehen in den Tabs Anlage und Einstellungen (Standorte)
+  const beide = (typ, f) => ["#tab-anlage", "#tab-einstellungen"].forEach(t => $(t).addEventListener(typ, f));
+  beide("click", async (e) => {
     const b = e.target.closest("button[data-act]");
     if (!b) return;
     const { act, name, art, key } = b.dataset;
-    if (act === "auf") { offen = offen === b.dataset.id ? "" : b.dataset.id; return render(); }
+    if (act === "auf") { offen = offen === b.dataset.id ? "" : b.dataset.id; kopie = null; return render(); }
+    if (act === "kopie") {       // neue Leitung mit den Einstellungen dieser, z. B. weiteres Konto beim selben Provider
+      const l = D.leitungen.find(x => String(x.id) === b.dataset.key);
+      kopie = { ...l, name: `${l.name} (Kopie)`, benutzer: "", offen: true };
+      offen = "leitung/neu";
+      render();
+      const f = $('#leitung-card form[data-key="neu"]');
+      f.scrollIntoView({ block: "center" });
+      f.elements.benutzer.focus();
+      return;
+    }
     if (act === "menue-hoeren") { MenueEditor.abspielen(`/api/anlage/menue/${b.dataset.id}/ansage?t=${Date.now()}`).catch(() => alert("Abspielen nicht möglich.")); return; }
     let r = { ok: true };
     b.disabled = true;
@@ -407,7 +420,7 @@ async function api(path, opts = {}) {
     if (act === "weg" && r.warnung) hinweis(r.warnung);      // z. B. Nachrichten ließen sich nicht löschen
   });
 
-  $("#tab-anlage").addEventListener("change", async (e) => {
+  beide("change", async (e) => {
     const f = e.target.form;
     if (e.target.name === "art" && f && f.dataset.form === "leitung") {      // Vorgaben der Art einsetzen, Eingetipptes bleibt
       const l = D.leitungen.find(x => String(x.id) === f.dataset.key), w = leitungWerte(f);
@@ -424,7 +437,7 @@ async function api(path, opts = {}) {
     load();
   });
 
-  $("#tab-anlage").addEventListener("submit", async (e) => {
+  beide("submit", async (e) => {
     e.preventDefault();
     if (!e.target.dataset.form) return;      // Formulare des Menü-Editors (static/menue.js) behandelt dieser selbst
     const f = e.target, art = f.dataset.form, btn = f.querySelector("button[type=submit]"), v = (n) => f[n] ? f[n].value.trim() : "";
@@ -449,13 +462,14 @@ async function api(path, opts = {}) {
     btn.disabled = false;
     if (!r.ok) { showMsg(f.querySelector(".msg"), false, r.error || "Fehler"); return; }
     offen = "";
+    kopie = null;
     const gname = v("name"), gart = v("art");
     await load();
     if (art === "geraet") await (gart === "telefon" ? zugang(gname) : qr(gname));
   });
 
   window.anlageLaden = load;
-  addEventListener("hashchange", () => { if (location.hash === "#anlage" && !offen) load(); });
+  addEventListener("hashchange", () => { if (["#anlage", "#einstellungen"].includes(location.hash) && !offen) load(); });
   load();
   if (window.domainKarte) window.domainKarte(document.getElementById("domain-card"));
   // Anmeldungen auffrischen, solange niemand ein Formular offen hat. Meldet sich gerade eine Leitung an, öfter.
@@ -463,6 +477,6 @@ async function api(path, opts = {}) {
   setInterval(() => {
     const bald = D && D.leitungen.some(l => l.zustand === "meldet sich an");
     if (++takt % 5 && !bald) return;
-    if (!document.hidden && !offen && !$("#tab-anlage").hidden) load();
+    if (!document.hidden && !offen && !($("#tab-anlage").hidden && $("#tab-einstellungen").hidden)) load();
   }, 3000);
 })();

@@ -254,6 +254,16 @@ l = leitungen()[2]
 check((l["format"], l["gerufen"], l["absender"]) == ("national", "fest", "konto"), "Vorgaben für Fritz!Box")
 s, j = put("leitung", "neu", name="TK", art="trunk", standort=1, host="10.0.0.5")
 check(s == 200 and leitungen()[3]["anmelden"] == 0 and not leitungen()[3]["kennwort_gesetzt"], "TK-Anlage ohne Anmeldung")
+# Art wechseln (Assistent „Ändern“: Fritz!Box → TK-Anlage): Vorgaben der neuen Art statt der alten Werte
+s, j = put("leitung", "neu", name="Wechsel", art="fritzbox", standort=1, host="192.168.1.2", benutzer="621", kennwort=PW)
+wid = j["id"]
+s, j = put("leitung", str(wid), art="trunk", name="Wechsel", host="192.168.1.3", benutzer="621", kennwort="")
+l = leitungen()[wid]
+check(s == 200 and (l["anmelden"], l["gerufen"], l["absender"], l["format"]) == (0, "ruri", "from", "e164"),
+      f"Art gewechselt: Vorgaben der TK-Anlage ({s} {j} {l})")
+s, j = put("leitung", str(wid), art="trunk", name="Wechsel", host="192.168.1.3", gerufen="to")
+check(s == 200 and leitungen()[wid]["gerufen"] == "to" and leitungen()[wid]["anmelden"] == 0, "gleiche Art: eigene Werte bleiben")
+check(c.delete(f"/api/anlage/leitung/{wid}").status_code == 200, "Wechsel-Leitung gelöscht")
 def klartext():
     for f in Path(d).rglob("*"):
         if f.is_file() and f != pj and "Geheim-4711".encode() in f.read_bytes():
@@ -630,8 +640,17 @@ alt, an.halten.ami = an.halten.ami, Melder()
 an.stand_melden()
 an.halten.ami = alt
 check(gemeldet == [("leitung-weg", "1", "0"), ("leitung-weg", "2", "1"), ("leitung-weg", "3", "0")], f"Notruf meidet tote Leitungen {gemeldet}")
-check(asterisk("Unregistered      (exp. 30s ago)", "Rejected          (exp. 30s)", "Unavail         nan")
+an.abgelehnt.clear()       # sonst gälte Leitung 2 noch als abgelehnt (gerade eben „Rejected (exp. 264s)“)
+check(asterisk("Unregistered      (exp. 30s ago)", "Rejected          (exp. 8s)", "Unavail         nan")   # 2 = Fritz!Box: ohne Antwort 10 s
       == {1: "nicht erreichbar", 2: "nicht erreichbar", 3: "nicht erreichbar"}, "nicht erreichbar")
+# Fritz!Box: nach Ablehnung neuer Versuch nach 30 s, ohne Antwort nach 10 s; die Ablehnung bleibt bis zum nächsten Versuch stehen
+_reg = lambda st: (lambda b: " leitung-7/sip:192.168.178.1:5060    leitung-7    " + st + "\n" if "registrations" in b else "")
+_fb = [{"id": 7, "art": "fritzbox", "anmelden": 1}]
+check(an.zustand(_fb, _reg("Rejected          (exp. 25s)")) == {7: "abgelehnt"}, "Fritz!Box abgelehnt (25 s Pause > 10 s)")
+check(an.zustand(_fb, _reg("Rejected          (exp. 4s)")) == {7: "abgelehnt"}, "kurz vor dem nächsten Versuch bleibt es bei abgelehnt")
+an.abgelehnt[7] -= 30
+check(an.zustand(_fb, _reg("Rejected          (exp. 8s)")) == {7: "nicht erreichbar"}, "danach ohne Antwort: nicht erreichbar")
+check(an.zustand(_fb, _reg("Registered        (exp. 100s)")) == {7: "angemeldet"} and 7 not in an.abgelehnt, "angemeldet vergisst die Ablehnung")
 check(asterisk("Unregistered", "Stopped", "NonQual         nan")
       == {1: "meldet sich an", 2: "abgelehnt", 3: ""}, "noch nicht versucht")
 check(asterisk("Unregistered      (exp. 9s)", "Unregistered      (exp. 3s ago)", "Unknown         nan")
@@ -899,4 +918,12 @@ check('R.anlage ? "/api/anlage/sprache/probe" : "/api/vmapps/tts/preview"' in js
 check(c.post("/api/vmapps/tts/preview", json={"text": "x"}).status_code == 404, "vmapps gibt es ohne CME nicht")
 r = c.post("/api/anlage/sprache/probe", json={"text": "Dieses Gespräch wird aufgezeichnet.", "voice": "de_DE-thorsten-medium", "speed": "1.0"})
 check(r.status_code == 200 and r.data[:4] == b"RIFF", f"Probehören mit dem Formular des Tabs (Tempo als Text) {r.status_code}")
+# „nicht erreichbar“: Fritz!Box und TK-Anlage bekommen je einen eigenen Hinweis, andere Arten nicht
+_d = type("D", (), {"leitungen": [{"id": 1, "art": "fritzbox", "kennwort_lesbar": True},
+                                  {"id": 2, "art": "trunk", "kennwort_lesbar": True},
+                                  {"id": 3, "art": "provider", "kennwort_lesbar": True}]})()
+_k = anlage_asterisk.leitungen_kaputt(_d, {1: "nicht erreichbar", 2: "nicht erreichbar", 3: "nicht erreichbar"})
+check("Anmeldung aus dem Internet erlauben" in _k[1] and "Gegenstelle" not in _k[1], "Fritz!Box nicht erreichbar: Hinweis auf die Anmeldung von außerhalb")
+check("Gegenstelle" in _k[2] and "Fritz!Box" not in _k[2], "TK-Anlage nicht erreichbar: Hinweis auf die Gegenstelle")
+check(_k[3] == "nicht erreichbar. Bitte Server, Port und Transport prüfen.", "Provider nicht erreichbar: kein Zusatz")
 os._exit(0)

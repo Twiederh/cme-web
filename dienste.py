@@ -1,4 +1,4 @@
-"""Karte „Dienste und Updates“ (Tab Anlage): Weitergabe an den Dienste-Agenten (agent.py, Port 9095).
+"""Karte „Dienste und Updates“ (Tab Einstellungen): Weitergabe an den Dienste-Agenten (agent.py, Port 9095).
 
 cme-web hat selbst keinen Docker-Zugriff; alles, was Dienste betrifft, geht als HTTP mit Token an den Agenten.
 Registriert wird nur, wenn AGENT_URL gesetzt ist (Betrieb aus installation/docker-compose.yml)."""

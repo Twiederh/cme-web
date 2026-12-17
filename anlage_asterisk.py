@@ -113,7 +113,12 @@ def leitungen_kaputt(d: waehlplan.Daten, zustand: dict) -> dict:
         elif zustand.get(i) == "abgelehnt":
             kaputt[i] = "abgelehnt. Die Gegenstelle nimmt die Anmeldung nicht an, bitte Benutzername und Kennwort prüfen."
         elif zustand.get(i) == "nicht erreichbar":
-            kaputt[i] = "nicht erreichbar. Bitte Server, Port und Transport prüfen."
+            kaputt[i] = "nicht erreichbar. Bitte Server, Port und Transport prüfen." + (
+                " Eine TK-Anlage muss diese Anlage außerdem als Gegenstelle eintragen (bei der Cisco CME: Dial-Peer mit"
+                " session target auf diese Anlage, Port 5080, oder ip address trusted list), sonst antwortet sie nicht." if l.get("art") == "trunk" else
+                " Steht diese Anlage nicht im Heimnetz der Fritz!Box, verwirft die Fritz!Box die Anmeldung ohne Antwort: Dann beim"
+                " Telefoniegerät in der Fritz!Box „Anmeldung aus dem Internet erlauben“ einschalten (verlangt ein sicheres Kennwort)."
+                if l.get("art") == "fritzbox" else "")
     return kaputt
 
 
@@ -182,6 +187,7 @@ class AsteriskAnlage:
         self.sprache = menue.Sprache(self.dir / "tts-voices")
         self.ami = None if demo else ami_verbindung()
         self.demo = demo
+        self.abgelehnt: dict[int, float] = {}   # Leitung -> zuletzt als abgelehnt erkannt (time.monotonic), für zustand()
         self.lock = threading.RLock()
         self.meldung = ""                  # warum Asterisk den Stand noch nicht hat
         self.halten: Halten | None = None  # register()
@@ -319,11 +325,17 @@ class AsteriskAnlage:
                 out[i] = {"Avail": "ohne Anmeldung", "Unavail": "nicht erreichbar"}.get(da.get(i), "")      # sonst: noch nicht geprüft
             elif i in an:
                 # „Rejected“ zeigt Asterisk auch, wenn niemand antwortet. Nur nach einer echten Ablehnung wartet es
-                # länger als WIEDERHOLEN; kurz vor dem nächsten Versuch steht hier deshalb „nicht erreichbar“.
+                # länger als ohne Antwort (waehlplan.pausen); kurz vor dem nächsten Versuch bleibt es bei der letzten Ablehnung
+                # (gemerkt bis zum Ergebnis des nächsten Versuchs; zustand() läuft alle 10 s).
                 _, status, rest, vorbei = an[i].groups()
+                warten = 0 if vorbei else int(rest or 0)
+                if status == "Rejected" and warten > waehlplan.pausen(l)[0]:
+                    self.abgelehnt[i] = time.monotonic()
+                elif status != "Rejected":
+                    self.abgelehnt.pop(i, None)
                 out[i] = ("angemeldet" if status == "Registered" else
-                          "abgelehnt" if status == "Stopped" or (status == "Rejected" and not vorbei
-                                                                 and int(rest or 0) > waehlplan.WIEDERHOLEN)
+                          "abgelehnt" if status == "Stopped" or (status == "Rejected" and
+                                                                 time.monotonic() - self.abgelehnt.get(i, -1e9) < waehlplan.pausen(l)[0] + 15)
                           # Nach Start und Änderung wartet Asterisk kurz mit dem ersten Versuch. Das ist kein Ausfall.
                           else "meldet sich an" if status == "Unregistered" and (not vorbei or int(rest) <= 4)
                           else "nicht erreichbar")
@@ -441,7 +453,8 @@ class AsteriskAnlage:
         art = b.get("art", alt.get("art"))
         if art not in LEITUNG_ARTEN:
             raise AnlageError("Art: provider, fritzbox, sip oder trunk.")
-        roh = {**LEITUNG_ARTEN[art], **alt, **b}
+        # andere Art: deren Vorgaben statt der alten Werte (sonst bliebe z. B. „anmelden“ der Fritz!Box an einer TK-Anlage)
+        roh = {**LEITUNG_ARTEN[art], **alt, **b} if alt.get("art", art) == art else {**alt, **LEITUNG_ARTEN[art], **b}
         w = {"art": art, "name": _name(roh),
              "standort": self._vorhanden(d.standorte, "id", self._id(roh.get("standort")), "Den Standort")["id"]}
         w["host"] = str(roh.get("host") or "").strip(" ").lower()
@@ -970,6 +983,14 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     # Assistent: im Installationsstack leitet / dorthin um, bis er abgeschlossen ist (Testanlage: nie)
     assistent = einrichtung.register(app, an, cfgdir, installation=bool(agent_url))
     dienste.aus_umgebung(app, abgleichen)   # Karte „Dienste und Updates“ nur mit AGENT_URL (installation/)
+    if agent_url:                           # Einstellungen der .env in der Oberfläche (umgebung.py)
+        import umgebung
+        umgebung.register(app, dienste.Client(agent_url, os.environ.get("AGENT_TOKEN", "")),
+                          Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push")))
+
+    @app.get("/static/umgebung.js")
+    def anlage_umgebung_js():           # ohne AGENT_URL gibt es die API nicht (404), die Karten bleiben verborgen
+        return send_file(BASE / "static" / "umgebung.js", mimetype="text/javascript", max_age=0)
 
     @app.get("/static/dienste.js")
     def anlage_dienste_js():            # ohne AGENT_URL gibt es die API nicht, die Datei meldet das und bleibt still
@@ -1009,7 +1030,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         return jsonify(ok=True, standorte=d.standorte, gruppen=d.gruppen, rufnummern=d.rufnummern,
                        leitungen=[{**l, "zustand": zustand.get(l["id"], ""),
                                    "verbraucht": verbraucht.get(l["id"], 0)} for l in d.leitungen],
-                       hinweise=hinweise(d, zustand, verbraucht), vorgaben=LEITUNG_ARTEN,
+                       hinweise=hinweise(d, zustand, verbraucht), vorgaben=LEITUNG_ARTEN, host_ip=an.host_ip,
                        einstellungen=an.einstellungen(), module={k: k not in weg for k in modul.MODULE}, aufzeichnung={"immer": waehlplan.aufnahme_modus(d) == "always"}, meldung=" ".join([an.meldung, *db.problems()]).strip(),
                        postfaecher=an.postfaecher(d), konferenzen=an.konferenzen_aussen(d), menues=[menue_aussen(m, unbekannt.get(m["id"], [])) for m in d.menues],
                        sprache={**an.sprache.info(), "erkennung": erkennung}, mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),

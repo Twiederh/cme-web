@@ -56,6 +56,9 @@ class Welt:
         self.nachfolger_rc = 0         # docker run -d (Nachfolger)
         self.einspielen_rc = 0         # docker run --rm … EINSPIELEN_SH
         self.registry_fehler = None    # Ausnahme, die registry() wirft
+        self.alle_laufen = False       # docker compose ps: alle Dienste running (sonst asterisk exited)
+        self.ps_folge = []             # docker compose ps: nacheinander diese Zustände je Dienst (dict), dann alle_laufen
+        self.up_rc = []                # docker compose up: nacheinander diese Rückgabewerte, dann 0
         self.agent = agent.Agent(self.ziel, TOKEN, self.docker, self.github, self.registry,
                                  gesund=self.gesund, schlafen=lambda s: None)
 
@@ -93,6 +96,14 @@ class Welt:
             v = self.ziel / "agent" / "vorige.json"
             self.vorige_beim_pull = json.loads(v.read_text()) if v.exists() else None
             return self.pull_rc, "pull kaputt" if self.pull_rc else ""
+        if "up" in args and self.up_rc:
+            rc = self.up_rc.pop(0)
+            return rc, "Error: bind: cannot assign requested address" if rc else ""
+        if "ps" in args and (self.alle_laufen or self.ps_folge):
+            zustaende = self.ps_folge.pop(0) if self.ps_folge else {}
+            return 0, "\n".join(json.dumps({"ID": f"{i:012x}", "Service": d, "State": zustaende.get(d, "running"),
+                                             "Status": "Up", "Health": ""})
+                                 for i, d in enumerate(agent.DIENSTE, 1)) + "\n"
         if "ps" in args:
             return 0, ('{"ID":"0123456789ab","Service":"web","State":"running","Status":"Up 2 hours",'
                        '"Health":"healthy"}\n{"ID":"ba9876543210","Service":"asterisk","State":"exited",'
@@ -164,8 +175,55 @@ check(agent.DIENSTE == ("web", "asterisk", "kamailio", "rtpengine", "relay", "wg
 check(agent.MODULE == {"sprache": "sprache", "aufzeichnung": "recorder", "abschrift": "whisper"}, "MODULE")
 check(agent.UMGEBUNG_ERLAUBT == ("SIP_DOMAIN", "CME_PUBLIC_URL", "SMTP_HOST", "SMTP_PORT", "SMTP_USER",
                                  "SMTP_PASSWORD", "SMTP_FROM", "WHISPER_URL", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN",
-                                 "VERWALTUNG_NETZE"),
-      "UMGEBUNG_ERLAUBT (mit SIP_GW_NAME/SIP_PUBLIC_DOMAIN/VERWALTUNG_NETZE ab B2)")
+                                 "VERWALTUNG_NETZE", "HOST_IP", "WEB_PORT", "SIP_PUBLIC_IP", "PUSH_ZENTRALE_URL",
+                                 "KAMAILIO_LOG_LEVEL", "VM_WHISPER_MODEL"),
+      "UMGEBUNG_ERLAUBT (ab B2 mit Gateway und Netzen, seit Einstellungen-GUI alles aus der Oberfläche)")
+check(set(agent.UMGEBUNG_DIENSTE) == set(agent.UMGEBUNG_ERLAUBT)
+      and all(set(d) <= set(agent.DIENSTE) - {"agent"} for d in agent.UMGEBUNG_DIENSTE.values()),
+      "UMGEBUNG_DIENSTE: jeder Schlüssel, nur bekannte Dienste")
+check(agent.UMGEBUNG_DIENSTE["HOST_IP"] == ("web", "asterisk", "kamailio", "rtpengine")
+      and agent.UMGEBUNG_DIENSTE["SMTP_PASSWORD"] == ("web", "asterisk", "recorder")
+      and agent.UMGEBUNG_DIENSTE["VM_WHISPER_MODEL"] == ("whisper",), "UMGEBUNG_DIENSTE wie in der Compose-Datei")
+# Compose-Datei der Installation: jeder Schlüssel kommt dort vor, die Vorgaben stimmen
+_compose = (Path(ROOT) / "installation" / "docker-compose.yml").read_text()
+for k in agent.UMGEBUNG_ERLAUBT:
+    check("${" + k in _compose, f"{k} kommt in installation/docker-compose.yml vor")
+for k, v in agent.UMGEBUNG_STANDARD.items():
+    check("${" + k + ":-" + v + "}" in _compose, f"Vorgabe {k}={v} wie in der Compose-Datei")
+
+# --- umgebung_pruefen ---
+for k, v in (("HOST_IP", "0.0.0.0"), ("HOST_IP", "127.0.0.1"), ("HOST_IP", "abc"), ("HOST_IP", ""),
+             ("HOST_IP", "224.0.0.1"), ("HOST_IP", "fe80::1"), ("SIP_PUBLIC_IP", "1.2.3"),
+             ("WEB_PORT", "80"), ("WEB_PORT", "abc"), ("WEB_PORT", "70000"), ("WEB_PORT", "5060"),
+             ("WEB_PORT", "40100"), ("WEB_PORT", "1000"), ("SMTP_PORT", "0"), ("SMTP_PORT", "x"),
+             ("CME_PUBLIC_URL", "ftp://x"), ("CME_PUBLIC_URL", "https://"), ("CME_PUBLIC_URL", "https://a b"),
+             ("PUSH_ZENTRALE_URL", "push.beispiel.test"), ("KAMAILIO_LOG_LEVEL", "9"),
+             ("KAMAILIO_LOG_LEVEL", "x"), ("VM_WHISPER_MODEL", "huge"), ("SMTP_FROM", "ohne-at"),
+             ("SIP_DOMAIN", ""), ("SIP_DOMAIN", "a b"), ("SIP_DOMAIN", "-x.test"), ("SMTP_HOST", "a_b c"),
+             ("SIP_GW_NAME", "*.beispiel.test"), ("VERWALTUNG_NETZE", "10.0.0.0/33"), ("SMTP_PASSWORD", "it's"),
+             ("SMTP_USER", "a\nb")):
+    try:
+        agent.umgebung_pruefen(k, v)
+        check(False, f"umgebung_pruefen {k}={v!r} abgelehnt")
+    except ValueError as e:
+        check(bool(str(e)), f"umgebung_pruefen {k}={v!r} abgelehnt ({e})")
+for k, v, soll in (("HOST_IP", " 192.168.1.60 ", "192.168.1.60"), ("SIP_PUBLIC_IP", "", ""),
+                   ("WEB_PORT", 8081, "8081"), ("SMTP_PORT", "465", "465"),
+                   ("CME_PUBLIC_URL", "https://anlage.beispiel.test/", "https://anlage.beispiel.test"),
+                   ("CME_PUBLIC_URL", "", ""), ("PUSH_ZENTRALE_URL", "https://push.beispiel.test:8443/x",
+                                                "https://push.beispiel.test:8443/x"),
+                   ("KAMAILIO_LOG_LEVEL", "-1", "-1"), ("VM_WHISPER_MODEL", "medium", "medium"),
+                   ("SMTP_FROM", "Anlage <anlage@beispiel.test>", "Anlage <anlage@beispiel.test>"),
+                   ("SIP_DOMAIN", "Anlage.Beispiel.test", "anlage.beispiel.test"),
+                   ("SIP_DOMAIN", "192.168.1.50", "192.168.1.50"), ("SMTP_HOST", "", ""),
+                   ("SMTP_PASSWORD", "a$b #c", "a$b #c"), ("VERWALTUNG_NETZE", " 10.0.0.0/8 , 192.168.1.0/24",
+                                                            "10.0.0.0/8,192.168.1.0/24")):
+    check(agent.umgebung_pruefen(k, v) == soll, f"umgebung_pruefen {k}={v!r} → {soll!r}")
+try:
+    agent.umgebung_pruefen("FOO", "1")
+    check(False, "umgebung_pruefen: unbekannter Schlüssel")
+except ValueError:
+    check(True, "umgebung_pruefen: unbekannter Schlüssel abgelehnt")
 
 # --- env_lesen / env_setzen ---
 w = Welt()
@@ -236,6 +294,8 @@ check(s == 200 and r["module"] == ["sprache", "abschrift"], "Module gesetzt")
 check(w.env()["COMPOSE_PROFILES"] == "sprache,abschrift", ".env: COMPOSE_PROFILES=sprache,abschrift")
 check((w.ziel / ".env").read_text() == env_vorher.replace("COMPOSE_PROFILES=\n", "COMPOSE_PROFILES=sprache,abschrift\n")
       + "WHISPER_URL=http://whisper:9000\n", ".env: übrige Zeilen unverändert, Abschrift an: WHISPER_URL gesetzt")
+check(w.docker_aufrufe()[-1] == compose(w, "up", "-d", "--remove-orphans", "--no-deps", "asterisk", "sprache", "whisper"),
+      "Module: up -d nur mit neuen Modulen und Lesern von WHISPER_URL (nicht web, recorder ist aus)")
 KERN_OHNE_AGENT = ["web", "asterisk", "kamailio", "rtpengine", "relay", "traefik"]
 # Dienst wg (Standort-Proxy) nur, wenn die geltende Compose-Datei ihn kennt
 _alt = (w.ziel / "docker-compose.yml").read_bytes()
@@ -244,16 +304,16 @@ check(w.agent._dienste_ohne_agent({}) == ["web", "asterisk", "kamailio", "rtpeng
       "Compose mit wg: wg nach relay in der Dienstliste")
 (w.ziel / "docker-compose.yml").write_bytes(_alt)
 check(w.agent._dienste_ohne_agent({}) == KERN_OHNE_AGENT, "Compose ohne wg: Dienstliste wie bisher")
-check(w.docker_aufrufe()[-1] == compose(w, "up", "-d", "--remove-orphans", "--no-deps", *KERN_OHNE_AGENT, "sprache",
-                                        "whisper"), "Module: up -d --remove-orphans --no-deps mit Dienstliste")
 s, _ = w.anfrage("PUT", "/module", {"an": ["sprache"]})
-check(w.docker_aufrufe()[-2:] == [compose(w, "up", "-d", "--remove-orphans", "--no-deps", *KERN_OHNE_AGENT, "sprache"),
-                                  compose(w, "rm", "-f", "-s", "whisper")], "Modul aus: Dienst wird entfernt")
+check(w.docker_aufrufe()[-2:] == [compose(w, "up", "-d", "--remove-orphans", "--no-deps", "asterisk"),
+                                  compose(w, "rm", "-f", "-s", "whisper")], "Modul aus: Dienst wird entfernt, Asterisk neu")
 check(w.env()["WHISPER_URL"] == "", "Abschrift aus: WHISPER_URL leer")
 vorher = (w.ziel / ".env").read_text()
 s, _ = w.anfrage("PUT", "/module", {"an": []})
 check(s == 200 and (w.ziel / ".env").read_text() == vorher.replace("COMPOSE_PROFILES=sprache\n", "COMPOSE_PROFILES=\n"),
       "WHISPER_URL nur bei Änderung geschrieben")
+check(w.docker_aufrufe()[-1] == compose(w, "rm", "-f", "-s", "sprache")
+      and not any(x[5:7] == ["up", "-d"] for x in w.docker_aufrufe()[-2:-1]), "nur ausschalten: kein up -d")
 s, _ = w.anfrage("PUT", "/module", {"an": ["abschrift"]})
 check(s == 200 and w.env()["WHISPER_URL"] == "http://whisper:9000", "{an: [abschrift]}: WHISPER_URL=http://whisper:9000")
 s, _ = w.anfrage("PUT", "/module", {"an": []})
@@ -268,11 +328,19 @@ for body in ({"SMTP_HOST": "a\nb"}, {"FOO": "1"}, {"SMTP_HOST": "ok", "IMAGE_TAG
     s, _ = w.anfrage("PUT", "/umgebung", body)
     check(s == 400, f"Umgebung {body}: 400")
 check(len(w.log) == n and (w.ziel / ".env").read_text() == env_vorher, "ungültige Umgebung: nichts geändert")
-s, _ = w.anfrage("PUT", "/umgebung", {"SMTP_HOST": "smtp.beispiel.test", "SMTP_PORT": 587, "SIP_DOMAIN": "anlage.test"})
-check(s == 200, "Umgebung gültig: 200")
+w.alle_laufen = True
+m = len(w.docker_aufrufe())
+s, r = w.anfrage("PUT", "/umgebung", {"SMTP_HOST": "smtp.beispiel.test", "SMTP_PORT": 587, "SIP_DOMAIN": "anlage.test"})
+check(s == 202 and r.get("auftrag"), "Umgebung gültig: 202 mit Auftrag")
+a = w.warten(r["auftrag"])
+check(a["zustand"] == "fertig" and a["art"] == "umgebung"
+      and a.get("schluessel") == ["SMTP_HOST", "SIP_DOMAIN"], f"Umgebung: Auftrag fertig, SMTP_PORT = Vorgabe zählt nicht ({a})")
 check((w.ziel / ".env").read_text() == env_vorher.replace("SIP_DOMAIN=192.168.1.50", "SIP_DOMAIN=anlage.test")
-      + "SMTP_HOST=smtp.beispiel.test\nSMTP_PORT=587\n", "Umgebung: Werte in .env, andere Zeilen unverändert")
-check(w.docker_aufrufe()[-1] == compose(w, "up", "-d", *KERN_OHNE_AGENT, "sprache"), "Umgebung: up -d mit Dienstliste")
+      + "SMTP_HOST=smtp.beispiel.test\n", "Umgebung: Werte in .env, andere Zeilen unverändert")
+check(compose(w, "up", "-d", "--no-deps", "web", "asterisk", "kamailio") in w.docker_aufrufe()
+      and not any(x[5:7] == ["up", "-d"] and "relay" in x for x in w.docker_aufrufe()[m:]),
+      "Umgebung: up -d --no-deps nur mit den betroffenen Diensten")
+w.alle_laufen = False
 
 # --- 409, solange ein Auftrag läuft ---
 w.agent._sperre.acquire()
@@ -842,8 +910,8 @@ for inhalt, text in ((None, "nicht geladen"), (b"<html>", "unbrauchbar")):
           f"Traefik-Konfiguration {text}: Update scheitert, nichts geändert ({a['meldung']})")
 
 s, _ = Welt().anfrage("PUT", "/umgebung", {"SIP_GW_NAME": "gw.beispiel.test", "SIP_PUBLIC_DOMAIN": "gw.beispiel.test"})
-check(s == 200, "Umgebung: SIP_GW_NAME und SIP_PUBLIC_DOMAIN erlaubt")
-for netze, soll in (("10.0.0.0/8,192.168.1.0/24", 200), ("", 200), ("10.0.0.0/8,mist", 400), ("10.0.0.0/33", 400)):
+check(s == 202, "Umgebung: SIP_GW_NAME und SIP_PUBLIC_DOMAIN erlaubt")
+for netze, soll in (("10.0.0.0/8,192.168.1.0/24", 202), ("", 200), ("10.0.0.0/8,mist", 400), ("10.0.0.0/33", 400)):
     s, _ = Welt().anfrage("PUT", "/umgebung", {"VERWALTUNG_NETZE": netze})
     check(s == soll, f"Umgebung VERWALTUNG_NETZE={netze!r}: {soll}")
 s, r = Welt().anfrage("POST", "/neustart/traefik")
@@ -896,5 +964,72 @@ w = Welt()
 (w.ziel / "traefik" / "traefik.yml").unlink()
 w.agent.docker = lambda args: (1, "kaputt")
 check("nicht neu erzeugt: kaputt" in w.agent.traefik_heilen(), "Neuerzeugen scheitert: in der Meldung")
+
+
+# --- Umgebung: GET, Auftrag, Rücknahme ---
+w = Welt()
+w.alle_laufen = True
+agent.env_setzen(w.ziel / ".env", {"SMTP_PASSWORD": "geheim-123", "SMTP_USER": "anlage"})
+s, r = w.anfrage("GET", "/umgebung")
+check(s == 200 and "SMTP_PASSWORD" not in r["werte"] and r["gesetzt"] == {"SMTP_PASSWORD": True}
+      and "geheim-123" not in json.dumps(r), "GET /umgebung: Kennwort nur als gesetzt")
+check(r["werte"]["HOST_IP"] == "192.168.1.50" and r["werte"]["SMTP_USER"] == "anlage"
+      and r["werte"]["WEB_PORT"] == "8080" and r["werte"]["KAMAILIO_LOG_LEVEL"] == "2"
+      and r["werte"]["VM_WHISPER_MODEL"] == "small" and r["werte"]["SMTP_PORT"] == "587",
+      f"GET /umgebung: Werte aus .env, fehlende mit Vorgabe ({r['werte']})")
+check("WHISPER_URL" not in r["werte"] and "AGENT_TOKEN" not in r["werte"], "GET /umgebung: keine Interna")
+
+# unverändert → kein Auftrag, kein docker
+n = len(w.log)
+s, r = w.anfrage("PUT", "/umgebung", {"HOST_IP": "192.168.1.50", "WEB_PORT": "8080", "SMTP_PASSWORD": "geheim-123"})
+check(s == 200 and r.get("geaendert") == [] and len(w.log) == n, "PUT /umgebung unverändert: 200, nichts gestartet")
+
+# Kennwort nicht im Auftrag
+s, r = w.anfrage("PUT", "/umgebung", {"SMTP_PASSWORD": "neu-geheim-456"})
+a = w.warten(r["auftrag"])
+check(a["zustand"] == "fertig" and w.env()["SMTP_PASSWORD"] == "neu-geheim-456", "Kennwort gesetzt")
+check("neu-geheim-456" not in (w.ziel / "agent" / "auftraege.json").read_text()
+      and "neu-geheim-456" not in json.dumps(a), "Kennwort weder in auftraege.json noch im Auftrag")
+
+# up scheitert → alte .env zurück, erneut up
+vorher = (w.ziel / ".env").read_bytes()
+w.up_rc = [1]
+n = len(w.docker_aufrufe())
+s, r = w.anfrage("PUT", "/umgebung", {"HOST_IP": "192.168.1.99"})
+a = w.warten(r["auftrag"])
+ups = [x for x in w.docker_aufrufe()[n:] if "up" in x]
+check(a["zustand"] == "fehler" and "zurückgenommen" in a["meldung"] and "cannot assign" in a["meldung"],
+      f"up scheitert: Auftrag fehler, zurückgenommen ({a['meldung']})")
+check((w.ziel / ".env").read_bytes() == vorher and len(ups) == 2, "up scheitert: .env byte-gleich, zweites up -d")
+
+# cme-web ungesund → zurück
+w.gesund_ok = False
+s, r = w.anfrage("PUT", "/umgebung", {"CME_PUBLIC_URL": "https://anlage.beispiel.test"})
+a = w.warten(r["auftrag"])
+check(a["zustand"] == "fehler" and "zurückgenommen" in a["meldung"] and (w.ziel / ".env").read_bytes() == vorher,
+      f"cme-web ungesund: zurückgenommen ({a['meldung']})")
+w.gesund_ok = True
+
+# Kamailio startet nicht (restarting) → zurück; betrifft nur Dienste der geänderten Schlüssel
+w.ps_folge = [{"kamailio": "restarting"}]
+s, r = w.anfrage("PUT", "/umgebung", {"KAMAILIO_LOG_LEVEL": "3"})
+a = w.warten(r["auftrag"])
+check(a["zustand"] == "fehler" and "kamailio" in a["meldung"] and (w.ziel / ".env").read_bytes() == vorher,
+      f"Kamailio restarting: zurückgenommen ({a['meldung']})")
+w.ps_folge = [{"asterisk": "exited"}, {"asterisk": "exited"}]
+s, r = w.anfrage("PUT", "/umgebung", {"KAMAILIO_LOG_LEVEL": "3"})
+a = w.warten(r["auftrag"])
+check(a["zustand"] == "fertig" and w.env()["KAMAILIO_LOG_LEVEL"] == "3",
+      f"anderer Dienst aus: Änderung an Kamailio bleibt ({a['meldung']})")
+
+# zwei Änderungen nacheinander, nicht verschränkt
+n = len(w.log)
+s1, r1 = w.anfrage("PUT", "/umgebung", {"SMTP_HOST": "smtp1.beispiel.test"})
+s2, r2 = w.anfrage("PUT", "/umgebung", {"SIP_PUBLIC_IP": "203.0.113.5"})
+a1, a2 = w.warten(r1["auftrag"]), w.warten(r2["auftrag"])
+check(a1["zustand"] == a2["zustand"] == "fertig" and w.env()["SMTP_HOST"] == "smtp1.beispiel.test"
+      and w.env()["SIP_PUBLIC_IP"] == "203.0.113.5", "zwei Änderungen nacheinander")
+ids = [x[2] for x in w.log[n:] if x[0] == "docker"]
+check(set(ids) == {a1["id"], a2["id"]} and ids == sorted(ids, key=lambda i: i != a1["id"]), "Aufträge laufen getrennt")
 
 print("alle Prüfungen bestanden")

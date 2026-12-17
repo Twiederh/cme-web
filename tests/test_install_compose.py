@@ -209,11 +209,11 @@ for v in agent.VOLUMES:
 for v, wo in (("config", "web"), ("softphone", "web"), ("kamailio", "kamailio"), ("asterisk", "asterisk"), ("spool", "web")):
     check(any(str(x).startswith(v + ":") for x in neu["services"][wo]["volumes"]), f"Volume {v} wird in {wo} benutzt")
 
-# Zentraler Push-Dienst (B4): Standard-URL in relay und web, nur von Hand in .env änderbar
+# Zentraler Push-Dienst (B4): Standard-URL in relay und web; seit den Einstellungen in der Oberfläche über den Agent
 for d in ("relay", "web"):
     check(neu["services"][d]["environment"].get("PUSH_ZENTRALE_URL") == "${PUSH_ZENTRALE_URL:-https://push.wiederhol.de}",
           f"{d}: PUSH_ZENTRALE_URL mit Standard https://push.wiederhol.de")
-check("PUSH_ZENTRALE_URL" not in agent.UMGEBUNG_ERLAUBT, "PUSH_ZENTRALE_URL nicht über den Agent änderbar")
+check("PUSH_ZENTRALE_URL" in agent.UMGEBUNG_ERLAUBT, "PUSH_ZENTRALE_URL über den Agent änderbar (Karte Push-Zentrale)")
 
 # Image des Relays: alle Module (pushenc, zentrale, weiterleitung) per Glob, keine Testdateien im Ordner
 df = [z.strip() for z in open(os.path.join(ROOT, "push-relay", "Dockerfile"), encoding="utf-8")]

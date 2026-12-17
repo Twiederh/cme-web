@@ -1,4 +1,4 @@
-// Karte „Dienste und Updates“ im Tab Anlage (Server: dienste.py, nur mit AGENT_URL; sonst bleibt die Karte weg).
+// Karte „Dienste und Updates“ im Tab Einstellungen (Server: dienste.py, nur mit AGENT_URL; sonst bleibt die Karte weg).
 // Status und Sicherungen alle 30 s; die Versionen getrennt (beim Agenten 10 min zwischengespeichert): beim Öffnen,
 // nach einem Auftrag und mit „Nach Updates suchen“ (frisch).
 (() => {
@@ -140,7 +140,7 @@
 
   laden().then(() => { if (D) versionenLaden(false); });
   setInterval(() => {      // Zustand der Dienste auffrischen, wenn die Karte sichtbar ist und nichts läuft
-    if (++takt % 10 || auftrag || document.hidden || $("#tab-anlage").hidden || !D) return;
+    if (++takt % 10 || auftrag || document.hidden || $("#tab-einstellungen").hidden || !D) return;
     laden();
   }, 3000);
 })();

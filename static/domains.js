@@ -1,5 +1,5 @@
 // Karte „Adressen nach draußen“ (Verkehr mit fremden Domains), Server: domains.py.
-// window.domainKarte(container) zeichnet sie in den Container (Tab Anlage ohne CME, Tab Softphone mit CME).
+// window.domainKarte(container) zeichnet sie in den Container (Tab Einstellungen ohne CME, Tab Softphone mit CME).
 (() => {
   const h = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   async function aufruf(pfad, opt = {}) {
