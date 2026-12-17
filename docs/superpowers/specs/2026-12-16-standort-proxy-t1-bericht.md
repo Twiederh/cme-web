@@ -82,7 +82,7 @@ erzeugte `kamailio.cfg` Zeichen für Zeichen gleich (`tests/test_kamailio_cfg.py
 
 ### Voller Lauf
 
-- Erster voller Lauf (17.12.): 119/120 ok, D9 FEHLER „LABa hört [] statt sich selbst“; `OHNE_EXT=1` 5/5,
+- Erster voller Lauf (17.12.): 120/121 ok, D9 FEHLER „LABa hört [] statt sich selbst“; `OHNE_EXT=1` 5/5,
   `OHNE_STANDORTE=1` 9/9; rc 1. Das ist das zweite Mal, dass D9 im vollen Lauf scheitert. Befund aus den Protokollen:
   Kamailio und rtpengine der Zentrale arbeiten richtig. rtpengine hat 151 Pakete des Geräts an die Gegenstelle
   (172.30.82.32:10126) weitergegeben, von dort kam kein einziges Paket zurück. Die Gegenstelle (Asterisk-Attrappe,
@@ -91,8 +91,8 @@ erzeugte `kamailio.cfg` Zeichen für Zeichen gleich (`tests/test_kamailio_cfg.py
   D9 einzeln: ok nach 37 s. Einordnung: sporadisch, ohne Bezug zum Standort-Proxy. Vermutlich hängt es an der Last
   der zusätzlichen Container im vollen Lauf; belegt ist das nicht. D9 schreibt jetzt bei einem Fehlschlag die Kanäle
   und den SIP-Verlauf der Gegenstelle in die Meldung.
-- Zweiter voller Lauf (17.12.): 120/120 ok (D9 nach 37 s), dazu `OHNE_EXT=1` 5/5 und `OHNE_STANDORTE=1` 9/9, rc 0,
-  zusammen 134 Abläufe.
+- Zweiter voller Lauf (17.12.): 121/121 ok (D9 nach 37 s), dazu `OHNE_EXT=1` 5/5 und `OHNE_STANDORTE=1` 9/9, rc 0,
+  zusammen 135 Abläufe.
 
 ## Abweichungen vom Entwurf
 
