@@ -219,33 +219,36 @@ private struct HistoryRow: View {
     @ObservedObject private var chat = ChatModell.shared
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: entry.symbol)
-                    .foregroundStyle(entry.direction == .missed ? .red : .secondary)
-                    .frame(width: 18)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(entry.title).lineLimit(1)
-                        .foregroundStyle(entry.direction == .missed ? .red : .primary)
-                    Text(entry.viaDeskPhone ? "Tischtelefon" : (entry.name.isEmpty ? "" : entry.number))
-                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+        HStack(spacing: 0) {
+            Button(action: action) {
+                HStack(spacing: 10) {
+                    Image(systemName: entry.symbol)
+                        .foregroundStyle(entry.direction == .missed ? .red : .secondary)
+                        .frame(width: 18)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(entry.title).lineLimit(1)
+                            .foregroundStyle(entry.direction == .missed ? .red : .primary)
+                        Text(entry.viaDeskPhone ? "Tischtelefon" : (entry.name.isEmpty ? "" : entry.number))
+                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer()
+                    Text(Self.when(entry.date)).font(.caption).foregroundStyle(.secondary)
+                    Image(systemName: "phone.fill").font(.caption).foregroundStyle(.green).opacity(hover ? 1 : 0)
                 }
-                Spacer()
-                Text(Self.when(entry.date)).font(.caption).foregroundStyle(.secondary)
-                if chat.hatZiel(entry.number) {
-                    Button { ChatBereich.oeffnen(entry.number) } label: { Image(systemName: "bubble.left") }
-                        .buttonStyle(.borderless).help("Nachricht schreiben")
-                }
-                Image(systemName: "phone.fill").font(.caption).foregroundStyle(.green).opacity(hover ? 1 : 0)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 14)
-            .frame(height: 40)
-            .background(hover ? Color.primary.opacity(0.06) : .clear)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .help("Rückruf")
+            if chat.hatZiel(entry.number) {
+                Button { ChatBereich.oeffnen(entry.number) } label: { Image(systemName: "bubble.left") }
+                    .buttonStyle(.borderless).help("Nachricht schreiben")
+                    .padding(.leading, 8)
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 14)
+        .frame(height: 40)
+        .background(hover ? Color.primary.opacity(0.06) : .clear)
         .onHover { hover = $0 }
-        .help("Rückruf")
     }
 
     static func when(_ d: Date) -> String {

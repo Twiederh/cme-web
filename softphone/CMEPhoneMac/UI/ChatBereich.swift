@@ -91,7 +91,7 @@ private struct ZielAuswahl: View {
             }
             .padding(.horizontal, 14)
             if chat.ziele.isEmpty {
-                Text(chat.fehler ?? "Keine Anschlüsse mit App").font(.callout).foregroundStyle(.secondary).frame(height: 60)
+                Text(chat.zieleFehler ?? "Keine Anschlüsse mit App").font(.callout).foregroundStyle(.secondary).frame(height: 60)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
@@ -148,11 +148,13 @@ private struct UnterhaltungAnsicht: View {
                 .onChange(of: verlauf.last?.id) { _, id in if let id { proxy.scrollTo(id, anchor: .bottom) } }
             }
             if let f = chat.fehler { Text(f).font(.caption).foregroundStyle(.red).lineLimit(2).padding(.horizontal, 14) }
+            if let f = chat.sendeFehler { Text(f).font(.caption).foregroundStyle(.red).lineLimit(2).padding(.horizontal, 14) }
             HStack(spacing: 6) {
                 TextField("Nachricht", text: $text)
                     .textFieldStyle(.roundedBorder)
                     .focused($fokus)
                     .onSubmit(senden)
+                    .onChange(of: text) { chat.sendeFehlerLoeschen() }
                 Button("Senden", action: senden).disabled(!kannSenden)
             }
             .padding(.horizontal, 14)

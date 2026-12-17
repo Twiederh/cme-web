@@ -105,7 +105,11 @@ final class ChatModell: ObservableObject {
     @Published private(set) var an = false
     @Published private(set) var nachrichtenListe: [ChatNachricht] = []
     @Published private(set) var ziele: [ChatZiel] = []
+    /// Fehler beim Laden der Nachrichten (der Beobachter versucht es danach erneut)
     @Published private(set) var fehler: String?
+    /// Fehler beim Senden (400/429-Texte des Servers); nur das nächste Senden oder neuer Text löscht ihn
+    @Published private(set) var sendeFehler: String?
+    @Published private(set) var zieleFehler: String?
     @Published private(set) var sendet = false
     /// Menü offen: nur dann zählt eine offene Unterhaltung als „gerade gelesen“
     var aktiv = false
@@ -128,7 +132,7 @@ final class ChatModell: ObservableObject {
     }
 
     private func zuruecksetzen() {
-        nachrichtenNachId = [:]; nachrichtenListe = []; namen = [:]; stand = nil; ziele = []; fehler = nil
+        nachrichtenNachId = [:]; nachrichtenListe = []; namen = [:]; stand = nil; ziele = []; fehler = nil; sendeFehler = nil; zieleFehler = nil
     }
 
     // MARK: Ableitungen
@@ -199,10 +203,12 @@ final class ChatModell: ObservableObject {
         return neu
     }
 
+    func sendeFehlerLoeschen() { if sendeFehler != nil { sendeFehler = nil } }
+
     func zieleLaden() async {
         let e = ext
         guard an, PhoneSettings.shared.hasCmeWeb, !e.isEmpty else { return }
-        do { ziele = try await ClientAPI.chatZiele(ext: e) } catch { fehler = error.localizedDescription }
+        do { ziele = try await ClientAPI.chatZiele(ext: e); zieleFehler = nil } catch { zieleFehler = error.localizedDescription }
     }
 
     // MARK: Senden und Lesen
@@ -216,16 +222,16 @@ final class ChatModell: ObservableObject {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard an, !e.isEmpty, !t.isEmpty, Self.laenge(t) <= Self.maxZeichen, !sendet else { return false }
         sendet = true
+        sendeFehler = nil
         defer { sendet = false }
         do {
             let m = try await ClientAPI.chatSenden(ext: e, an: nr, text: t, device: PhoneSettings.shared.deviceLabel)
             if meineNummer != e { zuruecksetzen(); meineNummer = e }
             nachrichtenNachId[m.id] = m
             nachrichtenListe = nachrichtenNachId.values.sorted { $0.id < $1.id }
-            fehler = nil
             return true
         } catch {
-            fehler = error.localizedDescription
+            sendeFehler = error.localizedDescription
             return false
         }
     }
@@ -235,11 +241,18 @@ final class ChatModell: ObservableObject {
         let e = ext
         let offene = nachrichtenListe.filter { $0.von == nr && $0.an == meineNummer && $0.gelesen == nil }
         guard an, !e.isEmpty, let bis = offene.map(\.id).max() else { return }
-        let jetzt = Date().timeIntervalSince1970
-        for m in offene { var k = m; k.gelesen = jetzt; if k.zugestellt == nil { k.zugestellt = jetzt }; nachrichtenNachId[m.id] = k }
-        nachrichtenListe = nachrichtenNachId.values.sorted { $0.id < $1.id }
+        // Lokal erst nach Bestätigung des Servers ändern; bei Fehler bleibt die Nachricht ungelesen
         Task { @MainActor in
-            do { try await ClientAPI.chatGelesen(ext: e, mit: nr, bis: bis) } catch { fehler = error.localizedDescription }
+            do { try await ClientAPI.chatGelesen(ext: e, mit: nr, bis: bis) } catch { return }
+            guard e == ext, meineNummer == e else { return }
+            let jetzt = Date().timeIntervalSince1970
+            for m in offene {
+                guard var k = nachrichtenNachId[m.id], k.gelesen == nil else { continue }
+                k.gelesen = jetzt
+                if k.zugestellt == nil { k.zugestellt = jetzt }
+                nachrichtenNachId[m.id] = k
+            }
+            nachrichtenListe = nachrichtenNachId.values.sorted { $0.id < $1.id }
         }
     }
 }
