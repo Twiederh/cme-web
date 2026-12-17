@@ -76,6 +76,8 @@ class Praesenz:
         self._termine: dict[str, dict[str, list[tuple[float, float]]]] = {}
         self._nr_cache: list[dict] = []
         self._nr_zeit: float | None = None
+        self._nr_lock = threading.Lock()   # nur für Cache und Zeit, nie während des Lesens gehalten
+        self._nr_faden: threading.Thread | None = None
         self._schnappschuss: dict | None = None
         self.http = None  # None: requests (Tests setzen einen Fake)
         self._kal_status: dict[tuple[str, str], dict] = {}
@@ -87,20 +89,37 @@ class Praesenz:
 
     # ---- Nummern -----------------------------------------------------
     def _nummern(self) -> list[dict]:
+        """Anschlussliste aus dem Zwischenspeicher. Ist er älter als NUMMERN_TTL, liest ein Hintergrundfaden neu
+        (nie unter `_lock`, nie im Aufrufer: die Quelle kann SSH zur CME sein); bis dahin gilt der alte Stand.
+        Der Zeitstempel wird beim Anstoßen gesetzt, ein Fehler führt also frühestens nach NUMMERN_TTL zu einer
+        Wiederholung. Nur das allererste Lesen (`_nr_zeit` None) geschieht gleich."""
         jetzt = self.uhr()
-        if self._nr_zeit is None or jetzt - self._nr_zeit >= NUMMERN_TTL:
-            try:
-                self._nr_cache = [dict(n) for n in (self._nummern_fn() or [])]
-                self._nr_zeit = jetzt
-            except Exception as e:
-                # Zeit nicht setzen: der nächste Aufruf liest erneut
-                log.warning("Anschlussliste nicht lesbar (%s), alter Stand bleibt", type(e).__name__)
+        with self._nr_lock:
+            if self._nr_zeit is not None and jetzt - self._nr_zeit < NUMMERN_TTL:
+                return self._nr_cache
+            if self._nr_faden is not None and self._nr_faden.is_alive():
+                return self._nr_cache
+            erstes = self._nr_zeit is None
+            self._nr_zeit = jetzt
+            if not erstes:
+                self._nr_faden = threading.Thread(target=self._nr_lesen, name="praesenz-nummern", daemon=True)
+                self._nr_faden.start()
+                return self._nr_cache
+        self._nr_lesen()
         return self._nr_cache
+
+    def _nr_lesen(self) -> None:
+        try:
+            neu = [dict(n) for n in (self._nummern_fn() or [])]
+        except Exception as e:  # noqa: BLE001
+            log.warning("Anschlussliste nicht lesbar (%s), alter Stand bleibt", type(e).__name__)
+            return
+        with self._nr_lock:
+            self._nr_cache = neu
 
     def anschluss_nummern(self) -> set[str]:
         """Normalisierte Nummern aller Anschlüsse (für die Quellen)"""
-        with self._lock:
-            return {normal(e.get("number")) for e in self._nummern()}
+        return {normal(e.get("number")) for e in self._nummern()}
 
     # ---- Dokument ----------------------------------------------------
     def _doc(self) -> dict:

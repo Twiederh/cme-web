@@ -38,6 +38,14 @@ def neu(nummern=None, heranholen=False):
     return p, uhr, box
 
 
+def warte(p):
+    """wartet auf den Lesefaden der Anschlussliste (liest im Hintergrund neu)"""
+    t = p._nr_faden
+    if t is not None:
+        t.join(5)
+    return t
+
+
 def test_normal():
     check(P.normal("+49 6187 4191283") == "74191283", "normal lang")
     check(P.normal("21") == "21", "normal kurz")
@@ -180,10 +188,14 @@ def test_nummern_folgen():
     box["n"] = [{"number": "21", "name": "Thomas"}, {"number": "24", "name": "Neu"}]
     check(len(p.liste("21")["kollegen"]) == 2, "vor 60 s noch alt")
     uhr.t += 61
+    p.liste("21")        # stößt das Neulesen an, der alte Stand gilt noch
+    warte(p)
     ks = p.liste("21")["kollegen"]
     check([e["nummer"] for e in ks] == ["24"], "22/23 weg, 24 neu")
     box["n"].append({"number": "22", "name": "Küche"})
     uhr.t += 61
+    p.liste("21")
+    warte(p)
     check([e["nummer"] for e in p.liste("21")["kollegen"]] == ["22", "24"], "22 zurück, Auswahl gilt")
 
 
@@ -219,10 +231,10 @@ def test_termin_ende_und_bis():
     check(p.zustand("22")[0] == "frei", "kalender_weg")
 
 
-def test_nummern_fehler_liest_erneut():
+def test_nummern_fehler_wiederholt_erst_nach_intervall():
     d = Path(tempfile.mkdtemp())
     uhr = Uhr()
-    zustand = {"fehler": True, "aufrufe": 0}
+    zustand = {"fehler": False, "aufrufe": 0}
 
     def nummern():
         zustand["aufrufe"] += 1
@@ -231,13 +243,69 @@ def test_nummern_fehler_liest_erneut():
         return [{"number": "21", "name": "Thomas"}, {"number": "22", "name": "Küche"}]
 
     p = P.Praesenz(DB.open_db(d), nummern, geheim.Geheim(d / "anlage.key"), uhr=uhr)
-    check(p.liste("21")["kollegen"] == [], "Fehler: leere Liste, kein Absturz")
+    check([e["nummer"] for e in p.liste("21")["kollegen"]] == ["22"], "erstes Lesen gleich")
+    zustand["fehler"] = True
+    uhr.t += P.NUMMERN_TTL + 1
+    n0 = zustand["aufrufe"]
+    ks = p.liste("21")["kollegen"]
+    warte(p)
+    check(zustand["aufrufe"] == n0 + 1 and [e["nummer"] for e in ks] == ["22"], "Fehler: alter Stand bleibt")
+    for _ in range(5):
+        p.liste("21")
+        p.anschluss_nummern()
+        warte(p)
+    check(zustand["aufrufe"] == n0 + 1, "kein weiterer Versuch innerhalb des Intervalls")
     zustand["fehler"] = False
-    uhr.t += 1
-    check([e["nummer"] for e in p.liste("21")["kollegen"]] == ["22"], "nächster Aufruf liest erneut")
-    n = zustand["aufrufe"]
+    uhr.t += P.NUMMERN_TTL + 1
     p.liste("21")
-    check(zustand["aufrufe"] == n, "danach wieder zwischengespeichert")
+    warte(p)
+    check(zustand["aufrufe"] == n0 + 2, "nach dem Intervall wieder ein Versuch")
+
+
+def test_nummern_fehler_beim_start_blockiert_nicht_weiter():
+    d = Path(tempfile.mkdtemp())
+    uhr = Uhr()
+    n = {"a": 0}
+
+    def nummern():
+        n["a"] += 1
+        raise OSError("weg")
+
+    p = P.Praesenz(DB.open_db(d), nummern, geheim.Geheim(d / "anlage.key"), uhr=uhr)
+    p.anschluss_nummern()
+    uhr.t += P.NUMMERN_TTL + 1
+    t0 = n["a"]
+    p.anschluss_nummern()
+    check(p._nr_faden is not None, "nach dem Startfehler liest ein Hintergrundfaden")
+    warte(p)
+    check(n["a"] == t0 + 1, "ein Versuch")
+
+
+def test_nummern_lesen_ohne_lock_und_ohne_warten():
+    import threading, time
+    d = Path(tempfile.mkdtemp())
+    uhr = Uhr()
+    frei = threading.Event()
+    box = {"langsam": False}
+
+    def nummern():
+        if box["langsam"]:
+            frei.wait(10)
+        return [{"number": "21", "name": "Thomas"}, {"number": "22", "name": "Küche"}]
+
+    p = P.Praesenz(DB.open_db(d), nummern, geheim.Geheim(d / "anlage.key"), uhr=uhr)
+    box["langsam"] = True
+    uhr.t += P.NUMMERN_TTL + 1
+    t0 = time.time()
+    p.anschluss_nummern()            # stößt das Lesen an, kehrt sofort zurück
+    check(time.time() - t0 < 1.0, "Aufrufer wartet nicht auf die Quelle")
+    ergebnis = []
+    th = threading.Thread(target=lambda: ergebnis.append(p.gespraech("ami", "22", "k", "klingelt")))
+    th.start()
+    th.join(2)
+    check(not th.is_alive(), "globaler Lock frei, während die Quelle noch liest")
+    frei.set()
+    warte(p)
 
 
 def test_beobachter_fehler_bricht_nicht_ab():

@@ -1,4 +1,5 @@
 import re
+import os
 import socket
 import threading
 import time
@@ -388,11 +389,33 @@ def test_presence_abo_202_notify_gespraech_andere_absenderadresse(monkeypatch):
     assert sub.startswith("SUBSCRIBE sip:+4961874191283@127.0.0.1 SIP/2.0")
     assert "Event: presence" in sub and "Accept: application/pidf+xml" in sub and "Expires: 600" in sub
     assert "From: <sip:cme-web@127.0.0.1>" in sub
+    # Contact wie die Sonde (gegen die echte CME geprüft), nicht wie die Shared-Line-Teilnehmer (sip:<DN>@host:port)
+    assert f"Contact: <sip:cme-web@127.0.0.1:{agent.port};transport=udp>" in sub, sub
+    assert "Contact: <sip:+4961874191283@" not in sub
     assert _warte(lambda: len(cme.ok) >= 3), "NOTIFYs nicht bestätigt"
     # nicht mehr gewünscht -> Expires 0, Kanal weg
     agent.beobachten(set())
     assert "Expires: 0" in cme.subscribe[-1]
     assert ereignisse[-1] == ("+4961874191283", None) and quelle[-1] is False
+
+
+def test_presence_schalter_aus_kein_subscribe(monkeypatch):
+    cme = _PresCme("202 Accepted", [])
+    agent, ereignisse, _quelle = _pres_agent(monkeypatch, cme)
+
+    class Anlage:
+        def numbers(self):
+            return [{"number": "21"}, {"number": "22"}]
+    os.environ["PRAESENZ_CME"] = "0"
+    assert sharedline.praesenz_cme_aktiv() is False
+    agent.beobachten(sharedline.presence_nummern(Anlage(), {}, sharedline.praesenz_cme_aktiv()))
+    time.sleep(0.3)
+    assert cme.subscribe == [] and agent.presence_status() == []
+    os.environ["PRAESENZ_CME"] = "1"
+    assert sharedline.praesenz_cme_aktiv() is True
+    assert sharedline.presence_nummern(Anlage(), {}, True) == {"21", "22"}
+    os.environ.pop("PRAESENZ_CME")
+    assert sharedline.praesenz_cme_aktiv() is True, "Standard an"
 
 
 def test_presence_notify_fremder_dialog_wird_ignoriert(monkeypatch):

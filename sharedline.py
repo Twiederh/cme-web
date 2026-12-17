@@ -174,6 +174,21 @@ def wanted(dns: dict, pools: dict, brief: dict, users: dict[str, set[str]]) -> l
     return out
 
 
+def praesenz_cme_aktiv() -> bool:
+    """Schalter PRAESENZ_CME (Standard an): 0/nein/aus = keine presence-Abos an die CME."""
+    return os.environ.get("PRAESENZ_CME", "1").strip().lower() not in ("0", "nein", "aus", "false", "off")
+
+
+def presence_nummern(anlage, dns: dict, aktiv: bool) -> set[str]:
+    """DNs, deren Gesprächszustand per presence-Abo bei der CME beobachtet wird (leer = keine Abos)."""
+    if not aktiv:
+        return set()
+    try:
+        return {n["number"] for n in anlage.numbers() if n.get("number")}
+    except Exception:  # noqa: BLE001
+        return {d["number"] for d in dns.values() if d.get("number")}
+
+
 class Sub:
     def __init__(self, number: str, ip: str, pool: str):
         self.number, self.ip, self.pool = number, ip, pool
@@ -182,6 +197,7 @@ class Sub:
         self.state, self.error, self.since, self.next = "neu", "", 0.0, 0.0
         self.von = ""               # From-URI, sonst sip:<nummer>@<ip>
         self.event, self.accept = "dialog", "application/dialog-info+xml"
+        self.contact = ""           # Contact-URI, sonst sip:<nummer>@<eigene Adresse>:<Port> (wie die Shared-Line-Geräte)
         self.zustand = None         # nur presence: letzter gelesener Zustand ("frei" | "spricht"), None = noch keiner
 
     @property
@@ -530,7 +546,7 @@ class Agent:
             f"Event: {s.event}",
             f"Accept: {s.accept}",
             f"Expires: {expires}",
-            f"Contact: <sip:{s.number}@{self.host}:{self.port};transport=udp>",
+            f"Contact: <{s.contact or f'sip:{s.number}@{self.host}:{self.port}'};transport=udp>",
             "Allow: ACK,BYE,CANCEL,INVITE,NOTIFY,OPTIONS,REFER,REGISTER,UPDATE,SUBSCRIBE",
             "User-Agent: cme-web-shared-line",
             "Content-Length: 0", "", ""])
@@ -620,7 +636,10 @@ class Agent:
                 if n not in self.pres:
                     s = Sub(n, self.host, "presence")
                     neu.append(n)
+                    # From und Contact wie in tools/cme_praesenz_probe.py (gegen die echte CME geprüft); der Contact
+                    # darf nicht der eines Shared-Line-Teilnehmers (sip:<DN>@host:port) sein
                     s.von = f"sip:cme-web@{self.host}"
+                    s.contact = f"sip:cme-web@{self.host}:{self.port}"
                     s.event, s.accept = "presence", "application/pidf+xml"
                     self.pres[n] = s
             faellig = [s for s in self.pres.values() if now >= s.next]
@@ -774,12 +793,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         agent.sync_regs(mobile_pools(dns, pools))
         agent.sync(want if settings()["enabled"] else [], users)
         # Gesprächszustand je DN für die Besetztanzeige (Abos Event: presence, unabhängig von den dialog-Abos)
+        # (Schalter PRAESENZ_CME; hängt wie die dialog-Abos am Schalter „enabled“ der Shared Line)
         if app.config.get("PRAESENZ") and settings()["enabled"]:
-            try:
-                nr = {n["number"] for n in app.config["ANLAGE"].numbers() if n.get("number")}
-            except Exception:  # noqa: BLE001
-                nr = {d["number"] for d in dns.values() if d.get("number")}
-            agent.beobachten(nr)
+            agent.beobachten(presence_nummern(app.config["ANLAGE"], dns, praesenz_cme_aktiv()))
         else:
             agent.beobachten(set())
 

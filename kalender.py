@@ -283,6 +283,49 @@ def _sitzung(waechter, verify=True):
     return sess
 
 
+MAX_UMLEITUNGEN = 3
+
+
+def _schemata():
+    return ("https", "http") if os.environ.get("KALENDER_HTTP_ERLAUBT") == "1" else ("https",)
+
+
+def _anfrage(http, methode, url, ende, **kw):
+    """Eine Anfrage, Umleitungen von Hand: jede Station mit derselben Prüfung wie die Start-URL
+    (Schema, Host), kein Wechsel von https auf http, höchstens MAX_UMLEITUNGEN. Beim Wechsel auf einen
+    anderen Host gehen die Zugangsdaten nicht mit."""
+    from urllib.parse import urljoin, urlsplit
+    sp = urlsplit(url)
+    host0 = sp.hostname
+    for n in range(MAX_UMLEITUNGEN + 1):
+        r = http.request(methode, url, allow_redirects=False, **kw) if methode != "GET" \
+            else http.get(url, allow_redirects=False, **kw)
+        code = getattr(r, "status_code", 0)
+        if code not in (301, 302, 303, 307, 308):
+            return r
+        ort = (getattr(r, "headers", None) or {}).get("Location") or ""
+        close = getattr(r, "close", None)
+        if close:
+            close()
+        if n >= MAX_UMLEITUNGEN:
+            raise KalenderFehler("Zu viele Umleitungen")
+        neu = urlsplit(urljoin(url, ort))
+        if not ort or neu.scheme not in _schemata() or not neu.hostname:
+            raise KalenderFehler("Umleitung nicht erlaubt")
+        if urlsplit(url).scheme == "https" and neu.scheme != "https":
+            raise KalenderFehler("Umleitung nicht erlaubt")
+        if neu.hostname != host0:
+            kw = dict(kw)
+            kw.pop("auth", None)
+        if code == 303 and methode != "GET":
+            methode = "GET"
+            kw = {k: v for k, v in kw.items() if k not in ("data", "headers")}
+        url = neu.geturl()
+        if _uhr() > ende:
+            raise KalenderFehler("Zeitüberschreitung")
+    raise KalenderFehler("Zu viele Umleitungen")
+
+
 def holen(quelle, klartext_url, kennwort, von, bis, http=None, verify=True):
     """Ruft den Kalender ab und gibt ICS-Bytes zurück. Fehler: KalenderFehler mit kurzem Text
     (ohne URL, Benutzer oder Kennwort). Ohne `http` gilt die Gesamtfrist ABRUF_ZEITLIMIT ab
@@ -302,14 +345,14 @@ def holen(quelle, klartext_url, kennwort, von, bis, http=None, verify=True):
             raise KalenderFehler("Zeitüberschreitung")
     try:
         if quelle.get("art") == "caldav":
-            r = http.request("REPORT", klartext_url, data=(_REPORT % (_utc(von), _utc(bis))).encode(),
-                             headers={"Depth": "1", "Content-Type": "application/xml; charset=utf-8"},
-                             auth=auth, timeout=frist, stream=True)
+            r = _anfrage(http, "REPORT", klartext_url, ende, data=(_REPORT % (_utc(von), _utc(bis))).encode(),
+                         headers={"Depth": "1", "Content-Type": "application/xml; charset=utf-8"},
+                         auth=auth, timeout=frist, stream=True)
             _pruefe_status(r)
             inhalt = _lesen(r, ende)
             zu_spaet()
             return _caldav_zusammen(inhalt)
-        r = http.get(klartext_url, auth=auth, timeout=frist, stream=True)
+        r = _anfrage(http, "GET", klartext_url, ende, auth=auth, timeout=frist, stream=True)
         _pruefe_status(r)
         inhalt = _lesen(r, ende)
         zu_spaet()

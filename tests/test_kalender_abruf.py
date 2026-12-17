@@ -404,6 +404,81 @@ def test_schlagworte():
     check(p.zustand("22")[0] == "frei", "Schlagwort ohne Treffer: kein Termin")
 
 
+class Folge:
+    """Antworten der Reihe nach; merkt sich die angefragten URLs"""
+    def __init__(self, *antworten):
+        self.antworten, self.urls, self.kws = list(antworten), [], []
+
+    def _ein(self, url, kw):
+        self.urls.append(url)
+        self.kws.append(kw)
+        return self.antworten.pop(0)
+
+    def get(self, url, **kw):
+        return self._ein(url, kw)
+
+    def request(self, methode, url, **kw):
+        return self._ein(url, kw)
+
+
+def umleitung(ort, code=302):
+    a = Antwort(code)
+    a.headers = {"Location": ort}
+    return a
+
+
+def test_umleitungen_werden_geprueft():
+    gut = Antwort(200, ics((T0 - 600, T0 + 1800)))
+    q = {"art": "ics", "benutzer": "u"}
+    # https -> https: erlaubt, jede Station einzeln angefragt, Zugang nur beim gleichen Host
+    f = Folge(umleitung("https://kal.example.org/neu.ics"), umleitung("https://anders.example.net/x.ics"), gut)
+    K.holen(q, URL, "pw", T0 - 3600, T0 + 3600, http=f)
+    check(f.urls == [URL, "https://kal.example.org/neu.ics", "https://anders.example.net/x.ics"], "alle Stationen")
+    check(all(kw["allow_redirects"] is False for kw in f.kws), "nie automatisch folgen")
+    check("auth" in f.kws[1] and "auth" not in f.kws[2], "Zugang geht nicht zu einem anderen Host mit")
+    # https -> http: abgelehnt (auch mit KALENDER_HTTP_ERLAUBT)
+    for erlaubt in (None, "1"):
+        if erlaubt:
+            os.environ["KALENDER_HTTP_ERLAUBT"] = "1"
+        f = Folge(umleitung("http://kal.example.org/x.ics"), gut)
+        try:
+            K.holen(q, URL, "", T0, T0 + 1, http=f)
+            check(False, "https->http muss scheitern")
+        except K.KalenderFehler as e:
+            check("Umleitung nicht erlaubt" in str(e) and len(f.urls) == 1, f"https->http abgelehnt ({erlaubt})")
+        os.environ.pop("KALENDER_HTTP_ERLAUBT", None)
+    # anderes Schema
+    f = Folge(umleitung("file:///etc/passwd"), gut)
+    try:
+        K.holen(q, URL, "", T0, T0 + 1, http=f)
+        check(False, "file muss scheitern")
+    except K.KalenderFehler as e:
+        check("nicht erlaubt" in str(e) and len(f.urls) == 1, "fremdes Schema abgelehnt")
+    # ohne Ziel
+    f = Folge(umleitung(""), gut)
+    try:
+        K.holen(q, URL, "", T0, T0 + 1, http=f)
+        check(False, "ohne Location muss scheitern")
+    except K.KalenderFehler as e:
+        check("nicht erlaubt" in str(e), "Umleitung ohne Ziel abgelehnt")
+    # höchstens drei
+    f = Folge(*[umleitung("https://kal.example.org/%d" % i) for i in range(5)], gut)
+    try:
+        K.holen(q, URL, "", T0, T0 + 1, http=f)
+        check(False, "vier Umleitungen müssen scheitern")
+    except K.KalenderFehler as e:
+        check("Zu viele" in str(e) and len(f.urls) == 4, "höchstens 3 Umleitungen")
+    f = Folge(*[umleitung("https://kal.example.org/%d" % i) for i in range(3)], gut)
+    check(b"BEGIN:VCALENDAR" in K.holen(q, URL, "", T0 - 3600, T0 + 3600, http=f), "drei Umleitungen gehen")
+    # CalDAV: REPORT behält Methode
+    f = Folge(umleitung("https://kal.example.org/dav/", 307), Antwort(200, b"<multistatus xmlns='DAV:'/>"))
+    try:
+        K.holen({"art": "caldav"}, URL, "", T0, T0 + 1, http=f)
+    except K.KalenderFehler:
+        pass
+    check(len(f.urls) == 2 and "data" in f.kws[1], "REPORT folgt mit Inhalt (307)")
+
+
 def test_quelle_weg():
     p, _ = neu(Fake(Antwort(200, ics((T0 - 600, T0 + 600)))))
     r = p.kalender_quelle_neu("22", "ics", URL, "", "")
