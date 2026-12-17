@@ -241,65 +241,80 @@ async function api(path, opts = {}) {
     const bereits = D.leitungen.length > 0;
     el.innerHTML = `<div class="hint">Die Anlage braucht eine Verbindung nach draußen: zu einem Provider, einer Fritz!Box oder einer anderen TK-Anlage.
         Ohne sie sind keine Anrufe nach draußen möglich, auch nicht 110 und 112.</div>
-      <div id="leitungen"></div>
-      ${bereits ? "" : `<form id="f-leitung" autocomplete="off">
-        <div class="row">${auswahl("art", "Verbindung", [["provider", "Provider (SIP-Anschluss)"], ["fritzbox", "Fritz!Box"], ["trunk", "TK-Anlage (feste Adresse)"]], "provider")}
-          ${feld("name", "Name", NAMEN.provider, 'required maxlength="60"')}</div>
-        <div class="row">${feld("host", "Server", "", 'required autocapitalize="none" spellcheck="false"')}${feld("port", "Port", D.vorgaben.provider.port, 'type="number" min="1" max="65535" required')}</div>
-        <div class="row" id="zugang">${feld("benutzer", "Benutzername", "", 'autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="100"')}
-          <div><label>Kennwort</label><input name="kennwort" type="password" autocomplete="new-password" maxlength="128"></div></div>
-        <div class="hint" id="art-hinweis"></div>
-        <div class="actions"><button type="submit" class="primary">Anlegen</button>
-          <button type="button" id="intern">Nur intern, ohne Verbindung nach draußen</button></div>
-        <div class="msg" id="leitung-msg"></div></form>`}`;
-    leitungenZeigen(el, D);
-    if (bereits) { pruefenLeitungen(el, g); return; }
-    const f = $("#f-leitung", el);
-    const art = () => f.elements.art.value;
-    const anpassen = () => {
-      const v = D.vorgaben[art()] || D.vorgaben.provider;
-      f.elements.name.value = NAMEN[art()]; f.elements.port.value = v.port;
-      $("#zugang", el).hidden = !v.anmelden && art() === "trunk";
-      $("#art-hinweis", el).textContent = art() === "fritzbox"
-        ? "In der Fritz!Box ein Telefoniegerät „Telefon (mit und ohne Anrufbeantworter)“ mit Anschluss „LAN/WLAN“ anlegen. Dessen Benutzername und Kennwort gehören hierher."
-        : art() === "trunk" ? "Die andere TK-Anlage muss diese Anlage als Gegenstelle eintragen; es wird keine Anmeldung nötig."
-        : "Server, Benutzername und Kennwort stehen in den Zugangsdaten Ihres Providers.";
-    };
-    f.elements.art.addEventListener("change", anpassen);
-    anpassen();
-    f.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const m = $("#leitung-msg", el), v = D.vorgaben[art()];
-      const b = { art: art(), name: f.elements.name.value, host: f.elements.host.value.trim(), standort: D.standorte[0].id,
-        benutzer: f.elements.benutzer.value.trim(), kennwort: f.elements.kennwort.value, port: f.elements.port.value, transport: v.transport };
-      const r = await senden("/api/anlage/leitung/neu", "PUT", b);
-      if (!r.ok) { meldung(m, false, r.error || "Fehler"); return; }
-      await senden("/api/einrichtung/schritt/anbindung", "PUT", { zustand: schritt().zustand, wahl: "leitung" });
-      await stand();
-      if (aktuell(g)) await schrittAnbindung(el, g);
-    });
-    $("#intern", el).addEventListener("click", async () => {
-      if (!confirm("Ohne Verbindung nach draußen gibt es keine Anrufe nach draußen und keinen Notruf (110, 112). Trotzdem nur intern einrichten?")) return;
-      const r = await senden("/api/einrichtung/schritt/anbindung", "PUT", { zustand: "erledigt", wahl: "intern" });
-      if (!r.ok) { meldung($("#leitung-msg", el), false, r.error || "Fehler"); return; }
-      await stand();
-      if (aktuell(g)) await schrittAnbindung(el, g);
-    });
+      <div id="leitungen"></div><div id="leitung-form"></div>`;
+    leitungenZeigen(el, D, (l) => leitungForm(el, g, D, l));
+    if (bereits) { pruefenLeitungen(el, g, (l) => leitungForm(el, g, D, l)); return; }
+    leitungForm(el, g, D, null);
     if (S.stand.anbindung === "intern") {
       $("#leitungen", el).insertAdjacentHTML("beforebegin", `<div class="msg bad">Nur intern: Es gibt keinen Notruf (110, 112) und keine Anrufe nach draußen.</div>`);
     }
   }
 
-  function leitungenZeigen(el, D) {
+  // Formular für eine neue (l = null) oder vorhandene Leitung; Kennwort leer = unverändert
+  function leitungForm(el, g, D, l) {
+    const box = $("#leitung-form", el);
+    const arten = [["provider", "Provider (SIP-Anschluss)"], ["fritzbox", "Fritz!Box"], ["trunk", "TK-Anlage (feste Adresse)"]];
+    const startArt = l && arten.some(([k]) => k === l.art) ? l.art : "provider";
+    box.innerHTML = `<form id="f-leitung" autocomplete="off">
+        ${l ? `<h4 style="margin:12px 0 4px"></h4>` : ""}
+        <div class="row">${auswahl("art", "Verbindung", arten, startArt)}
+          ${feld("name", "Name", l ? l.name : NAMEN.provider, 'required maxlength="60"')}</div>
+        <div class="row">${feld("host", "Server", l ? l.host : "", 'required autocapitalize="none" spellcheck="false"')}${feld("port", "Port", l ? l.port : D.vorgaben.provider.port, 'type="number" min="1" max="65535" required')}</div>
+        <div class="row" id="zugang">${feld("benutzer", "Benutzername", l ? l.benutzer || "" : "", 'autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="100"')}
+          <div><label>Kennwort</label><input name="kennwort" type="password" autocomplete="new-password" maxlength="128"
+            ${l && l.kennwort_gesetzt ? 'placeholder="gesetzt – leer lassen = unverändert"' : ""}></div></div>
+        <div class="hint" id="art-hinweis"></div>
+        <div class="actions"><button type="submit" class="primary">${l ? "Speichern" : "Anlegen"}</button>
+          ${l ? `<button type="button" id="abbrechen">Abbrechen</button>` : `<button type="button" id="intern">Nur intern, ohne Verbindung nach draußen</button>`}</div>
+        <div class="msg" id="leitung-msg"></div></form>`;
+    const f = $("#f-leitung", box);
+    if (l) { $("h4", f).textContent = `Leitung ${l.name} ändern`; f.scrollIntoView({ block: "nearest" }); }
+    const art = () => f.elements.art.value;
+    const hinweis = () => {
+      const v = D.vorgaben[art()] || D.vorgaben.provider;
+      $("#zugang", f).hidden = !v.anmelden && art() === "trunk";
+      $("#art-hinweis", el).textContent = art() === "fritzbox"
+        ? "In der Fritz!Box ein Telefoniegerät „Telefon (mit und ohne Anrufbeantworter)“ mit Anschluss „LAN/WLAN“ anlegen. Dessen Benutzername und Kennwort gehören hierher."
+        : art() === "trunk" ? "Die andere TK-Anlage muss diese Anlage als Gegenstelle eintragen; es wird keine Anmeldung nötig."
+        : "Server, Benutzername und Kennwort stehen in den Zugangsdaten Ihres Providers.";
+    };
+    f.elements.art.addEventListener("change", () => {       // andere Art: Vorgaben für Name und Port
+      f.elements.name.value = NAMEN[art()]; f.elements.port.value = (D.vorgaben[art()] || D.vorgaben.provider).port; hinweis(); });
+    hinweis();
+    f.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const m = $("#leitung-msg", f), v = D.vorgaben[art()] || D.vorgaben.provider;
+      const b = { art: art(), name: f.elements.name.value, host: f.elements.host.value.trim(),
+        benutzer: f.elements.benutzer.value.trim(), kennwort: f.elements.kennwort.value, port: f.elements.port.value };
+      if (!l || art() !== l.art) b.transport = v.transport;   // beim Ändern bleibt der Transport, sonst Vorgabe der Art
+      if (!l) b.standort = D.standorte[0].id;
+      const r = await senden(`/api/anlage/leitung/${l ? l.id : "neu"}`, "PUT", b);
+      if (!r.ok) { meldung(m, false, r.error || "Fehler"); return; }
+      await senden("/api/einrichtung/schritt/anbindung", "PUT", { zustand: schritt().zustand, wahl: "leitung" });
+      await stand();
+      if (aktuell(g)) await schrittAnbindung(el, g);
+    });
+    if (l) { $("#abbrechen", f).addEventListener("click", () => { box.textContent = ""; }); return; }
+    $("#intern", f).addEventListener("click", async () => {
+      if (!confirm("Ohne Verbindung nach draußen gibt es keine Anrufe nach draußen und keinen Notruf (110, 112). Trotzdem nur intern einrichten?")) return;
+      const r = await senden("/api/einrichtung/schritt/anbindung", "PUT", { zustand: "erledigt", wahl: "intern" });
+      if (!r.ok) { meldung($("#leitung-msg", f), false, r.error || "Fehler"); return; }
+      await stand();
+      if (aktuell(g)) await schrittAnbindung(el, g);
+    });
+  }
+
+  function leitungenZeigen(el, D, aendern) {
     const box = $("#leitungen", el);
     box.textContent = "";
     for (const l of D.leitungen) {
       const z = ZUSTAND[l.zustand] || ["warn", l.zustand];
       const zeile = document.createElement("div");
       zeile.style.padding = "4px 0";
-      zeile.innerHTML = `<b></b> <span class="muted"></span> ${badge(z[0], z[1])}`;
+      zeile.innerHTML = `<b></b> <span class="muted"></span> ${badge(z[0], z[1])} <button type="button" class="small">Ändern</button>`;
       zeile.querySelector("b").textContent = l.name;
       zeile.querySelector(".muted").textContent = l.host;
+      zeile.querySelector("button").addEventListener("click", () => aendern(l));
       for (const h of D.hinweise.filter(h => h.stufe !== "info" && h.text.startsWith(`Leitung ${l.name}:`))) {
         const m = document.createElement("div");
         m.className = "msg bad";
@@ -310,13 +325,13 @@ async function api(path, opts = {}) {
     }
   }
 
-  async function pruefenLeitungen(el, g) {      // Zustand alle 2 s, bis alle angemeldet sind, längstens 60 s
+  async function pruefenLeitungen(el, g, aendern) {      // Zustand alle 2 s, bis alle angemeldet sind, längstens 60 s
     for (let t = 0; t < 30; t++) {
       await warte(2000);
       if (!aktuell(g)) return;
       const D = await api("/api/anlage");
       if (!aktuell(g) || !D.ok) return;
-      leitungenZeigen(el, D);
+      leitungenZeigen(el, D, aendern);
       if (D.leitungen.every(l => ["angemeldet", "ohne Anmeldung", "abgelehnt"].includes(l.zustand))) return;
     }
   }
@@ -351,11 +366,27 @@ async function api(path, opts = {}) {
       <form id="f-benutzer" autocomplete="off"><div class="row">${feld("email", "E-Mail-Adresse", "", 'type="email" required placeholder="name@example.de"')}
         ${auswahl("nummer", "Nummer", an)}</div>
         <div class="actions"><button type="submit" class="primary" ${an.length ? "" : "disabled"}>Benutzer anlegen</button></div><div class="msg"></div></form>`;
-    const la = $("#liste-an", el);
-    if (la) la.textContent = "Vorhanden: " + D.anschluesse.map(a => `${a.nummer} ${a.name}`).join(", ");
-    const lr = $("#liste-ruf", el);
-    if (lr) lr.textContent = "Vorhanden: " + D.rufnummern.map(r => `${r.e164} → ${r.ziel}`).join(", ");
     const weiter = async () => { await stand(); if (aktuell(g)) await schrittNummern(el, g); };
+    // Vorhandenes mit „Löschen“: Falsch Eingetipptes lässt sich so im Assistenten korrigieren (löschen, neu anlegen)
+    const liste = (box, eintraege, art) => {
+      if (!box) return;
+      box.textContent = "";
+      for (const [key, text] of eintraege) {
+        const z = document.createElement("div");
+        z.style.padding = "2px 0";
+        z.innerHTML = `<span></span> <button type="button" class="small">Löschen</button> <span class="msg" style="display:inline"></span>`;
+        z.firstElementChild.textContent = text;
+        z.querySelector("button").addEventListener("click", async () => {
+          if (!confirm(`${text} löschen?`)) return;
+          const r = await senden(`/api/anlage/${art}/${encodeURIComponent(key)}`, "DELETE");
+          if (!r.ok) { meldung(z.querySelector(".msg"), false, r.error || "Fehler"); return; }
+          await weiter();
+        });
+        box.appendChild(z);
+      }
+    };
+    liste($("#liste-an", el), D.anschluesse.map(a => [a.nummer, `${a.nummer} ${a.name}`]), "anschluss");
+    liste($("#liste-ruf", el), D.rufnummern.map(r => [r.e164, `${r.e164} → ${r.ziel}`]), "rufnummer");
     const absenden = (form, tun) => $(form, el) && $(form, el).addEventListener("submit", async (e) => {
       e.preventDefault();
       const f = e.target, m = $(".msg", f);
