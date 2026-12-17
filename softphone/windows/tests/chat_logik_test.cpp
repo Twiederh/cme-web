@@ -32,6 +32,8 @@ int main()
 	CHECK(Zeilenenden("a\r\nb\rc\nd") == "a\nb\nc\nd");
 	CHECK(Laenge(Zeilenenden("a\r\nb")) == 3);
 
+	CHECK(EnterWirkung(false) == EnterAktion::Senden && EnterWirkung(true) == EnterAktion::NeueZeile);
+
 	// Status
 	CHECK(StatusVon(N(1, "21", "22")) == Status::Gesendet);
 	CHECK(StatusVon(N(1, "21", "22", "x", true)) == Status::Zugestellt);

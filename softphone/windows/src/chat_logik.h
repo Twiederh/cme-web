@@ -87,6 +87,10 @@ inline std::string Zeilenenden(const std::string &t)
 	return o;
 }
 
+// Enter im Eingabefeld: ohne Strg senden, mit Strg eine neue Zeile (das Feld ist mehrzeilig und schluckt Enter selbst)
+enum class EnterAktion { Senden, NeueZeile };
+inline EnterAktion EnterWirkung(bool strg) { return strg ? EnterAktion::NeueZeile : EnterAktion::Senden; }
+
 inline bool KannSenden(const std::string &zugeschnitten) { return !zugeschnitten.empty() && Laenge(zugeschnitten) <= kMaxZeichen; }
 
 inline Nachricht ParseNachricht(const Json &e)

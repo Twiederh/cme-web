@@ -1,6 +1,6 @@
 // ui_chat.cpp – Fenster „Nachrichten“: Chat zwischen internen Anschlüssen (cme-web /client/v1/chat…).
 // Links die Unterhaltungen (Gegenüber, Zahl ungelesen, letzte Nachricht), rechts der Verlauf, unten die Eingabe
-// (Enter sendet, Strg+Enter = neue Zeile). „Neue Nachricht“ öffnet eine Liste der Anschlüsse mit App.
+// (Enter sendet, Strg+Enter = neue Zeile, per Unterklasse des Eingabefelds). „Neue Nachricht“ öffnet eine Liste der Anschlüsse mit App.
 // Regeln (Paging, Stand, ungelesen, Länge in Unicode-Scalars) stehen in chat_logik.h und sind dort getestet.
 // UI und Modell nur im Hauptthread, HTTP in Hintergrundthreads (Ergebnis per RunOnMain, Generationszähler gegen
 // veraltete Ergebnisse nach Nummernwechsel oder Abschalten). Fehler beim Laden: Statuszeile unten; Fehler beim
@@ -13,6 +13,7 @@
 #include "settings.h"
 #include "sip.h"
 #include <commctrl.h>
+#include <cstdio>
 #include <ctime>
 #include <map>
 #include <set>
@@ -237,8 +238,15 @@ void Zuruecksetzen()
 	g_verlaufFuer.clear();
 	g_verlaufAnzahl = 0;
 	g_listeSig.clear();
-	if (g_win)
+	g_zeilen.clear();
+	if (g_win) {
+		g_fuellt = true;
+		ListView_DeleteAllItems(g_list);
+		g_fuellt = false;
+		SetWindowTextW(g_verlauf, L"");
+		SetWindowTextW(g_kopf, L"Keine Unterhaltung ausgewählt");
 		SetWindowTextW(g_eingabe, L"");
+	}
 	Anzeigen();
 }
 
@@ -318,8 +326,7 @@ void LadenFertig(int gen, bool ok, const std::string &f, const std::vector<Seite
 	}
 	Anzeigen();
 	MarkiereGelesen();
-	if (ok)
-		Benachrichtigen(neu);
+	Benachrichtigen(neu);   // auch Seiten, die vor einem Fehler geladen wurden
 	if (!ok) {
 		// später noch einmal versuchen (ein Ereignis aus dem Long-Poll kommt nur bei Änderungen)
 		if (!g_wiederholung) {
@@ -450,6 +457,32 @@ void NeueNachricht()
 
 // --- Fenster ---
 
+// Eingabefeld: ein mehrzeiliges EDIT meldet WM_GETDLGCODE mit DLGC_WANTALLKEYS, IsDialogMessage kommt deshalb nie
+// zum Standardknopf. Enter sendet hier selbst, Strg+Enter fügt eine neue Zeile ein. Das WM_CHAR zu Enter
+// (\r, bei Strg+Enter \n) wird geschluckt, sonst entstünde zusätzlich ein Zeilenumbruch.
+LRESULT CALLBACK EingabeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR)
+{
+	switch (msg) {
+	case WM_KEYDOWN:
+		if (wp == VK_RETURN) {
+			if (EnterWirkung((GetKeyState(VK_CONTROL) & 0x8000) != 0) == EnterAktion::Senden)
+				SendenAnfordern();
+			else
+				SendMessageW(h, EM_REPLACESEL, TRUE, (LPARAM)L"\r\n");
+			return 0;
+		}
+		break;
+	case WM_CHAR:
+		if (wp == L'\r' || wp == L'\n')
+			return 0;
+		break;
+	case WM_NCDESTROY:
+		RemoveWindowSubclass(h, EingabeProc, 1);
+		break;
+	}
+	return DefSubclassProc(h, msg, wp, lp);
+}
+
 void LayoutWin()
 {
 	if (!g_win || !g_status)   // WM_SIZE kommt schon während CreateWindowEx
@@ -547,8 +580,11 @@ int ChatUngelesen() { return g_an ? g_m.UngelesenGesamt() : 0; }
 
 void ChatAnAus(bool an)
 {
-	if (an == g_an)
+	if (an == g_an) {
+		if (an)
+			ChatLaden();   // z. B. andere Nummer in den Einstellungen: ChatLaden erkennt den Wechsel und lädt neu
 		return;
+	}
 	g_an = an;
 	if (!an) {
 		Zuruecksetzen();
@@ -623,10 +659,10 @@ void ShowChat()
 		SendMessageW(g_verlauf, EM_SETLIMITTEXT, 0x7FFFFFFE, 0);   // Standard wären 30000 Zeichen
 		g_sendefehler = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP, 0, 0, 10, 10, g_win,
 		                                (HMENU)(INT_PTR)ID_SENDEFEHLER, g_app.inst, nullptr);
-		// Enter sendet (Standardknopf), Strg+Enter fügt eine neue Zeile ein
 		g_eingabe = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
 		                            ES_MULTILINE | ES_AUTOVSCROLL, 0, 0, 10, 10, g_win, (HMENU)(INT_PTR)ID_EINGABE,
 		                            g_app.inst, nullptr);
+		SetWindowSubclass(g_eingabe, EingabeProc, 1, 0);
 		SendMessageW(g_eingabe, EM_SETLIMITTEXT, 8000, 0);   // UTF-16-Einheiten; die Prüfung auf 2000 Zeichen steht im Senden-Knopf
 		g_senden = CreateWindowExW(0, L"BUTTON", L"Senden", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 0, 0, 10,
 		                           10, g_win, (HMENU)(INT_PTR)ID_SENDEN, g_app.inst, nullptr);
