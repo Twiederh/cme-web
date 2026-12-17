@@ -32,6 +32,7 @@ final class LobbyWatcher: NSObject {
         var lastOk = Date()
         /// zuletzt gemeldeter Stand der Besetztanzeige (unabhängig davon, ob das Laden der Liste klappte)
         var pStand: Int?
+        var chatGeladen = false
         while !Task.isCancelled {
             let s = PhoneSettings.shared
             let now = s.extensionNumber.trimmingCharacters(in: .whitespaces)
@@ -40,6 +41,7 @@ final class LobbyWatcher: NSObject {
                 try? await Task.sleep(for: .seconds(30)); continue
             }
             do {
+                var chatHolen = false
                 // Präsenz nur bei geöffnetem Menüfenster mitfragen, sonst wie bisher
                 let kollegen = KollegenModell.shared
                 let beginn = Date()
@@ -62,15 +64,45 @@ final class LobbyWatcher: NSObject {
                     switch e.type {
                     case "lobby": show(e)
                     case "held", "heldEnd": SIPManager.shared.handleHeldEvent(e)
+                    case "chat": chatHolen = true
                     default: break
                     }
                 }
                 since = max(r.last, 1)
                 failures = 0
+                // Chat: bei Ereignis, beim ersten Durchlauf und nach einem früheren Fehler neu holen
+                let chat = ChatModell.shared
+                if chat.an, chatHolen || chat.fehler != nil || !chatGeladen {
+                    chatGeladen = true
+                    chatNeu(await chat.aktualisieren())
+                }
             } catch {
                 failures += 1
                 if failures == 1 { SIPManager.shared.log("Lobby: cme-web nicht erreichbar: \(error.localizedDescription)") }
                 try? await Task.sleep(for: .seconds(min(60, 5 * failures)))
+            }
+        }
+    }
+
+    /// Neue fremde Nachrichten: offene Unterhaltung sofort gelesen, im Gespräch nur Banner ohne Ton, sonst
+    /// Mitteilung mit Ton. Der Text steht nie im Protokoll.
+    private func chatNeu(_ neu: [ChatNachricht]) {
+        let chat = ChatModell.shared
+        for m in neu {
+            if chat.aktiv, chat.offen == m.von { chat.gelesen(mit: m.von); continue }
+            let name = chat.name(von: m.von).isEmpty ? m.von : chat.name(von: m.von)
+            let text = m.text.count <= 100 ? m.text : String(m.text.prefix(100)) + "…"
+            SIPManager.shared.log("Chat: neue Nachricht von \(m.von)")
+            if ToastController.shared.imGespraech {
+                ToastController.shared.chatBanner(name: name, text: text)
+            } else {
+                let c = UNMutableNotificationContent()
+                c.title = name
+                c.body = text
+                c.sound = .default
+                c.threadIdentifier = "chat-\(m.von)"
+                c.userInfo = ["chat": m.von]
+                UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "chat-\(m.id)", content: c, trigger: nil))
             }
         }
     }
@@ -98,6 +130,15 @@ extension LobbyWatcher: UNUserNotificationCenterDelegate {
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                             withCompletionHandler completionHandler: @escaping () -> Void) {
         let a = response.actionIdentifier
+        if let nr = response.notification.request.content.userInfo["chat"] as? String {
+            Task { @MainActor in
+                UserDefaults.standard.set("chat", forKey: "menuPanelList")
+                ChatModell.shared.offen = nr
+                StatusBarController.shared.show()
+            }
+            completionHandler()
+            return
+        }
         if a == Self.openAction || a == UNNotificationDefaultActionIdentifier,
            let s = response.notification.request.content.userInfo["url"] as? String,
            let url = URL(string: s), url.scheme == "https" {

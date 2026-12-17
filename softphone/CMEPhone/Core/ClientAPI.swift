@@ -35,6 +35,8 @@ enum ClientAPI {
         var pushKey: String?
         /// Erste 8 Hex-Zeichen von SHA-256 des Schlüssels in cme-web – passt er nicht zum eigenen: löschen
         var pushKeyID: String?
+        /// Chat intern eingeschaltet (fehlt bei älterem cme-web: aus)
+        var chat: Bool?
 
         enum CodingKeys: String, CodingKey {
             case ext, gateway, localpush, voicemail, recording, auth, deskphone
@@ -44,6 +46,7 @@ enum ClientAPI {
             case cmeHost = "cme_host"
             case pushKey = "push_key"
             case pushKeyID = "push_key_id"
+            case chat
         }
     }
 
@@ -78,7 +81,7 @@ enum ClientAPI {
         return URLSession(configuration: cfg)
     }()
 
-    private static func request(_ path: String, query: [String: String] = [:], method: String = "GET",
+    static func request(_ path: String, query: [String: String] = [:], method: String = "GET",
                                 body: [String: Any]? = nil) throws -> URLRequest {
         let s = PhoneSettings.shared
         var base = s.cmeWebURL.trimmingCharacters(in: .whitespaces)
@@ -131,7 +134,7 @@ enum ClientAPI {
         }
     }
 
-    private static func load<T: Decodable>(_ req: URLRequest, as: T.Type) async throws -> T {
+    static func load<T: Decodable>(_ req: URLRequest, as: T.Type) async throws -> T {
         let (data, resp) = try await send(req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard code == 200 else {
@@ -328,6 +331,7 @@ enum Provisioning {
                 let hatteSchluessel = PushSchluessel.vorhanden
                 #endif
                 let changed = s.apply(info: info)
+                ChatModell.shared.setAn(info.chat == true)
                 #if os(iOS)
                 let hatSchluessel = PushSchluessel.vorhanden
                 if !(info.pushKey ?? "").isEmpty && !hatSchluessel {
