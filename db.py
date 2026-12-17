@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 DATEI = "cme-web.db"
-VERSION = 7                 # höchster Stand, den diese Fassung kennt
+VERSION = 8                 # höchster Stand, den diese Fassung kennt
 VERSION_CME = 1             # reicht für den Betrieb mit der CME, siehe Db.anlage
 NAMEN = ("cme-acme", "cme-apps", "cme-conf", "cme-jitsi", "cme-phoneapp", "cme-phoneapp-creds",
          "cme-phoneapp-mobile", "cme-queues", "cme-recording", "cme-sharedline", "cme-sharedline-apps",
@@ -107,6 +107,9 @@ SCHEMA = [
      "ALTER TABLE standort ADD COLUMN token_hash TEXT",         # sha256 des Tokens, der Token selbst nirgends
      "ALTER TABLE standort ADD COLUMN gekoppelt TEXT",
      "ALTER TABLE standort ADD COLUMN zuletzt TEXT"],
+    # Kopplung eines Standort-Proxys mit Einmalcode (standort_proxy.kopplung_erzeugen, T2)
+    ["ALTER TABLE standort ADD COLUMN kopplung_hash TEXT",      # sha256 des Codes, der Code selbst nirgends
+     "ALTER TABLE standort ADD COLUMN kopplung_bis REAL"],      # Epoche, danach ungültig
 ]
 
 

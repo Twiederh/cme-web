@@ -336,6 +336,16 @@ wweg = push_zentrale.Wache(wdb, "http://127.0.0.1:9", senden=senden)
 wweg.ports_pruefen(0)
 check(wweg.zustand()["erreichbar"] is None, "Zentrale weg: kein Stand, kein Fehler")
 
+# ---------------------------------------------------------------- empfaenger(): auch für die Mail der Standort-Proxys
+edb = open_db(Path(tempfile.mkdtemp()))
+check(push_zentrale.empfaenger(edb) == "", "empfaenger: ohne alles leer")
+edb.put("cme-acme", {"email": "zertifikat@example.de"})
+check(push_zentrale.empfaenger(edb) == "zertifikat@example.de", "empfaenger: ohne meldung_an die E-Mail aus cme-acme")
+edb.put("push-zentrale", {"meldung_an": " technik@example.de "})
+check(push_zentrale.empfaenger(edb) == "technik@example.de", "empfaenger: meldung_an hat Vorrang")
+edb.put("push-zentrale", {"meldung_an": ""})
+check(push_zentrale.empfaenger(edb) == "zertifikat@example.de", "empfaenger: leeres meldung_an zählt nicht")
+
 # ---------------------------------------------------------------- mit CME: keine Route
 code = ("import os, sys; sys.path.insert(0, %r); os.environ.pop('ANLAGE', None); import cme_web, push_zentrale;"
         "app = cme_web.create_app(cme_web.DemoRouter());"

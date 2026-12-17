@@ -215,8 +215,9 @@ class AsteriskAnlage:
             elif lesbar:
                 leitungen.append({**l, "kennwort": pw})
         d = waehlplan.Daten(
-            # token_hash bleibt in der Datenbank (standort_proxy.py)
-            standorte=alle("SELECT id, name, vorwahl, notruf_leitung, proxy, wg_ip, wg_pub, gekoppelt, zuletzt FROM standort ORDER BY id"),
+            # token_hash und kopplung_hash bleiben in der Datenbank (standort_proxy.py)
+            standorte=alle("SELECT id, name, vorwahl, notruf_leitung, proxy, wg_ip, wg_pub, gekoppelt, zuletzt, kopplung_bis "
+                           "FROM standort ORDER BY id"),
             anschluesse=alle("SELECT * FROM anschluss ORDER BY nummer"),
             gruppen=[{**g, "mitglieder": json.loads(g["mitglieder"])} for g in alle("SELECT * FROM gruppe ORDER BY nummer")],
             rufnummern=alle("SELECT * FROM rufnummer ORDER BY e164"),

@@ -47,8 +47,8 @@ def heute(sid):
 
 # --- Migration: neue Spalten, Vorgabe 0 ---
 spalten = {r[1] for r in conn.execute("PRAGMA table_info(standort)")}
-check({"proxy", "wg_ip", "wg_pub", "token_hash", "gekoppelt", "zuletzt"} <= spalten, "Spalten da")
-check(conn.execute("PRAGMA user_version").fetchone()[0] == 7, "DB-Version 7")
+check({"proxy", "wg_ip", "wg_pub", "token_hash", "gekoppelt", "zuletzt", "kopplung_hash", "kopplung_bis"} <= spalten, "Spalten da")
+check(conn.execute("PRAGMA user_version").fetchone()[0] == 8, "DB-Version 8")
 check(conn.execute("SELECT proxy FROM standort WHERE id = 1").fetchone()[0] == 0, "Standort ohne Proxy")
 
 # --- Schlüssel prüfen ---
@@ -179,6 +179,222 @@ check(c.get("/client/v1/standort/daten", headers={"Authorization": f"Bearer {j['
 standort_proxy.einrichten(conn, s3, schluessel(7))
 r = c.delete(f"/api/anlage/standort/{s3}")
 check(r.status_code == 400 and "Standort-Proxy" in r.get_json()["error"], "Standort mit Proxy nicht löschbar")
+
+# ================================================================ T2: Kopplung mit Code
+standort_proxy.entkoppeln(conn, s3)
+os.environ["SIP_GW_NAME"] = "anlage.test"
+T0 = 1_000_000.0
+
+# --- kopplung_erzeugen ---
+try:
+    standort_proxy.kopplung_erzeugen(conn, 99, T0)
+    check(False, "Kopplung für unbekannten Standort")
+except KeyError:
+    check(True, "Kopplung für unbekannten Standort: KeyError")
+code1, bis = standort_proxy.kopplung_erzeugen(conn, 1, T0)
+check(len(code1) == 22 and bis == T0 + 1800 == T0 + standort_proxy.KOPPLUNG_GUELTIG, f"Code 22 Zeichen, gültig 1800 s ({bis})")
+alles = " ".join(str(v) for r in conn.execute("SELECT * FROM standort") for v in tuple(r))
+check(code1 not in alles, "Code nirgends im Klartext in der Tabelle")
+code2, _ = standort_proxy.kopplung_erzeugen(conn, 1, T0 + 10)
+check(code2 != code1, "zweiter Code ist ein anderer")
+try:
+    standort_proxy.koppeln(conn, code1, schluessel(11), T0 + 20)
+    check(False, "erster Code nach dem zweiten ungültig")
+except standort_proxy.KopplungUngueltig:
+    check(True, "erster Code nach dem zweiten ungültig")
+
+# --- koppeln ---
+k = standort_proxy.koppeln(conn, code2, schluessel(11), T0 + 20)
+check(k["wg_ip"] == "10.99.0.2" and k["endpunkt"] == "anlage.test:51820" and k["zentrale_url"] == "https://anlage.test"
+      and k["image_tag"] == "abc123" and k["standort"] == 1 and len(k["token"]) == 64 and k["zentrale_pub"] == schluessel(42),
+      f"koppeln: Antwort {dict(k, token='…')}")
+check(standort_proxy.zu_token(conn, k["token"]) == 1, "koppeln: Token gilt")
+check(tuple(conn.execute("SELECT kopplung_hash, kopplung_bis FROM standort WHERE id = 1").fetchone()) == (None, None), "Code verbraucht")
+try:
+    standort_proxy.koppeln(conn, code2, schluessel(12), T0 + 30)
+    check(False, "derselbe Code zweimal")
+except standort_proxy.KopplungUngueltig:
+    check(standort_proxy.zu_token(conn, k["token"]) == 1, "derselbe Code zweimal: abgelehnt, erste Kopplung bleibt")
+code3, _ = standort_proxy.kopplung_erzeugen(conn, s2, T0)
+try:
+    standort_proxy.koppeln(conn, code3, schluessel(13), T0 + 1801)
+    check(False, "abgelaufener Code")
+except standort_proxy.KopplungUngueltig:
+    check(True, "Code nach 1801 s abgelaufen")
+for falsch in ("", "x" * 22, None):
+    try:
+        standort_proxy.koppeln(conn, falsch, schluessel(13), T0)
+        check(False, f"Code {falsch!r}")
+    except standort_proxy.KopplungUngueltig:
+        check(True, f"Code {falsch!r}: ungültig")
+code4, _ = standort_proxy.kopplung_erzeugen(conn, s2, T0)
+try:
+    standort_proxy.koppeln(conn, code4, "abc", T0 + 1)
+    check(False, "koppeln mit schlechtem Schlüssel")
+except ValueError:
+    check(conn.execute("SELECT kopplung_hash FROM standort WHERE id = ?", (s2,)).fetchone()[0] is not None,
+          "schlechter Schlüssel: ValueError, Code bleibt")
+ZPUB.unlink()
+try:
+    standort_proxy.koppeln(conn, code4, schluessel(13), T0 + 2)
+    check(False, "koppeln ohne zentrale.pub")
+except standort_proxy.TunnelNichtBereit:
+    check(conn.execute("SELECT kopplung_hash FROM standort WHERE id = ?", (s2,)).fetchone()[0] is not None,
+          "ohne zentrale.pub: TunnelNichtBereit, Code bleibt")
+ZPUB.write_text(schluessel(42) + "\n")
+k2 = standort_proxy.koppeln(conn, code4, schluessel(13), T0 + 3)
+check(k2["wg_ip"] == "10.99.0.3" and k2["standort"] == s2, "mit zentrale.pub gelingt derselbe Code")
+standort_proxy.entkoppeln(conn, 1)
+standort_proxy.entkoppeln(conn, s2)
+
+# --- befehl, zentrale_url, voraussetzung ---
+check(standort_proxy.zentrale_url() == "https://anlage.test", "zentrale_url")
+check(standort_proxy.befehl("C0DE", "https://anlage.test", "abc123") ==
+      "curl -fsSL https://raw.githubusercontent.com/Twiederh/cme-web/abc123/installation/install.sh | "
+      "sudo bash -s -- --standort C0DE --zentrale https://anlage.test", "befehl mit Tag")
+check("/cme-web/main/installation/" in standort_proxy.befehl("C0DE", "https://anlage.test", ""), "befehl ohne Tag: main")
+os.environ.pop("AGENT_URL", None)
+check(standort_proxy.voraussetzung() == "Kopplung braucht die Installation mit Dienste-Agent.", "voraussetzung ohne Agent")
+os.environ["AGENT_URL"] = "http://agent.test:9095"
+check(standort_proxy.voraussetzung() == "", "voraussetzung erfüllt")
+os.environ["SIP_GW_NAME"] = ""
+check(standort_proxy.voraussetzung().startswith("Erst ein Zertifikat ausstellen") and standort_proxy.zentrale_url() == "",
+      "voraussetzung ohne SIP_GW_NAME")
+os.environ["SIP_GW_NAME"] = "anlage.test"
+
+# --- Sperre ---
+sp = standort_proxy.Sperre(grenze=3, fenster=60, dauer=300)
+for i in range(3):
+    sp.fehlschlag("1.2.3.4", T0 + i)
+check(not sp.gesperrt("1.2.3.4", T0 + 3), "Sperre: 3 Fehlschläge erlaubt")
+sp.fehlschlag("1.2.3.4", T0 + 4)
+check(sp.gesperrt("1.2.3.4", T0 + 5) and not sp.gesperrt("5.6.7.8", T0 + 5), "Sperre: der vierte sperrt nur diese Adresse")
+check(sp.gesperrt("1.2.3.4", T0 + 303) and not sp.gesperrt("1.2.3.4", T0 + 305), "Sperre: 300 s")
+for i in range(4):
+    sp.fehlschlag("9.9.9.9", T0 + i * 30)
+check(not sp.gesperrt("9.9.9.9", T0 + 91), "Sperre: Fehlschläge außerhalb von 60 s zählen nicht")
+
+# --- Agent-Attrappe ---
+class Attrappe:
+    def __init__(self):
+        self.werte, self.aufrufe, self.fehler = {"STANDORTE": ""}, [], None
+
+    def aufruf(self, methode, pfad, daten=None, zeitlimit=5):
+        if self.fehler:
+            raise self.fehler
+        self.aufrufe.append((methode, pfad, daten))
+        if methode == "GET" and pfad == "/umgebung":
+            return {"werte": dict(self.werte), "gesetzt": {}}
+        if methode == "PUT" and pfad == "/umgebung":
+            return {"auftrag": "a1"}
+        raise AssertionError(pfad)
+
+
+att = Attrappe()
+standort_proxy._agent = lambda: att
+uhr = [T0]
+standort_proxy._uhr = lambda: uhr[0]
+
+
+def kopplung(sid, **b):
+    return c.post(f"/api/anlage/standort/{sid}/kopplung", json=b)
+
+
+r = kopplung(s2)
+j = r.get_json()
+check(r.status_code == 409 and j["bestaetigen"] == "Der Tunnel zu Standort-Proxys wird eingeschaltet: Kamailio und rtpengine "
+      "starten neu, laufende Gespräche brechen ab." and not any(m == "PUT" for m, *_ in att.aufrufe), f"STANDORTE aus: Rückfrage {j}")
+r = kopplung(s2, bestaetigt=True)
+j = r.get_json()
+check(r.status_code == 200 and ("PUT", "/umgebung", {"STANDORTE": "1"}) in att.aufrufe and j["auftrag"] == "a1",
+      f"bestätigt: Agent bekommt genau STANDORTE=1 {att.aufrufe}")
+check(len(j["code"]) == 22 and f"--standort {j['code']} --zentrale https://anlage.test" in j["befehl"]
+      and j["gueltig_bis"] == T0 + 1800 and r.headers.get("Cache-Control") == "no-store", "Antwort: Code, Befehl, gültig bis")
+att.werte["STANDORTE"], att.aufrufe = "1", []
+r = kopplung(s2)
+check(r.status_code == 200 and "auftrag" not in r.get_json() and not any(m == "PUT" for m, *_ in att.aufrufe),
+      "STANDORTE=1: kein Agent-Auftrag")
+code_ui = r.get_json()["code"]
+ort = next(x for x in c.get("/api/anlage").get_json()["standorte"] if x["id"] == s2)
+check(ort["kopplung_bis"] == T0 + 1800 and "kopplung_hash" not in ort, "Standortliste: kopplung_bis, nie der Hash")
+check(kopplung(99).status_code == 404, "Kopplung für unbekannten Standort: 404")
+os.environ["SIP_GW_NAME"] = ""
+r = kopplung(s2, bestaetigt=True)
+check(r.status_code == 409 and r.get_json()["error"].startswith("Erst ein Zertifikat ausstellen"), "ohne SIP_GW_NAME: 409")
+os.environ["SIP_GW_NAME"] = "anlage.test"
+os.environ.pop("AGENT_URL")
+r = kopplung(s2, bestaetigt=True)
+check(r.status_code == 409 and "Dienste-Agent" in r.get_json()["error"], "ohne AGENT_URL: 409")
+os.environ["AGENT_URL"] = "http://agent.test:9095"
+import dienste
+att.werte["STANDORTE"], att.fehler = "", dienste.AgentFehler(503, dienste.NICHT_ERREICHBAR)
+r = kopplung(s2, bestaetigt=True)
+check(r.status_code == 503 and r.get_json()["error"] == dienste.NICHT_ERREICHBAR, "Agent nicht erreichbar: 503")
+att.fehler, att.werte["STANDORTE"] = None, "1"
+# Der letzte Code (code_ui) gilt noch: die gescheiterten Versuche haben keinen neuen erzeugt
+check(c.delete(f"/api/anlage/standort/{s2}/kopplung").status_code == 200
+      and conn.execute("SELECT kopplung_hash FROM standort WHERE id = ?", (s2,)).fetchone()[0] is None, "DELETE …/kopplung verwirft")
+
+# --- öffentlicher Endpunkt ---
+def koppeln(code, wg_pub, ip="203.0.113.5"):
+    k = app.test_client()
+    k.environ_base["REMOTE_ADDR"] = ip
+    return k.post("/client/v1/standort/koppeln", json={"code": code, "wg_pub": wg_pub})
+
+
+code_ui = kopplung(s2).get_json()["code"]
+r = koppeln("falsch-falsch-falsch12", schluessel(21))
+check(r.status_code == 403 and r.get_json()["error"] == "Code falsch, abgelaufen oder schon benutzt.", "falscher Code: 403")
+check(koppeln(code_ui, "abc").status_code == 400, "schlechter Schlüssel: 400")
+ZPUB.unlink()
+r = koppeln(code_ui, schluessel(21))
+check(r.status_code == 503 and r.get_json()["error"] == "Tunnel der Zentrale startet noch, bitte gleich erneut versuchen.",
+      "Tunnel nicht bereit: 503")
+ZPUB.write_text(schluessel(42) + "\n")
+r = koppeln(code_ui, schluessel(21))
+j = r.get_json()
+check(r.status_code == 200 and j["wg_ip"] == "10.99.0.2" and j["standort"] == s2 and j["endpunkt"] == "anlage.test:51820"
+      and r.headers.get("Cache-Control") == "no-store", f"Kopplung: 200 {r.status_code}")
+check(f"PublicKey = {schluessel(21)}" in pc.read_text() and (dat / "standorte").read_text() == f"{s2} 10.99.0.2\n",
+      "peers.conf und standorte nach der Kopplung")
+check(koppeln(code_ui, schluessel(22), ip="203.0.113.6").status_code == 403, "derselbe Code noch einmal: 403")
+tok = j["token"]
+check(c.get("/client/v1/standort/daten", headers={"Authorization": f"Bearer {tok}"}).status_code == 200, "Abruf mit dem neuen Token")
+
+# Sperre: elf falsche Codes von einer Adresse binnen 60 s, die zwölfte Anfrage 429, auch mit gültigem Code
+code_ok = kopplung(1).get_json()["code"]
+stati = []
+for i in range(11):
+    uhr[0] = T0 + i
+    stati.append(koppeln(f"falsch{i:016d}", schluessel(30), ip="198.51.100.7").status_code)
+check(stati == [403] * 11, f"elf falsche Codes: 403 {stati}")
+uhr[0] = T0 + 12
+r = koppeln(code_ok, schluessel(30), ip="198.51.100.7")
+check(r.status_code == 429 and int(r.headers["Retry-After"]) > 0, f"zwölfte Anfrage: 429 auch mit gültigem Code {r.status_code}")
+k = app.test_client()
+k.environ_base["REMOTE_ADDR"] = "198.51.100.7"
+check(k.get("/client/v1/standort/daten", headers={"Authorization": f"Bearer {tok}"}).status_code == 429, "Abruf von gesperrter Adresse: 429")
+uhr[0] = T0 + 10 + 301
+check(koppeln("noch-falsch-0000000000", schluessel(30), ip="198.51.100.7").status_code == 403, "nach 301 s: wieder 403")
+check(koppeln(code_ok, schluessel(30), ip="198.51.100.7").status_code == 200, "nach 301 s: gültiger Code 200")
+standort_proxy.entkoppeln(conn, 1)
+# falsche Token beim Abruf zählen auch
+for i in range(11):
+    k2 = app.test_client()
+    k2.environ_base["REMOTE_ADDR"] = "198.51.100.9"
+    k2.get("/client/v1/standort/daten", headers={"Authorization": f"Bearer falsch{i}"})
+check(k2.get("/client/v1/standort/daten", headers={"Authorization": f"Bearer {tok}"}).status_code == 429, "elf falsche Token: Abruf 429")
+
+# --- Entkoppeln eines gekoppelten Proxys, dann erneut koppeln ---
+offen = kopplung(s2).get_json()["code"]
+check(c.delete(f"/api/anlage/standort/{s2}/proxy").status_code == 200, "entkoppeln")
+check(c.get("/client/v1/standort/daten", headers={"Authorization": f"Bearer {tok}"}).status_code == 401, "nach Entkoppeln: alter Token 401")
+check(f"PublicKey = {schluessel(21)}" not in pc.read_text(), "nach Entkoppeln: Schlüssel nicht mehr in peers.conf")
+check(koppeln(offen, schluessel(23)).status_code == 403, "nach Entkoppeln: offener Code ungültig")
+neu = kopplung(s2).get_json()["code"]
+r = koppeln(neu, schluessel(23))
+check(r.status_code == 200 and f"PublicKey = {schluessel(23)}" in pc.read_text(), "erneut koppeln gelingt")
+standort_proxy.entkoppeln(conn, s2)
 
 # --- ANLAGE=cme: keine Routen ---
 os.environ["ANLAGE"] = "cme"

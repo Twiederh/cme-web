@@ -102,6 +102,13 @@ def gesetzt(db) -> bool:
     return bool(RE_SCHLUESSEL.fullmatch(str(_dokument(db).get("schluessel", ""))))
 
 
+def empfaenger(db) -> str:
+    """Empfänger der Mails zu Ausfällen: „Meldung an“ der Push-Karte, sonst die E-Mail aus cme-acme (leer: niemand)"""
+    acme = db.get("cme-acme", {})
+    return (str(_dokument(db).get("meldung_an", "")).strip()
+            or str(acme.get("email", "") if isinstance(acme, dict) else "").strip())
+
+
 def _datei(data: Path) -> Path:
     return Path(data) / "zentrale" / "zentrale.json"
 
@@ -199,7 +206,7 @@ class Wache:
         """Eine Mail je Ausfall; ohne SMTP oder Empfänger still nichts. Wahr, wenn sie hinausging."""
         if not os.environ.get("VM_SMTP_HOST", "").strip() or not os.environ.get("VM_SMTP_USER", "").strip():
             return False
-        an = str(_dokument(self.db).get("meldung_an", "")).strip() or str(self.db.get("cme-acme", {}).get("email", "")).strip()
+        an = empfaenger(self.db)
         if not an:
             return False
         zeit = time.strftime('%d.%m.%Y %H:%M', time.localtime(seit))
