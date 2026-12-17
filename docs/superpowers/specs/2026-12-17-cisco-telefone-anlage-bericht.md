@@ -122,3 +122,33 @@ für `gesehen/`) ohne Änderung an den Compose-Dateien.
 - Der Commit `777cbef` (Transporte TCP und TLS immer anlegen) kam von außerhalb dieses Plans auf den Branch: Asterisk
   hat jetzt immer `transport-tcp` (5080) und `transport-tls` (5081), nur im Docker-Netz (veröffentlicht bleibt
   5080/udp). Eine Änderung an Transporten braucht einen Neustart von Asterisk, ein reload reicht nicht.
+
+## Zurückgestellte Kleinigkeiten (aus den Einzelprüfungen)
+
+Behoben in der Gesamtprüfung (d26b2a5): Platzhalter in einem Durchgang, dateien_neu unter der Sperre, gesehen/ begrenzt, HTTP-Timeout, NOTIFY-Ziel und Quellprüfung samt 481, Pause per Zeitgeber mit einer Wiederholung bei 404, Entpacken ohne Sperre, Kommentar zu 777cbef. Noch offen:
+
+- Task 1: Steuerzeichen in Namen machen XML ungültig
+- Task 1: ATA-Port nicht auf 1/2 geprüft
+- Task 1: doppelte MAC überschreibt still; ungültige MAC bricht mitten im Schreiben ab
+- Task 1: SIP_PORT unbenutzt; Test ohne __main__-Wächter; userLocale SIP_German_Germany fragt nicht vorhandenes Paket an
+- Task 2: Test ">22<" or "22" immer wahr; falscher Kommentar test_cisco_web.py:738; doppelte Schlüsselsuche cisco_neustart; Schreibfehler CISCO_DIR nicht in der Oberfläche
+- Task 2: Hakenfehler → kein Neustart des geänderten Telefons (nur protokolliert)
+- Task 3: TFTP-Worker ohne Gesamtfrist bei falschen ACKs; ACK nur IP, nicht Port geprüft
+- Task 3: 32 TFTP-Plätze von einem Absender belegbar; Überlauf ohne Protokoll
+- Task 4: NEUSTART-Quelle 172.16/12 zu breit, wenn HOST_IP selbst in 172.16/12 (install.sh erlaubt das) → besser HOST_IP oder feste cme-web-IP (CME_WEB_IP)
+- Task 4: alle Zweige verworfen → 480 ungetestet; nur erste Event-Kopfzeile geprüft
+- Task 5: Bestand kann frischeres Halten überschreiben (_bestand prüft laufend nicht erneut)
+- Task 5: sendto und DB-Zugriffe unter Sperren (_bestand, abgelaufen → nummer_von)
+- Task 5: Abruf mit Expires 0 liefert leeren Body; Tags aus random statt secrets; kein Expires-Minimum
+- Task 5: annehmendes Gerät nicht gesichert → nach Neustart sieht es sein laufendes Gespräch wieder (sichere Richtung)
+- Task 5: volles NOTIFY nach Neustart entfällt bei Ausnahme in _bestand oder Agent nach 30 s nicht bereit
+- Task 5: Abo-Datei bei jedem NOTIFY neu geschrieben, ohne fsync
+- Task 6: übrig gebliebene .hochladen-*-Ordner nach Absturz nicht aufgeräumt
+- Task 6: alte Firmware-Dateien bleiben beim Ersetzen liegen
+- Task 6: Knopf nach 401 nicht wieder aktiv; Cisco-Dateien als Abschnitt statt eigener Karte
+- Task 6: ZIP-intern Datei a und Ordner a/b nicht gegeneinander vorgeprüft (meldet „teilweise abgelegt“)
+- Task 7: Gerätenamen mit -/_/Umlaut still aus X-CME-Ohne gefiltert, ohne Protokollzeile
+- Task 7: Nummernvergleich nr == nummer exakt statt praesenz.normal()
+- Task 7: HINWEIS_RUF mit allgemeinen $var-Namen ($var(ok) auch in TO_APP)
+- Task 8: Z4 „cme-web sieht nichts“ nur indirekt geprüft
+- BridgeEnter zwischen Schnappschuss und Nachholen eines neuen Abos geht verloren (nur Anzeige); ziel() ignoriert Hostnamen im Record-Route (heute immer HOST_IP).
