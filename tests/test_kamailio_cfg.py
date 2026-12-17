@@ -369,4 +369,58 @@ for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}):
     ga = "\n".join(r["route[GERAET_ADR]"])
     assert "{re.subst,/;line" in ga and 'sl_send_reply("403", "Parameter line nicht erlaubt");' in ga
     assert r["request_route"].index("route(GERAET_ADR);") < r["request_route"].index("route(WITHINDLG);")
+# --- Cisco-Tischtelefone (nur ohne CME): dialog-Abo an cme-web, Alarm-REFER 202, Neustart per service-control ---
+for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}, {"WITH_ASTERISK", "WITH_STANDORTE"}):
+    zeilen = auswerten(NEU, gesetzt)
+    text, r = "\n".join(zeilen), routen(zeilen)
+    app, haupt = r["route[FROM_APP]"], r["request_route"]
+    # Alarm-REFER: nach Digest und Nummernprüfung, vor NUR_EIGENE (das jedes REFER ohne Dialog ablehnt), kein F2B
+    i = [j for j, z in enumerate(app) if "x-cisco-alarm" in z]
+    assert len(i) == 1, i
+    assert 'is_method("REFER") && !has_totag()' in app[i[0]]
+    assert app.index("consume_credentials();") < i[0] < app.index("route(NUR_EIGENE);")
+    block = app[i[0]:app.index("}", i[0])]
+    assert 'sl_send_reply("202", "Accepted");' in block and "exit;" in block and "route(F2B);" not in block
+    assert 'sl_send_reply("403", "Nur im Gespraech");' in r["route[NUR_EIGENE]"]   # andere REFER unverändert
+    # dialog-Abo: Weiche nach NUR_EIGENE, vor dem Weg zu Asterisk
+    w = [j for j, z in enumerate(app) if z.startswith('if (is_method("SUBSCRIBE")') and "dialog" in z]
+    assert len(w) == 1 and app[w[0] + 1] == "route(DIALOG_ABO);", w
+    assert app.index("route(NUR_EIGENE);") < w[0] < app.index("route(RELAY);")
+    da = r["route[DIALOG_ABO]"]
+    dtext = "\n".join(da)
+    assert da[0] == 'if ($ct =~ "pn-provider=|cme-srtp=1") return;', da[0]   # Apps: weiter zu Asterisk (489)
+    k = [j for j, z in enumerate(da) if "$tU" in z and "!=" in z]
+    assert k and 'sl_send_reply("403", "Nur die eigene Nummer");' in da[k[0]:da.index("}", k[0])]
+    assert "$rU" in da[k[0]]
+    assert da.index("record_route();") > k[0]
+    assert da.index("route(GERAET_HDR);") < da.index('append_hf("X-CME-Geraet: $var(geraet)\\r\\n");')
+    assert '$du = "sip:${HOST_IP}:${SHARED_LINE_PORT};transport=udp";' in da
+    assert "force_send_socket(udp:${HOST_IP}:${APP_PORT});" in da
+    assert da[-2:] == ["route(RELAY);", "}"], da[-2:]   # RELAY endet mit exit
+    # Neustart: NOTIFY service-control ohne Dialog nur von cme-web, vor FROM_CME/FROM_APP
+    n = haupt.index("route(NEUSTART);")
+    assert n < haupt.index("route(FROM_APP);") and n < haupt.index("route(FROM_CME);")
+    assert haupt.index("route(WITHINDLG);") < n
+    ns = r["route[NEUSTART]"]
+    ntext = "\n".join(ns)
+    assert ns[0].startswith('if (!is_method("NOTIFY") || has_totag()'), ns[0]
+    assert "$sp != ${SHARED_LINE_PORT}" in ntext and "$Rp != ${APP_PORT}" in ntext and '$pr != "udp"' in ntext
+    assert '$si == "${HOST_IP}" || $si =~ "^172\\.(1[6-9]|2[0-9]|3[01])\\."' in ntext
+    assert "service-control" in ntext and 'is_present_hf("X-CME-Geraet")' in ntext
+    assert 'remove_hf("X-CME-Geraet");' in ns
+    assert ns.index('remove_hf("X-CME-Geraet");') < ns.index('if (!lookup("location")) {')
+    assert "$var(nur) = $sht(adr=>$var(ng));" in ns
+    assert ns.index("record_route();") < ns.index('t_on_branch("NEUSTART");')
+    assert 't_on_branch("NEUSTART");' in ns and ntext.count('t_reply("480", "Temporarily Unavailable");') >= 2
+    assert "t_newtran()" in ntext
+    bn = r["branch_route[NEUSTART]"]
+    assert any(z.startswith("if ($var(za) != $var(nur)") for z in bn), bn
+    assert "drop;" in bn
+    if "WITH_STANDORTE" in gesetzt:
+        assert "route(TUNNEL_ZIEL);" in bn
+# mit CME nichts davon
+for gesetzt in (set(), {"WITH_EXT"}):
+    text = "\n".join(auswerten(NEU, gesetzt))
+    for s in ("x-cisco-alarm", "service-control", "DIALOG_ABO", "NEUSTART", "SHARED_LINE_PORT};transport"):
+        assert s not in text, s
 print("ok")

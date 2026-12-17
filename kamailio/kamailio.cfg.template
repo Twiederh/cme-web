@@ -274,6 +274,9 @@ request_route {
 #!endif
 		route(REGISTER);
 	}
+#!ifdef WITH_ASTERISK
+	route(NEUSTART);
+#!endif
 
 	if ($Rp == ${CONF_PORT}) {
 		route(CONF);
@@ -989,7 +992,17 @@ route[FROM_APP] {
 #!endif
 	consume_credentials();
 #!ifdef WITH_ASTERISK
+	# Cisco-Tischtelefone melden beim Start Alarme (DeviceTLInfo, LastOutOfServiceInformation) als REFER außerhalb
+	# eines Dialogs: nur Information, bestätigen und nicht weitergeben (NUR_EIGENE lehnte jedes REFER ohne Dialog ab)
+	if (is_method("REFER") && !has_totag() && $(cT{s.tolower}) =~ "^application/x-cisco-alarm\+xml") {
+		xlog("L_INFO", "Cisco-Alarm von $var(geraet) bestätigt\n");
+		sl_send_reply("202", "Accepted");
+		exit;
+	}
 	route(NUR_EIGENE);
+	if (is_method("SUBSCRIBE") && $(hdr(Event){s.trim}{s.tolower}) =~ "^dialog *(;|$)") {
+		route(DIALOG_ABO);
+	}
 	if (is_method("INVITE")) {
 		$sht(own=>$ci) = $fU;
 		# Cisco ATA/6901 schicken *<Ziffern> als Kurzwahl (sip:x-cisco-serviceuri-abbrdial-43@…); die CME übersetzt
@@ -1368,6 +1381,87 @@ branch_route[TO_TELEFON] {
 		drop;
 	}
 	xlog("L_INFO", "$rm für Tischtelefone an $var(za)\n");
+}
+
+# Leitungsanzeige der Tischtelefone (Cisco 8845): SUBSCRIBE Event: dialog geht an den SIP-Teil von cme-web
+# (${HOST_IP}:${SHARED_LINE_PORT}, wie die Meldungen x-cme-app), das die Gespräche der anderen Geräte der Nummer meldet.
+# Asterisk kennt das Paket nicht (489). Nur die eigene Nummer: den From prüft FROM_APP, hier To und R-URI. Apps
+# abonnieren es nicht für sich, für sie bleibt es beim Weg zu Asterisk. Die NOTIFYs von cme-web kommen im Abo-Dialog
+# über das Record-Route zurück (WITHINDLG, loose_route).
+route[DIALOG_ABO] {
+	if ($ct =~ "pn-provider=|cme-srtp=1") return;
+	if ($tU != $fU || $rU != $fU) {
+		xlog("L_WARN", "dialog-Abo von $var(geraet) ($fU) für fremde Nummer $tU/$rU abgelehnt\n");
+		sl_send_reply("403", "Nur die eigene Nummer");
+		exit;
+	}
+	record_route();
+	route(GERAET_HDR);
+	append_hf("X-CME-Geraet: $var(geraet)\r\n");
+	$du = "sip:${HOST_IP}:${SHARED_LINE_PORT};transport=udp";
+	force_send_socket(udp:${HOST_IP}:${APP_PORT});
+	xlog("L_INFO", "dialog-Abo von $var(geraet) ($fU) an cme-web\n");
+	route(RELAY);
+}
+
+# Neustart eines Tischtelefons (cme-web, sharedline.Agent.neustart): NOTIFY Event: service-control ohne Dialog an
+# sip:<nummer>@…, zugestellt nur an das Gerät aus X-CME-Geraet (Adresse aus der Anmeldung, htable adr), sonst 480.
+# Quelle: cme-web sendet von seinem SIP-Port ${SHARED_LINE_PORT} per UDP an ${HOST_IP}:${APP_PORT}. Kamailio sieht
+# dann ${HOST_IP} (Testanlage im selben Netzwerkraum, Rückweg der Portweiterleitung) oder die Adresse des Containers im
+# Docker-Netz (172.16.0.0/12) – dieselbe Prüfung wie für Asterisk in AST_CONTACT und CONF. Alles andere: wie bisher.
+route[NEUSTART] {
+	if (!is_method("NOTIFY") || has_totag() || $sp != ${SHARED_LINE_PORT} || $Rp != ${APP_PORT} || $pr != "udp") return;
+	if (!($si == "${HOST_IP}" || $si =~ "^172\.(1[6-9]|2[0-9]|3[01])\.")) return;
+	if (!($(hdr(Event){s.trim}{s.tolower}) =~ "^service-control *(;|$)") || !is_present_hf("X-CME-Geraet")) return;
+	$var(ng) = $(hdr(X-CME-Geraet){s.trim}{s.tolower});
+	remove_hf("X-CME-Geraet");
+	$var(nur) = $sht(adr=>$var(ng));
+	if (!t_newtran()) {
+		sl_reply_error();
+		exit;
+	}
+	if ($var(nur) == $null || $var(nur) == "" || $var(nur) == "0") {
+		xlog("L_INFO", "Neustart: $var(ng) nicht angemeldet\n");
+		t_reply("480", "Temporarily Unavailable");
+		exit;
+	}
+	$ru = "sip:" + $rU + "@${SIP_DOMAIN}";
+#!ifdef WITH_STANDORTE
+	$var(aor) = $rU;
+#!endif
+	if (!lookup("location")) {
+		t_reply("480", "Temporarily Unavailable");
+		exit;
+	}
+	record_route();              # wie TO_TELEFON: ohne meldet topos "no local address" und verstümmelt die Antwort
+	t_on_branch("NEUSTART");
+	if (!t_relay()) {
+		t_reply("480", "Temporarily Unavailable");
+	}
+	exit;
+}
+
+# nur der Zweig zum genannten Gerät ($var(nur) = Adresse wie in adr); Adresse wie in branch_route[TO_TELEFON]
+branch_route[NEUSTART] {
+	$var(za) = $dd + ":" + $dp;
+	if ($du == $null || $du == "") {
+		$var(za) = $rd + ":" + $rp;
+	}
+#!ifdef WITH_STANDORTE
+	$var(ziel) = $du;
+	if ($var(ziel) == $null || $var(ziel) == "") {
+		$var(ziel) = $ru;
+	}
+	route(TUNNEL_ZIEL);
+	if ($var(tziel) == 1) {
+		$var(za) = $var(zpre) + $(var(ziel){uri.host}) + ":" + $(var(ziel){uri.port});
+		force_send_socket(tcp:${WG_IP}:5060);
+	}
+#!endif
+	if ($var(za) != $var(nur)) {
+		drop;
+	}
+	xlog("L_INFO", "Neustart an $var(za)\n");
 }
 
 # $var(selbst) = 1, wenn $var(ziel) (SIP-URI) das Gerät ist, von dem dieser Anruf kommt
