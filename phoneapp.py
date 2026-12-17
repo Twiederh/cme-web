@@ -277,12 +277,13 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     def mobile_save(m: dict, neustart: tuple = ()) -> None:
         """neustart: Geräte, deren Nummer oder Kennwort sich geändert hat (nur für den Haken CISCO_NEU)"""
         neu = app.config.get("CISCO_NEU")      # ohne CME von cisco_web.register gesetzt; sonst nie
-        if neu:
-            neu(m, neustart)
+        danach = neu(m, neustart) if neu else None     # liefert, was erst nach dem Speichern laufen darf
         db.put("cme-phoneapp-mobile", m)
         write_flexisip_passwd(m)
         write_sip_aliases()
         write_geraete(m)
+        if danach:
+            danach()
 
     # Push-Schlüssel der Apps für den Relay (nur ohne CME, B4): {instanz: schluessel_base64}. Der Relay verschlüsselt
     # damit Name und Nummer des Anrufers für Apps mit cme-enc=1 (push-relay/pushenc.py, GeraeteSchluessel).

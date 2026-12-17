@@ -96,20 +96,32 @@ def register(app, an) -> dict:
             except Exception as e:  # noqa: BLE001
                 print(f"Cisco: Neustart von {n} gescheitert ({type(e).__name__})", flush=True)
 
-    def neu(m: dict, neustart=()) -> None:
-        """Haken von phoneapp.mobile_save (vor dem Speichern): Nummer der Leitung angleichen, Dateien schreiben,
-        Telefone mit geänderter Nummer oder geändertem Kennwort neu starten lassen."""
-        for v in m.values():
-            c = v.get("cisco")
-            if c:
-                c["leitungen"] = [{"nummer": str(v["number"])}] + list(c.get("leitungen") or [])[1:]
-        dateien_neu(m)
-        namen = [n for n in neustart if (m.get(n) or {}).get("cisco")]
-        if namen:
-            if ASYNC:
-                threading.Thread(target=neustarten, args=(namen,), daemon=True, name="cisco-neustart").start()
-            else:
-                neustarten(namen)
+    def neu(m: dict, neustart=()):
+        """Haken von phoneapp.mobile_save (vor dem Speichern): Nummer der Leitung angleichen, Dateien schreiben.
+        Gibt die Funktion zurück, die nach dem Speichern die Telefone mit geänderter Nummer oder geändertem
+        Kennwort neu starten lässt. Ein Fehler hier verhindert nie das Speichern."""
+        try:
+            for v in m.values():
+                c = v.get("cisco")
+                if c:
+                    c["leitungen"] = [{"nummer": str(v["number"])}] + list(c.get("leitungen") or [])[1:]
+            dateien_neu(m)
+            namen = [n for n in neustart if (m.get(n) or {}).get("cisco")]
+        except Exception as e:  # noqa: BLE001
+            print(f"Cisco: Telefondateien nicht geschrieben ({type(e).__name__})", flush=True)
+            return None
+        if not namen:
+            return None
+
+        def danach() -> None:
+            try:
+                if ASYNC:
+                    threading.Thread(target=neustarten, args=(namen,), daemon=True, name="cisco-neustart").start()
+                else:
+                    neustarten(namen)
+            except Exception as e:  # noqa: BLE001
+                print(f"Cisco: Neustart gescheitert ({type(e).__name__})", flush=True)
+        return danach
 
     app.config["CISCO_PRUEFEN"] = pruefen
     app.config["CISCO_NEU"] = neu

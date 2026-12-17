@@ -37,9 +37,11 @@ class Router(anlage_asterisk.KeineCme):
 class Attrappe:
     """Agent-Attrappe: merkt sich die Neustarts"""
     def __init__(self):
-        self.neustarts, self.antwort = [], True
+        self.neustarts, self.antwort, self.nummern = [], True, []
 
     def neustart(self, geraet):
+        # wie der echte Agent: Nummer aus dem gespeicherten Stand
+        self.nummern.append(app.config["PHONEAPP_MOBILE"]["mobiles"]()[geraet]["number"])
         self.neustarts.append(geraet)
         return self.antwort
 
@@ -106,12 +108,14 @@ check((CD / "ATAAABBCCDDEEFF.cnf.xml").exists() and (CD / "ATABBCCDDEEFF01.cnf.x
 att.neustarts.clear()
 
 # --- Nummer und Kennwort ändern ---
+att.nummern.clear()
 s, j = api("post", "/api/phoneapp/mobiles/LAB6901/number", json={"dn": "22"})
 check(s == 200, "Nummer geändert")
 check(">22<" in datei.read_text() or "22" in datei.read_text(), "Datei mit neuer Nummer")
 check(app.config["PHONEAPP_MOBILE"]["mobiles"]()["LAB6901"]["cisco"]["leitungen"][0]["nummer"] == "22",
       "leitungen[0] folgt number")
 check(att.neustarts == ["LAB6901"], f"Neustart einmal nach Nummernänderung {att.neustarts}")
+check(att.nummern == ["22"], f"Neustart sieht schon die neue Nummer {att.nummern}")
 att.neustarts.clear()
 alt = app.config["PHONEAPP_MOBILE"]["mobiles"]()["LAB6901"]["password"]
 s, j = api("post", "/api/phoneapp/mobiles/LAB6901/password")
@@ -170,6 +174,18 @@ api("post", "/api/phoneapp/mobiles", json={"name": "LABneu", "dn": "21", "art": 
                                               "cisco": {"modell": "8845", "mac": "665544332211"}})
 s, j = api("get", "/api/cisco/gesehen")
 check(j == [], "angelegte MAC nicht mehr in der Liste")
+
+# --- Fehler im Cisco-Haken verhindert das Speichern nie ---
+orig = cisco_web.cisco_geraete.schreiben
+def kaputt(*a, **k):
+    raise TypeError("kaputt")
+cisco_web.cisco_geraete.schreiben = kaputt
+s, j = api("post", "/api/phoneapp/mobiles/PLAIN/password")
+check(s == 200, f"Speichern trotz TypeError im Haken {j}")
+s, j = api("post", "/api/phoneapp/mobiles", json={"name": "PLAIN2", "dn": "22", "art": "telefon"})
+check(s == 200 and "PLAIN2" in app.config["PHONEAPP_MOBILE"]["mobiles"](), "Anlegen trotz TypeError im Haken")
+check("TypeError" in log.getvalue() and "kaputt" not in log.getvalue(), "Protokoll nennt nur die Klasse")
+cisco_web.cisco_geraete.schreiben = orig
 
 # --- Löschen ---
 s, j = api("delete", "/api/phoneapp/mobiles/LAB6901")
