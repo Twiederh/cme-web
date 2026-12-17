@@ -46,7 +46,8 @@
         const m = D.module.find(x => x.id === b.dataset.modulId), ein = b.dataset.an === "1";
         const frage = ein ? `${m.name} einschalten?${m.container ? " Der Dienst wird dazu gestartet." : ""}`
                           : `${m.name} ausschalten? ${m.container ? "Der Dienst wird angehalten." : "Die Daten bleiben erhalten."}`;
-        if (!confirm(frage)) return;
+        // Abschrift setzt WHISPER_URL: Asterisk startet neu (agent.UMGEBUNG_DIENSTE)
+        if (!confirm(frage + (m.id === "abschrift" ? " Asterisk startet dabei neu, laufende Gespräche brechen ab." : ""))) return;
         arbeitet = m.id; meldung = null; zeichnen(D);
         const r = await api(`/api/module/${encodeURIComponent(m.id)}`, { method: "PUT", body: JSON.stringify({ an: ein }) });
         arbeitet = "";

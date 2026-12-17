@@ -1183,8 +1183,14 @@ class Agent:
             if (env.get("WHISPER_URL") or "") != whisper:
                 werte["WHISPER_URL"] = whisper
             env_setzen(self.env_datei, werte)
-            dienste = self._dienste_ohne_agent(env_lesen(self.env_datei))
-            status = self._ausfuehren(self.compose("up", "-d", "--remove-orphans", "--no-deps", *dienste), "Start")
+            # Nur die neuen Module und wer eine geänderte Einstellung liest (WHISPER_URL: asterisk, recorder), nicht alle:
+            # Compose der Installation und des Agenten rechnen verschiedene Hashes, „up“ mit allen Diensten erzeugte sonst
+            # auch cme-web neu (die Oberfläche wartete gerade auf diese Antwort: „nicht erreichbar“) und Asterisk grundlos.
+            neu = {MODULE[m] for m in an if m not in vorher}
+            neu |= {d for k in werte if k != "COMPOSE_PROFILES" for d in UMGEBUNG_DIENSTE.get(k, ())}
+            dienste = [d for d in self._dienste_ohne_agent(env_lesen(self.env_datei)) if d in neu]
+            status = (self._ausfuehren(self.compose("up", "-d", "--remove-orphans", "--no-deps", *dienste), "Start")
+                      if dienste else (200, {"ok": True}))
             # Dienste ausgeschalteter Module: --remove-orphans entfernt sie je nach Compose-Version nicht.
             aus = [MODULE[m] for m in vorher if m not in an]
             if aus and status[0] == 200:

@@ -294,17 +294,18 @@ check(s == 200 and r["module"] == ["sprache", "abschrift"], "Module gesetzt")
 check(w.env()["COMPOSE_PROFILES"] == "sprache,abschrift", ".env: COMPOSE_PROFILES=sprache,abschrift")
 check((w.ziel / ".env").read_text() == env_vorher.replace("COMPOSE_PROFILES=\n", "COMPOSE_PROFILES=sprache,abschrift\n")
       + "WHISPER_URL=http://whisper:9000\n", ".env: übrige Zeilen unverändert, Abschrift an: WHISPER_URL gesetzt")
-KERN_OHNE_AGENT = ["web", "asterisk", "kamailio", "rtpengine", "relay", "traefik"]
-check(w.docker_aufrufe()[-1] == compose(w, "up", "-d", "--remove-orphans", "--no-deps", *KERN_OHNE_AGENT, "sprache",
-                                        "whisper"), "Module: up -d --remove-orphans --no-deps mit Dienstliste")
+check(w.docker_aufrufe()[-1] == compose(w, "up", "-d", "--remove-orphans", "--no-deps", "asterisk", "sprache", "whisper"),
+      "Module: up -d nur mit neuen Modulen und Lesern von WHISPER_URL (nicht web, recorder ist aus)")
 s, _ = w.anfrage("PUT", "/module", {"an": ["sprache"]})
-check(w.docker_aufrufe()[-2:] == [compose(w, "up", "-d", "--remove-orphans", "--no-deps", *KERN_OHNE_AGENT, "sprache"),
-                                  compose(w, "rm", "-f", "-s", "whisper")], "Modul aus: Dienst wird entfernt")
+check(w.docker_aufrufe()[-2:] == [compose(w, "up", "-d", "--remove-orphans", "--no-deps", "asterisk"),
+                                  compose(w, "rm", "-f", "-s", "whisper")], "Modul aus: Dienst wird entfernt, Asterisk neu")
 check(w.env()["WHISPER_URL"] == "", "Abschrift aus: WHISPER_URL leer")
 vorher = (w.ziel / ".env").read_text()
 s, _ = w.anfrage("PUT", "/module", {"an": []})
 check(s == 200 and (w.ziel / ".env").read_text() == vorher.replace("COMPOSE_PROFILES=sprache\n", "COMPOSE_PROFILES=\n"),
       "WHISPER_URL nur bei Änderung geschrieben")
+check(w.docker_aufrufe()[-1] == compose(w, "rm", "-f", "-s", "sprache")
+      and not any(x[5:7] == ["up", "-d"] for x in w.docker_aufrufe()[-2:-1]), "nur ausschalten: kein up -d")
 s, _ = w.anfrage("PUT", "/module", {"an": ["abschrift"]})
 check(s == 200 and w.env()["WHISPER_URL"] == "http://whisper:9000", "{an: [abschrift]}: WHISPER_URL=http://whisper:9000")
 s, _ = w.anfrage("PUT", "/module", {"an": []})
