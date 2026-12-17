@@ -16,8 +16,12 @@
 #   Nummer, P5 Fritz!Box-Leitung, P6 Notbetrieb intern, P7 Notruf vor Ort (NOTRUF_TEST, nie 110/112), P8 Grenzen im
 #   Notbetrieb, P9 zurück an die Zentrale, P10 Fälschungen, P11 Neustart der Zentrale, P12 gleiche LAN-Adresse an zwei
 #   Standorten, P13 Tunnel ohne Quelle, P14 rtpengine des Proxys gibt nicht angenommene Anrufe frei, P15 Kürzel der
-#   Fritz!Box im To eines Geräts (403), P16 Fritz!Box legt vor dem Annehmen auf (CANCEL über den Proxy), P18 wg der
-#   Zentrale neu erzeugt und Rest ohne Schlüssel, P19 nur SIP und RTP im Tunnel
+#   Fritz!Box im To eines Geräts (403), P16 Fritz!Box legt vor dem Annehmen auf (CANCEL über den Proxy), P17 Leitung
+#   eines anderen Standorts aus dem Tunnel (403), P18 wg der Zentrale neu erzeugt und Rest ohne Schlüssel, P19 nur SIP
+#   und RTP im Tunnel
+# Leitungen über Kamailio (Asterisk 5080 nur im Docker-Netz): A18 Leitung am Standort nur von Kamailio (acl), A19
+#   Anmeldung beim Amt über HOST_IP:5080, fremde Adresse mit Kürzel abgelehnt, A20 Leitung ohne Anmeldung an der
+#   Adresse des Amts, A21 gewährte Dauer übersteht einen Neustart von Kamailio, ohne line nur bei eindeutiger Adresse
 SKRIPT=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")   # absolut: der volle Lauf ruft sich nach dem cd selbst auf
 cd "$(dirname "$0")/../.." || exit 1
 # Protokolle je Modus: der angehängte Lauf ohne Zugang von außen überschreibt die des vollen Laufs nicht
