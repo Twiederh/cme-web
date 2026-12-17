@@ -78,6 +78,13 @@ m.handle(ev("Newstate", "k4", ChannelState="6", CallerIDNum="0049171")); check("
 m.handle(ev("Newstate", "k5", ChannelState="5", CallerIDNum="21")); check("k5" not in p.kanaele, "Klingeln ohne Wählplan zählt nicht")
 m.handle(ev("Newstate", "k6", ChannelState="1", CallerIDNum="21")); check("k6" not in p.kanaele, "anderer Zustand ignoriert")
 
+# Anrufer von einem Gerät: Kanal entsteht schon im Zustand Ring (nur Newchannel, kein Newstate)
+p, a, m = neu()
+m.handle(ev("Newchannel", "k7", ChannelState="4", CallerIDNum="21")); check(p.kanaele == {"k7": ("21", "spricht")}, "Anrufer klingelnd: spricht")
+m.handle(ev("Newchannel", "k8", ChannelState="0", CallerIDNum="22")); check("k8" not in p.kanaele, "Kanal Down zählt nicht")
+m.handle(ev("Newchannel", "k9", ChannelState="4", CallerIDNum="0049171")); check("k9" not in p.kanaele, "fremder Anrufer zählt nicht")
+m.handle(ev("Hangup", "k7")); check(p.kanaele == {}, "aufgelegt: weg")
+
 # Verbindungsverlust, danach Bestand
 p, a, m = neu()
 m.handle(nr("k1", "21")); m.handle(ev("Newstate", "k1", ChannelState="6"))

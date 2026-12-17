@@ -66,6 +66,11 @@ class PraesenzAmi:
                     if uid not in self.weg:
                         self.nummer[uid] = nr
                         self._melden(uid)
+        elif art == "Newchannel" and uid and event.get("ChannelState") == "4":
+            # Anrufer von einem Gerät: der Kanal entsteht schon im Zustand Ring (4), ohne späteres Newstate; er
+            # gilt, solange er wählt oder klingelt, als „spricht“. Die Nummer kommt aus CallerIDNum, später
+            # bestätigt sie AnlageNr.
+            self._setzen(uid, "spricht", event.get("CallerIDNum", ""))
         elif art == "Newstate" and uid:
             z = {"5": "klingelt", "4": "spricht", "6": "spricht"}.get(event.get("ChannelState", ""))
             if z:
