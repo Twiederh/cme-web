@@ -1,7 +1,7 @@
 #!KAMAILIO
 #
 # Kamailio als Standort-Proxy (KAMAILIO_ROLLE=standort). Die Platzhalter (Dollar, Name in geschweiften Klammern)
-# füllt entrypoint.sh aus LAN_IP und standort.json (Kopplung mit der Zentrale).
+# füllt entrypoint.sh aus dem LAN (Schnittstelle der Standardroute oder LAN_IP) und standort.json (Kopplung).
 #
 # Aufbau:
 #   Telefone, Fritz!Box  --UDP/TCP ${LAN_IP}:5060-->  Proxy  --TCP ${WG_IP} -> ${ZENTRALE}:5060 (Tunnel cme-wg)-->  Zentrale
@@ -15,7 +15,10 @@
 #   Kürzel -> Leitung, Adresse der Fritz!Box, Contact von Asterisk (htable leitung, bleibt über Neustarts). Anrufe der
 #   Fritz!Box an das Kürzel gehen mit der R-URI von Asterisk (line) und X-CME-Leitung an die Zentrale.
 # - Medien: rtpengine am Standort zwischen den Schnittstellen lan (${LAN_IP}) und tunnel (${WG_IP}).
-# - Angenommen wird nur aus dem LAN des Proxys (/24) und von der Zentrale im Tunnel, alles andere: 403.
+# - Angenommen wird nur aus dem LAN des Proxys (${LAN_NETZ}, Netz der Schnittstelle von ${LAN_IP}) und von der Zentrale
+#   im Tunnel, alles andere: 403.
+# - rtpengine: Sitzungen erster INVITEs, die niemand annimmt (abgelehnt, besetzt, abgebrochen), gibt failure_route[FEHLER]
+#   frei; rtpengine löscht ein Angebot ohne Antwort nie selbst, die Ports liefen sonst voll.
 
 ####### Global ##########
 debug=${LOG_LEVEL}
@@ -63,6 +66,7 @@ loadmodule "db_text.so"
 loadmodule "htable.so"
 loadmodule "path.so"
 loadmodule "rtpengine.so"
+loadmodule "ipops.so"
 
 modparam("ctl", "binrpc", "unix:/run/kamailio/kamailio_ctl")
 
@@ -84,6 +88,10 @@ modparam("htable", "db_expires", 1)
 modparam("htable", "htable", "leitung=>size=4;autoexpire=604800;dbtable=leitung_st;dbmode=1;")
 # Anmeldungen der Geräte (für den Notbetrieb, Task 6): "<Nummer>|<ip:port>" -> "<Contact>|<Transport>"
 modparam("htable", "htable", "lokal=>size=8;autoexpire=604800;dbtable=lokal_st;dbmode=1;")
+# Erste INVITEs je Call-ID (nur im Speicher): o:<ci> = offene Zweige, a:<ci> = 1 angenommen, m:<ci> = 1 Sitzung bei rtpengine.
+# Die Zentrale ruft mehrere Geräte am Standort mit derselben Call-ID: freigegeben wird erst, wenn kein Zweig mehr
+# offen ist und keiner angenommen hat (sonst löschte der abgebrochene Zweig die Medien des Gesprächs).
+modparam("htable", "htable", "ruf=>size=8;autoexpire=14400;initval=0;")   # initval: $shtinc legt an, fehlt = 0
 
 ####### Routing ##########
 request_route {
@@ -129,7 +137,7 @@ route[QUELLE] {
 		$var(vonz) = 1;
 		return;
 	}
-	if (!($si =~ "^${LAN_NETZ_RE}[0-9]+$") || $si == "${LAN_IP}") {
+	if (!is_in_subnet("$si", "${LAN_NETZ}") || $si == "${LAN_IP}") {
 		xlog("L_WARN", "Anfrage nicht aus dem LAN des Standorts: $si\n");
 		sl_send_reply("403", "Nur aus dem LAN");
 		exit;
@@ -147,7 +155,7 @@ route[ZUR_ZENTRALE] {
 
 # Socket ins LAN passend zum Transport des nächsten Hops; Ziel muss im LAN liegen (nie zurück in den Tunnel)
 route[INS_LAN] {
-	if (!($nh(d) =~ "^${LAN_NETZ_RE}[0-9]+$") || $nh(d) == "${LAN_IP}") {
+	if (!is_ipv4("$nh(d)") || !is_in_subnet("$nh(d)", "${LAN_NETZ}") || $nh(d) == "${LAN_IP}") {
 		xlog("L_WARN", "$rm der Zentrale an $nh(d): nicht im LAN\n");
 		sl_send_reply("403", "Ziel nicht im LAN");
 		exit;
@@ -161,7 +169,12 @@ route[INS_LAN] {
 
 # SDP in Anfragen: Richtung nach Herkunft (LAN -> Tunnel oder Tunnel -> LAN)
 route[MEDIEN] {
-	if (!has_body("application/sdp")) return;
+	if (!has_body("application/sdp")) {
+		# Angebot kommt erst in der Antwort (Late Offer): onreply[ANTWORT] setzt die Richtung nach $Ri
+		if (is_method("INVITE")) setflag(1);
+		return;
+	}
+	if (is_method("INVITE") && !has_totag()) $sht(ruf=>m:$ci) = 1;
 	if ($var(vonz) == 1) {
 		rtpengine_manage("replace-origin replace-session-connection ICE=remove direction=tunnel direction=lan");
 	} else {
@@ -190,6 +203,7 @@ route[WITHINDLG] {
 	}
 	if (is_method("BYE")) {
 		rtpengine_delete();
+		route(RUF_WEG);
 	} else if (is_method("ACK") && has_body("application/sdp")) {
 		rtpengine_manage("replace-origin replace-session-connection ICE=remove");
 	} else {
@@ -217,6 +231,7 @@ route[VOM_LAN] {
 	}
 	if (is_method("INVITE")) {
 		route(MEDIEN);
+		route(RUF_OFFEN);
 	}
 	route(ZUR_ZENTRALE);
 	t_on_reply("ANTWORT");
@@ -241,14 +256,11 @@ route[REGISTER_LAN] {
 	# für die lokale Ablage im onreply (Notbetrieb)
 	$avp(lk) = $tU + "|" + $si + ":" + $sp;
 	$avp(lp) = $proto;
-	if ($ct != $null && $ct != "*") {
+	# Contact: * (alle abmelden) löscht den Eintrag des Geräts; die Gültigkeit kommt aus der Antwort der Zentrale
+	if ($ct == "*") {
+		$avp(lc) = "*";
+	} else if ($ct != $null) {
 		$avp(lc) = $(ct{nameaddr.uri});
-		# Gültigkeit aus dem Contact (Regex: tobody.params scheitert an +u.sip!…-Parametern), sonst Expires
-		if ($ct =~ ">.*;expires=[0-9]+") {
-			$avp(le) = $(ct{re.subst,/^.*>.*;expires=([0-9]+).*$/\1/});
-		} else {
-			$avp(le) = $(hdr(Expires){s.trim});
-		}
 	}
 	t_on_reply("REGISTER");
 	if (!t_relay()) {
@@ -261,14 +273,33 @@ route[REGISTER_LAN] {
 # der Nummer aus der Antwort der Zentrale (dort stehen auch Geräte an der Zentrale)
 onreply_route[REGISTER] {
 	if ($rs != 200 || $avp(lc) == $null) return;
-	if ($avp(le) == "0") {
+	if ($avp(lc) == "*") {
+		$sht(lokal=>$avp(lk)) = $null;
+		return;
+	}
+	# Von der Zentrale gewährte Gültigkeit: expires am eigenen Contact in der Antwort (dort stehen alle Kontakte der
+	# Nummer, je Kopfzeile auch mehrere mit Komma). Fehlt er (abgemeldet oder abgelaufen): Eintrag löschen.
+	$var(le) = "";
+	$var(i) = 0;
+	while ($var(i) < $hdrc(Contact) && $var(le) == "") {
+		$var(h) = $(hdr(Contact)[$var(i)]);
+		$var(n) = $(var(h){s.count,,});
+		$var(j) = 0;
+		while ($var(j) <= $var(n) && $var(le) == "") {
+			$var(c) = $(var(h){s.select,$var(j),,}{s.trim});
+			if ($(var(c){nameaddr.uri}) == $avp(lc) && $var(c) =~ ">.*;expires=[0-9]+") {
+				$var(le) = $(var(c){re.subst,/^.*>.*;expires=([0-9]+).*$/\1/});
+			}
+			$var(j) = $var(j) + 1;
+		}
+		$var(i) = $var(i) + 1;
+	}
+	if ($var(le) == "" || $var(le) == "0") {
 		$sht(lokal=>$avp(lk)) = $null;
 		return;
 	}
 	$sht(lokal=>$avp(lk)) = $avp(lc) + "|" + $avp(lp);
-	if ($avp(le) =~ "^[0-9]+$") {
-		$shtex(lokal=>$avp(lk)) = $(avp(le){s.int});
-	}
+	$shtex(lokal=>$avp(lk)) = $(var(le){s.int});
 }
 
 # Anfrage der Fritz!Box an das Kürzel im Contact der Anmeldung: mit der R-URI von Asterisk an die Zentrale
@@ -286,7 +317,10 @@ route[VON_LEITUNG] {
 		exit;
 	}
 	$var(ac) = $(var(w){s.select,2,|});
-	$ru = "sip:" + $rU + "@" + $(var(ac){uri.host}) + ":" + $(var(ac){uri.port}) + ";line=" + $(var(ac){uri.param,line});
+	$var(hp) = $(var(ac){uri.host});
+	if ($(var(ac){uri.port}) != "") $var(hp) = $var(hp) + ":" + $(var(ac){uri.port});
+	if ($(var(ac){uri.transport}) != "") $var(hp) = $var(hp) + ";transport=" + $(var(ac){uri.transport});
+	$ru = "sip:" + $rU + "@" + $var(hp) + ";line=" + $(var(ac){uri.param,line});
 	remove_hf("Route");
 	append_hf("X-CME-Leitung: $(var(w){s.select,0,|})\r\n");
 	if (is_method("INVITE|SUBSCRIBE|REFER")) {
@@ -294,6 +328,7 @@ route[VON_LEITUNG] {
 	}
 	if (is_method("INVITE")) {
 		route(MEDIEN);
+		route(RUF_OFFEN);
 	}
 	xlog("L_INFO", "$rm von Leitung $(var(w){s.select,0,|}) an die Zentrale\n");
 	route(ZUR_ZENTRALE);
@@ -328,6 +363,7 @@ route[VON_ZENTRALE] {
 	}
 	if (is_method("INVITE")) {
 		route(MEDIEN);
+		route(RUF_OFFEN);
 		xlog("L_INFO", "INVITE der Zentrale an $ru über $nh(d):$nh(p)\n");
 	}
 	t_on_reply("ANTWORT");
@@ -359,7 +395,7 @@ route[LEITUNG_REGISTER] {
 		$var(fb) = $(var(alt){s.select,1,|});   # Adresse aus der letzten Antwort der Fritz!Box
 	}
 	$sht(leitung=>$var(tok)) = $var(ln) + "|" + $var(fb) + "|" + $var(c);
-	$var(cp) = $(ct{re.subst,/^[^>]*>//});
+	route(CONTACT_PARAMS);
 	remove_hf("Contact");
 	append_hf("Contact: <sip:$(var(c){uri.user})@${LAN_IP}:5060;line=$var(tok)>$var(cp)\r\n");
 	$avp(lt) = $var(tok);
@@ -381,7 +417,7 @@ onreply_route[LEITUNG_REGISTER] {
 		$sht(leitung=>$avp(lt)) = $(var(w){s.select,0,|}) + "|" + $si + "|" + $(var(w){s.select,2,|});
 	}
 	if (is_present_hf("Contact") && $ct =~ "line=") {
-		$var(cp) = $(ct{re.subst,/^[^>]*>//});
+		route(CONTACT_PARAMS);
 		remove_hf("Contact");
 		append_hf("Contact: <$avp(lo)>$var(cp)\r\n");
 	}
@@ -393,7 +429,57 @@ onreply_route[ANTWORT] {
 	if ($Ri == "${LAN_IP}") {
 		append_hf("X-CME-Quelle: $si:$sp\r\n");
 	}
-	if (has_body("application/sdp")) {
-		rtpengine_manage("replace-origin replace-session-connection ICE=remove");
+	if (is_method("INVITE") && $rs =~ "^2") {
+		$sht(ruf=>a:$ci) = 1;
 	}
+	if (has_body("application/sdp")) {
+		if (is_method("INVITE")) $sht(ruf=>m:$ci) = 1;
+		if (isflagset(1) && is_method("INVITE")) {
+			# Angebot in der Antwort (INVITE ohne SDP): Richtung nach der Schnittstelle, auf der die Antwort ankam
+			if ($Ri == "${LAN_IP}") {
+				rtpengine_manage("replace-origin replace-session-connection ICE=remove direction=lan direction=tunnel");
+			} else {
+				rtpengine_manage("replace-origin replace-session-connection ICE=remove direction=tunnel direction=lan");
+			}
+		} else {
+			rtpengine_manage("replace-origin replace-session-connection ICE=remove");
+		}
+	}
+}
+
+# Parameter hinter der Adresse im ersten Contact ($var(cp)): mit spitzen Klammern alles nach ">", ohne alles ab dem
+# ersten ";" (ohne Klammern gehören die Parameter zur Kopfzeile)
+route[CONTACT_PARAMS] {
+	if ($ct =~ ">") {
+		$var(cp) = $(ct{re.subst,/^[^>]*>//});
+	} else if ($ct =~ ";") {
+		$var(cp) = $(ct{re.subst,/^[^;]*//});
+	} else {
+		$var(cp) = "";
+	}
+}
+
+# Erstes INVITE weitergeleitet: offenen Zweig zählen, bei negativer Endantwort failure_route[FEHLER]
+route[RUF_OFFEN] {
+	if (has_totag()) return;
+	$var(n) = $shtinc(ruf=>o:$ci);      # atomar (Zweige derselben Call-ID laufen in verschiedenen Prozessen)
+	t_on_failure("FEHLER");
+}
+
+route[RUF_WEG] {
+	$sht(ruf=>o:$ci) = $null;
+	$sht(ruf=>a:$ci) = $null;
+	$sht(ruf=>m:$ci) = $null;
+}
+
+# Zweig ohne Annahme beendet (abgelehnt, besetzt, abgebrochen, Zeitablauf): letzter offener Zweig und niemand hat
+# angenommen -> Sitzung bei rtpengine freigeben
+failure_route[FEHLER] {
+	$var(n) = $shtdec(ruf=>o:$ci);
+	if ($var(n) > 0 || $sht(ruf=>a:$ci) == 1) return;
+	if ($sht(ruf=>m:$ci) == 1) {
+		xlog("L_INFO", "niemand angenommen ($T_reply_code): Medien freigeben\n");
+		rtpengine_delete();
+	}
+	route(RUF_WEG);
 }

@@ -56,7 +56,7 @@ kamailio_pruefen() {
   done
   # Vorlage des Standort-Proxys (KAMAILIO_ROLLE=standort): LAN- und Tunneladresse an lo, Kopplung als Attrappe
   if aus=$(docker run --rm --network none --cap-add NET_ADMIN --entrypoint sh "$PROJEKT-kamailio" -c '
-      ip addr add 192.168.77.2/32 dev lo && ip addr add 10.99.0.2/32 dev lo || exit 1
+      ip addr add 192.168.77.2/24 dev lo && ip addr add 10.99.0.2/32 dev lo || exit 1
       mkdir -p /data/wg && printf "{\"wg_ip\": \"10.99.0.2\", \"zentrale_wg_ip\": \"10.99.0.1\"}" > /data/wg/standort.json
       KAMAILIO_ROLLE=standort LAN_IP=192.168.77.2 WG_DATA=/data/wg /usr/local/bin/kamailio-entrypoint check' 2>&1); then
     echo "Kamailio-Vorlage Standort-Proxy: kamailio -c ok"
@@ -74,6 +74,9 @@ weg
 trap 'exit 130' INT TERM
 dc up -d --build --quiet-pull >"$LOGS-start.log" 2>&1 || { tail -30 "$LOGS-start.log"; exit 1; }
 kamailio_pruefen || exit 1
+# Standardroute des Standorts ins LAN des Standorts (wie an einem echten Standort): Kamailio und rtpengine des Proxys
+# ermitteln ihr LAN daraus (kein LAN_IP in der Testanlage). Docker legt sie sonst über das erste Netz (anlage).
+dc exec -T standort-wg ip route replace default via "$STANDORT_NETZ.1" || { echo "Standardroute des Standorts nicht gesetzt"; exit 1; }
 # Kopplung des zweiten Standorts (bis T2 das über die Oberfläche macht): öffentlicher Schlüssel des Proxys an einrichten.py
 for _ in $(seq 30); do
   STANDORT_PUB=$(dc exec -T standort-wg cat /data/wg/public.key 2>/dev/null) && [ -n "$STANDORT_PUB" ] && break
@@ -110,6 +113,28 @@ while not antwort:
 open("/data/wg/.anfrage", "w").write(antwort or "keine Antwort")
 ' && dc exec -T standort-wg mv /data/wg/.anfrage /data/wg/anfrage
 }
+# Sitzungen in rtpengine des Standorts (Ablauf P14): offen (ng "list") sowie angelegt/freigegeben laut Protokoll
+rtp_zaehler() {
+  { dc exec -T standort-wg python3 -c '
+import re, secrets, socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(3)
+# Cookie je Abfrage neu: rtpengine beantwortet ein bekanntes Cookie aus dem Zwischenspeicher (alte Liste)
+s.sendto(secrets.token_hex(6).encode() + b" d7:command4:list5:limiti1000ee", ("127.0.0.1", 2224))
+a = s.recv(65536).decode(errors="replace")
+m = re.search(r"5:callsl(.*)e6:result", a)
+ids = []
+if m:
+    rest = m.group(1)
+    while rest[:1].isdigit():
+        laenge, _, rest = rest.partition(":")
+        ids.append(rest[:int(laenge)])
+        rest = rest[int(laenge):]
+print("offen=%d ids=%s" % (len(ids), ",".join(ids)) if "2:ok" in a else "offen=fehler")'
+    echo "angelegt=$(dc logs --no-color --no-log-prefix standort-rtpengine 2>&1 | grep -c "Creating new call")"
+    echo "freigegeben=$(dc logs --no-color --no-log-prefix standort-rtpengine 2>&1 | grep -c "Final packet stats")"
+  } | dc exec -T standort-wg sh -c 'cat >/data/wg/.rtp && mv /data/wg/.rtp /data/wg/rtp'
+}
 # Protokoll der Zentrale-Kamailio für die Abläufe (Abbruch-Push in P12) in das Volume, das der Test liest
 kamailio_log() {
   dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep -a -E "Push an|F2B|Quelle" |
@@ -142,6 +167,7 @@ if [ "${OHNE_STANDORTE:-}" ]; then STANDORT_PUB=""; fi
     PROXYNEU) dc restart standort-kamailio ;;
     KAMAILIOLOG) kamailio_log ;;
     TUNNELANFRAGE) tunnel_anfrage ;;
+    RTPZAEHLER) rtp_zaehler ;;
     *) echo "$zeile" >&3 ;;
   esac >/dev/null 2>&1 </dev/null
 done 3>&1
@@ -168,6 +194,13 @@ else
     echo "Kamailio läuft ohne Standorte (WITH_STANDORTE fehlt)"; rc=1; }
   dc logs --no-color --no-log-prefix anlage-rtpengine 2>&1 | grep -q "Standorte über" || {
     echo "rtpengine läuft ohne Schnittstelle tunnel"; rc=1; }
+  # LAN des Proxys selbst ermittelt (Schnittstelle der Standardroute, echtes Präfix), im Protokoll genannt
+  if dc logs --no-color --no-log-prefix standort-kamailio 2>&1 | grep -q "Standort-Proxy im LAN"; then
+    dc logs --no-color --no-log-prefix standort-kamailio 2>&1 | grep -qF "Standort-Proxy im LAN $STANDORT_NETZ.2 (UDP/TCP 5060), Netz $STANDORT_NETZ.0/24 (Schnittstelle der Standardroute)" || {
+      echo "Standort-Kamailio: LAN nicht aus der Standardroute"; dc logs --no-color --no-log-prefix standort-kamailio 2>&1 | grep "kamailio:" | tail -3; rc=1; }
+    dc logs --no-color --no-log-prefix standort-rtpengine 2>&1 | grep -qF "LAN $STANDORT_NETZ.2 ($STANDORT_NETZ.2/24, Schnittstelle der Standardroute)" || {
+      echo "Standort-rtpengine: LAN nicht aus der Standardroute"; rc=1; }
+  fi
 fi
 if [ "$rc" -ne 0 ]; then
   dc logs --no-color --timestamps > "$LOGS.log" 2>&1

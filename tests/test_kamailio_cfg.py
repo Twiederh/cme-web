@@ -216,8 +216,7 @@ cme = erzeugen(ANLAGE="cme", STANDORTE="1", ADRESSE_DA="1")
 assert "#!define WITH_STANDORTE" not in cme and "listen=tcp:10.99.0.1" not in cme
 assert "#!define WITH_ASTERISK" not in cme
 # server_id je Start zufällig (rtpengine-Cookie), nur ohne CME
-import re as _re
-ids = [_re.search(r"^server_id=([0-9]+)$", erzeugen(ANLAGE="asterisk", ADRESSE_DA="1"), _re.M) for _ in range(2)]
+ids = [re.search(r"^server_id=([0-9]+)$", erzeugen(ANLAGE="asterisk", ADRESSE_DA="1"), re.M) for _ in range(2)]
 assert all(ids) and ids[0].group(1) != ids[1].group(1), ids
 assert "server_id" not in cme
 # Adresse kommt nicht (wg läuft nicht): ohne Standorte starten, nicht hängen bleiben
@@ -292,7 +291,9 @@ for gesetzt in ({"WITH_ASTERISK", "WITH_STANDORTE"}, {"WITH_ASTERISK", "WITH_STA
     reg = r["route[REGISTER]"]
     assert "$sht(adr=>$(au{s.tolower})) = $var(gadr);" in reg
     assert "$sht(adr=>$(var(geraet){s.tolower})) = $var(gadr);" in r["route[FROM_APP]"]
-    assert any("X-CME-Source: \" + $var(qip)" in z for z in reg)
+    assert any("X-CME-Source: \" + $var(qsrc)" in z for z in reg)
+    # cme-web zeigt Geräte am Standort mit Port (Adresse ohne Standort), alle anderen wie bisher nur mit IP
+    assert "$var(qsrc) = $var(qip);" in reg and "if ($var(quelle) == 1) $var(qsrc) = $var(qadr);" in reg
     assert "$sht(halt=>$ci) = $var(gadr);" in r["route[WITHINDLG]"]
     assert r["onreply_route[TO_APP]"].count("$var(pc_keep) = $var(gip);") == 2
     assert not any("$si" in z and ("adr=>" in z or "halt=>" in z or "pc_keep" in z or "xo=>" in z)

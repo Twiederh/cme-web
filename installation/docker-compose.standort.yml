@@ -1,11 +1,12 @@
 # Standort-Proxy: Telefone und Fritz!Box eines Standorts erreichen die Zentrale über einen WireGuard-Tunnel.
 # Drei Dienste aus dem Image cme-kamailio bzw. cme-rtpengine, alle im Host-Netz:
 #   wg         Tunnel cme-wg zur Zentrale (wg.sh standort), Abruf der Standortdaten (standort_abruf.py)
-#   kamailio   Proxy (KAMAILIO_ROLLE=standort) auf LAN_IP UDP/TCP 5060, zur Zentrale per TCP durch den Tunnel
-#   rtpengine  Medien zwischen LAN (lan/LAN_IP) und Tunnel (tunnel/<wg_ip>)
+#   kamailio   Proxy (KAMAILIO_ROLLE=standort) auf der LAN-Adresse UDP/TCP 5060, zur Zentrale per TCP durch den Tunnel
+#   rtpengine  Medien zwischen LAN (lan) und Tunnel (tunnel/<wg_ip>)
 # Die Kopplung (standort.json: zentrale_url, token, wg_ip, zentrale_pub, zentrale_wg_ip, endpunkt, sip_domain) liegt im
 # Volume wg; sie kommt aus der Zentrale (GET /client/v1/standort/daten bzw. der Einrichtung in T2), nicht aus .env.
-# LAN_IP = Adresse dieses Rechners im LAN des Standorts (setzt die Einrichtung).
+# LAN: Kamailio und rtpengine nehmen Adresse und Netz der Schnittstelle der Standardroute (Protokoll beim Start).
+# LAN_IP in .env nur als Überschreibung für Rechner mit mehreren Netzen.
 name: cme-standort
 
 services:
@@ -32,7 +33,7 @@ services:
     cpu_shares: 2048
     environment:
       KAMAILIO_ROLLE: standort
-      LAN_IP: ${LAN_IP:?LAN_IP = Adresse dieses Rechners im LAN des Standorts}
+      LAN_IP: ${LAN_IP:-}                # leer = Schnittstelle der Standardroute
       WG_DATA: /data/wg
       TZ: Europe/Berlin
     volumes:
@@ -50,7 +51,7 @@ services:
     cpu_shares: 4096
     environment:
       RTPENGINE_ROLLE: standort
-      LAN_IP: ${LAN_IP:?LAN_IP = Adresse dieses Rechners im LAN des Standorts}
+      LAN_IP: ${LAN_IP:-}                # leer = Schnittstelle der Standardroute
       WG_DATA: /data/wg
       TZ: Europe/Berlin
     volumes:

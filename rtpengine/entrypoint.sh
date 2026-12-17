@@ -8,28 +8,37 @@ PORTS="${RTP_PORTS:-40000-40199}"
 NG_PORT="${RTPENGINE_NG_PORT:-2223}"
 LOG_LEVEL="${RTPENGINE_LOG_LEVEL:-6}"
 
-# Standort-Proxy (RTPENGINE_ROLLE=standort): Schnittstellen "lan" (LAN_IP) und "tunnel" (wg_ip aus standort.json in
-# WG_DATA); Kamailio am Standort wählt sie mit direction=lan/tunnel. Wartet auf Kopplung und Tunneladresse, beendet
-# sich, wenn sich wg_ip ändert (Docker startet neu).
+# Standort-Proxy (RTPENGINE_ROLLE=standort): Schnittstellen "lan" und "tunnel" (wg_ip aus standort.json in WG_DATA);
+# Kamailio am Standort wählt sie mit direction=lan/tunnel. LAN = Quelladresse der Standardroute wie bei Kamailio,
+# LAN_IP nur als Überschreibung. Wartet auf Kopplung, Tunneladresse und LAN, beendet sich, wenn sich wg_ip oder das LAN
+# ändern (Docker startet neu).
 if [ "${RTPENGINE_ROLLE:-}" = standort ]; then
-  : "${LAN_IP:?LAN_IP = Adresse des Proxys im LAN des Standorts setzen}"
   WG_DATA="${WG_DATA:-/data/wg}"
   IP_RE='^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$'
-  printf '%s\n' "$LAN_IP" | grep -Eq "$IP_RE" || { echo "rtpengine: LAN_IP=$LAN_IP ungültig" >&2; exit 1; }
+  if [ -n "${LAN_IP:-}" ]; then
+    printf '%s\n' "$LAN_IP" | grep -Eq "$IP_RE" || { echo "rtpengine: LAN_IP=$LAN_IP ungültig" >&2; exit 1; }
+  fi
+  # "<adresse>/<präfix>" im LAN (wie kamailio/entrypoint.sh)
+  lan() {
+    a=${LAN_IP:-$(ip -4 -o route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')}
+    [ -n "$a" ] || return 1
+    ip -o -4 addr show | awk -v a="$a" '{split($4, x, "/"); if (x[1] == a) {print $4; f = 1; exit}} END {exit !f}'
+  }
   # wg_ip aus standort.json (kein Python im Image), nichts bei fehlender Datei oder ungültiger Adresse
   wg_ip() {
     sed -n 's/.*"wg_ip": *"\([0-9.]*\)".*/\1/p' "$WG_DATA/standort.json" 2>/dev/null | head -1 | grep -E "$IP_RE" || true
   }
   da() { hostname -I 2>/dev/null | tr ' ' '\n' | grep -qx "$1"; }
   i=0
-  until W=$(wg_ip) && [ -n "$W" ] && da "$W"; do
-    [ $((i % 30)) = 0 ] && echo "rtpengine: Standort-Proxy wartet auf die Kopplung ($WG_DATA/standort.json) und den Tunnel"
+  until W=$(wg_ip) && [ -n "$W" ] && da "$W" && L=$(lan); do
+    [ $((i % 30)) = 0 ] && echo "rtpengine: Standort-Proxy wartet auf die Kopplung ($WG_DATA/standort.json), den Tunnel und das LAN"
     i=$((i + 1))
     sleep 2
   done
-  echo "rtpengine: Standort-Proxy, LAN ${LAN_IP}, Tunnel ${W}, RTP ${PORTS}, Steuerung 127.0.0.1:${NG_PORT}"
+  if [ -n "${LAN_IP:-}" ]; then HERKUNFT="aus LAN_IP"; else HERKUNFT="Schnittstelle der Standardroute"; fi
+  echo "rtpengine: Standort-Proxy, LAN ${L%/*} (${L}, ${HERKUNFT}), Tunnel ${W}, RTP ${PORTS}, Steuerung 127.0.0.1:${NG_PORT}"
   rtpengine --foreground --log-stderr --table=-1 \
-    --interface="lan/${LAN_IP}" --interface="tunnel/${W}" \
+    --interface="lan/${L%/*}" --interface="tunnel/${W}" \
     --listen-ng="127.0.0.1:${NG_PORT}" \
     --port-min="${PORTS%-*}" --port-max="${PORTS#*-}" \
     --log-level="${LOG_LEVEL}" \
@@ -40,8 +49,8 @@ if [ "${RTPENGINE_ROLLE:-}" = standort ]; then
   while kill -0 $RPID 2>/dev/null; do
     sleep 20 &
     wait $! || true
-    if [ "$(wg_ip)" != "$W" ]; then
-      echo "rtpengine: Tunneladresse geändert ($WG_DATA/standort.json) - Neustart"
+    if [ "$(wg_ip)" != "$W" ] || [ "$(lan || true)" != "$L" ]; then
+      echo "rtpengine: Tunneladresse ($WG_DATA/standort.json) oder LAN geändert - Neustart"
       kill -TERM $RPID 2>/dev/null; wait $RPID || true
       exit 1
     fi

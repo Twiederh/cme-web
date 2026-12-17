@@ -3089,7 +3089,8 @@ def p1_anmelden_ueber_proxy(lab):
     def gemeldet():
         return next((x for x in ruf("GET", "/api/sharedline")["apps"] if x["name"] == "LABs1" and x["expires"]), None)
     warten(gemeldet, "cme-web kennt die Anmeldung von LABs1 nicht", 10)
-    check(gemeldet()["ip"] == p.local_ip, f"cme-web zeigt {gemeldet()['ip']!r} statt {p.local_ip}")
+    echt = f"{p.local_ip}:{p.port}"             # .20:<port>, nicht die Adresse des Proxys
+    check(gemeldet()["ip"] == echt, f"cme-web zeigt {gemeldet()['ip']!r} statt {echt}")
 
 
 @scenario
@@ -3191,8 +3192,14 @@ def p5_fritzbox(lab):
     kanal = next((z.removeprefix("Output: ").split("!")[0] for z in anlage_befehl("core show channels concise").splitlines()
                   if z.removeprefix("Output: ").startswith(f"PJSIP/leitung-{lid}-")), "")
     check(kanal, f"kein Kanal der Leitung {lid} in Asterisk")
+    # Asterisk ordnet den Anruf am line-Parameter dem Endpunkt leitung-<id> zu, dessen Kontext von-leitung-<id> ist;
+    # LEITUNG und GERUFEN setzt nur dieser Kontext
+    ep = anlage_befehl(f"pjsip show endpoint leitung-{lid}")
+    check(re.search(rf"\bcontext\s*:\s*von-leitung-{lid}\b", ep), f"Endpunkt leitung-{lid} ohne Kontext von-leitung-{lid}")
+    leitung = ami("Getvar", Channel=kanal, Variable="LEITUNG").get("Value", "")
     gerufen = ami("Getvar", Channel=kanal, Variable="GERUFEN").get("Value", "")
-    check(gerufen == einr.FRITZ_NR, f"Kanal nicht über von-leitung-{lid} (GERUFEN={gerufen!r})")
+    check(leitung == str(lid) and gerufen == einr.FRITZ_NR,
+          f"Kanal nicht über von-leitung-{lid} (LEITUNG={leitung!r}, GERUFEN={gerufen!r})")
     check("sip:+491701234567@" in r.invite.header("from"), f"Anrufer: {r.invite.header('from')}")   # E.164 wie A-Abläufe
     r.answer()
     echo(r, "herein: ")
@@ -3294,6 +3301,79 @@ def p13_tunnel_ohne_quelle(lab):
     antwort = datei.read_text().strip()
     check(antwort.startswith("SIP/2.0 403"), f"Antwort: {antwort!r}")
     return f"ok, {antwort}"
+
+
+def rtp_standort() -> dict:
+    """Sitzungen in rtpengine des Standorts: offen (ng list), angelegt/freigegeben laut Protokoll (los.sh)"""
+    datei = STANDORT_WG / "rtp"
+    datei.unlink(missing_ok=True)
+    print("RTPZAEHLER", flush=True)
+    warten(datei.exists, "los.sh beantwortet RTPZAEHLER nicht", 15)
+    return dict(z.split("=", 1) for z in datei.read_text().split() if "=" in z)
+
+
+@scenario
+def p14_abgebrochene_anrufe(lab):
+    """36 Anrufe über den Proxy ohne Annahme (abgebrochen an beide Geräte der 41, abgelehnt mit 486, vom Standort
+    abgebrochen): rtpengine des Standorts gibt jede Sitzung frei, danach hat ein Gespräch am Standort noch Ton
+    (Portbereich der Testanlage 41000-41099 wäre sonst nach etwa 25 Anrufen voll)"""
+    s1, s2, c = lab.phone("LABs1"), lab.phone("LABs2"), lab.phone("LABc")
+    vorher = rtp_standort()
+    for i in range(12):
+        start = time.time()
+        # Zentrale ruft beide Geräte der 41 am Standort (zwei Zweige, eine Call-ID), LABc legt auf
+        d = c.call("41")
+        r1, r2 = s1.wait_incoming(), s2.wait_incoming()
+        check(r1 and r2, f"Anruf {i}: nicht beide klingeln")
+        c.cancel(d)
+        check(r1.wait_state("ended") and r2.wait_state("ended"), f"Anruf {i}: klingelt nach CANCEL weiter")
+        # LABs1 ruft LABc, LABc lehnt ab
+        d = s1.call("22")
+        r = c.wait_incoming()
+        check(r, f"Anruf {i}: LABc klingelt nicht")
+        r.reject(486, "Besetzt")
+        check(d.wait_state("ended"), f"Anruf {i}: LABs1 bekommt die Ablehnung nicht ({d.state})")
+        # LABs1 ruft LABc und legt vor dem Annehmen auf
+        d = s1.call("22")
+        r = c.wait_incoming()
+        check(r, f"Anruf {i}: LABc klingelt nicht (zweiter)")
+        s1.cancel(d)
+        check(r.wait_state("ended"), f"Anruf {i}: LABc klingelt nach CANCEL weiter")
+        time.sleep(max(0.0, start + 2.5 - time.time()))   # delete-delay 5 s: höchstens 6 Anrufe gleichzeitig belegt
+    time.sleep(7)
+    nachher = rtp_standort()
+    check(nachher["offen"] == "0", f"rtpengine des Standorts hält noch {nachher['offen']} Sitzungen: {nachher.get('ids')}")
+    # Freigegeben kann mehr sein: Sitzungen früherer Abläufe, die beim Start noch auf das Löschen warteten (5 s)
+    angelegt = int(nachher["angelegt"]) - int(vorher["angelegt"])
+    freigegeben = int(nachher["freigegeben"]) - int(vorher["freigegeben"])
+    check(angelegt >= 36 and freigegeben >= angelegt, f"angelegt {angelegt}, freigegeben {freigegeben}")
+    # Zwei Zweige einer Call-ID: LABs1 lehnt ab, LABs2 klingelt weiter und nimmt an - die Sitzung bleibt
+    d = c.call("41")
+    r1, r2 = s1.wait_incoming(), s2.wait_incoming()
+    check(r1 and r2, "nicht beide klingeln")
+    r1.reject(486, "Besetzt")
+    time.sleep(1)
+    check(r2.state == "ringing", f"LABs2 nach Ablehnung durch LABs1: {r2.state}")
+    r2.answer()
+    check(d.wait_state("up"), f"nicht verbunden ({d.state}, {d.status})")
+    hoeren_sich(d, r2, "LABs2 nach Ablehnung durch LABs1: ")
+    proxy_von(r2, "LABs2")
+    d.hangup()
+    check(r2.wait_state("ended"), "LABs2 spricht nach dem Auflegen weiter")
+    d1, d2 = connect(c, s1)
+    hoeren_sich(d1, d2, "nach 36 Abbrüchen: ")
+    proxy_von(d2, "LABs1")
+    d1.hangup()
+    check(d2.wait_state("ended"), "LABs1 spricht nach dem Auflegen weiter")
+    # vom Standort hinaus (erst 407 von der Zentrale, dann mit Kennwort), angenommen, aufgelegt
+    d1, d2 = connect(s1, c)
+    hoeren_sich(d1, d2, "LABs1 ruft an: ")
+    d1.hangup()
+    check(d2.wait_state("ended"), "LABc spricht nach dem Auflegen weiter")
+    time.sleep(7)
+    zuletzt = rtp_standort()
+    check(zuletzt["offen"] == "0", f"nach den Gesprächen hält rtpengine des Standorts {zuletzt['offen']} Sitzungen")
+    return f"ok, {angelegt} angelegt, {freigegeben} freigegeben, offen {zuletzt['offen']}"
 
 
 def anrufen(number: str, dauer: float = 600) -> None:

@@ -264,6 +264,9 @@ for d, s in st["services"].items():
 check(st["services"]["wg"]["entrypoint"] == ["/usr/local/bin/wg.sh", "standort"], "Standort wg: wg.sh standort")
 check(st["services"]["kamailio"]["environment"]["KAMAILIO_ROLLE"] == "standort", "Standort kamailio: Rolle standort")
 check(st["services"]["rtpengine"]["environment"]["RTPENGINE_ROLLE"] == "standort", "Standort rtpengine: Rolle standort")
+# LAN_IP nur als Überschreibung: ohne .env leer, dann ermitteln Kamailio und rtpengine das LAN selbst
+check(all(st["services"][d]["environment"]["LAN_IP"] == "${LAN_IP:-}" for d in ("kamailio", "rtpengine")),
+      "Standort: LAN_IP nicht Pflicht")
 check(all(k in ("KAMAILIO_ROLLE", "RTPENGINE_ROLLE", "LAN_IP", "WG_DATA", "TZ")
           for s in st["services"].values() for k in s["environment"]), "Standort: keine weiteren Einstellungen über .env")
 print("alle Prüfungen bestanden")

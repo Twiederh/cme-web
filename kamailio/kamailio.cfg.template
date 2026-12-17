@@ -612,8 +612,13 @@ route[REGISTER] {
 	$uac_req(furi) = "sip:kamailio@${HOST_IP}";
 	$uac_req(turi) = "sip:cme-web@${HOST_IP}";
 #!ifdef WITH_ASTERISK
+	$var(qsrc) = $var(qip);
+#!ifdef WITH_STANDORTE
+	# hinter einem Standort-Proxy: Adresse des Geräts mit Port (die IP allein ist an mehreren Standorten gleich)
+	if ($var(quelle) == 1) $var(qsrc) = $var(qadr);
+#!endif
 	$uac_req(hdrs) = "Event: x-cme-app\r\nX-CME-Device: " + $au + "\r\nX-CME-Number: " + $tU
-		+ "\r\nX-CME-Expires: " + $var(exp) + "\r\nX-CME-Source: " + $var(qip) + "\r\nX-CME-UA: " + $ua + "\r\n";
+		+ "\r\nX-CME-Expires: " + $var(exp) + "\r\nX-CME-Source: " + $var(qsrc) + "\r\nX-CME-UA: " + $ua + "\r\n";
 #!ifdef WITH_STANDORTE
 	if ($var(tunnel) == 1) {
 		$uac_req(hdrs) = $uac_req(hdrs) + "X-CME-Standort: " + $var(standort) + "\r\n";
