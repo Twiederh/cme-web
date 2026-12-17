@@ -19,6 +19,7 @@ Die Prüflogik (evaluate, fix_lines) ist ohne Flask testbar (tests/test_setupsta
 from __future__ import annotations
 
 import ipaddress
+import logging
 import os
 import re
 import threading
@@ -579,7 +580,12 @@ def standort_zeile(zeile, st: dict, jetzt: float) -> None:
     import standort_status
     kopf = ("standort_%s" % st["id"], "Standorte", f"Standort {st['name']}")
     kein_notruf = "" if st.get("notruf") else " Bei Internetausfall kein Notruf: keine Notrufleitung am Standort."
-    if st["tunnel"] == "unbekannt":
+    if st["tunnel"] == "fehler":
+        if st["id"] == 0:
+            zeile("standorte", "Standorte", "Standorte", BAD, "Zustand nicht lesbar.", tab="einstellungen")
+        else:
+            zeile(*kopf, BAD, "Zustand nicht lesbar (Einzelheiten im Protokoll von cme-web).", tab="einstellungen")
+    elif st["tunnel"] == "unbekannt":
         zeile(*kopf, BAD, "Dienst wg meldet keinen Stand." + kein_notruf, tab="einstellungen")
     elif st["tunnel"] == "weg":
         seit = st.get("seit")
@@ -793,12 +799,17 @@ def register_anlage(app, an, cfgdir: Path) -> None:
         return wache.zustand()
 
     def standorte_status() -> list[dict]:
-        """Zustand der Standort-Proxys; Fehler beim Sammeln dürfen die Statusseite nicht stören"""
+        """Zustand der Standort-Proxys. Scheitert das Sammeln, zeigt jeder Proxy eine BAD-Zeile (nie stilles Fehlen)."""
         import standort_status
         try:
             zeilen = standort_status.zustand(an, data, time.time())
         except Exception:  # noqa: BLE001
-            return []
+            logging.getLogger("setupstatus").exception("Zustand der Standort-Proxys nicht lesbar")
+            try:
+                orte = [s for s in an.daten().standorte if s.get("proxy")]
+            except Exception:  # noqa: BLE001
+                return [{"id": 0, "name": "", "tunnel": "fehler", "notruf": True}]
+            return [{"id": s["id"], "name": s.get("name", ""), "tunnel": "fehler", "notruf": True} for s in orte]
         wache = app.config.get("STANDORT_WACHE")
         for z in zeilen:
             z["seit"] = wache.ausfall_seit(z["id"]) if wache else None

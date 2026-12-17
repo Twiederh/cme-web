@@ -173,6 +173,10 @@ if not ohne_flask:
     check(x["state"] == "bad" and "Dienst wg meldet keinen Stand." in x["detail"] and "Tunnel steht" not in x["detail"], "wg unbekannt -> BAD, nie „Tunnel steht“")
     check(sz(abruf="nie", zuletzt=None)["state"] == "warn", "Tunnel ok, nie abgerufen -> WARN")
     check("Geräte unbekannt" in sz(geraete=None)["detail"], "Geräte unbekannt")
+    x = sz(tunnel="fehler")
+    check(x["state"] == "bad" and "nicht lesbar" in x["detail"], "Sammeln gescheitert -> BAD je Standort")
+    x = ea(standorte_status=[{"id": 0, "name": "", "tunnel": "fehler", "notruf": True}], jetzt=J)["standorte"]
+    check(x["state"] == "bad" and x["detail"] == "Zustand nicht lesbar.", "Liste nicht lesbar -> eine BAD-Zeile")
     x = ea(abgeschlossen=False)["einrichtung"]
     check(x["state"] == "info" and x["link"] == "/einrichtung", "Einrichtung offen -> INFO mit Link")
     check("link" not in r["einrichtung"], "kein Link, wenn abgeschlossen")

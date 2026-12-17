@@ -1,0 +1,80 @@
+{
+ "jsonrpc": "2.0",
+ "result": {
+  "Domains": [
+   {
+    "Domain": {
+     "Domain": "location",
+     "Size": 1024,
+     "AoRs": [
+      {
+       "Info": {
+        "AoR": "41",
+        "HashID": 12990,
+        "Contacts": [
+         {
+          "Contact": {
+           "Address": "sip:41@172.30.89.20:54209",
+           "Expires": 581,
+           "Q": -1,
+           "Call-ID": "e0bb5b47525f1a52",
+           "CSeq": 3,
+           "User-Agent": "versuch-telefon",
+           "Received": "sip:172.30.89.20:54209",
+           "Path": "<sip:10.99.0.2;transport=tcp;lr;received=sip:172.30.89.20:54209>",
+           "State": "CS_SYNC",
+           "Flags": 0,
+           "CFlags": 0,
+           "Socket": "tcp:10.99.0.1:5060",
+           "Methods": 4294967295,
+           "Ruid": "uloc-3f26e60d-6b24052a-6c-1",
+           "Instance": "[not set]",
+           "Reg-Id": 0,
+           "Server-Id": 1059513869,
+           "Tcpconn-Id": 1,
+           "Keepalive": 0,
+           "Last-Keepalive": 1797522752,
+           "KA-Roundtrip": 0,
+           "Last-Modified": 1797522752
+          }
+         },
+         {
+          "Contact": {
+           "Address": "sip:41@172.30.89.20:36617",
+           "Expires": 581,
+           "Q": -1,
+           "Call-ID": "b79fadf530110925",
+           "CSeq": 2,
+           "User-Agent": "versuch-telefon",
+           "Received": "sip:172.30.89.20:36617",
+           "Path": "<sip:10.99.0.2;transport=tcp;lr;received=sip:172.30.89.20:36617>",
+           "State": "CS_SYNC",
+           "Flags": 0,
+           "CFlags": 0,
+           "Socket": "tcp:10.99.0.1:5060",
+           "Methods": 4294967295,
+           "Ruid": "uloc-3f26e60d-6b24052a-6c-3",
+           "Instance": "[not set]",
+           "Reg-Id": 0,
+           "Server-Id": 1059513869,
+           "Tcpconn-Id": 1,
+           "Keepalive": 0,
+           "Last-Keepalive": 1797522752,
+           "KA-Roundtrip": 0,
+           "Last-Modified": 1797522752
+          }
+         }
+        ]
+       }
+      }
+     ],
+     "Stats": {
+      "Records": 1,
+      "Max-Slots": 1
+     }
+    }
+   }
+  ]
+ },
+ "id": 1
+}

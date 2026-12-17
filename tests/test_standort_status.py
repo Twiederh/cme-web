@@ -43,6 +43,9 @@ dump = {"Domains": [{"Domain": {"Info": {"Domain": "location"}, "AoRs": [
     {"Info": {"AoR": "22", "Contacts": [kontakt(None), kontakt("<sip:10.99.0.3;lr>")]}}]}}]}
 check(S.geraete_je_proxy(dump, {"10.99.0.2": 2}) == {2: 2}, "zwei Kontakte über 10.99.0.2")
 check(S.geraete_je_proxy(dump, {"10.99.0.2": 2, "10.99.0.3": 3}) == {2: 2, 3: 1}, "zwei Proxys")
+echt = json.loads((Path(__file__).parent / "daten" / "kamailio-ul-dump.json").read_text())["result"]   # echte Antwort von ul.dump (Testanlage, 17.12.)
+check(S.geraete_je_proxy(echt, {"10.99.0.2": 2}) == {2: 2}, "echte ul.dump-Antwort: zwei Kontakte über 10.99.0.2")
+check(S.geraete_je_proxy(echt, {"10.99.0.3": 3}) == {}, "echte ul.dump-Antwort: anderer Proxy -> keine")
 check(S.geraete_je_proxy("quatsch", {"10.99.0.2": 2}) == {} and S.geraete_je_proxy(None, {"a": 1}) == {}, "unlesbar -> {}")
 check(S.geraete_je_proxy({"Path": 5}, {"a": 1}) == {}, "Path kein Text -> übergangen")
 
