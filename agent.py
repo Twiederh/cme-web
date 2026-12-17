@@ -1232,7 +1232,9 @@ class Agent:
         dienste = self._dienste_ohne_agent(env)
         betroffen = [d for d in dict.fromkeys(x for k in werte for x in UMGEBUNG_DIENSTE.get(k, ())) if d in dienste]
         self._schritt(aid, "Dienste neu: " + ", ".join(betroffen))
-        rc, out = self.docker(self.compose("up", "-d", *dienste))
+        # nur die betroffenen Dienste, ohne Abhängigkeiten: Ein volles up -d erzeugte direkt nach install.sh die ganze
+        # Anlage neu (Compose des Hosts und des Agenten berechnen den Konfig-Hash verschieden), Asterisk eingeschlossen
+        rc, out = self.docker(self.compose("up", "-d", "--no-deps", *betroffen)) if betroffen else (0, "")
         grund = f"Start fehlgeschlagen: {_ende(out, 300)}" if rc != 0 else ""
         if not grund and not self._gesund_warten(aid):
             grund = "cme-web meldet sich nicht"
@@ -1242,7 +1244,7 @@ class Agent:
             return
         self._schritt(aid, "Zurücknehmen")
         _atomar_schreiben(self.env_datei, alt, 0o600)
-        rc2, out2 = self.docker(self.compose("up", "-d", *self._dienste_ohne_agent(env_lesen(self.env_datei))))
+        rc2, out2 = self.docker(self.compose("up", "-d", "--no-deps", *betroffen)) if betroffen else (0, "")
         nach = "" if rc2 == 0 else f" Neustart mit den alten Werten fehlgeschlagen: {_ende(out2, 200)}"
         raise Fehler(f"{grund}. Änderung zurückgenommen.{nach}")
 
