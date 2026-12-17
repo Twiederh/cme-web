@@ -237,4 +237,114 @@ check(m.startswith("NOTIFY sip:21@anlage.test SIP/2.0") and "Event: service-cont
 check(ag.neustart("TEL") is False, "Agent.neustart: 480 -> False")
 check(ag.neustart("unbekannt") is False, "Agent.neustart: unbekanntes Gerät -> False")
 t.join(2)
+
+# --- Hochladen (Task 6) ---
+import struct
+import zipfile
+MB = 1024 * 1024
+
+
+def zipbytes(eintraege, symlinks=()):
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w") as z:
+        for n, inhalt in eintraege:
+            z.writestr(n, inhalt)
+        for n, ziel in symlinks:
+            zi = zipfile.ZipInfo(n)
+            zi.external_attr = (0o120777 << 16)
+            z.writestr(zi, ziel)
+    return b.getvalue()
+
+
+def hoch(name, daten):
+    with contextlib.redirect_stdout(log):
+        r = c.post("/api/cisco/dateien", data={"datei": (io.BytesIO(daten), name)}, content_type="multipart/form-data")
+    return r.status_code, r.get_json()
+
+
+def alle_dateien():
+    return sorted(str(p.relative_to(CD)) for p in CD.rglob("*") if p.is_file())
+
+
+s, j = api("get", "/api/cisco")
+check(s == 200 and j["modul_an"] is True and j["firmware"] == {"8845": None, "6901": None, "ata": None}
+      and j["klingeltoene"] == 0 and j["hintergruende"] == 0, f"GET /api/cisco leer {j}")
+api("post", "/api/phoneapp/mobiles", json={"name": "LAB8845", "dn": "22", "art": "telefon",
+                                             "cisco": {"modell": "8845", "mac": "009E1EAC45AF"}})
+api("post", "/api/phoneapp/mobiles", json={"name": "LAB6901c", "dn": "21", "art": "telefon",
+                                             "cisco": {"modell": "6901", "mac": "E840400D4BEE"}})
+api("post", "/api/phoneapp/mobiles", json={"name": "LABata", "dn": "21", "art": "telefon",
+                                             "cisco": {"modell": "ata", "mac": "112233445566"}})
+d8845 = CD / "SEP009E1EAC45AF.cnf.xml"
+t0 = d8845.read_text()
+check("sip8845" not in t0 and "sip88xx" not in t0, "ohne Firmware: loadInformation leer")
+
+vorher = alle_dateien()
+for bez, z in (("../x.raw", zipbytes([("../x.raw", "a")])), ("absolut", zipbytes([("/etc/x.raw", "a")])),
+               ("Symlink", zipbytes([("ok.raw", "a")], symlinks=[("link.raw", "/etc/passwd")])),
+               ("x.sh", zipbytes([("ok.raw", "a"), ("x.sh", "echo")])), ("gesehen/", zipbytes([("gesehen/AABBCCDDEEFF.json", "{}")])),
+               ("Konfig", zipbytes([("SEPAABBCCDDEEFF.cnf.xml", "x")])), ("dialplan", zipbytes([("dialplan.xml", "x")]))):
+    s, j = hoch("t.zip", z)
+    check(s == 400 and j["error"].startswith("Unzulässige Datei im ZIP: "), f"ZIP {bez} abgelehnt: {j}")
+    check(alle_dateien() == vorher, f"nichts geschrieben ({bez})")
+s, j = hoch("../x.raw", b"a")
+check(s == 400 and "Unzulässige Datei" in j["error"], f"Einzeldatei mit Pfad abgelehnt {j}")
+s, j = hoch("x.sh", b"a")
+check(s == 400, "Einzeldatei x.sh abgelehnt")
+check(alle_dateien() == vorher, "nichts geschrieben (einzeln)")
+
+# gemeldete Größe über 300 MB: ohne Entpacken abgelehnt
+b = io.BytesIO()
+with zipfile.ZipFile(b, "w") as z:
+    for i in range(2):
+        z.writestr(f"g{i}.raw", "a")
+roh = bytearray(b.getvalue())
+pos = 0
+while True:
+    pos = roh.find(b"PK\x01\x02", pos)
+    if pos < 0:
+        break
+    roh[pos + 24:pos + 28] = struct.pack("<I", 200 * MB)
+    pos += 4
+s, j = hoch("gross.zip", bytes(roh))
+check(s == 400 and "300 MB" in j["error"], f"ZIP über 300 MB abgelehnt: {j}")
+check(alle_dateien() == vorher, "nichts geschrieben (zu groß)")
+s, j = hoch("kaputt.zip", b"kein zip")
+check(s == 400, "kaputtes ZIP abgelehnt")
+
+# Firmware-Bündel
+s, j = hoch("fw.zip", zipbytes([("sip8845_65.14-4-1-0401-1.loads", "L"), ("sip8845_65.14-4-1-0401-1.zz.sgn", "S")]))
+check(s == 200 and j["firmware"]["8845"] == "sip8845_65.14-4-1-0401-1", f"Firmware erkannt {j}")
+check((CD / "sip8845_65.14-4-1-0401-1.loads").exists() and (CD / "sip8845_65.14-4-1-0401-1.zz.sgn").exists(), "Firmware-Dateien da")
+check("sip8845_65.14-4-1-0401-1" in d8845.read_text(), "Telefondatei des 8845 nennt sie")
+check("sip8845" not in (CD / "SEPE840400D4BEE.cnf.xml").read_text(), "die des 6901 nicht")
+s, j = api("get", "/api/cisco")
+check(j["firmware"] == {"8845": "sip8845_65.14-4-1-0401-1", "6901": None, "ata": None}, f"Liste zeigt Firmware {j}")
+
+# Töne und Hintergründe unter denselben Pfaden
+s, j = hoch("ton.zip", zipbytes([("CTU24.raw", "r"), ("RingList.xml", "<x/>"), ("Desktops/800x480x24/List.xml", "<x/>"),
+                                 ("Desktops/800x480x24/Blau.png", "p"), ("Desktops/800x480x24/Blau-tn.png", "p")]))
+check(s == 200 and j["klingeltoene"] == 1 and j["hintergruende"] == 1, f"Zähler {j}")
+check((CD / "CTU24.raw").read_bytes() == b"r" and (CD / "RingList.xml").exists()
+      and (CD / "Desktops/800x480x24/List.xml").exists(), "Pfade unverändert")
+check(oct((CD / "CTU24.raw").stat().st_mode)[-3:] == "644", "Datei 0644")
+s, j = hoch("Zwei.raw", b"z")
+check(s == 200 and j["klingeltoene"] == 2, "Einzeldatei, Zähler 2")
+s, j = hoch("sip6901.12-1-1.loads", b"L")
+check(s == 200 and j["firmware"]["6901"] == "sip6901.12-1-1" and "sip6901.12-1-1" in (CD / "SEPE840400D4BEE.cnf.xml").read_text(), "6901 aus Einzeldatei")
+s, j = hoch("ata192.11-0-1.loads", b"L")
+check(j["firmware"]["ata"] == "ata192.11-0-1", "ata aus Namen")
+
+# Entfernen
+s, j = api("delete", "/api/cisco/firmware/8845")
+check(s == 200 and j["firmware"]["8845"] is None, f"Firmware entfernt {j}")
+check("sip8845" not in d8845.read_text(), "loadInformation wieder leer")
+check(not (CD / "sip8845_65.14-4-1-0401-1.loads").exists(), "Firmware-Datei weg")
+s, j = api("delete", "/api/cisco/firmware/9999")
+check(s == 400, "unbekanntes Modell beim Entfernen")
+
+# Liste der Anschlüsse nennt Cisco-Angaben, nie Kennwort
+s, j = api("get", "/api/anlage")
+gs = [g for a in j["anschluesse"] for g in a["geraete"]]
+check(any(g.get("cisco", {}).get("modell") == "6901" for g in gs) and "password" not in json.dumps(gs) and pw not in json.dumps(gs), "geraete mit cisco-Angabe")
 print("alle Prüfungen bestanden")

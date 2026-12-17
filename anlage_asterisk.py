@@ -347,7 +347,8 @@ class AsteriskAnlage:
         return {"hinweis_ruf": self.db.get("cme-anlage", {}).get("hinweis_ruf", True) is not False}
 
     def geraete(self, nummer: str) -> list[dict]:
-        return [{"name": k, "art": v.get("art", "app")}
+        return [{"name": k, "art": v.get("art", "app"),
+                 **({"cisco": {x: v["cisco"][x] for x in ("modell", "mac", "port") if x in v["cisco"]}} if v.get("cisco") else {})}
                 for k, v in sorted(self.db.get("cme-phoneapp-mobile", {}).items()) if v.get("number") == nummer]
 
     def telefone(self) -> dict[str, str]:
