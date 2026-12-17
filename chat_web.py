@@ -1,7 +1,10 @@
 """Chat intern, Schnittstellen: App-Seite (/client/v1/chat…), Verwaltung (/api/chat), Ereignis, Push, Aufbewahrung.
 
 Der Kern steht in chat.py. Der Text einer Nachricht kommt nie in ein Protokoll, nie in den Ereignispuffer des
-Long-Polls und nie in eine Fehlermeldung. Protokoll nur: `Chat: <von> -> <an> (<n> Zeichen)`."""
+Long-Polls und nie in eine Fehlermeldung. Protokoll nur: `Chat: <von> -> <an> (<n> Zeichen)`.
+
+Nummern gelten überall normalisiert (`praesenz.normal`, letzte 8 Ziffern): in den Nachrichten, in `namen`, in
+`ziele[].nummer` und im Feld `ich` (eigene Nummer); die Apps vergleichen nur diese Form."""
 import threading
 import time
 from collections import deque
@@ -20,6 +23,7 @@ BESETZT = ("klingelt", "spricht", "gehalten")
 STANDARD_TAGE = 90
 AUFRAEUMEN_PAUSE = 3600
 AUS_TEXT = "Das Modul Chat ist ausgeschaltet."
+SQL_MAX = 2 ** 63 - 1   # größere Werte für seit/bis lehnt SQLite mit OverflowError ab
 
 
 def _fehler(text: str, status: int = 400):
@@ -134,12 +138,14 @@ def register(app, db, cfgdir: Path, data: Path, notify_event, queue_push, mobile
             seit = int(request.args.get("seit", "0"))
         except ValueError:
             raise chat.ChatFehler("seit ungültig.")
+        if seit > SQL_MAX:
+            raise chat.ChatFehler("seit ungültig.")
         a = c.abholen(ext, max(seit, 0))
         if a["zugestellt_an"]:
             ereignis(a["zugestellt_an"])
         namen = anschluesse()
         vor = {n for m in a["nachrichten"] for n in (m["von"], m["an"])}
-        return jsonify(ok=True, stand=a["stand"], nachrichten=a["nachrichten"], mehr=a["mehr"],
+        return jsonify(ok=True, ich=ext, stand=a["stand"], nachrichten=a["nachrichten"], mehr=a["mehr"],
                        namen={n: namen[n] for n in sorted(vor) if n in namen})
 
     @app.post("/client/v1/chat")
@@ -178,7 +184,7 @@ def register(app, db, cfgdir: Path, data: Path, notify_event, queue_push, mobile
             push(ext, m)
         except Exception as e:  # noqa: BLE001 - die Nachricht ist gespeichert, ein erneutes Senden gäbe ein Duplikat
             print(f"Chat: Push an {an} gescheitert: {type(e).__name__}", flush=True)
-        return jsonify(ok=True, nachricht=m)
+        return jsonify(ok=True, ich=ext, nachricht=m)
 
     @app.post("/client/v1/chat/gelesen")
     def chat_gelesen():
@@ -192,6 +198,8 @@ def register(app, db, cfgdir: Path, data: Path, notify_event, queue_push, mobile
         bis = d.get("bis")
         if not mit or isinstance(bis, bool) or not isinstance(bis, int):
             raise chat.ChatFehler("mit und bis fehlen.")
+        if not -SQL_MAX <= bis <= SQL_MAX:
+            raise chat.ChatFehler("bis ungültig.")
         geaendert = c.gelesen(ext, mit, bis)
         if geaendert:
             ereignis(geaendert + [ext])
@@ -202,7 +210,9 @@ def register(app, db, cfgdir: Path, data: Path, notify_event, queue_push, mobile
         if (r := aus_antwort()):
             return r
         ext = ext_arg()
-        ziele = [{"nummer": str(n.get("number")), "name": str(n.get("name") or "")}
+        # nummer = Kennung wie in den Nachrichten (letzte 8 Ziffern), anzeige = Rufnummer der Anlage zum Anzeigen
+        ziele = [{"nummer": praesenz.normal(n.get("number")), "anzeige": str(n.get("number")),
+                  "name": str(n.get("name") or "")}
                  for n in app.config["ANLAGE"].numbers()
                  if praesenz.normal(n.get("number")) not in ("", ext) and app_geraete(n.get("number"))]
         return jsonify(ok=True, ziele=sorted(ziele, key=lambda z: z["nummer"]))

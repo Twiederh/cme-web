@@ -563,6 +563,17 @@ Die Apps holen sich ihre Einstellungen über `/client/v1/…` (Anmeldung mit dem
 und schalten darüber auch die Gesprächsaufzeichnung ein und aus.
 Anleitung: [softphone/README.md](softphone/README.md).
 
+### Chat intern
+
+Die Apps (iOS, Mac, Windows) schreiben sich kurze Texte zwischen internen Anschlüssen (nur Text,
+höchstens 2000 Zeichen, mit Status gesendet, zugestellt, gelesen). Nachrichten gehören zur Nummer,
+nicht zum Gerät. Empfänger braucht ein App-Gerät. Im Gespräch gibt es keinen Ton. Verwaltung:
+Karte **Chat** (Tab Anlage ohne CME, Tab Softphone mit CME) mit der Aufbewahrung (Standard 90
+Tage, 1 bis 3650); ohne CME lässt sich der Chat im Tab Module ausschalten (Daten bleiben). Die
+Nachrichten liegen in der Datei `cme-chat.db` im Konfigurationsordner. Der Text steht nie im
+Protokoll. Mitteilungen auf dem iPhone zeigen den Text nur mit eigenem APNs-Schlüssel; über den
+zentralen Push-Dienst steht dort nur „Neue Nachricht“. Höchstens 30 Nachrichten je Minute je Gerät.
+
 ### Jitsi-Konferenzen über Jigasi (Tab Jitsi)
 
 Jigasi (das SIP-Gateway von Jitsi Meet) hängt an Kamailio, nicht direkt an der CME:

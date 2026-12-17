@@ -237,8 +237,17 @@ Regel „jede Einstellung in der Oberfläche“: `STANDORTE` und `WG_NETZ` laufe
 
 - Nebenbefund (auch in main, nicht Teil von T1): Bei Anrufen von draußen (`FROM_EXT`, `rtpengine_offer` in der
   Anfrage) schickt `onreply_route[MANAGE]` beim 200 ein zweites `offer` statt `answer` an rtpengine
-  (`rtpengine_manage()` ohne Parameter). Der Ton läuft trotzdem (D1–D9 grün). Prüfen, ob dort ausdrücklich
-  `rtpengine_answer` hingehört und ob das mit dem sporadischen D9 zusammenhängt.
+  (`rtpengine_manage()` ohne Parameter). Der Ton läuft trotzdem (D1–D10 grün). Prüfen, ob dort ausdrücklich
+  `rtpengine_answer` hingehört. Mit dem sporadischen D9 hängt es nicht zusammen (siehe unten).
+- Sporadisches D9 (17.12. behoben, nur Testattrappe): Asterisk der Anlage schickt nach dem Annehmen das erste
+  RTP-Paket mit eigener SSRC und Folgenummer, danach kommen die Pakete des Geräts. Traf dieses Paket bei der
+  Gegenstelle ein, bevor deren Brücke stand (Dial wartet noch), lieferte die Umrechnung alaw → slin an ihrem Kanal
+  (der Local-Kanal des Originate sprach slin) nach dem SSRC-Wechsel nur Null-Frames; Echo bekam nichts, schickte
+  nichts (Receive 150, Transmit 0). Belegt mit Frame-Dump (`Control SRCCHANGE`, dann nur `Null Frame`) und einer
+  erzwungenen Nachstellung (Paket fremd plus 0,3 s Vorlauf: ohne Abhilfe 2/2 rot, mit 3/3 grün). Abhilfe:
+  Originate der Gegenstelle mit `Codecs: alaw` (keine Umrechnung). Neuer Ablauf D10 stellt den Fall gezielt nach.
+  Nicht geklärt ist, welche Bedingung in Asterisk 20.6 die Frames verwirft. Ob ein echter Asterisk, der Anrufe der
+  Anlage über eine Umrechnung annimmt, ebenso stumm bleiben kann, ist ungeprüft (Anlage und Kamailio unverändert).
 - T2: Kopplung über die Oberfläche (Karte „Standorte“, Kopplungscode, `install.sh --standort`), `STANDORTE` beim
   ersten Koppeln selbst einschalten (der Schalter steht seit dem Merge in der Karte), Statusseite je Standort, Mail
   bei Ausfall, eigenes Image `cme-wg` (braucht Workflow-Änderung).

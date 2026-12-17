@@ -156,13 +156,79 @@ int main()
 	// Namen und Nummernwechsel
 	{
 		Modell m; m.SetzeNummer("22");
-		m.SetzeZiele({ { "21", "Anna" }, { "23", "" } });
+		m.SetzeZiele({ { "21", "Anna", "" }, { "23", "", "" } });
 		CHECK(m.Name("21") == "Anna" && m.Name("23").empty() && m.Name("99").empty());
 		m.Gesendet(N(1, "21", "22"));
 		m.SetzeNummer("22");
 		CHECK(m.Verlauf("21").size() == 1);                   // gleiche Nummer: nichts verloren
 		m.SetzeNummer("30");
 		CHECK(m.Verlauf("21").empty() && m.stand() == -1 && m.ziele().empty());
+	}
+
+	// Nummern wie praesenz.normal: nur Ziffern, letzte 8
+	CHECK(Normal("+4961874191283") == "74191283");
+	CHECK(Normal("0049 6187 4191284") == "74191284");
+	CHECK(Normal("21") == "21" && Normal("") == "" && Normal("**21") == "21");
+
+	// Lange Nummern (CME: eigene Nummer ist die volle DN, der Server liefert die letzten 8 Ziffern)
+	{
+		Modell m; m.SetzeNummer("+4961874191283");
+		CHECK(m.nummer() == "74191283");
+		Seite sp;
+		CHECK(ParseSeite("{\"ok\":true,\"ich\":\"74191283\",\"stand\":4,\"mehr\":false,\"namen\":{\"74191284\":\"Bert\"},"
+		                 "\"nachrichten\":[{\"id\":1,\"von\":\"74191284\",\"an\":\"74191283\",\"text\":\"a\",\"zeit\":1},"
+		                 "{\"id\":2,\"von\":\"74191283\",\"an\":\"74191284\",\"text\":\"b\",\"zeit\":2},"
+		                 "{\"id\":3,\"von\":\"74191284\",\"an\":\"74191283\",\"text\":\"c\",\"zeit\":3}]}", sp));
+		CHECK(sp.ich == "74191283");
+		std::vector<Nachricht> neu;
+		m.Uebernehmen(sp, true, neu);
+		CHECK(m.nummer() == "74191283");
+		auto u = m.Unterhaltungen();
+		CHECK(u.size() == 1 && u[0].nummer == "74191284" && u[0].ungelesen == 2 && u[0].anzeige() == "Bert");   // nicht mit sich selbst
+		CHECK(m.UngelesenGesamt() == 2);
+		CHECK(m.Verlauf("0049 6187 4191284").size() == 3 && m.Verlauf("+4961874191284").size() == 3);
+		CHECK(m.OffenBis("+4961874191284") == 3);
+		m.GelesenBestaetigt("+4961874191284", 3);
+		CHECK(m.UngelesenGesamt() == 0 && m.OffenBis("74191284") == 0);
+		CHECK(m.Name("+4961874191284") == "Bert");
+		m.SetzeNummer("004961874191283");                                    // gleiche Nummer anders geschrieben
+		CHECK(m.Verlauf("74191284").size() == 3);
+		// Neue Nachricht von der eigenen Nummer zählt nicht als neu
+		Seite s2; s2.stand = 5; s2.nachrichten = { N(4, "74191283", "74191284"), N(5, "74191284", "74191283") };
+		m.Uebernehmen(s2, false, neu);
+		CHECK(neu.size() == 1 && neu[0].id == 5);
+		// Ziele: Kennung normalisiert, Rufnummer zum Anzeigen
+		std::vector<Ziel> z;
+		CHECK(ParseZiele("{\"ziele\":[{\"nummer\":\"74191285\",\"anzeige\":\"+4961874191285\",\"name\":\"\"},"
+		                 "{\"nummer\":\"+4961874191286\",\"name\":\"Dora\"}]}", z));
+		CHECK(z.size() == 2 && z[0].nummer == "74191285" && z[0].anzeige() == "+4961874191285");
+		CHECK(z[1].nummer == "74191286" && z[1].angezeigteNummer() == "74191286" && z[1].anzeige() == "Dora");
+		m.SetzeZiele(z);
+		CHECK(m.Rufnummer("74191285") == "+4961874191285" && m.Rufnummer("74191299") == "74191299");
+		m.Gesendet(N(6, "74191283", "74191285"));
+		auto u2 = m.Unterhaltungen();
+		CHECK(u2[0].nummer == "74191285" && u2[0].anzeige() == "+4961874191285");
+	}
+
+	// Stand des Servers kleiner (zurückgespielte cme-chat.db): übernehmen und ab dort weiter holen
+	{
+		Modell m; m.SetzeNummer("22");
+		auto hoch = [&](long long) { Ergebnis r; r.ok = true; r.seite.stand = 30; return r; };
+		std::vector<Nachricht> neu; std::string f;
+		CHECK(m.Abholen(hoch, neu, f) && m.stand() == 30);
+		auto zurueck = [&](long long seit) {
+			CHECK(seit == 30);
+			Ergebnis r; r.ok = true; r.seite.stand = 12; return r;
+		};
+		CHECK(m.Abholen(zurueck, neu, f) && m.stand() == 12);
+		auto weiter = [&](long long seit) {
+			CHECK(seit == 12);
+			Ergebnis r; r.ok = true; r.seite.stand = 13; r.seite.nachrichten = { N(40, "21", "22") }; return r;
+		};
+		CHECK(m.Abholen(weiter, neu, f) && m.stand() == 13 && neu.size() == 1 && neu[0].id == 40);
+		std::vector<Seite> seiten;
+		auto klein = [&](long long) { Ergebnis r; r.ok = true; r.seite.stand = 3; return r; };
+		CHECK(SeitenAbrufen(klein, 30, seiten, f) && seiten.size() == 1 && seiten[0].stand == 3);
 	}
 
 	printf("%d/%d Prüfungen ok\n", gesamt - fehler, gesamt);
