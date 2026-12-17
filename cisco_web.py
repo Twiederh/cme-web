@@ -41,7 +41,7 @@ def pfad_pruefen(name: str) -> tuple[str, ...]:
     teile = tuple(name.split("/"))
     if len(teile) > 5 or any(t in ("", ".", "..") or t.startswith(".") for t in teile):
         raise ValueError(name)
-    if not teile[-1].lower().endswith(ENDUNGEN):
+    if not teile[-1].lower().endswith(ENDUNGEN) or any(re.search(r"[*?\[\]]", t) for t in teile):
         raise ValueError(name)
     low = "/".join(teile).lower()
     if teile[0].lower() == "gesehen" or low in GESCHUETZT \
@@ -100,15 +100,23 @@ def hochladen(ordner: Path, name: str, stream) -> list[str]:
             with open(ziel, "wb") as f:
                 shutil.copyfileobj(stream, f, 1 << 20)
             dateien.append((teile, ziel))
+        ziele = [(teile, quelle, ordner.joinpath(*teile)) for teile, quelle in dateien]
+        for teile, quelle, endziel in ziele:         # vorher: keine Datei wo ein Ordner hin soll und umgekehrt
+            kette = [endziel, *endziel.parents]
+            for q in kette[:kette.index(ordner)]:
+                if q.is_symlink() or (q.exists() and q != endziel and not q.is_dir()) \
+                        or (q == endziel and q.exists() and not q.is_file()):
+                    raise AppError(f"Unzulässige Datei: {'/'.join(teile)[:80]}")
         fertig = []
-        for teile, quelle in dateien:
-            os.chmod(quelle, 0o644)
-            endziel = ordner.joinpath(*teile)
-            if endziel.exists() and (endziel.is_symlink() or not endziel.is_file()):
-                raise AppError(f"Unzulässige Datei: {'/'.join(teile)[:80]}")
-            endziel.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(quelle, endziel)
-            fertig.append("/".join(teile))
+        try:
+            for teile, quelle, endziel in ziele:
+                os.chmod(quelle, 0o644)
+                endziel.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(quelle, endziel)
+                fertig.append("/".join(teile))
+        except OSError as e:
+            print(f"Cisco: Hochladen teilweise abgelegt ({type(e).__name__})", flush=True)
+            raise AppError(f"Teilweise abgelegt ({len(fertig)} von {len(ziele)} Dateien), der Rest ließ sich nicht ablegen.") from None
         return fertig
     finally:
         shutil.rmtree(stage, ignore_errors=True)
@@ -374,8 +382,8 @@ def register(app, an) -> dict:
                 name = None
             benutzt = {v for k, v in doc.get("firmware", {}).items()}
             if name and name not in benutzt:
-                for p in cisco_dir().glob(f"{name}.*"):
-                    if p.is_file():
+                for p in cisco_dir().iterdir():          # Namen genau vergleichen, kein Muster
+                    if p.is_file() and p.name.startswith(name + ".") and p.name.lower().endswith(ENDUNGEN):
                         p.unlink()
         dateien_neu()
         return jsonify(ok=True, **uebersicht())

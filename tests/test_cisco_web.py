@@ -347,4 +347,29 @@ check(s == 400, "unbekanntes Modell beim Entfernen")
 s, j = api("get", "/api/anlage")
 gs = [g for a in j["anschluesse"] for g in a["geraete"]]
 check(any(g.get("cisco", {}).get("modell") == "6901" for g in gs) and "password" not in json.dumps(gs) and pw not in json.dumps(gs), "geraete mit cisco-Angabe")
+
+# Fix 2: Firmware entfernen vergleicht Namen genau (kein Muster)
+s, j = hoch("sip8845*.loads", b"L")
+check(s == 400, "Muster-Zeichen im Namen abgelehnt")
+(CD / "sip*.loads").write_text("L")
+(CD / "sipAndere.loads").write_text("L")
+(CD / "sipAndere.zz.sgn").write_text("S")
+doc = an.db.get("cisco", {})
+doc["firmware"] = {"8845": "sip*"}
+an.db.put("cisco", doc)
+s, j = api("delete", "/api/cisco/firmware/8845")
+check(s == 200 and not (CD / "sip*.loads").exists() and (CD / "sipAndere.loads").exists() and (CD / "sipAndere.zz.sgn").exists(),
+      "Entfernen trifft nur die Datei mit genau diesem Namen")
+
+# Fix 3: Konflikt in der Ordnerkette -> nichts abgelegt
+(CD / "Desktops").mkdir(exist_ok=True)
+(CD / "Desktops" / "Datei").write_text("x")
+vorher = alle_dateien()
+s, j = hoch("k.zip", zipbytes([("Neu1.raw", "a"), ("Desktops/Datei/List.xml", "<x/>")]))
+check(s == 400 and "Unzulässige Datei" in j["error"] and alle_dateien() == vorher, f"Datei statt Ordner: nichts abgelegt {j}")
+(CD / "Ordner.raw").mkdir()
+s, j = hoch("k.zip", zipbytes([("Neu2.raw", "a"), ("Ordner.raw", "<x/>")]))
+check(s == 400 and not (CD / "Neu2.raw").exists(), f"Ordner statt Datei: nichts abgelegt {j}")
+(CD / "Ordner.raw").rmdir()
+(CD / "Desktops" / "Datei").unlink()
 print("alle Prüfungen bestanden")

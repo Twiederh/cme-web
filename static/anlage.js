@@ -542,7 +542,7 @@ async function api(path, opts = {}) {
       hochladend = true;
       showMsg(msg, true, "Wird hochgeladen …");
       try {
-        const x = await fetch("/api/cisco/dateien", { method: "POST", body: (() => { const d = new FormData(); d.append("datei", datei); return d; })() });
+        const x = await fetch("/api/cisco/dateien", { method: "POST", headers: { "X-CME-Request": "1" }, body: (() => { const d = new FormData(); d.append("datei", datei); return d; })() });
         if (x.status === 401) { location.href = "/login?next=" + encodeURIComponent(location.pathname); return; }
         r = await x.json().catch(() => ({ ok: false, error: x.status === 413 ? "Die Datei ist zu groß." : `HTTP ${x.status}` }));
       } catch { r = { ok: false, error: "cme-web ist nicht erreichbar." }; }
@@ -585,7 +585,10 @@ async function api(path, opts = {}) {
   });
 
   window.anlageLaden = load;
-  addEventListener("hashchange", () => { if (["#anlage", "#einstellungen", "#cisco"].includes(location.hash) && !offen) load(); });
+  addEventListener("hashchange", () => {
+    if (location.hash === "#cisco" && !CISCO) load();         // Tab wird erst jetzt sichtbar: laden, auch wenn anderswo ein Formular offen ist
+    else if (["#anlage", "#einstellungen", "#cisco"].includes(location.hash) && !offen) load();
+  });
   load();
   if (window.domainKarte) window.domainKarte(document.getElementById("domain-card"));
   if (window.chatKarte) window.chatKarte(document.getElementById("chat-card"), true);
