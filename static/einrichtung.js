@@ -257,7 +257,7 @@ async function api(path, opts = {}) {
   function gegenstelle(D, l) {
     const ip = D.host_ip || "<IP dieser Anlage>";
     const beispiel = `dial-peer voice <Nummer> voip\n destination-pattern <Rufnummern dieser Anlage>\n session protocol sipv2\n` +
-      ` session target ipv4:${ip}:5080\n session transport udp`;
+      ` session target ipv4:${ip}:5080\n session transport udp\n codec g711alaw`;     // ohne Codec-Zeile nähme die CME G.729
     return `<div class="hint"><b>Auf der anderen TK-Anlage eintragen</b>
       <ul style="margin:6px 0 6px 18px;padding:0">
         <li>Gegenstelle <b>${esc(ip)}</b>, Port <b>5080</b>, <b>UDP</b>, ohne Anmeldung. Diese Anlage erkennt die andere an ihrer Adresse${l ? ` (${esc(l.host)})` : ""}.</li>
