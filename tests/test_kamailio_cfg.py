@@ -418,9 +418,26 @@ for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}, {"WITH_ASTERIS
     assert "drop;" in bn
     if "WITH_STANDORTE" in gesetzt:
         assert "route(TUNNEL_ZIEL);" in bn
+# Leitungsanzeige: wer hat angenommen (Call-ID + Anmeldename an cme-web), einmal je Call-ID
+for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}, {"WITH_ASTERISK", "WITH_STANDORTE"}):
+    r = routen(auswerten(NEU, gesetzt))
+    reg = r["route[REGISTER]"]
+    assert reg.index("$sht(adr=>@$var(gadr)) = $(au{s.tolower});") > reg.index("$sht(adr=>$(au{s.tolower})) = $var(gadr);")
+    ta = r["onreply_route[TO_APP]"]
+    i = ta.index("$sht(fertig=>$ci) = 1;")
+    assert ta[i + 1] == "route(ANGENOMMEN_MELDEN);" and ta[i - 1] == 'if ($rs =~ "^2") {'
+    assert ta.index('$var(gant) = $si + ":" + $sp;') < i
+    if "WITH_STANDORTE" in gesetzt:
+        assert "$var(gant) = $var(zpre) + $var(q);" in ta
+    am = r["route[ANGENOMMEN_MELDEN]"]
+    amt = "\n".join(am)
+    assert am[0] == "if ($sht(fertig=>g$ci) != $null) return;" and am[1] == "$sht(fertig=>g$ci) = 1;"
+    assert "if ($sht(adr=>$var(gk)) == $null) return;" in am
+    assert "Event: x-cme-angenommen" in amt and "X-CME-Call: \" + $ci" in amt
+    assert '$uac_req(ruri) = "sip:cme-web@${HOST_IP}:${SHARED_LINE_PORT}";' in am
 # mit CME nichts davon
 for gesetzt in (set(), {"WITH_EXT"}):
     text = "\n".join(auswerten(NEU, gesetzt))
-    for s in ("x-cisco-alarm", "service-control", "DIALOG_ABO", "NEUSTART", "SHARED_LINE_PORT};transport"):
+    for s in ("x-cisco-alarm", "service-control", "DIALOG_ABO", "NEUSTART", "ANGENOMMEN_MELDEN", "x-cme-angenommen", "adr=>@", "SHARED_LINE_PORT};transport"):
         assert s not in text, s
 print("ok")

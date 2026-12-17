@@ -41,6 +41,7 @@ from db import open_db
 BASE = Path(__file__).resolve().parent
 
 EXPIRES = 600
+DIALOG_NOTIFY_PAUSE = 0.2       # Sekunden zwischen 200 auf ein dialog-SUBSCRIBE und dem ersten NOTIFY (topos)
 # Anmeldungen der Apps (iPhone/iPad) bei Flexisip: im Hintergrund erneuert iOS sie nicht – sie müssen bis zum
 # nächsten Öffnen der App gelten, sonst antwortet Flexisip auf Anrufe mit 404 und es gibt keinen Push.
 APP_MAX_EXPIRES = 7 * 24 * 3600
@@ -275,14 +276,32 @@ class Agent:
         if not self._von_kamailio(addr):
             self._reply(msg, addr, "403 Forbidden")
             return
-        try:
-            antwort, notifies = self.cisco.subscribe(msg, addr)
-        except Exception as e:  # noqa: BLE001
-            print(f"sharedline: dialog-Abo: {type(e).__name__}", flush=True)
-            self._reply(msg, addr, "500 Server Internal Error")
+        # unter der Sperre der Abos: NOTIFYs eines Abos gehen in der Reihenfolge ihrer Version/CSeq hinaus
+        with self.cisco.lock:
+            try:
+                antwort, notifies = self.cisco.subscribe(msg, addr)
+            except Exception as e:  # noqa: BLE001
+                print(f"sharedline: dialog-Abo: {type(e).__name__}", flush=True)
+                self._reply(msg, addr, "500 Server Internal Error")
+                return
+            self.sock.sendto(antwort.encode(), addr)
+            if notifies and antwort.startswith("SIP/2.0 2"):
+                # Kamailio (topos) kennt den Abo-Dialog erst, wenn es die 200 verarbeitet hat; ein NOTIFY im selben
+                # Augenblick beantwortete es mit 404 (Testanlage, Ablauf S28). Unter der Sperre warten, damit kein
+                # späteres NOTIFY desselben Abos vorher hinausgeht.
+                time.sleep(DIALOG_NOTIFY_PAUSE)
+            self.senden([(cisco_dialog.ziel(msg, addr), n) for n in notifies])
+
+    def _angenommen(self, msg: str, addr) -> None:
+        """Kamailio meldet, welches Gerät einen Anruf von Asterisk angenommen hat (Leitungsanzeige)"""
+        self._reply_ok(msg, addr)
+        if self.cisco is None or not self._von_kamailio(addr):
             return
-        self.sock.sendto(antwort.encode(), addr)
-        self.senden([(cisco_dialog.ziel(msg, addr), n) for n in notifies])
+        try:
+            with self.cisco.lock:
+                self.senden(self.cisco.angenommen(_header(msg, "X-CME-Call"), _header(msg, "X-CME-Geraet")))
+        except Exception as e:  # noqa: BLE001
+            print(f"sharedline: angenommen: {type(e).__name__}", flush=True)
 
     def _reply_ok(self, req: str, addr) -> None:
         keep = [l for l in req.split("\r\n") if re.match(r"(Via|From|To|Call-ID|CSeq)\s*:", l, re.I)]
@@ -318,6 +337,8 @@ class Agent:
                 self._reply_ok(msg, addr)
                 if self._von_kamailio(addr):
                     self._app_registered(msg)
+            elif msg.startswith("NOTIFY") and _header(msg, "Event").lower() == "x-cme-angenommen":
+                self._angenommen(msg, addr)
             elif msg.startswith("NOTIFY") and _header(msg, "Event").lower() == "x-cme-gespraech":
                 # Kamailio meldet Beginn/Ende eines Gesprächs einer App an eine Adresse (läuft an Asterisk/CME vorbei)
                 self._reply_ok(msg, addr)
@@ -791,9 +812,11 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     abos = None
     if ohne_cme:
         app.config["SHAREDLINE_AGENT"] = lambda: info["agent"]   # cisco_web: Neustart der Tischtelefone
-        # Leitungsanzeige der Cisco-Telefone: Abos hier, die Gespräche meldet anlage_asterisk (cisco_dialog.Quelle)
+        # Leitungsanzeige der Cisco-Telefone: Abos hier, die Gespräche meldet anlage_asterisk (cisco_dialog.Quelle).
+        # Die Abos gelten über einen Neustart von cme-web hinaus (Datei im Konfigurationsordner, nicht in der Demo)
         abos = app.config["CISCO_DIALOG"] = cisco_dialog.Abos(
-            lambda geraet: str((credentials(geraet) or {}).get("number", "")).strip(), host, port, realm)
+            lambda geraet: str((credentials(geraet) or {}).get("number", "")).strip(), host, port, realm,
+            datei=None if demo else Path(cfgdir) / "cisco-dialog-abos.json")
 
     def mobile_cfg() -> dict:
         return app.config.get("PHONEAPP_MOBILE") or {}
@@ -926,8 +949,10 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         while True:
             time.sleep(10)
             try:
-                if info["agent"]:
-                    info["agent"].senden(abos.abgelaufen(time.time()))
+                a = info["agent"]
+                if a:
+                    with abos.lock:     # senden in der Reihenfolge von Version/CSeq
+                        a.senden(abos.abgelaufen(time.time()))
             except Exception as e:  # noqa: BLE001
                 print(f"sharedline: dialog-Abos prüfen: {type(e).__name__}", flush=True)
 

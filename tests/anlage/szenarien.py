@@ -525,6 +525,51 @@ def s27_hinweis_anruf(lab):
     uebernommen(r2, r, dc)
 
 
+def anzeige_von(p: Phone, call_id: str) -> list[str]:
+    """Zustände des Gesprächs call_id in den dialog-NOTIFYs an p (confirmed, gehalten, terminated)"""
+    out = []
+    for m in p.dialog_notifies:
+        for d in re.findall(r"<dialog [^>]*>.*?</dialog>", m.body, re.S):
+            if f'call-id="{call_id}"' in d:
+                z = re.search(r"<state>(\w+)</state>", d).group(1)
+                out.append("gehalten" if z == "confirmed" and 'pval="no"' in d else z)
+    return out
+
+
+@scenario
+def s28_leitungsanzeige(lab):
+    """Anruf an 21, LABb nimmt an: LABa sieht das Gespräch, LABb nie sein eigenes (Kamailio meldet, wer angenommen hat)"""
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    for p in (a, b):
+        check(p.abonnieren() == 200, f"{p.device}: dialog-Abo nicht angenommen")
+    ende = time.time() + 3
+    while time.time() < ende and not (a.dialog_notifies and b.dialog_notifies):
+        time.sleep(0.1)
+    check(a.dialog_notifies and b.dialog_notifies, "kein erstes NOTIFY")
+    dc = c.call("21")
+    da, db = a.wait_incoming(), b.wait_incoming()
+    check(da and db, "nicht beide Geräte klingeln")
+    time.sleep(0.3)
+    db.answer()
+    check(dc.wait_state("up"), "nicht verbunden")
+    check(da.wait_state("ended", 2), "LABa klingelt nach dem Annehmen weiter")
+    time.sleep(1.5)
+    cid = db.call_id            # Bein Asterisk -> LABb: dessen Call-ID meldet Kamailio, sie ist die Kennung im dialog-XML
+    print(f"   LABa: {anzeige_von(a, cid)}, LABb: {anzeige_von(b, cid)}", flush=True)
+    check(anzeige_von(a, cid) == ["confirmed"], f"LABa sieht das Gespräch nicht: {anzeige_von(a, cid)}")
+    check(anzeige_von(b, cid) == [], f"LABb sieht sein eigenes Gespräch: {anzeige_von(b, cid)}")
+    halten(db)
+    time.sleep(1)
+    check(anzeige_von(a, cid)[-1:] == ["gehalten"], f"LABa: Halten nicht angezeigt {anzeige_von(a, cid)}")
+    check(anzeige_von(b, cid) == [], f"LABb: eigenes Halten gemeldet {anzeige_von(b, cid)}")
+    dc.hangup()
+    check(db.wait_state("ended"), "LABb spricht nach dem Auflegen weiter")
+    time.sleep(1)
+    check(anzeige_von(a, cid)[-1:] == ["terminated"], f"LABa: Ende nicht angezeigt {anzeige_von(a, cid)}")
+    check(anzeige_von(b, cid) == [], f"LABb: eigenes Ende gemeldet {anzeige_von(b, cid)}")
+    check(not any("<dialog " in m.body for m in b.dialog_notifies), "LABb bekam irgendein Gespräch gemeldet")
+
+
 @scenario
 def s26_name_im_push(lab):
     """Der Anrufername kommt auch mit Umlauten im Push an"""

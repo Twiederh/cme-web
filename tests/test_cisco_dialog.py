@@ -184,6 +184,29 @@ a.weg("abo-481")
 check(not a.hat_abo("LABa"), "weg(): Abo entfernt")
 
 
+# Wer hat angenommen (Kamailio, x-cme-angenommen): das annehmende Gerät sieht sein eigenes Gespräch nicht
+a = abos()
+a.subscribe(subscribe("21", "LABa", "abo-a"), ("192.0.2.10", 5062))
+a.subscribe(subscribe("21", "LABb", "abo-b"), ("192.0.2.10", 5062))
+check(a.angenommen("call-9", "LABa") == [], "Meldung vor dem Gespräch: noch nichts zu senden")
+raus = a.aendern(Gespraech("21", "", "call-9", "ast-9", "dev-9", "0612345678", "", False), None)
+check([hdr(t, "Call-ID") for _, t in raus] == ["abo-b"], f"Meldung zuerst: nur an B {[hdr(t, 'Call-ID') for _, t in raus]}")
+raus = a.aendern(None, Gespraech("21", "", "call-9", "ast-9", "dev-9", "0612345678", "", False))
+check([hdr(t, "Call-ID") for _, t in raus] == ["abo-b"], "Ende: nur an B")
+g10 = Gespraech("21", "", "call-10", "ast-10", "dev-10", "0612345678", "", False)
+raus = a.aendern(g10, None)
+check(sorted(hdr(t, "Call-ID") for _, t in raus) == ["abo-a", "abo-b"], "AMI zuerst: Gerät unbekannt, an alle")
+raus = a.angenommen("call-10", "laba")
+check([(hdr(t, "Call-ID"), "<state>terminated</state>" in body(t), "call-10" in body(t)) for _, t in raus]
+      == [("abo-a", True, True)], "Meldung danach: A bekommt terminated für sein eigenes Gespräch, B nichts")
+raus = a.aendern(Gespraech(**{**g10.__dict__, "gehalten": True}), None)
+check([hdr(t, "Call-ID") for _, t in raus] == ["abo-b"], "Halten danach (Gerät leer von der Quelle): nur an B")
+antwort, notifies = a.subscribe(subscribe("21", "LABa", "abo-a2"), ("192.0.2.10", 5062))
+check("call-10" not in body(notifies[0]), "neues Abo von A: eigenes Gespräch nicht in der vollen Liste")
+raus = a.aendern(None, g10)
+check([hdr(t, "Call-ID") for _, t in raus] == ["abo-b"], "Auflegen: nur an B")
+check(a.angenommen("call-11", "LABz") == [] and a.angenommen("", "LABa") == [], "unbekanntes Gerät/leere Call-ID: nichts")
+
 # ---------- Quelle (AMI) ----------
 
 K = "PJSIP/kamailio-"
@@ -215,7 +238,12 @@ def neu():
     a.subscribe(subscribe("21", "LABa", "abo-a"), ("192.0.2.10", 5062))
     a.subscribe(subscribe("21", "LABb", "abo-b"), ("192.0.2.10", 5062))
     ami, gesendet = Ami(), []
-    q = Quelle(a, ami, gesendet.extend)
+
+    def senden(liste):
+        # Reihenfolge = Nummerierung (Version/CSeq): gesendet wird unter der Sperre der Abos
+        assert a.lock._is_owned(), "senden außerhalb der Sperre der Abos"
+        gesendet.extend(liste)
+    q = Quelle(a, ami, senden)
     ami.ev = q.handle
     return a, ami, q, gesendet
 
@@ -306,6 +334,68 @@ q.warten()
 check(an(gesendet) == [("abo-b", "terminated", False)], f"alle(): Bekanntes endet {an(gesendet)}")
 
 
+# ---------- Abos über einen Neustart von cme-web (Datei im Konfigurationsordner) ----------
+
+import json, stat, tempfile
+ordner = Path(tempfile.mkdtemp())
+datei = ordner / "cisco-dialog-abos.json"
+
+
+def abos_datei(uhr=time.time):
+    return Abos(lambda g: GERAETE.get(g.lower(), ""), "192.0.2.10", 5074, "anlage.test", uhr=uhr, datei=datei)
+
+
+a = abos_datei()
+antwort, notifies = a.subscribe(subscribe("21", "LABa", "abo-p"), ("192.0.2.10", 5062))
+tag_p = re.search(r";tag=([^;>]+)", hdr(antwort, "To")).group(1)
+a.aendern(Gespraech("21", "LABb", "call-p0", "a", "b", "", "", False), None)     # Version 2, CSeq 2
+check(datei.exists() and stat.S_IMODE(datei.stat().st_mode) == 0o600, "Datei angelegt, 0600")
+check([f.name for f in ordner.iterdir()] == [datei.name], "keine Reste vom atomaren Schreiben")
+inhalt = json.loads(datei.read_text())
+check(len(inhalt["abos"]) == 1 and inhalt["abos"][0]["call_id"] == "abo-p" and inhalt["abos"][0]["cseq"] == 2
+      and inhalt["abos"][0]["version"] == 2 and inhalt["abos"][0]["geraet"] == "LABa", "Abo mit CSeq und Version gespeichert")
+check(not any("call-p0" in json.dumps(x) for x in inhalt["abos"]), "Gespräche stehen nicht in der Datei")
+b = abos_datei()
+check(b.hat_abo("LABa"), "neue Instanz lädt das Abo")
+antwort, notifies = b.subscribe(subscribe("21", "", "abo-p", expires=600, to_tag=tag_p, cseq=2), ("192.0.2.10", 5062))
+check(status(antwort) == "SIP/2.0 200 OK", f"Auffrischen nach Neustart: 200, nicht 481 ({status(antwort)})")
+check(int(hdr(notifies[0], "CSeq").split()[0]) == 3 and 'version="3"' in body(notifies[0]),
+      "CSeq und Version zählen nach dem Laden weiter")
+check(hdr(notifies[0], "Route") == "<sip:192.0.2.10:5062;lr>" and notifies[0].startswith("NOTIFY sip:atpsh-11-1@"),
+      "Route und Ziel nach dem Laden")
+c = abos_datei(uhr=lambda: time.time() + 10000)
+check(not c.abos, "abgelaufene Abos werden beim Laden verworfen")
+datei.write_text("kaputt")
+check(not abos_datei().abos, "unlesbare Datei: ohne Abos weiter")
+
+# nach dem Laden: sobald der Bestand von Asterisk da ist, ein volles NOTIFY mit dem aktuellen Stand
+datei.unlink()
+a = abos_datei()
+a.subscribe(subscribe("21", "LABa", "abo-q"), ("192.0.2.10", 5062))
+b = abos_datei()
+ami, gesendet = Ami(), []
+
+
+def senden_b(liste):
+    assert b.lock._is_owned(), "senden außerhalb der Sperre der Abos"
+    gesendet.extend(liste)
+
+
+q = Quelle(b, ami, senden_b)
+ami.ev = q.handle
+ami.kanal("8", geraet="LABb")
+ami.bestand = [{"Channel": K + "8", "Uniqueid": "u-8", "ChannelState": "6", "CallerIDNum": "21"}]
+q.alle()
+q.warten()
+voll = [t for _, t in gesendet if 'notify-state="full"' in body(t)]
+check(len(voll) == 1 and hdr(voll[0], "Call-ID") == "abo-q", f"nach dem Bestand: volles NOTIFY an das geladene Abo {an(gesendet)}")
+check("call-8" in body(voll[0]) and "<state>confirmed</state>" in body(voll[0]) and gesendet[-1][1] == voll[0],
+      "gehaltenes Gespräch nach dem Bestand: confirmed (nie frei), volles NOTIFY zuletzt")
+gesendet.clear()
+q.alle()
+q.warten()
+check(not [t for _, t in gesendet if 'notify-state="full"' in body(t)], "volles NOTIFY nur einmal nach dem Laden")
+
 # ---------- sharedline.Agent: SUBSCRIBE über den Socket ----------
 
 import sharedline
@@ -320,10 +410,25 @@ kp = kam.getsockname()[1]
 ziel = ("127.0.0.1", agent.sock.getsockname()[1])
 msg = subscribe("21", "LABa", "sock-a").replace("192.0.2.10:5062", f"127.0.0.1:{kp}")
 kam.sendto(msg.encode(), ziel)
-antworten = [kam.recvfrom(65535)[0].decode() for _ in range(2)]
+antworten, zeiten = [], []
+for _ in range(2):
+    antworten.append(kam.recvfrom(65535)[0].decode())
+    zeiten.append(time.monotonic())
 check(any(t.startswith("SIP/2.0 200") for t in antworten), "Agent: 200 auf SUBSCRIBE")
+check(antworten[0].startswith("SIP/2.0 200") and zeiten[1] - zeiten[0] >= 0.15,
+      "Agent: erstes NOTIFY erst nach der 200 und einer Pause (topos)")
 check(any(t.startswith("NOTIFY ") and 'notify-state="full"' in t for t in antworten), "Agent: erstes NOTIFY an Kamailio")
 check(agent.cisco.hat_abo("LABa"), "Agent: Abo angelegt")
+# x-cme-angenommen von Kamailio: Gerät zur Call-ID
+check(len(agent.cisco.aendern(Gespraech("21", "", "call-s1", "ast-s", "dev-s", "", "", False), None)) == 1,
+      "Gespräch an 21, Gerät unbekannt (nicht gesendet)")
+kam.sendto(("NOTIFY sip:cme-web@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:%d;branch=z9hG4bKn1\r\n"
+            "From: <sip:kamailio@127.0.0.1>;tag=k1\r\nTo: <sip:cme-web@127.0.0.1>\r\nCall-ID: n1\r\nCSeq: 1 NOTIFY\r\n"
+            "Event: x-cme-angenommen\r\nX-CME-Call: call-s1\r\nX-CME-Geraet: LABa\r\nContent-Length: 0\r\n\r\n" % kp).encode(), ziel)
+antworten = [kam.recvfrom(65535)[0].decode() for _ in range(2)]
+check(any(t.startswith("SIP/2.0 200") for t in antworten), "x-cme-angenommen: 200")
+check(any(t.startswith("NOTIFY ") and "call-s1" in t and "<state>terminated</state>" in t for t in antworten),
+      "x-cme-angenommen: A bekommt terminated für sein eigenes Gespräch")
 # fremde Quelle: 403, kein Abo
 agent2 = sharedline.Agent("127.0.0.1", "10.9.9.9", 0, "127.0.0.1:5062", lambda n: {}, "anlage.test")
 agent2.cisco = Abos(lambda g: GERAETE.get(g.lower(), ""), "10.9.9.9", 5074, "anlage.test")

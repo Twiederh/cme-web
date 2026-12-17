@@ -292,6 +292,7 @@ class Phone:
         self.letzte: Message | None = None            # letzte endgültige Antwort auf REGISTER
         self.texte: list[str] = []                    # empfangene SIP-Nachrichten (MESSAGE)
         self.notifies: list[Message] = []             # Nachrichtenanzeige (Event: message-summary)
+        self.dialog_notifies: list[Message] = []      # Leitungsanzeige (Event: dialog, abonnieren())
         self.hz = 0                                   # > 0: hörbarer Ton für Menschen statt des festen Werts
         self.erstes_fremd = False                     # erstes RTP-Paket mit anderer SSRC und Folgenummer (wie Asterisk vor
                                                       # seiner nativen Brücke, Ablauf D10)
@@ -388,6 +389,31 @@ class Phone:
         self.letzte = r
         return r.status if r else 408
 
+    def abonnieren(self, expires: int = 3600) -> int:
+        """SUBSCRIBE Event: dialog auf die eigene Nummer (wie das 8845), mit Digest. expires=0 beendet das Abo
+        (im Abo-Dialog, über die Route der Antwort)."""
+        uri = f"sip:{self.number}@{self.domain}"
+        me = f"<{uri}>"
+        alt = getattr(self, "abo", None)
+        if alt is None and not expires:
+            return 200
+        cid, tag, to, ziel, routen, cseq = alt if alt else (secrets.token_hex(10), secrets.token_hex(4), me, uri, [], 0)
+        extra, r = ["Event: dialog", "Accept: application/dialog-info+xml", f"Expires: {expires}"], None
+        for _ in (1, 2):
+            cseq += 1
+            raw, br = self._build("SUBSCRIBE", ziel, f"{me};tag={tag}", to, cid, cseq,
+                                  [f"Route: {x}" for x in routen] + extra)
+            r = self._transact(raw, br, _addr(_uri(routen[0])) if routen else self.server, timeout=12)
+            if r is None or r.status not in (401, 407):
+                break
+            extra = extra + [self._auth(r, "SUBSCRIBE", ziel)]
+        if r and r.status < 300 and expires:
+            self.abo = (cid, tag, r.header("to"), _uri(r.header("contact")) or uri,
+                        list(reversed(self._split(r.all("record-route")))), cseq)
+        else:
+            self.abo = None
+        return r.status if r else 408
+
     def call(self, number: str, replaces: str | None = None, extra: tuple[str, ...] = (), call_id: str = "",
              von: str = "", an: str = "") -> Dialog:
         """von: andere Nummer im From (Fälschung), an: anderer To als die R-URI (sip:… ohne <>, Fälschung)"""
@@ -471,6 +497,7 @@ class Phone:
         for d in list(self.dialogs.values()):
             d.hangup()
         try:
+            self.abonnieren(0)
             self.register(0)
         except OSError:         # Ziel nicht erreichbar (ICMP von einem früheren Paket): nur noch schließen
             pass
@@ -489,10 +516,15 @@ class Phone:
             if self.nur_von and addr[0] != self.nur_von:
                 self.fremd.append(addr)
             m = parse_message(raw)
-            if m.status:
-                self._on_response(m)
-            else:
-                self._on_request(m, addr)
+            try:
+                if m.status:
+                    self._on_response(m)
+                else:
+                    self._on_request(m, addr)
+            except OSError:
+                if self.running:
+                    raise
+                return                  # während close(): Socket schon zu
 
     def _on_response(self, m: Message) -> None:
         if "CANCEL" in m.header("cseq"):              # gleiche Branch wie das INVITE, ist aber nicht dessen Antwort
@@ -559,6 +591,8 @@ class Phone:
                 self.texte.append(m.body)
             if m.method == "NOTIFY" and m.header("event").startswith("message-summary"):
                 self.notifies.append(m)
+            if m.method == "NOTIFY" and m.header("event").split(";")[0].strip() == "dialog":
+                self.dialog_notifies.append(m)
             self._reply(m, addr, 200, "OK")
             if m.method == "NOTIFY" and d and (r := re.match(r"SIP/2.0 (\d+)", m.body)):
                 d.refer_status = max(d.refer_status, int(r.group(1)))

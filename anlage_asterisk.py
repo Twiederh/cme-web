@@ -1163,7 +1163,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
             agent = app.config["SHAREDLINE_AGENT"]()
             if agent:
                 agent.senden(liste)
-        return cisco_dialog.Quelle(abos, verbindung, senden)
+        return cisco_dialog.Quelle(abos, verbindung, senden, bereit=lambda: app.config["SHAREDLINE_AGENT"]() is not None)
 
     an.schreiben()
     verbindung = ereignisse() if an.ami else None

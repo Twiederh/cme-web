@@ -13,18 +13,27 @@ gesetzt, dass „Forts.“ `Replaces: <call-id>;to-tag=<local-tag>;from-tag=<rem
 von Asterisk, remote-tag das des Geräts (wie bei den Apps).
 
 Gerät eines Gesprächs: bei Anrufen vom Gerät aus GERAET (Wählplan) bzw. X-CME-Geraet (Forts. ohne Wählplan). Bei
-Anrufen an die Nummer weiß Asterisk nicht, welches Gerät angenommen hat; dann bekommen alle Abos der Nummer das Gespräch.
+Anrufen an die Nummer weiß Asterisk nicht, welches Gerät angenommen hat: das meldet Kamailio (NOTIFY
+`Event: x-cme-angenommen`, Call-ID und Anmeldename, `Abos.angenommen`). Kommt die Meldung nach dem Gespräch, bekommt
+das annehmende Gerät `terminated` für sein eigenes Gespräch; fehlt sie, bekommen alle Abos der Nummer das Gespräch.
+
+Gesendet wird immer unter `Abos.lock`, damit die NOTIFYs eines Abos in der Reihenfolge ihrer Version/CSeq rausgehen.
+Die Abos stehen in einer Datei im Konfigurationsordner (0600, atomar) und gelten nach einem Neustart von cme-web weiter;
+nach dem ersten Bestand von Asterisk (`Quelle._bestand`) bekommen sie ein volles NOTIFY mit dem aktuellen Stand.
 Protokoll: nur Gerät, Nummer und Anzahl, nie Namen der Gegenseite.
 """
 
 from __future__ import annotations
 
+import json
+import os
 import random
 import re
 import string
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Callable
 from xml.sax.saxutils import escape, quoteattr
 
@@ -35,6 +44,7 @@ KANAL = "PJSIP/kamailio-"       # Geräte (Tischtelefone und Apps), nicht die Le
 EXPIRES_MAX = 7200
 EXPIRES_STANDARD = 3600
 VERLOREN = "CMEVerbindungVerloren"
+ANGENOMMEN_HALTEN = 43200       # Call-ID -> annehmendes Gerät, so lange wie ein Gespräch höchstens dauert
 
 
 @dataclass
@@ -135,11 +145,59 @@ class Abo:
 
 class Abos:
     def __init__(self, nummer_von: Callable[[str], str], host: str, port: int, domain: str,
-                 uhr: Callable[[], float] = time.time):
+                 uhr: Callable[[], float] = time.time, datei: Path | None = None):
         self.nummer_von, self.host, self.port, self.domain, self.uhr = nummer_von, host, port, domain, uhr
         self.lock = threading.RLock()
         self.abos: dict[tuple[str, str, str], Abo] = {}
         self.gespraeche: dict[tuple[str, str], Gespraech] = {}   # (Call-ID, local-tag) -> Gespräch
+        self.angenommen_von: dict[str, tuple[str, float]] = {}  # Call-ID -> (annehmendes Gerät, Zeit), Kamailio
+        self.datei = Path(datei) if datei else None
+        self.geladen: set[tuple[str, str, str]] = set()          # warten auf das volle NOTIFY nach dem Bestand
+        self._gespeichert = ""
+        self._laden()
+
+    # ---------- Datei ----------
+
+    def _laden(self) -> None:
+        if not self.datei or not self.datei.exists():
+            return
+        try:
+            liste = json.loads(self.datei.read_text()).get("abos", [])
+            jetzt = self.uhr()
+            for d in liste:
+                abo = Abo(**{**d, "route": list(d["route"]), "ziel": (d["ziel"][0], int(d["ziel"][1]))})
+                if abo.ablauf > jetzt:
+                    self.abos[abo.schluessel] = abo
+                    self.geladen.add(abo.schluessel)
+        except Exception as e:  # noqa: BLE001   unlesbar: ohne Abos weiter, die Telefone abonnieren neu
+            print(f"Leitungsanzeige: Abos nicht geladen ({type(e).__name__})", flush=True)
+            self.abos.clear()
+            self.geladen.clear()
+            return
+        if self.abos:
+            print(f"Leitungsanzeige: {len(self.abos)} Abos geladen", flush=True)
+
+    def _speichern(self) -> None:
+        """Abos atomar in die Datei (0600); nur bei Änderung. Aufruf unter self.lock."""
+        if not self.datei:
+            return
+        text = json.dumps({"abos": [asdict(a) for a in self.abos.values()]}, sort_keys=True)
+        if text == self._gespeichert:
+            return
+        tmp = self.datei.with_name(f".{self.datei.name}.{os.getpid()}.tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.datei)
+            self._gespeichert = text
+        except OSError as e:
+            print(f"Leitungsanzeige: Abos nicht gespeichert ({type(e).__name__})", flush=True)
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
     # ---------- SIP ----------
 
@@ -172,6 +230,12 @@ class Abos:
 
     def _aktiv(self, abo: Abo) -> str:
         return f"active;expires={max(0, int(abo.ablauf - self.uhr()))}"
+
+    def _ergaenzen(self, g: Gespraech | None) -> Gespraech | None:
+        """Gerät unbekannt (Anruf an die Nummer): das von Kamailio gemeldete annehmende Gerät einsetzen"""
+        if g is not None and not g.geraet and g.call_id in self.angenommen_von:
+            return Gespraech(**{**g.__dict__, "geraet": self.angenommen_von[g.call_id][0]})
+        return g
 
     def _fremd(self, abo: Abo, g: Gespraech) -> bool:
         """Gespräch eines anderen Geräts derselben Nummer (unbekanntes Gerät: für alle)"""
@@ -221,9 +285,13 @@ class Abos:
                                 [f"Contact: <sip:cme-web@{self.host}:{self.port}>", f"Expires: {expires}"])
         if not expires:
             self.abos.pop(abo.schluessel, None)
-            return antwort, [self._notify(abo, self._body(abo, [], [], True), "terminated;reason=timeout")]
-        self.abos[abo.schluessel] = abo
-        return antwort, [self._voll(abo)]
+            self.geladen.discard(abo.schluessel)
+            raus = [self._notify(abo, self._body(abo, [], [], True), "terminated;reason=timeout")]
+        else:
+            self.abos[abo.schluessel] = abo
+            raus = [self._voll(abo)]
+        self._speichern()
+        return antwort, raus
 
     # ---------- Gespräche ----------
 
@@ -231,6 +299,7 @@ class Abos:
         """Gespräch neu/geändert (g) oder beendet (ende) -> NOTIFYs (Adresse, Text) an die anderen Geräte der Nummer"""
         raus = []
         with self.lock:
+            g, ende = self._ergaenzen(g), self._ergaenzen(ende)
             if g is not None:
                 self.gespraeche[(g.call_id, g.local_tag)] = g
             if ende is not None and self.gespraeche.pop((ende.call_id, ende.local_tag), None) is None:
@@ -241,6 +310,44 @@ class Abos:
                 weg = [ende] if ende is not None and self._fremd(abo, ende) else []
                 if (neu or weg) and abo.ablauf > jetzt:
                     raus.append((abo.ziel, self._notify(abo, self._body(abo, neu, weg, False), self._aktiv(abo))))
+            if raus:
+                self._speichern()
+        return raus
+
+    def angenommen(self, call_id: str, geraet: str) -> list[tuple[tuple[str, int], str]]:
+        """Kamailio: `geraet` hat den Anruf `call_id` angenommen. Schon gemeldet (Gerät unbekannt, an alle): das
+        annehmende Gerät bekommt `terminated` für sein eigenes Gespräch."""
+        geraet = re.sub(r"[^A-Za-z0-9]", "", geraet or "")
+        raus = []
+        if not call_id or not geraet:
+            return raus
+        with self.lock:
+            self.angenommen_von[call_id] = (geraet, self.uhr())
+            jetzt = self.uhr()
+            for k, g in list(self.gespraeche.items()):
+                if k[0] != call_id or g.geraet:
+                    continue
+                neu = Gespraech(**{**g.__dict__, "geraet": geraet})
+                self.gespraeche[k] = neu
+                for abo in list(self.abos.values()):
+                    if self._fremd(abo, g) and not self._fremd(abo, neu) and abo.ablauf > jetzt:
+                        raus.append((abo.ziel, self._notify(abo, self._body(abo, [], [neu], False), self._aktiv(abo))))
+            if raus:
+                self._speichern()
+        return raus
+
+    def nach_bestand(self) -> list[tuple[tuple[str, int], str]]:
+        """Nach dem Laden aus der Datei: sobald der Bestand von Asterisk bekannt ist, je Abo ein volles NOTIFY"""
+        raus = []
+        with self.lock:
+            jetzt = self.uhr()
+            for k in sorted(self.geladen):
+                abo = self.abos.get(k)
+                if abo and abo.ablauf > jetzt:
+                    raus.append((abo.ziel, self._voll(abo)))
+            self.geladen.clear()
+            if raus:
+                self._speichern()
         return raus
 
     def alle_beenden(self) -> list[tuple[tuple[str, int], str]]:
@@ -257,6 +364,8 @@ class Abos:
         """Abgelaufene Abos und Abos, deren Gerät nicht mehr zur Nummer gehört, mit terminated beenden"""
         raus = []
         with self.lock:
+            for cid in [c for c, (_, t) in self.angenommen_von.items() if t + ANGENOMMEN_HALTEN <= jetzt]:
+                del self.angenommen_von[cid]
             for k, abo in list(self.abos.items()):
                 grund = "timeout" if abo.ablauf <= jetzt else ""
                 if not grund:
@@ -268,9 +377,12 @@ class Abos:
                         grund = "deactivated"
                 if grund:
                     del self.abos[k]
+                    self.geladen.discard(k)
                     print(f"Leitungsanzeige: Abo von {abo.geraet} auf {abo.nummer} beendet ({grund})", flush=True)
                     raus.append((abo.ziel, self._notify(abo, self._body(abo, [], [], True),
                                                         f"terminated;reason={grund}")))
+            if raus:
+                self._speichern()
         return raus
 
     def weg(self, call_id: str) -> None:
@@ -278,6 +390,8 @@ class Abos:
         with self.lock:
             for k in [k for k in self.abos if k[0] == call_id]:
                 del self.abos[k]
+                self.geladen.discard(k)
+            self._speichern()
 
     def hat_abo(self, geraet: str) -> bool:
         """Hat das Gerät gerade ein gültiges dialog-Abo?"""
@@ -293,8 +407,8 @@ def _bekannt(wert: str) -> str:
 class Quelle:
     """Gespräche der Geräte aus dem AMI-Strom (wie halten.py/praesenz_ami.py) -> Abos.aendern -> senden"""
 
-    def __init__(self, abos: Abos, ami, senden: Callable[[list], None]):
-        self.abos, self.ami, self.senden = abos, ami, senden
+    def __init__(self, abos: Abos, ami, senden: Callable[[list], None], bereit: Callable[[], bool] = lambda: True):
+        self.abos, self.ami, self.senden, self.bereit = abos, ami, senden, bereit
         self.lock = threading.RLock()
         self.nummer: dict[str, str] = {}             # Uniqueid -> Nummer aus UserEvent AnlageNr
         self.laufend: dict[str, Gespraech] = {}      # Uniqueid -> gemeldetes Gespräch
@@ -304,6 +418,7 @@ class Quelle:
         self._faden: threading.Thread | None = None
 
     def _raus(self, liste: list) -> None:
+        """Senden; Aufruf unter self.abos.lock (Reihenfolge = Version/CSeq)"""
         if liste:
             try:
                 self.senden(liste)
@@ -336,8 +451,8 @@ class Quelle:
             if alt == g:
                 return
             self.laufend[uid] = g
-            raus = self.abos.aendern(g, None)
-        self._raus(raus)
+            with self.abos.lock:
+                self._raus(self.abos.aendern(g, None))
 
     def handle(self, event: dict) -> None:
         art, uid, kanal = event.get("Event"), event.get("Uniqueid", ""), event.get("Channel", "")
@@ -346,8 +461,8 @@ class Quelle:
                 self.gen += 1
                 self.bestand, self.nummer = None, {}
                 self.laufend.clear()
-                raus = self.abos.alle_beenden()
-            self._raus(raus)
+                with self.abos.lock:
+                    self._raus(self.abos.alle_beenden())
             return
         if art == "CoreShowChannel":
             with self.lock:
@@ -388,8 +503,9 @@ class Quelle:
                 alt = self.laufend.pop(uid, None)
                 if self.bestand is not None or (self._faden and self._faden.is_alive()):
                     self.weg.add(uid)
-                raus = self.abos.aendern(None, alt) if alt else []
-            self._raus(raus)
+                if alt:
+                    with self.abos.lock:
+                        self._raus(self.abos.aendern(None, alt))
 
     # ---------- Bestand ----------
 
@@ -400,8 +516,8 @@ class Quelle:
             self.gen += 1
             self.bestand, self.weg = [], set()
             self.laufend.clear()
-            raus = self.abos.alle_beenden()
-        self._raus(raus)
+            with self.abos.lock:
+                self._raus(self.abos.alle_beenden())
         try:
             r = self.ami.action("CoreShowChannels")
         except Exception as e:  # noqa: BLE001
@@ -427,6 +543,16 @@ class Quelle:
                             self._setzen(uid, g)
         except Exception as ex:  # noqa: BLE001
             print(f"Leitungsanzeige: Bestand nicht übernommen ({type(ex).__name__})", flush=True)
+            return
+        # Abos aus der Datei (Neustart von cme-web): jetzt den vollen Stand, sobald gesendet werden kann
+        for _ in range(60):
+            if not self.abos.geladen or self.bereit():
+                break
+            time.sleep(0.5)
+        with self.lock:
+            if gen == self.gen:
+                with self.abos.lock:
+                    self._raus(self.abos.nach_bestand())
 
     def warten(self, sek: float = 5.0) -> None:
         """Für Tests: auf die Übernahme des Bestands warten"""
