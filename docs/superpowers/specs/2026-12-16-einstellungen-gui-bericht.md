@@ -97,4 +97,17 @@ Nur in `.env` bleiben Geheimnisse und Interna (`AGENT_TOKEN`, `CME_SECRET_KEY`, 
   - Feld Verwaltungsnetze in „Anmeldung und Zugriff“, Modell der Abschrift im Tab Module, Adresse in der Push-Karte.
 - **Gefundener Fehler (behoben):** Mit einer https-`CME_PUBLIC_URL` setzte cme-web das Sitzungs-Cookie immer `Secure`; der Browser verwarf es über `http://HOST_IP:WEB_PORT`, die Anmeldung im LAN ging nicht mehr (Anmeldung 200, danach 401). Bisher fiel das nicht auf, weil `CME_PUBLIC_URL` in der Installation nur von Hand gesetzt wurde. In der Installation (Einmal-/Eigen-Modus) richtet sich `Secure` jetzt nur nach der Anfrage (`_sitzung_https`); mit CME unverändert (`tests/test_auth_einmal.py`).
 - Nach der Sichtprüfung geändert: Während eines Auftrags zeigen die Felder die gespeicherten Werte (vorher sprangen sie auf die alten zurück; im Browser mit eingespielter `umgebung.js` gesehen) und Abstand vor dem Adressfeld der Push-Karte (nicht im Browser gesehen).
-- Nicht geprüft: echter Server, echter Mailversand, Änderung von `HOST_IP` und `SIP_DOMAIN` Ende zu Ende (nur Unit-Tests), Rückfrage-Dialoge mit echtem `confirm` (im Test abgefangen).
+- **Echter Server (17.12., telefon2, Proxmox-LXC, Debian 13, 2 Kerne, 4 GB, nesting/keyctl):** `install.sh` mit Stand
+  `5f0be16` lief durch (mit 1 GB brach es wie vorgesehen ab: „Zu wenig Arbeitsspeicher“). Zertifikat über All-Inkl (KAS)
+  aus dem Assistenten: Traefik (443) und Kamailio (TLS 5061) liefern es aus, der Auftrag für `SIP_GW_NAME` lief durch.
+  Protokollstufe Kamailio über die Oberfläche: nur Kamailio neu erzeugt. `WEB_PORT` auf einen belegten Port: Auftrag
+  scheitert mit „address already in use. Änderung zurückgenommen.“, `.env` gleiche Prüfsumme, Oberfläche weiter auf 8080,
+  Asterisk und Traefik unberührt. fail2ban in Kamailio im LXC nicht geprüft (ohne Anfragen von außen).
+- **Dabei gefunden (behoben):**
+  - Der Assistent bot mit Traefik bei eigenem Namen nur die Prüfung über Port 80 an. Jetzt Wahl „Über Port 80“ /
+    „Über den DNS-Anbieter“ (All-Inkl zuerst), frische Anlage: Port 80 vorgewählt (`static/einrichtung.js`).
+  - Der erste Auftrag nach `install.sh` erzeugte die ganze Anlage neu, Asterisk eingeschlossen (laufende Gespräche
+    wären ohne Rückfrage abgebrochen): Compose des Hosts (v5.8.1) und des Agenten berechnen den Konfig-Hash verschieden.
+    Der Auftrag `umgebung` startet jetzt nur die betroffenen Dienste mit `--no-deps`, auch beim Zurücknehmen. Updates
+    und Module erzeugen nach einer Installation weiterhin einmal alles neu (bei Updates ohnehin so).
+- Nicht geprüft: Anlage aus dem Internet (Portweiterleitung), echter Mailversand, Änderung von `HOST_IP` und `SIP_DOMAIN` Ende zu Ende (nur Unit-Tests), Rückfrage-Dialoge mit echtem `confirm` (im Test abgefangen).
