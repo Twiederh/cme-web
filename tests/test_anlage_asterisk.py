@@ -640,8 +640,17 @@ alt, an.halten.ami = an.halten.ami, Melder()
 an.stand_melden()
 an.halten.ami = alt
 check(gemeldet == [("leitung-weg", "1", "0"), ("leitung-weg", "2", "1"), ("leitung-weg", "3", "0")], f"Notruf meidet tote Leitungen {gemeldet}")
-check(asterisk("Unregistered      (exp. 30s ago)", "Rejected          (exp. 30s)", "Unavail         nan")
+an.abgelehnt.clear()       # sonst gälte Leitung 2 noch als abgelehnt (gerade eben „Rejected (exp. 264s)“)
+check(asterisk("Unregistered      (exp. 30s ago)", "Rejected          (exp. 8s)", "Unavail         nan")   # 2 = Fritz!Box: ohne Antwort 10 s
       == {1: "nicht erreichbar", 2: "nicht erreichbar", 3: "nicht erreichbar"}, "nicht erreichbar")
+# Fritz!Box: nach Ablehnung neuer Versuch nach 30 s, ohne Antwort nach 10 s; die Ablehnung bleibt bis zum nächsten Versuch stehen
+_reg = lambda st: (lambda b: " leitung-7/sip:192.168.178.1:5060    leitung-7    " + st + "\n" if "registrations" in b else "")
+_fb = [{"id": 7, "art": "fritzbox", "anmelden": 1}]
+check(an.zustand(_fb, _reg("Rejected          (exp. 25s)")) == {7: "abgelehnt"}, "Fritz!Box abgelehnt (25 s Pause > 10 s)")
+check(an.zustand(_fb, _reg("Rejected          (exp. 4s)")) == {7: "abgelehnt"}, "kurz vor dem nächsten Versuch bleibt es bei abgelehnt")
+an.abgelehnt[7] -= 30
+check(an.zustand(_fb, _reg("Rejected          (exp. 8s)")) == {7: "nicht erreichbar"}, "danach ohne Antwort: nicht erreichbar")
+check(an.zustand(_fb, _reg("Registered        (exp. 100s)")) == {7: "angemeldet"} and 7 not in an.abgelehnt, "angemeldet vergisst die Ablehnung")
 check(asterisk("Unregistered", "Stopped", "NonQual         nan")
       == {1: "meldet sich an", 2: "abgelehnt", 3: ""}, "noch nicht versucht")
 check(asterisk("Unregistered      (exp. 9s)", "Unregistered      (exp. 3s ago)", "Unknown         nan")

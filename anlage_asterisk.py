@@ -184,6 +184,7 @@ class AsteriskAnlage:
         self.sprache = menue.Sprache(self.dir / "tts-voices")
         self.ami = None if demo else ami_verbindung()
         self.demo = demo
+        self.abgelehnt: dict[int, float] = {}   # Leitung -> zuletzt als abgelehnt erkannt (time.monotonic), für zustand()
         self.lock = threading.RLock()
         self.meldung = ""                  # warum Asterisk den Stand noch nicht hat
         self.halten: Halten | None = None  # register()
@@ -320,11 +321,17 @@ class AsteriskAnlage:
                 out[i] = {"Avail": "ohne Anmeldung", "Unavail": "nicht erreichbar"}.get(da.get(i), "")      # sonst: noch nicht geprüft
             elif i in an:
                 # „Rejected“ zeigt Asterisk auch, wenn niemand antwortet. Nur nach einer echten Ablehnung wartet es
-                # länger als WIEDERHOLEN; kurz vor dem nächsten Versuch steht hier deshalb „nicht erreichbar“.
+                # länger als ohne Antwort (waehlplan.pausen); kurz vor dem nächsten Versuch bleibt es bei der letzten Ablehnung
+                # (gemerkt bis zum Ergebnis des nächsten Versuchs; zustand() läuft alle 10 s).
                 _, status, rest, vorbei = an[i].groups()
+                warten = 0 if vorbei else int(rest or 0)
+                if status == "Rejected" and warten > waehlplan.pausen(l)[0]:
+                    self.abgelehnt[i] = time.monotonic()
+                elif status != "Rejected":
+                    self.abgelehnt.pop(i, None)
                 out[i] = ("angemeldet" if status == "Registered" else
-                          "abgelehnt" if status == "Stopped" or (status == "Rejected" and not vorbei
-                                                                 and int(rest or 0) > waehlplan.WIEDERHOLEN)
+                          "abgelehnt" if status == "Stopped" or (status == "Rejected" and
+                                                                 time.monotonic() - self.abgelehnt.get(i, -1e9) < waehlplan.pausen(l)[0] + 15)
                           # Nach Start und Änderung wartet Asterisk kurz mit dem ersten Versuch. Das ist kein Ausfall.
                           else "meldet sich an" if status == "Unregistered" and (not vorbei or int(rest) <= 4)
                           else "nicht erreichbar")
