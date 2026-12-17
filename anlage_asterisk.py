@@ -115,7 +115,10 @@ def leitungen_kaputt(d: waehlplan.Daten, zustand: dict) -> dict:
         elif zustand.get(i) == "nicht erreichbar":
             kaputt[i] = "nicht erreichbar. Bitte Server, Port und Transport prüfen." + (
                 " Eine TK-Anlage muss diese Anlage außerdem als Gegenstelle eintragen (bei der Cisco CME: Dial-Peer mit"
-                " session target auf diese Anlage, Port 5080, oder ip address trusted list), sonst antwortet sie nicht." if l.get("art") == "trunk" else "")
+                " session target auf diese Anlage, Port 5080, oder ip address trusted list), sonst antwortet sie nicht." if l.get("art") == "trunk" else
+                " Steht diese Anlage nicht im Heimnetz der Fritz!Box, verwirft die Fritz!Box die Anmeldung ohne Antwort: Dann beim"
+                " Telefoniegerät in der Fritz!Box „Anmeldung aus dem Internet erlauben“ einschalten (verlangt ein sicheres Kennwort)."
+                if l.get("art") == "fritzbox" else "")
     return kaputt
 
 

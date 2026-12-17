@@ -907,4 +907,12 @@ check('R.anlage ? "/api/anlage/sprache/probe" : "/api/vmapps/tts/preview"' in js
 check(c.post("/api/vmapps/tts/preview", json={"text": "x"}).status_code == 404, "vmapps gibt es ohne CME nicht")
 r = c.post("/api/anlage/sprache/probe", json={"text": "Dieses Gespräch wird aufgezeichnet.", "voice": "de_DE-thorsten-medium", "speed": "1.0"})
 check(r.status_code == 200 and r.data[:4] == b"RIFF", f"Probehören mit dem Formular des Tabs (Tempo als Text) {r.status_code}")
+# „nicht erreichbar“: Fritz!Box und TK-Anlage bekommen je einen eigenen Hinweis, andere Arten nicht
+_d = type("D", (), {"leitungen": [{"id": 1, "art": "fritzbox", "kennwort_lesbar": True},
+                                  {"id": 2, "art": "trunk", "kennwort_lesbar": True},
+                                  {"id": 3, "art": "provider", "kennwort_lesbar": True}]})()
+_k = anlage_asterisk.leitungen_kaputt(_d, {1: "nicht erreichbar", 2: "nicht erreichbar", 3: "nicht erreichbar"})
+check("Anmeldung aus dem Internet erlauben" in _k[1] and "Gegenstelle" not in _k[1], "Fritz!Box nicht erreichbar: Hinweis auf die Anmeldung von außerhalb")
+check("Gegenstelle" in _k[2] and "Fritz!Box" not in _k[2], "TK-Anlage nicht erreichbar: Hinweis auf die Gegenstelle")
+check(_k[3] == "nicht erreichbar. Bitte Server, Port und Transport prüfen.", "Provider nicht erreichbar: kein Zusatz")
 os._exit(0)
