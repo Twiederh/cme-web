@@ -12,6 +12,10 @@ Zuletzt I13 Push über den zentralen Push-Dienst: `ablaeufe.py i13` (stdin: Schl
 holt), dann sperrt los.sh die Installation und ruft `ablaeufe.py i13_gesperrt` auf. Umgebung dafür: ZENTRALE (Adresse
 des Dienstes), APNS_ATTRAPPE (tests/installation/apns_attrappe.py). Danach I14 Einstellungen der Installation über
 /api/umgebung (`ablaeufe.py i14`).
+I15 Standort-Proxy: `ablaeufe.py i15` (Standort, Anschlüsse, Telefone, Kopplungscode mit Rückfrage STANDORTE), dann
+koppelt los.sh den zweiten Server (tests/installation/standort.py), `ablaeufe.py i15_status` (Tunnel, Abruf,
+Statusseite), Telefone (tests/installation/telefone.py), `ablaeufe.py i15_nach` (Geräte über den Proxy), zweiter Lauf
+von install.sh am Standort, `ablaeufe.py i15_entkoppeln` (Peer weg, neuer Code) und erneutes Koppeln.
 Zwischen den Aufrufen liegt der Stand in ZUSTAND (eigenes Passwort, Geheimnis des zweiten Faktors; nur im Test).
 """
 import base64
@@ -962,10 +966,133 @@ def i14(web, eigen):
             "cme-web unter dem alten Port gesund")
 
 
+# -- T2: Standort-Proxy -----------------------------------------------------------------------------------------
+
+STANDORT_NAME = "Außenstelle"
+STANDORT_TELEFONE = {"ZT31": "31", "ST41": "41", "ST42": "42"}
+STANDORT_LAN = "172.28.251.2"       # LAN-Adresse des Standort-Proxys (cmeinst-standort im Netz cmeinst-lan)
+
+
+def zustand_i15(**neu):
+    z = json.loads(ZUSTAND.read_text())
+    z["i15"] = {**z.get("i15", {}), **neu}
+    ZUSTAND.write_text(json.dumps(z))
+    return z["i15"]
+
+
+def standort_zeile(web, sid):
+    s, d = web.ruf("GET", "/api/anlage/standorte/status")
+    if s != 200:
+        raise Gescheitert(f"I15: GET /api/anlage/standorte/status: {s} {d}")
+    return next((x for x in d.get("standorte", []) if x.get("id") == sid), None)
+
+
+def peers_conf():
+    rc, out = befehl(["docker", "exec", "cme-anlage-wg", "cat", "/data/push/wg/peers.conf"])
+    return out if rc == 0 else ""
+
+
+def i15(web, eigen):
+    """Zentrale: Standort, Anschlüsse und Telefone anlegen, Kopplungscode holen (schaltet STANDORTE ein)"""
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I15", f"Anmeldung: {s} {d}")
+    s, d = web.ruf("PUT", "/api/anlage/standort/neu", {"name": STANDORT_NAME, "vorwahl": "6181", "notruf_leitung": None})
+    pruefe(s == 200 and d.get("id"), "I15", f"Standort anlegen: {s} {d}")
+    sid = d["id"]
+    web.anschluss_anlegen("31", "Zentrale")
+    for nr in ("41", "42"):
+        s, d = web.ruf("PUT", f"/api/anlage/anschluss/{nr}", {"neu": True, "name": f"Außen {nr}", "standort": sid})
+        pruefe(s == 200, "I15", f"Anschluss {nr} anlegen: {s} {d}")
+    geraete = {}
+    for name, nr in STANDORT_TELEFONE.items():
+        s, d = web.ruf("POST", "/api/phoneapp/mobiles", {"name": name, "dn": nr, "art": "telefon"})
+        pruefe(s == 200, "I15", f"Telefon {name} anlegen: {s} {d}")
+        s, z = web.ruf("GET", f"/api/phoneapp/mobiles/{name}/zugang")
+        pruefe(s == 200 and z.get("password") and z.get("number") == nr, "I15", f"Zugang {name}: {s}")
+        geraete[name] = [nr, z["password"]]
+        domain = z.get("domain") or env().get("SIP_DOMAIN", "")
+    schritt("I15", f"Standort {STANDORT_NAME} ({sid}) ohne Notrufleitung, Anschlüsse 31 (Zentrale), 41 und 42 "
+            f"(Außenstelle), Telefone {', '.join(STANDORT_TELEFONE)} mit Zugang")
+
+    pruefe(env().get("STANDORTE", "") != "1", "I15", "STANDORTE schon vor der ersten Kopplung an")
+    s, d = web.ruf("POST", f"/api/anlage/standort/{sid}/kopplung", {})
+    pruefe(s == 409 and d.get("bestaetigen"), "I15", f"Kopplung ohne Bestätigung: {s} {d} statt 409 bestaetigen")
+    s, d = web.ruf("POST", f"/api/anlage/standort/{sid}/kopplung", {"bestaetigt": True})
+    pruefe(s == 200 and d.get("code") and d.get("auftrag"), "I15", f"Kopplung mit Bestätigung: {s} {d}")
+    code, befehl_ = d["code"], d["befehl"]
+    pruefe(f"--standort {code} --zentrale https://{NAME}" in befehl_ and befehl_.startswith("curl -fsSL https://"),
+           "I15", f"Befehl: {befehl_}")
+    a = auftrag_abwarten(d["auftrag"])
+    pruefe(a["zustand"] == "fertig", "I15", f"Auftrag STANDORTE=1: {a}")
+    pruefe(env().get("STANDORTE") == "1", "I15", ".env ohne STANDORTE=1")
+    pruefe(warten(lambda: inspect("cme-anlage-wg", "{{.State.Running}}") == "true", 60), "I15",
+           f"cme-anlage-wg läuft nicht: {inspect('cme-anlage-wg', '{{.State.Status}}')}")
+    zustand_i15(sid=sid, code=code, telefone={"domain": domain, "zentrale": env()["HOST_IP"], "proxy": STANDORT_LAN,
+                                              "geraete": geraete})
+    schritt("I15", f"Kopplung: erst 409 (Rückfrage STANDORTE), dann Code und Befehl mit --zentrale https://{NAME}; "
+            "Auftrag fertig, STANDORTE=1 in .env, cme-anlage-wg läuft")
+
+
+def i15_status(web, eigen):
+    """Nach install.sh --standort: Tunnel und Abruf gesund, kein Notruf (Statusseite WARN)"""
+    sid = json.loads(ZUSTAND.read_text())["i15"]["sid"]
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I15", f"Anmeldung: {s} {d}")
+    stand = {}
+
+    def gesund():
+        stand.update(standort_zeile(web, sid) or {})
+        return stand.get("tunnel") == "ok" and stand.get("abruf") == "ok"
+    pruefe(warten(gesund, 180, takt=5), "I15", f"Standort nicht gesund binnen 180 s: {stand}")
+    pruefe(stand.get("notruf") is False, "I15", f"notruf: {stand}")
+    s, ids, zeilen = setup_zeilen(web)
+    z = zeilen.get(f"standort_{sid}") or {}
+    pruefe(s == 200 and z.get("state") == "warn" and "kein Notruf" in z.get("detail", ""), "I15",
+           f"/api/setup Zeile standort_{sid}: {z} ({ids})")
+    schritt("I15", f"Zentrale: Tunnel ok (Handshake vor {stand['handshake']:.0f} s), Abruf ok, kein Notruf; "
+            f"/api/setup standort_{sid} WARN: {z['detail']}")
+
+
+def i15_nach(web, eigen):
+    """Nach den Telefonen: zwei Geräte über den Proxy angemeldet"""
+    sid = json.loads(ZUSTAND.read_text())["i15"]["sid"]
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I15", f"Anmeldung: {s} {d}")
+    stand = {}
+    pruefe(warten(lambda: stand.update(standort_zeile(web, sid) or {}) or stand.get("geraete") == 2, 30), "I15",
+           f"Geräte über den Proxy: {stand}")
+    schritt("I15", f"Zentrale zählt {stand['geraete']} Geräte über den Proxy (ST41, ST42)")
+
+
+def i15_entkoppeln(web, eigen):
+    """Entkoppeln: Peer weg (peers.conf, wg der Zentrale); danach neuer Code für denselben Standort"""
+    sid = json.loads(ZUSTAND.read_text())["i15"]["sid"]
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I15", f"Anmeldung: {s} {d}")
+    m = re.search(rf"# Standort {sid}\nPublicKey = (\S+)", peers_conf())
+    pruefe(m is not None, "I15", f"peers.conf ohne Standort {sid}: {peers_conf()!r}")
+    pub = m.group(1)
+    s, d = web.ruf("DELETE", f"/api/anlage/standort/{sid}/proxy")
+    pruefe(s == 200 and d.get("ok"), "I15", f"Entkoppeln: {s} {d}")
+    pruefe(warten(lambda: pub not in peers_conf(), 10, takt=1), "I15", "peers.conf enthält den Schlüssel noch")
+    pruefe(warten(lambda: pub not in befehl(["docker", "exec", "cme-anlage-wg", "wg", "show", "cme-wg", "peers"])[1],
+                  60), "I15", "wg der Zentrale kennt den Peer noch")
+    schritt("I15", "entkoppelt: Schlüssel weder in peers.conf noch in wg der Zentrale")
+    s, d = web.ruf("POST", f"/api/anlage/standort/{sid}/kopplung", {})
+    pruefe(s == 200 and d.get("code") and not d.get("auftrag"), "I15",
+           f"neuer Code (STANDORTE schon an, ohne Rückfrage): {s} {d}")
+    zustand_i15(code2=d["code"])
+
+
 def main():
     beginn = time.monotonic()
     teil = sys.argv[1] if len(sys.argv) > 1 else ""
     try:
+        i15_teile = {"i15": i15, "i15_status": i15_status, "i15_nach": i15_nach, "i15_entkoppeln": i15_entkoppeln}
+        if teil in i15_teile:
+            i15_teile[teil](Web(), json.loads(ZUSTAND.read_text())["passwort"])
+            print(f"Ablauf {teil.upper()} grün nach {time.monotonic() - beginn:.0f} s", flush=True)
+            return 0
         if teil == "i11_nach":
             i11_nach()
             return 0

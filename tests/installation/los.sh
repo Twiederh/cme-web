@@ -1,7 +1,7 @@
 #!/bin/sh
 # Ende-zu-Ende-Test der Installation (installation/install.sh, Dienste-Agent): Images aus dem Repo bauen, in eine
 # eigene Registry schieben, install.sh in einem leeren Debian-12-„Server“ mit eigenem dockerd (privilegiert) laufen
-# lassen und die Abläufe I1–I14 fahren (tests/installation/ablaeufe.py, von außen tests/installation/pruefer.py).
+# lassen und die Abläufe I1–I15 fahren (tests/installation/ablaeufe.py, von außen tests/installation/pruefer.py).
 # Braucht Docker, kein GitHub; aus dem Internet nur die festen Images von Traefik und Pebble (Docker Hub, ghcr.io).
 #   tests/installation/los.sh            alles, danach wegräumen
 #   BLEIBT=1 tests/installation/los.sh   danach stehen lassen (wegräumen: tests/installation/los.sh --weg)
@@ -16,6 +16,10 @@
 # also auch $NAME, auf den Server auf. Der Prüfer liegt im äußeren Netz und gilt für die Anlage als öffentlich.
 # I13: zentraler Push-Dienst (cmeinst-zentrale, Image des Relays mit RELAY_ROLLE=zentral, Test-.p8 im Volume
 # cmeinst-zentrale) schickt an die APNs-Attrappe (cmeinst-apns, tests/installation/apns_attrappe.py) statt an Apple.
+# I15: zweiter „leerer Server“ cmeinst-standort (.10, dazu .2 im LAN des Standorts cmeinst-lan 172.28.251.0/24,
+# Standardroute dorthin) koppelt sich per install.sh --standort (tests/installation/standort.py); das Test-Telefon
+# cmeinst-telefon (.11, im LAN .20) ruft über Zentrale und Proxy (tests/installation/telefone.py, Telefone aus
+# tests/anlage/sipclient.py). TUNNELAUS/TUNNELAN von telefone.py setzt los.sh als nft-Tabelle im Standort-Server.
 cd "$(dirname "$0")/../.." || exit 1
 LOGS=${LOGS:-/tmp/cmeinst}
 NETZ=172.28.250
@@ -26,6 +30,9 @@ DNS_IP=$NETZ.5
 ZENTRALE_IP=$NETZ.6
 APNS_IP=$NETZ.7
 PRUEFER_IP=$NETZ.9
+STANDORT_IP=$NETZ.10
+TELEFON_IP=$NETZ.11
+LAN=172.28.251                 # LAN des Standorts (I15): Gateway .1, Standort-Server .2, Telefon .20
 NAME=anlage.test
 TRAEFIK=traefik:v3.3.5                      # wie in installation/docker-compose.yml
 PEBBLE_BILD=ghcr.io/letsencrypt/pebble:2.7.0
@@ -38,9 +45,10 @@ BILDER="web:cme-web voicemail:cme-voicemail kamailio:cme-kamailio rtpengine:cme-
 # Standard-Aufräumen behält die gebauten cmeinst-*-Images als Cache für den nächsten Lauf, --weg entfernt auch sie.
 weg() {
     docker rm -f cmeinst-server cmeinst-registry cmeinst-pruefer cmeinst-pebble cmeinst-challtestsrv \
-        cmeinst-zentrale cmeinst-apns >/dev/null 2>&1
-    docker network rm cmeinst-netz >/dev/null 2>&1
-    docker volume rm cmeinst-server-docker cmeinst-registry-daten cmeinst-pebble cmeinst-zentrale >/dev/null 2>&1
+        cmeinst-zentrale cmeinst-apns cmeinst-standort cmeinst-telefon >/dev/null 2>&1
+    docker network rm cmeinst-netz cmeinst-lan >/dev/null 2>&1
+    docker volume rm cmeinst-server-docker cmeinst-registry-daten cmeinst-pebble cmeinst-zentrale \
+        cmeinst-standort-docker >/dev/null 2>&1
     docker rmi cmeinst-neu:web cmeinst-kaputt:web >/dev/null 2>&1
     return 0
 }
@@ -185,12 +193,71 @@ if [ "$rc" = 0 ]; then
 fi
 [ "$rc" = 0 ] && { ablaeufe i14 </dev/null || rc=1; }
 
+# I15: zweiter „leerer Server“ als Standort (eigener dockerd), Test-Telefon im LAN des Standorts und im äußeren Netz
+standort() {    # standort.py im Standort-Server; stdin: Kopplungscode
+    docker exec -i -e ALT="$ALT" -e NEU="$NEU" -e KAPUTT="$KAPUTT" -e REGISTRY="$REGISTRY" -e NAME="$NAME" \
+        -e PEBBLE_WURZEL="https://$PEBBLE_IP:15000/roots/0" cmeinst-standort python3 -u /test/standort.py "$@"
+}
+i15_wert() {    # Wert aus dem Zustand der Abläufe (Code, Zugänge), nur per Pipe weiter, nie auf der Kommandozeile
+    docker exec cmeinst-server python3 -c 'import json, sys
+w = json.load(open("/tmp/cmeinst-zustand.json"))["i15"][sys.argv[1]]
+print(w if isinstance(w, str) else json.dumps(w))' "$1"
+}
+telefone() {    # telefone.py; TUNNELAUS/TUNNELAN: UDP 51820 im Standort-Server verwerfen bzw. wieder durchlassen
+    rcdatei=$(mktemp)
+    { i15_wert telefone | docker exec -i cmeinst-telefon python3 -u /test/telefone.py; echo $? >"$rcdatei"; } |
+        while IFS= read -r zeile; do
+            case "$zeile" in
+                TUNNELAUS) printf 'table inet cmeinst-test {\n chain aus { type filter hook output priority 0; udp dport 51820 drop; }\n chain ein { type filter hook input priority 0; udp sport 51820 drop; }\n}\n' |
+                    docker exec -i cmeinst-standort docker exec -i cme-standort-wg nft -f - >/dev/null 2>&1 ;;
+                TUNNELAN) docker exec cmeinst-standort docker exec cme-standort-wg nft delete table inet cmeinst-test \
+                    </dev/null >/dev/null 2>&1 ;;
+                *) printf '%s\n' "$zeile" ;;
+            esac
+        done
+    t=$(cat "$rcdatei"); rm -f "$rcdatei"
+    return "${t:-1}"
+}
+if [ "$rc" = 0 ]; then
+    echo "Standort-Server und Telefon (I15) …"
+    docker network create --subnet "$LAN.0/24" cmeinst-lan >/dev/null || rc=1
+    # anlage.test: Name der Zentrale (Kopplung, Abruf, WireGuard-Endpunkt); challtestsrv antwortet nur auf 8053
+    [ "$rc" = 0 ] && { docker run -d --privileged --init --name cmeinst-standort --hostname cmeinst-standort \
+        --network cmeinst-netz --ip "$STANDORT_IP" --add-host "$NAME:$SERVER" -e DOCKER_REGISTRY="$REGISTRY" \
+        -v cmeinst-standort-docker:/var/lib/docker -v "$PWD/installation:/installation:ro" \
+        -v "$PWD/tests/installation:/test:ro" cmeinst-server >/dev/null || rc=1; }
+    [ "$rc" = 0 ] && { docker network connect --ip "$LAN.2" cmeinst-lan cmeinst-standort || rc=1; }
+    # Der Proxy nimmt die Schnittstelle der Standardroute als LAN; die Zentrale bleibt über die direkte Route erreichbar
+    [ "$rc" = 0 ] && { docker exec cmeinst-standort ip route replace default via "$LAN.1" || rc=1; }
+    [ "$rc" = 0 ] && { docker run -d --init --name cmeinst-telefon --network cmeinst-lan --ip "$LAN.20" \
+        -v "$PWD/tests/anlage:/anlage:ro" -v "$PWD/tests/installation:/test:ro" --entrypoint sleep cmeinst-server \
+        infinity >/dev/null || rc=1; }
+    [ "$rc" = 0 ] && { docker network connect --ip "$TELEFON_IP" cmeinst-netz cmeinst-telefon || rc=1; }
+    i=0
+    until [ "$rc" != 0 ] || docker exec cmeinst-standort docker info >/dev/null 2>&1; do
+        i=$((i + 1)); [ "$i" -lt 60 ] || { echo "dockerd im Standort-Server startet nicht"; rc=1; }
+        sleep 1
+    done
+    [ "$rc" = 0 ] || echo "✗ I15: Standort-Server oder Telefon nicht gestartet"
+fi
+[ "$rc" = 0 ] && { ablaeufe i15 </dev/null || rc=1; }
+[ "$rc" = 0 ] && { i15_wert code | standort installieren || rc=1; }
+[ "$rc" = 0 ] && { ablaeufe i15_status </dev/null || rc=1; }
+[ "$rc" = 0 ] && { telefone || rc=1; }
+[ "$rc" = 0 ] && { ablaeufe i15_nach </dev/null || rc=1; }
+[ "$rc" = 0 ] && { standort reparieren </dev/null || rc=1; }
+[ "$rc" = 0 ] && { ablaeufe i15_entkoppeln </dev/null || rc=1; }
+[ "$rc" = 0 ] && { standort entkoppelt </dev/null || rc=1; }
+[ "$rc" = 0 ] && { i15_wert code2 | standort neu_koppeln || rc=1; }
+
 if [ "$rc" != 0 ]; then
     docker exec cmeinst-server sh -c 'docker compose -p cme --project-directory /opt/cme-anlage logs --no-color --timestamps; cat /tmp/install-*.log' \
         >"$LOGS/dienste.log" 2>&1
     docker logs cmeinst-pebble >"$LOGS/pebble.log" 2>&1
     docker logs cmeinst-zentrale >"$LOGS/zentrale.log" 2>&1
-    echo "Protokoll der Dienste und von install.sh: $LOGS/dienste.log"
+    docker exec cmeinst-standort sh -c 'docker compose -p cme-standort --project-directory /opt/cme-standort logs --no-color --timestamps; cat /var/log/cme-standort-install.log' \
+        >"$LOGS/standort.log" 2>&1
+    echo "Protokoll der Dienste und von install.sh: $LOGS/dienste.log (Standort: $LOGS/standort.log)"
     echo "FEHLER nach $(($(date +%s) - beginn)) s"
 else
     echo "Alle Abläufe grün nach $(($(date +%s) - beginn)) s"
