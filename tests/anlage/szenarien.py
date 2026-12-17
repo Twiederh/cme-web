@@ -2994,6 +2994,10 @@ def d9_klingelt_laenger(lab):
     """Gegenstelle ruft anna@anlage.test und lässt 50 s klingeln: nach 36 s klingeln beide Apps noch (Kamailio
     bricht nicht nach 30 s mit 408 ab), Annehmen geht"""
     a, b = lab.phone("LABa"), lab.phone("LABb")
+    # SIP-Verlauf der Gegenstelle nur für die Fehlermeldung: D9 blieb im vollen Lauf zweimal stumm (Gegenstelle schickte
+    # nach dem 200 kein RTP, rtpengine leitete den Ton des Geräts weiter), einzeln nie
+    gegen_befehl("pjsip set history clear")
+    gegen_befehl("pjsip set history on")
     start = time.time()
     ra, rb = eingehend(lab, a, b, dauer=50)
     time.sleep(max(0.0, start + 36 - time.time()))
@@ -3001,7 +3005,17 @@ def d9_klingelt_laenger(lab):
     check(gegen_wert("ende") == "", f"Gegenstelle nach 36 s: {gegen_wert('ende')!r}")
     ra.answer()
     check(rb.wait_state("ended"), "LABb klingelt weiter")
-    echo(ra)
+    try:
+        echo(ra)
+    except Fehler as f:
+        kanaele = gegen_befehl("core show channels concise")
+        verlauf = "\n".join(gegen_befehl(f"pjsip show history entry {n}") for n in
+                            re.findall(r"^\s*(\d+)\s", gegen_befehl("pjsip show history"), re.M))
+        sdp = [z for z in verlauf.splitlines() if re.match(r"^(SIP/2.0|INVITE|ACK|BYE|CSeq|c=|m=|a=sendrecv|a=sendonly|"
+                                                           r"a=inactive|a=recvonly)", z)]
+        raise Fehler(f"{f}; Kanäle der Gegenstelle: {kanaele!r}; Verlauf: {sdp}") from None
+    finally:
+        gegen_befehl("pjsip set history off")
     ra.hangup()
     warten(lambda: gegen_wert("ende").startswith("ANSWER"), f"Gegenstelle: {gegen_wert('ende')}", 5)
     return f"ok, angenommen nach {time.time() - start:.0f} s"
