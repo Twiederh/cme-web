@@ -1,0 +1,112 @@
+// kollegen_logik.h – Regeln der Besetztanzeige „Kollegen“ ohne Windows-Aufrufe (Gegenstück zu Kollegen.swift):
+// Auswertung der Antwort von GET /client/v1/praesenz, Zustandstexte und -farben, Heranholen, Auswahl als JSON.
+// Nur die Standardbibliothek und json.h, damit sich die Logik auch ohne MSVC prüfen lässt.
+#pragma once
+#include <string>
+#include <vector>
+#include "json.h"
+
+namespace kollegen {
+
+enum class Zustand { Frei, Klingelt, Spricht, Gehalten, Termin, Unbekannt };
+
+struct Kollege {
+	std::string nummer, name, zustand, bis;   // zustand = API-Wert
+	bool ausgeblendet = false;
+};
+
+struct Antwort {
+	long long stand = -1;
+	bool heranholen = false, unsichtbar = false, unsichtbarFest = false;
+	std::vector<Kollege> kollegen;
+};
+
+// Unbekannte Werte (z. B. von einem neueren Server) gelten wie „unbekannt“
+inline Zustand ZustandVon(const std::string &api)
+{
+	if (api == "frei") return Zustand::Frei;
+	if (api == "klingelt") return Zustand::Klingelt;
+	if (api == "spricht") return Zustand::Spricht;
+	if (api == "gehalten") return Zustand::Gehalten;
+	if (api == "termin") return Zustand::Termin;
+	return Zustand::Unbekannt;
+}
+
+inline std::string ZustandText(const Kollege &k)
+{
+	switch (ZustandVon(k.zustand)) {
+	case Zustand::Frei: return "frei";
+	case Zustand::Klingelt: return "klingelt";
+	case Zustand::Spricht: return "spricht";
+	case Zustand::Gehalten: return "gehalten";
+	case Zustand::Termin: return k.bis.empty() ? "im Termin" : "im Termin bis " + k.bis;
+	default: return "Status unbekannt";
+	}
+}
+
+// 0xRRGGBB: frei grün, klingelt gelb, spricht rot, gehalten orange, im Termin violett, unbekannt grau
+inline unsigned ZustandFarbe(Zustand z)
+{
+	switch (z) {
+	case Zustand::Frei: return 0x2EA043;
+	case Zustand::Klingelt: return 0xE6B800;
+	case Zustand::Spricht: return 0xD73030;
+	case Zustand::Gehalten: return 0xF08A00;
+	case Zustand::Termin: return 0x8A4FD0;
+	default: return 0x909090;
+	}
+}
+
+inline std::string Anzeigename(const Kollege &k) { return k.name.empty() ? k.nummer : k.name; }
+
+// Heranholen nur, wenn der Server es anbietet (ohne CME) und der Anschluss klingelt
+inline bool KannHeranholen(const Antwort &a, const Kollege &k)
+{
+	return a.heranholen && ZustandVon(k.zustand) == Zustand::Klingelt;
+}
+inline std::string HeranholenNummer(const Kollege &k) { return "**" + k.nummer; }
+
+// false, wenn die Antwort keine Besetztanzeige ist (kein Objekt, ohne stand oder kollegen)
+inline bool ParseAntwort(const std::string &text, Antwort &out)
+{
+	Json j;
+	if (!Json::parse(text, j) || j.type != Json::Object || !j.has("stand") || j["kollegen"].type != Json::Array)
+		return false;
+	Antwort a;
+	a.stand = j["stand"].i(-1);
+	a.heranholen = j["heranholen"].truthy();
+	a.unsichtbar = j["unsichtbar"].truthy();
+	a.unsichtbarFest = j["unsichtbar_fest"].truthy();
+	for (const Json &e : j["kollegen"].arr) {
+		Kollege k;
+		k.nummer = e["nummer"].s();
+		if (k.nummer.empty())
+			continue;
+		k.name = e["name"].s();
+		k.zustand = e["zustand"].s("unbekannt");
+		k.ausgeblendet = e["ausgeblendet"].truthy();
+		k.bis = e["bis"].s();
+		a.kollegen.push_back(k);
+	}
+	out = a;
+	return true;
+}
+
+// Körper für PUT /client/v1/praesenz/auswahl: ausgeblendete Nummern und die volle Reihenfolge
+inline std::string AuswahlJson(const std::string &ext, const std::vector<Kollege> &liste)
+{
+	std::string aus, alle;
+	for (const Kollege &k : liste) {
+		if (k.ausgeblendet)
+			aus += (aus.empty() ? "" : ",") + JsonEscape(k.nummer);
+		alle += (alle.empty() ? "" : ",") + JsonEscape(k.nummer);
+	}
+	return "{\"ext\":" + JsonEscape(ext) + ",\"aus\":[" + aus + "],\"reihenfolge\":[" + alle + "]}";
+}
+
+inline std::string UnsichtbarJson(const std::string &ext, bool an)
+{
+	return "{\"ext\":" + JsonEscape(ext) + ",\"an\":" + (an ? "true" : "false") + "}";
+}
+
+} // namespace kollegen

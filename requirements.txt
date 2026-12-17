@@ -9,3 +9,6 @@ segno>=1.6
 cryptography>=42
 vosk>=0.3.45
 websockets>=13.0
+icalendar>=5.0
+recurring-ical-events>=3.0
+tzdata>=2024.1

@@ -24,6 +24,7 @@ import db
 import konferenz
 import menue
 import modul
+import praesenz_ami
 import traefik_dyn
 import waehlplan
 from db import open_db
@@ -855,8 +856,8 @@ class Mithoerer:
     """Gibt die Ereignisse des gemeinsamen AMI-Stroms (halten.py) an Nachrichtenanzeige, Aufnahmen und den Echotest
     des Einrichtungsassistenten weiter"""
 
-    def __init__(self, lampe: Lampe, aufnahmen, echo=None):
-        self.lampe, self.aufnahmen, self.echo = lampe, aufnahmen, echo
+    def __init__(self, lampe: Lampe, aufnahmen, echo=None, praesenz=None):
+        self.lampe, self.aufnahmen, self.echo, self.praesenz = lampe, aufnahmen, echo, praesenz
 
     def handle(self, event: dict) -> None:
         try:
@@ -868,10 +869,20 @@ class Mithoerer:
                 self.echo.handle(event)
             except Exception as e:  # noqa: BLE001   wie oben
                 print(f"Echotest: {type(e).__name__}: {e}", flush=True)
+        if self.praesenz:
+            try:
+                self.praesenz.handle(event)
+            except Exception as e:  # noqa: BLE001   wie oben
+                print(f"Besetztanzeige: {type(e).__name__}: {e}", flush=True)
         self.lampe.handle(event)
 
     def alle(self) -> None:
         self.aufnahmen.verbunden_neu()
+        if self.praesenz:
+            try:
+                self.praesenz.alle()
+            except Exception as e:  # noqa: BLE001   die Nachrichtenanzeige geht weiter
+                print(f"Besetztanzeige: {type(e).__name__}: {e}", flush=True)
         self.lampe.alle()
 
 
@@ -1136,7 +1147,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         an.lampe = Lampe(verbindung, lambda nr: an.nachrichtenstand(postfaecher["boxes"](nr)), an.telefone,
                          lambda box: [a["nummer"] for a in an.daten().anschluesse if box in postfaecher["boxes"](a["nummer"])], host)
         an.halten = Halten(verbindung, app.config["PHONEAPP_MOBILE"]["notify_held"], os.environ.get("SIP_DOMAIN", "").strip(),
-                           host, klingeln=lambda: an.einstellungen()["hinweis_ruf"], auch=Mithoerer(an.lampe, an.aufnahmen, einrichtung.Echotest(assistent)))
+                           host, klingeln=lambda: an.einstellungen()["hinweis_ruf"], auch=Mithoerer(an.lampe, an.aufnahmen, einrichtung.Echotest(assistent),
+                                          praesenz_ami.PraesenzAmi(app.config["PRAESENZ"], verbindung) if app.config.get("PRAESENZ") else None))
         an.halten.start()
     if not demo:
         threading.Thread(target=an.nachholen, daemon=True, name="anlage").start()

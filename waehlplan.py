@@ -213,12 +213,17 @@ def extensions(d: Daten) -> str:
         out += [f"exten => {g['nummer']},1,Gosub(anrufer,s,1)", _klingeln(g["mitglieder"], g["sekunden"]), *danach(g["nummer"])]
     out += [f"exten => {m['number']},1,Goto(ivr-{m['id']},s,1)" for m in d.menues]
     out += [f"exten => {r['number']},1,Goto(conf-{r['id']},s,1)" for r in d.konferenzen]
+    # **<Nummer>: klingelndes Gespräch eines Anschlusses heranholen (Besetztanzeige). Nur für Anschlüsse und nur für Geräte:
+    # Anrufer von draußen (Leitung, Adresse, REFER) haben nach Gosub(anrufer) keine ANLAGE_NR und legen auf.
+    for a in d.anschluesse:
+        out += [f"exten => **{a['nummer']},1,Gosub(anrufer,s,1)", ' same => n,GotoIf($["${ANLAGE_NR}" = ""]?weg)',
+                f" same => n,Pickup({a['nummer']}@PICKUPMARK)", " same => n(weg),Hangup()"]
     out += von_adresse(d)
     out += ["", "; eingeschaltete Postfächer", "[postfach]", *(f"exten => {n},1,Return()" for n in faecher)]
     out += ["", "; Nummer und Name am Kanal eines Anschlusses, für den Anrufer und den Angerufenen", "[anschluss]"]
     for a in d.anschluesse:
         n = a["nummer"]
-        out += [f"exten => {n},1,Set(ANLAGE_NR={n})", f" same => n,Set(CALLERID(num)={n})",
+        out += [f"exten => {n},1,Set(ANLAGE_NR={n})", f" same => n,UserEvent(AnlageNr,Nummer: {n})", f" same => n,Set(CALLERID(num)={n})",
                 f" same => n,Set(CALLERID(name)={text(a['name']) or n})", " same => n,Return()"]
     out += ["exten => _X!,1,Hangup(21)"]
 

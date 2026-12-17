@@ -10,6 +10,7 @@ Win32-App (C++20, MSVC) auf derselben SIP-Schicht wie iPhone und Mac: baresip/li
 | Eingehend | Anruf-Fenster mit **Voicemail** (302 an die Voicemail-Nummer), **Ablehnen** (603), **Annehmen**, Klingelton `Ring01.wav` |
 | Im Gespräch | **Stumm**, **Halten** (re-INVITE mit `Call-Info: <urn:x-cisco-remotecc:hold>`, meldet `/client/v1/held`), **Tasten** (DTMF), **Auflegen** |
 | Übernehmen | Hält ein anderes Gerät derselben Nummer, kommt die Meldung über den Long-Poll `/client/v1/events` (`type: held`), Knopf **Übernehmen** (INVITE mit Replaces) |
+| Kollegen | Fenster „Kollegen“ (Infobereich-Menü): Besetztanzeige der internen Anschlüsse (Punkt in Zustandsfarbe, Name, Nummer, Zustand), Doppelklick wählt, Kontextmenü **Heranholen** (nur bei „klingelt“, nur ohne CME), **Ausblenden**/**Einblenden**, Häkchen **Unsichtbar**. Die Liste kommt von `/client/v1/praesenz`, Änderungen über den Long-Poll (`praesenz`), nur bei sichtbarem Fenster |
 | Wählen | Wähltastatur (Strg+D oder Klick aufs Symbol), Anrufliste, `tel:`/`sip:`/`callto:`-Links |
 | Sonstiges | Autostart, Neuanmeldung nach Netzwechsel und Ruhezustand, Protokoll (inkl. SIP) in `%APPDATA%\CME Phone\cmephone.log` |
 

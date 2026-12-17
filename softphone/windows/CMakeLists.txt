@@ -41,6 +41,7 @@ add_executable(CMEPhone WIN32
   src/ui_toast.cpp
   src/ui_dialpad.cpp
   src/ui_history.cpp
+  src/ui_kollegen.cpp
   src/ui_settings.cpp
   src/ui_log.cpp
   src/audio_devices.cpp
