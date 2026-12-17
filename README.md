@@ -201,6 +201,11 @@ Oben im Tab stehen Hinweise, solange etwas fehlt, zum Beispiel eine Notrufleitun
 - **Geprüft** ist bisher ein Anbieter (Deutsche Giganetz). Fritz!Box, TK-Anlage, andere Anbieter und der Notruf liefen nur
   gegen ein simuliertes Amt, TCP und TLS zum Anbieter noch gar nicht.
 - **Fehlt noch:** Aufzeichnung, Ansagemenüs und Konferenzen ohne CME.
+- **Besetztanzeige** (Zweig `besetztanzeige`): Die Apps zeigen die Liste „Kollegen“ mit frei, klingelt, spricht, gehalten, im Termin
+  oder unbekannt. Jeder Benutzer stellt auf seiner Seite (`/me`, Karte „Besetztanzeige“) „Unsichtbar“ und Kalender
+  (ICS-Link oder CalDAV) je eigener Nummer ein; der Administrator verbirgt Anschlüsse oder macht sie fest unsichtbar im Tab
+  Benutzer. Mit CME zeigt sie nur frei und spricht. Heranholen (`**<Nummer>`) gibt es nur ohne CME. Einzelheiten und Grenzen:
+  `docs/superpowers/specs/2026-12-17-besetztanzeige-bericht.md`.
 
 ## Installation auf einem eigenen Server
 
