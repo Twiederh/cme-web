@@ -9,7 +9,7 @@ Entwurf: `2026-12-16-blf-chat-domains-design.md`, Schritt 3. Plan: `docs/superpo
 
 ## Entscheidungen
 - E1 App-Schlüssel gilt für jede Nummer (wie Voicemail); Schutz je Gerät später.
-- E2 Eigene Datei `cme-chat.db`, damit `cme-web.db` einer CME-Anlage bei Version 7 bleibt.
+- E2 Eigene Datei `cme-chat.db`, damit `cme-web.db` einer CME-Anlage auf `VERSION_CME` bleibt.
 - E3 Über den zentralen Push-Dienst nur „Neue Nachricht“.
 - E4 Der Server entscheidet für den Push nach der Besetztanzeige (`klingelt`, `spricht`, `gehalten` oder abgemeldet → passiv).
 - E5 Karte „Chat“ wie die Domain-Regeln.
