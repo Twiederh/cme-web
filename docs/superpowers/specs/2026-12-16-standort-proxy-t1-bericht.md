@@ -42,6 +42,39 @@ erzeugte `kamailio.cfg` Zeichen für Zeichen gleich (`tests/test_kamailio_cfg.py
   ohne rtpengine), Notrufe über die Notrufleitung vor Ort mit Digest (`uac_auth`). Alles andere 503, fremde Nummer
   eines bekannten Geräts 403. Gespräche des Notbetriebs tragen `cme-nb=<Prüfwert>` im Record-Route und bleiben im LAN.
 
+## Merge von main und Einstellungen in der Oberfläche (17.12.)
+
+`main` (25 Commits seit dem Abzweig, u. a. Einstellungen der Installation in der Oberfläche, Leitungen
+Fritz!Box/TK-Anlage, Tab Einstellungen) ist per Merge-Commit übernommen. Konflikte nur in `CLAUDE.md` und
+`tests/test_agent.py`; `agent.py`, `anlage_asterisk.py`, `waehlplan.py`, `static/dienste.js` mischten sich ohne
+Konflikt und sind inhaltlich geprüft (Dienst `wg` in der Dienstliste des Agenten, Module starten nur neue Dienste
+wie in main, Anmeldepausen je Art der Leitung auch für Leitungen am Proxy-Standort).
+
+Regel „jede Einstellung in der Oberfläche“: `STANDORTE` und `WG_NETZ` laufen jetzt über denselben Weg wie die
+übrigen Schlüssel der `.env` (`umgebung.py`, Agent-Auftrag `umgebung`):
+- Agent: beide in `UMGEBUNG_ERLAUBT`; betroffene Dienste `STANDORTE` → kamailio, rtpengine, wg; `WG_NETZ` → web,
+  kamailio, rtpengine, wg; Vorgabe `WG_NETZ=10.99.0`. Prüfung `agent.wg_netz_pruefen`: genau drei Oktette 0–255
+  ohne führende Null, Netz `<x>.0/24` in 10.0.0.0/8, 172.16.0.0/12 oder 192.168.0.0/16. `STANDORTE`: `1` = an,
+  leer oder `0` = aus (gespeichert leer).
+- Nach dem Auftrag gilt `wg` ohne `STANDORTE=1` mit Exit 0 als in Ordnung (`Agent._laeuft_wie_gewollt`); sonst nahm
+  der Agent jede Änderung zurück, die `wg` neu erzeugt. Mit `STANDORTE=1` muss `wg` laufen, sonst zurück.
+- cme-web (`umgebung.standort_fehler`): `WG_NETZ` ändern nur ohne gekoppelten Proxy (die Tunneladressen der
+  gekoppelten Standorte lägen sonst im alten Netz) und nicht, wenn `HOST_IP` im Tunnelnetz läge (ebenso umgekehrt
+  bei `HOST_IP`). Ausschalten mit gekoppelten Proxys nur nach Rückfrage (Notbetrieb an den Standorten); jede
+  Änderung warnt vor abgebrochenen Gesprächen (kamailio, rtpengine).
+- Oberfläche: Tab Einstellungen, Karte „Standorte“ (aus main, keine zweite Karte), Abschnitt „Standort-Proxys“ mit
+  „Tunnel zu Standort-Proxys“ (aus/an) und „Tunnelnetz“, nur in der Installation (mit Agent; sonst verborgen). Die
+  Tabelle zeigt bei Standorten mit Proxy Tunneladresse und letzten Abruf (`wg_ip`, `zuletzt` aus `/api/anlage`).
+- Nebenbei behoben (Fehler aus main): Der Submit-Handler von `anlage.js` lauscht auch im Tab Einstellungen und
+  behandelte die Formulare von `umgebung.js` (Server, E-Mail) mit (falscher PUT an `/api/anlage/server/…`, danach
+  Ausnahme bei `showMsg`). Formulare mit Klasse `umgebung-form` überspringt er jetzt.
+- `LAN_IP` im Stack des Standorts fällt nicht unter die Regel: Das Gerät hat keine Oberfläche, der Wert ist eine
+  Überschreibung für Sonderfälle (Standard leer = Schnittstelle der Standardroute). Kommt es darauf an, gehört er in
+  T2 in die Daten des Abrufs von der Zentrale.
+- Tests: `tests/test_umgebung.py` (GET, Prüfung, Rückfrage, Auftrag mit `wg` an/aus, Ablehnung bei gekoppeltem Proxy,
+  Rücknahme, wenn `wg` nicht startet), `tests/test_agent.py` (Liste, Prüfung, `_laeuft_wie_gewollt`),
+  `tests/test_install_compose.py`. Karte nicht im Browser gesehen (die Testanlage hat keinen Agent).
+
 ## Nachbesserungen in Task 7 (aus der Prüfung von Task 6)
 
 1. **`cme-nb` fälschbar:** Der Wert ist jetzt ein Prüfwert (md5 aus Geheimnis und Call-ID, 16 Zeichen). Das Geheimnis
@@ -113,6 +146,8 @@ erzeugte `kamailio.cfg` Zeichen für Zeichen gleich (`tests/test_kamailio_cfg.py
 
 ## Tests
 
+- Nach dem Merge von main (17.12.): `tests/run.sh` 51/51 ok, rc 0 (`test_kamailio_cfg`: CME-Ausgabe Zeichen für
+  Zeichen gleich). Voller Lauf siehe „Voller Lauf“, dritter Lauf.
 - Nach der Schlussprüfung (17.12.): `tests/run.sh` 50/50 ok, rc 0 (auch `test_kamailio_cfg`: CME-Ausgabe gleich).
   `los.sh P0 … P15 A1 A2 A6 A14 A15 A16 S1 S4 S12 E2 D1 D7` 28/28 ok, rc 0; dieselbe Auswahl ohne P mit
   `OHNE_STANDORTE=1` 12/12 ok, rc 0. A16: gefälschtes Re-INVITE → 481. Im laufenden Proxy geprüft: htable `geheim`
@@ -141,11 +176,18 @@ erzeugte `kamailio.cfg` Zeichen für Zeichen gleich (`tests/test_kamailio_cfg.py
 - Zweiter voller Lauf (17.12.): 121/121 ok (D9 nach 37 s), dazu `OHNE_EXT=1` 5/5 und `OHNE_STANDORTE=1` 9/9, rc 0,
   zusammen 135 Abläufe.
 
+- Dritter voller Lauf nach dem Merge von main (17.12., `PROJEKT=anlagetest-st NETZ=172.30.82 STANDORT_NETZ=172.30.83`):
+  123/124 ok, D9 FEHLER „LABa hört [] statt sich selbst“; `OHNE_EXT=1` 5/5, `OHNE_STANDORTE=1` 11/11; rc 1.
+  Gleiches Bild wie im ersten Lauf: rtpengine der Zentrale gab 152 Pakete an die Gegenstelle (172.30.82.32:12470)
+  weiter, von dort kam keins zurück; die Kanäle der Gegenstelle standen auf `Up` in `Echo`. D9 einzeln danach: ok nach 37 s, rc 0.
+  Damit ist D9 dreimal im vollen Lauf gescheitert und jedes Mal einzeln gelaufen; der Merge berührt den Weg nicht
+  (Kamailio-Vorlage, rtpengine und Gegenstelle aus beiden Seiten unverändert).
+
 ## Abweichungen vom Entwurf
 
 - Schnittstelle heißt `cme-wg` statt `wg0` (auf Servern mit eigenem WireGuard gibt es oft schon `wg0`).
-- `WG_NETZ` kommt in T1 aus der Umgebung (Standard `10.99.0`), nicht aus dem DB-Dokument `standorte`; Feld und Karte
-  folgen in T2.
+- `WG_NETZ` steht in der `.env` (Standard `10.99.0`), nicht im DB-Dokument `standorte`; gesetzt wird es wie
+  `STANDORTE` im Tab Einstellungen, Karte „Standorte“ (über den Agent, siehe Merge von main).
 - Notrufziele nur `110`/`112` (und `NOTRUF_TEST`), keine Schreibweisen `0110`/mit Vorwahl. Das ist dieselbe Regel wie
   im Kontext `notruf` der Zentrale (`_11[02]`).
 - Absender im Notbetrieb: neben dem Absender je Anschluss gibt es `standard` (erste Rufnummer der Notrufleitung) für
@@ -187,19 +229,19 @@ erzeugte `kamailio.cfg` Zeichen für Zeichen gleich (`tests/test_kamailio_cfg.py
   erzwingt kein HTTPS (Token und Kennwort der Notrufleitung bei `http://` im Klartext). **M7** Dienst `wg` sieht das
   ganze Volume `softphone` (`flexisip-passwd`, `tls/`, `zentrale/`). **M8** kein Limit für 401 am Abruf (Token 256
   Bit, Ratenbegrenzung nur über Traefik).
-- Alte Lücke (auch `main`, nicht über Kamailio): Wer Asterisk direkt auf `HOST_IP:5080` erreicht und ein Kürzel
-  kennt, wird an `line` als Leitung erkannt (in der Testanlage von `fremd` aus geprüft: 180 statt 401). Kamailio kann
-  das nicht abfangen; Abhilfe wäre eine Prüfung der Quelle in Asterisk (z. B. `acl` je Endpunkt der Leitung) oder
-  Asterisk nur im Docker-Netz.
+- Alte Lücke (bestand schon vor dem Branch, auch `main`, nicht über Kamailio): Der Asterisk-Port 5080 ist an
+  `HOST_IP` veröffentlicht. Wer ihn erreicht und ein Leitungskürzel kennt, wird an `line` als Leitung erkannt (in der
+  Testanlage von `fremd` aus geprüft: 180 statt 401). Kamailio kann das nicht abfangen. Abhilfe für T2: `acl` je
+  Endpunkt der Leitung (nur die Adresse des Providers bzw. Kamailio für Leitungen am Standort) oder Asterisk nur im
+  Docker-Netz.
 
 - Nebenbefund (auch in main, nicht Teil von T1): Bei Anrufen von draußen (`FROM_EXT`, `rtpengine_offer` in der
   Anfrage) schickt `onreply_route[MANAGE]` beim 200 ein zweites `offer` statt `answer` an rtpengine
   (`rtpengine_manage()` ohne Parameter). Der Ton läuft trotzdem (D1–D9 grün). Prüfen, ob dort ausdrücklich
   `rtpengine_answer` hingehört und ob das mit dem sporadischen D9 zusammenhängt.
-- T2: Kopplung über die Oberfläche (Karte „Standorte“, Kopplungscode, `install.sh --standort`), Agent-Auftrag
-  `standorte`, `WG_NETZ` in der DB samt Karte, `STANDORTE`/`WG_NETZ` in der Schlüsselliste der Einstellungen (main hat
-  seit dem Abzweig die Einstellungen in der Oberfläche, `umgebung.py`), Statusseite je Standort, Mail bei Ausfall,
-  eigenes Image `cme-wg` (braucht Workflow-Änderung).
+- T2: Kopplung über die Oberfläche (Karte „Standorte“, Kopplungscode, `install.sh --standort`), `STANDORTE` beim
+  ersten Koppeln selbst einschalten (der Schalter steht seit dem Merge in der Karte), Statusseite je Standort, Mail
+  bei Ausfall, eigenes Image `cme-wg` (braucht Workflow-Änderung).
 - T2: `wg` zwischen `ip link add` und erstem `syncconf` beendet → fremd wirkendes `cme-wg`, Neustartschleife; Zugriff
   aus `cme-wg` ins LAN der Zentrale nicht gesperrt (Härtung).
 - T3: echte Fritz!Box im Notbetrieb (nimmt sie ein INVITE mit Digest an, wenn die Anmeldung von Asterisk abgelaufen
