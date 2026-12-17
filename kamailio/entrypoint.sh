@@ -58,6 +58,11 @@ PY
     [ -f "$DBDIR/$t" ] || printf 'key_name(str) key_type(int) value_type(int) key_value(str) expires(int,null)\n' > "$DBDIR/$t"
   done
   SERVER_ID=$(( $(od -An -N4 -tu4 /dev/urandom) % 2000000000 + 1 ))
+  # Geheimnis für den Prüfwert cme-nb (Gespräche des Notbetriebs): einmal erzeugt, bleibt über Neustarts
+  if ! grep -qE '^[0-9a-f]{32}$' "$DBDIR/nb_geheim" 2>/dev/null; then
+    (umask 077; od -An -N16 -tx1 /dev/urandom | tr -d ' \n' > "$DBDIR/nb_geheim")
+  fi
+  NB_GEHEIM=$(cat "$DBDIR/nb_geheim")
   # Zentrale für dispatcher (Notbetrieb): Satz 1, über den Socket im Tunnel
   printf '1 sip:%s:5060;transport=tcp 0 0 socket=tcp:%s:5060\n' "$ZENTRALE" "$WG_IP" > /run/kamailio/dispatcher.list
   # Notrufleitung: Tabelle nur unter /run (0600), im Datenordner nur der Verweis; leer bis notruf_laden
@@ -66,7 +71,7 @@ PY
   ln -sf /run/kamailio/notruf_st "$DBDIR/notruf_st"
   sed -e "s|\${LAN_IP}|${LAN_ADR}|g" -e "s|\${LAN_NETZ}|${LAN_NETZ}|g" -e "s|\${WG_IP}|${WG_IP}|g" \
       -e "s|\${ZENTRALE}|${ZENTRALE}|g" -e "s|\${DBDIR}|${DBDIR}|g" -e "s|\${LOG_LEVEL}|${LOG_LEVEL}|g" \
-      -e "s|\${RTPENGINE_NG_PORT}|${RTPENGINE_NG_PORT}|g" -e "s|\${SERVER_ID}|${SERVER_ID}|g" "$VORLAGE" > /run/kamailio/kamailio.cfg
+      -e "s|\${RTPENGINE_NG_PORT}|${RTPENGINE_NG_PORT}|g" -e "s|\${SERVER_ID}|${SERVER_ID}|g" -e "s|\${NB_GEHEIM}|${NB_GEHEIM}|g" "$VORLAGE" > /run/kamailio/kamailio.cfg
   if grep -n '\${' /run/kamailio/kamailio.cfg; then
     echo "kamailio: Platzhalter nicht ersetzt (siehe oben)" >&2
     exit 1

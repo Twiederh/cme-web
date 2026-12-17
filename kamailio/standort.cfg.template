@@ -24,7 +24,9 @@
 #   Geräte, deren Anmeldung über die Zentrale er sich gemerkt hat (htable lokal, Quelle und Nummer): Anmeldungen mit
 #   höchstens 60 s, Anrufe an Nummern mit Geräten am Standort (alle zugleich, Medien direkt im LAN, ohne rtpengine) und
 #   Notrufe über die Notrufleitung vor Ort (htable notruf aus notruf.json, entrypoint.sh lädt sie über RPC, Kennwort nur im
-#   Speicher). Alles andere: 503. Gespräche des Notbetriebs tragen cme-nb im Record-Route und bleiben im LAN.
+#   Speicher). Notrufe gehen auch von Geräten im LAN ohne gemerkte Anmeldung (neuer Port, Neustart), dann mit der
+#   Nummer der Notrufleitung als Absender. Alles andere: 503. Gespräche des Notbetriebs tragen cme-nb im Record-Route
+#   und bleiben im LAN; der Wert ist ein Prüfwert aus Call-ID und Geheimnis des Proxys (nicht fälschbar).
 
 ####### Global ##########
 debug=${LOG_LEVEL}
@@ -224,8 +226,15 @@ route[WITHINDLG] {
 		sl_send_reply("404", "Not here");
 		exit;
 	}
-	# Gespräch des Notbetriebs (Record-Route mit cme-nb): bleibt im LAN, ohne rtpengine, auch wenn die Zentrale zurück ist
-	if (check_route_param("cme-nb=1")) {
+	# Gespräch des Notbetriebs (Record-Route mit cme-nb): bleibt im LAN, ohne rtpengine, auch wenn die Zentrale zurück ist.
+	# Nur mit dem Prüfwert dieser Call-ID; eine gefälschte Route (ohne bzw. mit falschem Wert) geht wie jede Anfrage
+	# aus dem LAN zur Zentrale.
+	$var(nbr) = "";
+	if ($var(vonz) == 0 && $(hdr(Route){s.tolower}) =~ ";cme-nb=[0-9a-f]+") {
+		$var(nbr) = $(hdr(Route){s.tolower}{re.subst,/^.*;cme-nb=([0-9a-f]+).*$/\1/});
+		route(NB_PRUEFWERT);
+	}
+	if ($var(nbr) != "" && $var(nbr) == $var(nbw)) {
 		route(INS_LAN);
 		if (!t_relay()) {
 			sl_reply_error();
@@ -302,7 +311,8 @@ route[REGISTER_LAN] {
 	if ($ct == "*") {
 		$avp(lc) = "*";
 	} else if ($ct != $null) {
-		$avp(lc) = $(ct{nameaddr.uri});
+		route(CONTACT_URI);
+		$avp(lc) = $var(curi);
 	}
 	t_on_reply("REGISTER");
 	if (!t_relay()) {
@@ -511,6 +521,16 @@ route[CONTACT_KEY] {
 	$var(ck) = $(var(cu){uri.user}{s.tolower}) + "@" + $(var(cu){uri.host}{s.tolower}) + ":" + $var(cport);
 }
 
+# URI des ersten Contacts ($var(curi)): ohne spitze Klammern gehören die Parameter ab dem ersten ";" zur Kopfzeile
+# (expires, transport …) und nicht in die URI, die später R-URI wird
+route[CONTACT_URI] {
+	if ($ct =~ "<") {
+		$var(curi) = $(ct{nameaddr.uri});
+	} else {
+		$var(curi) = $(ct{s.select,0,;}{s.trim});
+	}
+}
+
 # Parameter hinter der Adresse im ersten Contact ($var(cp)): mit spitzen Klammern alles nach ">", ohne alles ab dem
 # ersten ";" (ohne Klammern gehören die Parameter zur Kopfzeile)
 route[CONTACT_PARAMS] {
@@ -543,7 +563,9 @@ failure_route[FEHLER] {
 }
 
 # Weiterleiten eines gezählten ersten INVITEs gescheitert (t_relay): Zweig wieder abziehen, sonst bliebe o:<ci> erhöht
-# und die Sitzung bei rtpengine offen
+# und die Sitzung bei rtpengine offen. Nicht doppelt: Scheitert t_relay (Senden, Auflösen), beendet tm die Transaktion
+# ohne failure_route (geprüft mit Kamailio 5.8, 17.12.); Fehler nach dem Senden (TCP, Zeitablauf) melden t_relay
+# Erfolg und laufen nur über failure_route[FEHLER].
 route[RUF_ZURUECK] {
 	if (!is_method("INVITE") || has_totag()) return;
 	xlog("L_WARN", "INVITE an $ru nicht weitergeleitet\n");
@@ -574,6 +596,7 @@ event_route[dispatcher:dst-up] {
 route[NOTBETRIEB] {
 	remove_hf("X-CME-Quelle");
 	remove_hf("X-CME-Leitung");
+	$var(nbfremd) = 0;
 	if (is_method("REGISTER")) {
 		route(NB_REGISTER);
 	}
@@ -584,6 +607,14 @@ route[NOTBETRIEB] {
 	$var(qa) = $si + ":" + $sp;
 	$var(qk) = $fU + "|" + $var(qa);
 	if ($sht(lokal=>$var(qk)) == $null) {
+		# Notruf geht immer, auch von Geräten ohne gemerkte Anmeldung (neuer Port, Neustart) oder mit fremder Nummer:
+		# nur an die Notrufziele, Absender ist die Nummer der Notrufleitung (nicht die aus dem From)
+		if ($rU != $null && $sht(notruf=>z:$rU) != $null) {
+			xlog("L_WARN", "Notbetrieb: Notruf $rU von $var(qa) ohne gemerkte Anmeldung (From $fU)\n");
+			$var(nbfremd) = 1;
+			remove_hf("Route");
+			route(NB_NOTRUF);
+		}
 		# Quelle bekannt, aber unter anderer Nummer: gefälschter Absender
 		$var(bekannt) = 0;
 		sht_iterator_start("nb", "lokal");
@@ -639,7 +670,8 @@ route[NB_REGISTER] {
 	if ($var(ex) > 60) {
 		$var(ex) = 60;
 	}
-	$var(u) = $(ct{nameaddr.uri});
+	route(CONTACT_URI);
+	$var(u) = $var(curi);
 	$sht(lokal=>$var(k)) = $var(u) + "|" + $proto;
 	$shtex(lokal=>$var(k)) = $var(ex);
 	append_to_reply("Contact: <$var(u)>;expires=$var(ex)\r\n");
@@ -685,7 +717,8 @@ route[NB_INTERN] {
 	}
 	$ru = $var(erste);
 	$du = $var(edu);
-	add_rr_param(";cme-nb=1");
+	route(NB_PRUEFWERT);
+	add_rr_param(";cme-nb=$var(nbw)");
 	record_route();
 	xlog("L_NOTICE", "Notbetrieb: $fU ruft $rU am Standort\n");
 	if (!t_relay()) {
@@ -705,7 +738,7 @@ route[NB_NOTRUF] {
 	$var(h) = $sht(notruf=>host);
 	$var(ziel) = $sht(notruf=>z:$rU);
 	# $null in $var ergibt 0: deshalb die htable selbst prüfen
-	if ($sht(notruf=>a:$fU) != $null && $sht(notruf=>a:$fU) != "") {
+	if ($var(nbfremd) == 0 && $sht(notruf=>a:$fU) != $null && $sht(notruf=>a:$fU) != "") {
 		$var(abs) = $sht(notruf=>a:$fU);
 	} else if ($sht(notruf=>standard) != $null && $sht(notruf=>standard) != "") {
 		$var(abs) = $sht(notruf=>standard);
@@ -720,7 +753,8 @@ route[NB_NOTRUF] {
 	remove_hf("P-Preferred-Identity");
 	remove_hf("Remote-Party-ID");
 	uac_replace_from("sip:$var(abs)@$var(h)");
-	add_rr_param(";cme-nb=1");
+	route(NB_PRUEFWERT);
+	add_rr_param(";cme-nb=$var(nbw)");
 	record_route();
 	# Notrufleitung im LAN (nie in den Tunnel); ein Name wird aufgelöst
 	if (is_ipv4("$var(h)") && (!is_in_subnet("$var(h)", "${LAN_NETZ}") || $var(h) == "${LAN_IP}")) {
@@ -739,6 +773,13 @@ route[NB_NOTRUF] {
 		sl_reply_error();
 	}
 	exit;
+}
+
+# Prüfwert für cme-nb ($var(nbw)): aus Call-ID und Geheimnis des Proxys (entrypoint.sh, im Datenordner, bleibt über
+# Neustarts, damit laufende Gespräche des Notbetriebs ihn überstehen)
+route[NB_PRUEFWERT] {
+	$var(nbx) = "${NB_GEHEIM}:" + $ci;
+	$var(nbw) = $(var(nbx){s.md5}{s.substr,0,16});
 }
 
 # Fritz!Box verlangt Digest: einmal mit dem Konto der Notrufleitung wiederholen (Realm aus der Aufforderung)

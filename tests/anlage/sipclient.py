@@ -119,6 +119,7 @@ class Dialog:
         self.target, self.routes = "", []
         self.local_uri, self.remote_uri = "", ""
         self.invite: Message | None = None         # eingehendes INVITE
+        self.bye: Message | None = None            # BYE der Gegenseite
         self.invite_addr = None
         self.last_ack: bytes | None = None
         self.acked = threading.Event()
@@ -545,6 +546,7 @@ class Phone:
         elif m.method == "BYE":
             self._reply(m, addr, 200 if d else 481, "OK" if d else "Kein Gespräch")
             if d:
+                d.bye = m
                 d._set("ended")
         else:
             if d:

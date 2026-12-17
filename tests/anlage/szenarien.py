@@ -18,7 +18,7 @@ from pathlib import Path
 
 import einrichten as einr
 from einrichten import HOST_IP, WEB, einrichten, ruf
-from sipclient import Phone, replaces
+from sipclient import Dialog, Phone, replaces
 
 DOMAIN = os.environ["SIP_DOMAIN"]
 DEVICES: dict = {}
@@ -3296,7 +3296,8 @@ def lokal_passt(p: Phone, text: str) -> int:
     e = lokal().get(f"{p.number}|{p.local_ip}:{p.port}")
     check(e, f"{text}: {p.device} fehlt in lokal")
     wert, ablauf = e
-    check(wert.lower().startswith(f"sip:{p.number}@{p.local_ip}:{p.port}"), f"{text}: lokal {wert!r}")
+    # nur die URI: ohne spitze Klammern gehören Parameter (transport, expires) zur Kopfzeile, nicht in die R-URI
+    check(wert.lower().split("|")[0] == f"sip:{p.number}@{p.local_ip}:{p.port}", f"{text}: lokal {wert!r}")
     rest = ablauf - time.time()
     check(soll - 15 <= rest <= soll + 2, f"{text}: lokal läuft in {rest:.0f} s ab, gewährt {soll} s")
     return soll
@@ -3330,10 +3331,11 @@ def p6_notbetrieb_intern(lab):
         d1.hangup()
         check(d3.wait_state("ended"), "LABs3 spricht nach dem Auflegen weiter")
         # erneute Anmeldung im Notbetrieb: beantwortet der Proxy, höchstens 60 s
-        check(s1.register() == 200, f"LABs1 im Notbetrieb nicht angemeldet ({s1.letzte.start if s1.letzte else ''})")
-        check(s1.letzte.header("server") == "CME-Standort", f"200 nicht vom Proxy ({s1.letzte.header('server')!r})")
-        g = lokal_passt(s1, "LABs1 im Notbetrieb")
-        check(g <= 60, f"im Notbetrieb {g} s gewährt")
+        for p in (s1, s2):
+            check(p.register() == 200, f"{p.device} im Notbetrieb nicht angemeldet ({p.letzte.start if p.letzte else ''})")
+            check(p.letzte.header("server") == "CME-Standort", f"200 nicht vom Proxy ({p.letzte.header('server')!r})")
+            g = lokal_passt(p, f"{p.device} im Notbetrieb")
+            check(g <= 60, f"{p.device}: im Notbetrieb {g} s gewährt")
         # angemeldet bleibt angemeldet: LABs3 ruft LABs1 (41), beide Geräte der 41 klingeln
         d3 = s3.call("41")
         r1, r2 = s1.wait_incoming(), s2.wait_incoming()
@@ -3379,9 +3381,36 @@ def p7_notruf_vor_ort(lab):
                   f"{runde}Attrappe sieht {g[-1]} (erwartet {NOTRUF_TEST}, From {absender}, Konto fritz1)")
             echo(d, f"{runde}Notruf: ")
             check(d.remote_rtp and d.remote_rtp[0] == os.environ["FRITZ"], f"{runde}Medien nicht direkt: {d.remote_rtp}")
-            d.hangup()
+            if not runde:
+                d.hangup()
+            else:
+                # die Fritz!Box legt auf: BYE mit From/To des Geräts (uac setzt den ersetzten From zurück)
+                fritz("Action: Command\r\nCommand: channel request hangup all")
+                check(d.wait_state("ended", 5), f"{runde}Auflegen der Fritz!Box kommt nicht an ({d.state})")
+                to, frm = d.bye.header("to"), d.bye.header("from")
+                check(f"sip:{s3.number}@{DOMAIN}" in to and f"tag={d.local_tag}" in to,
+                      f"{runde}BYE der Fritz!Box an {to!r} (erwartet sip:{s3.number}@{DOMAIN}, Tag {d.local_tag})")
+                check(f"tag={d.remote_tag}" in frm, f"{runde}BYE der Fritz!Box von {frm!r}")
             warten(lambda: "fritz1" not in fritz("Action: Command\r\nCommand: core show channels concise"),
                    f"{runde}Attrappe hält das Gespräch nach dem Auflegen", 5)
+        # Notruf geht immer: Gerät ohne gemerkte Anmeldung (neuer Port wie nach einem Neustart), auch mit fremder
+        # Nummer im From; Absender ist dann die Nummer der Notrufleitung. Andere Ziele bleiben 503.
+        neu = Phone("LABs3", "21", "x", PROXY, DOMAIN, s3.local_ip, 0, TONES["LABs3"], nur_von=PROXY[0])
+        lab.phones.append(neu)
+        check(f"21|{neu.local_ip}:{neu.port}" not in lokal(), "neues Gerät steht schon in lokal")
+        for von in ("", "41"):
+            vorher = len(fritz_gesehen())
+            d = neu.call(NOTRUF_TEST, von=von)
+            check(d.wait_state("up", 10), f"Notruf ohne Eintrag (From {von or 21}): {d.state}, Status {d.status}")
+            g = fritz_gesehen()
+            check(len(g) == vorher + 1 and g[-1][0] == NOTRUF_TEST and g[-1][1] == absender,
+                  f"Notruf ohne Eintrag (From {von or 21}): Attrappe sieht {g[vorher:]} (erwartet From {absender})")
+            echo(d, f"Notruf ohne Eintrag (From {von or 21}): ")
+            d.hangup()
+            warten(lambda: "fritz1" not in fritz("Action: Command\r\nCommand: core show channels concise"),
+                   "Attrappe hält den Notruf ohne Eintrag nach dem Auflegen", 5)
+        d = neu.call("41")
+        check(d.wait_state("ended", 8) and d.status == 503, f"Gerät ohne Eintrag ruft 41: {d.state} {d.status}")
     return f"ok, From {absender}"
 
 
@@ -3475,8 +3504,10 @@ def p10_faelschungen(lab):
     c.cancel(d)
     check(ra.wait_state("ended"), "LABa klingelt nach dem Abbruch weiter")
     # line-Kürzel der Fritz!Box (aus der Anmeldung bei der Attrappe) mit Route zum Standort
+    # (nach P7 meldet sich Asterisk erst bei der nächsten Auffrischung wieder an)
+    warten(lambda: re.search(r"line=([A-Za-z0-9]+)", fritz("Action: Command\r\nCommand: pjsip show contacts")),
+           "Attrappe kennt kein line-Kürzel", 130)
     m = re.search(r"line=([A-Za-z0-9]+)", fritz("Action: Command\r\nCommand: pjsip show contacts"))
-    check(m, "Attrappe kennt kein line-Kürzel")
     vorher_f, vorher_log = len(fritz_gesehen()), len(zentrale_log("Parameter line"))
     for ziel in ("x", "0301234567"):
         d = c.call(f"{ziel}@{HOST_IP}:5080;line={m[1]}",
@@ -3491,6 +3522,18 @@ def p10_faelschungen(lab):
         check(d.state in ("ended", "up") or d.wait_state("ended", 2), f"{ziel}: keine Antwort ({d.state})")
     check(len(fritz_gesehen()) == vorher_f, "gefälschter Anruf kam bei der Attrappe an")
     check(len(zentrale_log("Parameter line")) >= vorher_log + 2, "Zentrale hat den line-Parameter nicht entfernt")
+    # Gerät am Standort fälscht außerhalb des Notbetriebs die Route eines Gesprächs im Notbetrieb (cme-nb, ohne bzw.
+    # mit falschem Prüfwert): der Proxy schickt die Anfrage nicht direkt an ein anderes Gerät im LAN
+    s1, s3 = lab.phone("LABs1"), lab.phone("LABs3")
+    for wert in ("1", "0123456789abcdef"):
+        f = Dialog(s1, f"faelschung-{wert}-{time.time_ns()}")
+        f.remote_tag, f.target = "faelschung", f"sip:21@{s3.local_ip}:{s3.port}"
+        f.local_uri, f.remote_uri = f"<sip:41@{DOMAIN}>", f"<sip:21@{DOMAIN}>"
+        f.routes = [f"<sip:{PROXY[0]};lr;cme-nb={wert}>"]
+        r = s1.in_dialog(f, "MESSAGE", body=f"cme-nb={wert}")
+        f._set("ended")
+        time.sleep(0.5)
+        check(f"cme-nb={wert}" not in s3.texte, f"Route mit cme-nb={wert} wirkt: LABs3 bekam die Nachricht ({r.start})")
     # Leitung an der Zentrale (Amt, ohne Proxy): ihr Anruf mit line landet weiter im Kontext von-leitung-1
     amt_ruft(NR1)
     r = a.wait_incoming(10)
