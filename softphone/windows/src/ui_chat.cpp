@@ -214,6 +214,7 @@ void FuelleVerlauf()
 
 void Anzeigen()
 {
+	DialpadOnCallsChanged();   // Reiter „Nachrichten“ im Hauptfenster (Zahl ungelesen)
 	if (!g_win)
 		return;
 	FuelleListe();
@@ -586,6 +587,7 @@ void ChatAnAus(bool an)
 		return;
 	}
 	g_an = an;
+	DialpadOnCallsChanged();   // Reiter „Nachrichten“ ein- oder ausblenden
 	if (!an) {
 		Zuruecksetzen();
 		if (g_win)

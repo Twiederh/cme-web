@@ -68,7 +68,12 @@ int  cmesip_reset_transports(void);
  * call_id: Puffer für die Call-ID des neuen Gesprächs. */
 int  cmesip_dial(const char *uri, const char *from_uri, const char *replaces, bool video,
 		 char *call_id, size_t call_id_size);
+/* Wie cmesip_dial, aber Video ruhend anbieten (m=video mit a=inactive): Das Gespräch beginnt ohne Bild, Video
+ * lässt sich später mit cmesip_set_video einschalten (ohne Video-Kanal von Anfang an geht das in baresip nicht). */
+int  cmesip_dial_idle_video(const char *uri, const char *from_uri, char *call_id, size_t call_id_size);
 int  cmesip_answer(const char *call_id);
+/* Annehmen; video=false lehnt ein angebotenes Video ab (m=video 0) */
+int  cmesip_answer_video(const char *call_id, bool video);
 int  cmesip_hangup(const char *call_id, unsigned scode);
 /* Halten/Fortsetzen; hdrs: zusätzliche Header für das re-INVITE inkl. CRLF (z.B. Call-Info) oder NULL */
 int  cmesip_hold(const char *call_id, bool hold, const char *hdrs);
@@ -111,14 +116,19 @@ int  cmesip_audio_session(bool active);
  * Endet auch mit dem Gespräch. */
 int  cmesip_record(const char *call_id, const char *path);
 
-#ifdef __cplusplus
-}
-#endif
-
 /* Video (cmevideo.m): Kamera "cmecam", Anzeige "cmedisp", H.264/H.265 über VideoToolbox.
  * Der Handler bekommt jedes Bild als CVPixelBufferRef (nur während des Aufrufs gültig – CFRetain zum Behalten);
  * remote = Bild der Gegenstelle, sonst Vorschau der eigenen Kamera. Aufruf aus beliebigen Threads. */
 typedef void (cmesip_video_h)(bool remote, void *pixel_buffer, void *arg);
+#ifdef _WIN32
+/* Windows (cmevideo_win.cpp): pixel_buffer zeigt auf struct cmesip_frame (NV12), nur während des Aufrufs
+ * gültig – zum Behalten kopieren. Aufruf aus dem Kamera- bzw. baresip-Thread. */
+struct cmesip_frame {
+	unsigned width, height;
+	const unsigned char *y, *uv;   /* Helligkeit; Farbe U/V abwechselnd, halbe Höhe */
+	unsigned y_stride, uv_stride;
+};
+#endif
 void cmesip_set_video_handler(cmesip_video_h *h, void *arg);
 /* Kameras: Zeilen "uniqueID<TAB>Name\n" */
 int  cmesip_video_devices(char *buf, size_t size);
@@ -128,13 +138,20 @@ int  cmesip_set_video_device(const char *dev);
 int  cmesip_set_video(const char *call_id, bool on);
 /* Gespräch mit Video? */
 bool cmesip_call_video(const char *call_id);
+/* Video tatsächlich an (Kanal ausgehandelt und nicht inactive)? Für ruhend angebotenes Video. */
+bool cmesip_call_video_active(const char *call_id);
 /* macOS: Auswahl für die Bildschirmfreigabe (SCContentFilter aus SCContentSharingPicker, als
- * Unmanaged-Zeiger; cmesip hält ihn selbst fest). NULL = keine. */
+ * Unmanaged-Zeiger; cmesip hält ihn selbst fest). NULL = keine.
+ * Windows: Text (const char *) "monitor:<n>" (n-ter Bildschirm, 0 = Hauptbildschirm) oder "window:<hwnd dezimal>". */
 void cmesip_screen_filter(void *filter);
 /* Neue Auswahl während des Teilens: laufende Aufnahme umstellen (0) bzw. ENOENT, wenn keine läuft */
 int  cmesip_screen_update(void *filter);
 /* Im Gespräch Bildschirm (on, Auswahl vorher mit cmesip_screen_filter) statt Kamera senden bzw. zurück zur
  * Kamera. Braucht ein Gespräch mit Video (ENOTSUP sonst). */
 int  cmesip_set_screen(const char *call_id, bool on);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif
