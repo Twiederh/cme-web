@@ -27,6 +27,11 @@ HttpResult Events(long long since, int wait, bool withPraesenz = false, long lon
 HttpResult Praesenz();                              // Besetztanzeige „Kollegen“
 HttpResult SetUnsichtbar(bool an);                  // 409 = vom Administrator festgelegt
 HttpResult SetAuswahl(const std::string &jsonBody); // ausgeblendet/Reihenfolge (Körper: kollegen::AuswahlJson)
+// Chat „Nachrichten“ (chat_logik.h): nach Änderungen seit <stand> fragen, senden, als gelesen melden, Empfängerliste
+HttpResult Chat(long long seit);
+HttpResult ChatSenden(const std::string &an, const std::string &text);
+HttpResult ChatGelesen(const std::string &mit, long long bis);
+HttpResult ChatZiele();
 HttpResult ReportHeld(bool held, const std::string &callId, const std::string &localTag,
                       const std::string &remoteTag, const std::string &remoteURI, const std::string &remoteName);
 }

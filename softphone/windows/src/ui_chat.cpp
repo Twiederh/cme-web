@@ -1,0 +1,644 @@
+// ui_chat.cpp – Fenster „Nachrichten“: Chat zwischen internen Anschlüssen (cme-web /client/v1/chat…).
+// Links die Unterhaltungen (Gegenüber, Zahl ungelesen, letzte Nachricht), rechts der Verlauf, unten die Eingabe
+// (Enter sendet, Strg+Enter = neue Zeile). „Neue Nachricht“ öffnet eine Liste der Anschlüsse mit App.
+// Regeln (Paging, Stand, ungelesen, Länge in Unicode-Scalars) stehen in chat_logik.h und sind dort getestet.
+// UI und Modell nur im Hauptthread, HTTP in Hintergrundthreads (Ergebnis per RunOnMain, Generationszähler gegen
+// veraltete Ergebnisse nach Nummernwechsel oder Abschalten). Fehler beim Laden: Statuszeile unten; Fehler beim
+// Senden: Zeile über der Eingabe, gelöscht beim nächsten Senden oder bei Texteingabe. Gelesen wird lokal erst
+// nach der Bestätigung von cme-web vermerkt. Der Text einer Nachricht kommt nie ins Protokoll.
+#include "chat.h"
+#include "app.h"
+#include "chat_logik.h"
+#include "http.h"
+#include "settings.h"
+#include "sip.h"
+#include <commctrl.h>
+#include <ctime>
+#include <map>
+#include <set>
+
+using namespace chat;
+
+namespace {
+
+HWND g_win = nullptr, g_list = nullptr, g_kopf = nullptr, g_verlauf = nullptr, g_eingabe = nullptr;
+HWND g_senden = nullptr, g_zaehler = nullptr, g_sendefehler = nullptr, g_status = nullptr, g_neu = nullptr;
+enum { ID_LIST = 20, ID_VERLAUF, ID_EINGABE, ID_SENDEN, ID_NEU, ID_ZAEHLER, ID_SENDEFEHLER };
+enum { CMD_ZIEL_BASE = 1000 };
+
+// --- Zustand (nur Hauptthread) ---
+Modell g_m;
+bool g_an = false;                 // Modul bei cme-web eingeschaltet
+int g_gen = 0;                     // zählt hoch, wenn Ergebnisse laufender Anfragen nicht mehr gelten
+bool g_laedt = false, g_nochmal = false, g_wiederholung = false;
+bool g_sendet = false;
+bool g_fuellt = false;             // Liste wird gerade gefüllt: Auswahl-Meldungen ignorieren
+std::string g_offen;               // Nummer der geöffneten Unterhaltung
+std::vector<std::string> g_zeilen; // Zeile der Liste -> Nummer
+std::vector<std::string> g_listeSig;   // Inhalt der Liste beim letzten Füllen
+std::wstring g_fehler, g_zieleFehler, g_sendeFehler;
+std::map<std::string, long long> g_gemeldet;   // „gelesen“-Meldungen unterwegs: Nummer -> bis
+std::wstring g_verlaufText;
+std::string g_verlaufFuer;
+size_t g_verlaufAnzahl = 0;
+
+int S(int v) { return MulDiv(v, (int)GetDpiForSystem(), 96); }
+
+// Text auf n Unicode-Scalars kürzen (nie mitten in einer UTF-8-Folge), Zeilenumbrüche zu Leerzeichen
+std::string Kuerzen(const std::string &s, int n, bool einzeilig)
+{
+	std::string o;
+	int z = 0;
+	for (size_t i = 0; i < s.size(); i++) {
+		unsigned char c = (unsigned char)s[i];
+		if ((c & 0xC0) != 0x80) {
+			if (z == n)
+				return o + "\xE2\x80\xA6";   // …
+			z++;
+		}
+		o += (einzeilig && (c == '\n' || c == '\r' || c == '\t')) ? ' ' : (char)c;
+	}
+	return o;
+}
+
+std::string ZeitText(double z)
+{
+	time_t t = (time_t)z, jetzt = time(nullptr);
+	tm l{}, h{};
+	localtime_s(&l, &t);
+	localtime_s(&h, &jetzt);
+	char b[40];
+	if (l.tm_year == h.tm_year && l.tm_yday == h.tm_yday)
+		snprintf(b, sizeof(b), "%02d:%02d", l.tm_hour, l.tm_min);
+	else
+		snprintf(b, sizeof(b), "%02d.%02d. %02d:%02d", l.tm_mday, l.tm_mon + 1, l.tm_hour, l.tm_min);
+	return b;
+}
+
+std::string AnzeigeName(const std::string &nr)
+{
+	std::string n = g_m.Name(nr);
+	return n.empty() ? nr : n;
+}
+
+// Eingegebener Text, wie er gesendet würde: Zeilenenden vereinheitlicht, außen zugeschnitten
+std::string EingabeText()
+{
+	int n = GetWindowTextLengthW(g_eingabe);
+	std::wstring w((size_t)n + 1, L'\0');
+	int got = GetWindowTextW(g_eingabe, w.data(), n + 1);
+	w.resize((size_t)(got > 0 ? got : 0));
+	return Zuschneiden(Zeilenenden(U(w)));
+}
+
+bool FensterVorn() { return g_win && IsWindowVisible(g_win) && !IsIconic(g_win) && GetForegroundWindow() == g_win; }
+
+// --- Anzeige ---
+
+void UpdateStatus()
+{
+	std::wstring t = g_fehler;
+	if (t.empty() && !g_m.initial())
+		t = L"Wird geladen …";
+	if (t.empty() && !g_zieleFehler.empty())
+		t = g_zieleFehler;
+	SetWindowTextW(g_status, t.c_str());
+}
+
+void UpdateEingabe()
+{
+	if (!g_win)
+		return;
+	std::string t = EingabeText();
+	int n = Laenge(t);
+	std::wstring z = std::to_wstring(n) + L"/" + std::to_wstring(kMaxZeichen);
+	SetWindowTextW(g_zaehler, z.c_str());
+	EnableWindow(g_senden, !g_offen.empty() && !g_sendet && KannSenden(t));
+	EnableWindow(g_eingabe, !g_offen.empty());
+	SetWindowTextW(g_sendefehler, g_sendeFehler.c_str());
+}
+
+struct Zeile { std::string nummer, name, vorschau; int ungelesen; };
+
+void FuelleListe()
+{
+	if (!g_list)
+		return;
+	std::vector<Zeile> z;
+	bool dabei = false;
+	for (const Unterhaltung &u : g_m.Unterhaltungen()) {
+		z.push_back({ u.nummer, u.anzeige(), Kuerzen(u.letzte.text, 60, true), u.ungelesen });
+		if (u.nummer == g_offen)
+			dabei = true;
+	}
+	if (!g_offen.empty() && !dabei)   // neue Unterhaltung ohne Nachrichten: oben einfügen
+		z.insert(z.begin(), Zeile{ g_offen, AnzeigeName(g_offen), "", 0 });
+	// Unverändert (z. B. nach einem Ladevorgang ohne Neues): Liste nicht anfassen, das vermeidet Flackern und
+	// verschachtelte Auswahl-Meldungen
+	std::vector<std::string> sig;
+	for (const Zeile &x : z)
+		sig.push_back(x.nummer + "\n" + x.name + "\n" + x.vorschau + "\n" + std::to_string(x.ungelesen));
+	int sel = -1;
+	for (size_t i = 0; i < z.size(); i++)
+		if (z[i].nummer == g_offen)
+			sel = (int)i;
+	g_fuellt = true;
+	if (sig != g_listeSig) {
+		g_listeSig = sig;
+		SendMessageW(g_list, WM_SETREDRAW, FALSE, 0);
+		ListView_DeleteAllItems(g_list);
+		g_zeilen.clear();
+		for (size_t i = 0; i < z.size(); i++) {
+			std::wstring name = W(z[i].name + (z[i].ungelesen > 0 ? " (" + std::to_string(z[i].ungelesen) + ")" : ""));
+			std::wstring vor = W(z[i].vorschau);
+			LVITEMW it{};
+			it.mask = LVIF_TEXT;
+			it.iItem = (int)i;
+			it.pszText = (LPWSTR)name.c_str();
+			ListView_InsertItem(g_list, &it);
+			ListView_SetItemText(g_list, (int)i, 1, (LPWSTR)vor.c_str());
+			g_zeilen.push_back(z[i].nummer);
+		}
+		SendMessageW(g_list, WM_SETREDRAW, TRUE, 0);
+		InvalidateRect(g_list, nullptr, TRUE);
+	}
+	if (sel >= 0 && ListView_GetItemState(g_list, sel, LVIS_SELECTED) == 0)
+		ListView_SetItemState(g_list, sel, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+	g_fuellt = false;
+}
+
+void FuelleVerlauf()
+{
+	if (!g_verlauf)
+		return;
+	std::wstring kopf = g_offen.empty() ? L"Keine Unterhaltung ausgewählt"
+	                                    : W(AnzeigeName(g_offen) + (g_m.Name(g_offen).empty() ? "" : " · " + g_offen));
+	SetWindowTextW(g_kopf, kopf.c_str());
+	std::vector<Nachricht> v = g_m.Verlauf(g_offen);
+	if (v.size() > 500)
+		v.erase(v.begin(), v.end() - 500);
+	std::string t;
+	for (const Nachricht &m : v) {
+		bool eigene = m.von == g_m.nummer();
+		t += (eigene ? "Ich" : AnzeigeName(m.von)) + "  " + ZeitText(m.zeit);
+		if (eigene)
+			t += std::string("  ") + StatusMarke(StatusVon(m));
+		t += "\r\n";
+		for (char c : m.text) {
+			if (c == '\n')
+				t += "\r\n";
+			else
+				t += c;
+		}
+		t += "\r\n\r\n";
+	}
+	std::wstring w = W(t);
+	bool anderes = g_verlaufFuer != g_offen;
+	if (!anderes && w == g_verlaufText)
+		return;
+	SCROLLINFO si{ sizeof(si), SIF_ALL };
+	bool unten = !GetScrollInfo(g_verlauf, SB_VERT, &si) || si.nMax == 0 || si.nPos + (int)si.nPage >= si.nMax;
+	int zeile = (int)SendMessageW(g_verlauf, EM_GETFIRSTVISIBLELINE, 0, 0);
+	SetWindowTextW(g_verlauf, w.c_str());
+	if (anderes || unten || v.size() > g_verlaufAnzahl) {
+		SendMessageW(g_verlauf, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
+		SendMessageW(g_verlauf, EM_SCROLLCARET, 0, 0);
+	} else {
+		SendMessageW(g_verlauf, EM_LINESCROLL, 0, zeile);
+	}
+	g_verlaufText = w;
+	g_verlaufFuer = g_offen;
+	g_verlaufAnzahl = v.size();
+}
+
+void Anzeigen()
+{
+	if (!g_win)
+		return;
+	FuelleListe();
+	FuelleVerlauf();
+	UpdateStatus();
+	UpdateEingabe();
+}
+
+// --- Zurücksetzen, Laden ---
+
+void Zuruecksetzen()
+{
+	g_gen++;
+	g_m.Zuruecksetzen();
+	g_offen.clear();
+	g_fehler.clear();
+	g_zieleFehler.clear();
+	g_sendeFehler.clear();
+	g_gemeldet.clear();
+	g_laedt = g_nochmal = g_sendet = false;
+	g_verlaufText.clear();
+	g_verlaufFuer.clear();
+	g_verlaufAnzahl = 0;
+	g_listeSig.clear();
+	if (g_win)
+		SetWindowTextW(g_eingabe, L"");
+	Anzeigen();
+}
+
+void MarkiereGelesen()
+{
+	if (!g_an || g_offen.empty() || !FensterVorn())
+		return;
+	std::string mit = g_offen;
+	long long bis = g_m.OffenBis(mit);
+	if (bis == 0)
+		return;
+	auto it = g_gemeldet.find(mit);
+	if (it != g_gemeldet.end() && it->second >= bis)
+		return;   // diese Meldung ist schon unterwegs
+	g_gemeldet[mit] = bis;
+	int gen = g_gen;
+	RunInBackground([mit, bis, gen] {
+		HttpResult r = ClientAPI::ChatGelesen(mit, bis);
+		std::string err = r.ok() ? "" : (r.error.empty() ? "Fehler" : r.error);
+		RunOnMain([mit, bis, gen, err] {
+			if (gen != g_gen)
+				return;
+			g_gemeldet.erase(mit);
+			if (!err.empty()) {   // lokal nichts ändern: die Nachricht bleibt ungelesen
+				Log("Chat: gelesen melden fehlgeschlagen (" + err + ")");
+				return;
+			}
+			g_m.GelesenBestaetigt(mit, bis);
+			Anzeigen();
+			MarkiereGelesen();   // inzwischen Eingegangenes
+		});
+	});
+}
+
+// Infobereich-Meldung für neu eingegangene Nachrichten; im Gespräch ohne Ton (NIIF_NOSOUND)
+void Benachrichtigen(const std::vector<Nachricht> &neu)
+{
+	std::vector<const Nachricht *> offen;
+	for (const Nachricht &m : neu)
+		if (!(FensterVorn() && m.von == g_offen))
+			offen.push_back(&m);
+	if (offen.empty())
+		return;
+	std::vector<std::string> absender;
+	for (const Nachricht *m : offen)
+		if (std::find(absender.begin(), absender.end(), m->von) == absender.end())
+			absender.push_back(m->von);
+	std::wstring titel, text;
+	if (offen.size() == 1) {
+		titel = W(Kuerzen(AnzeigeName(offen[0]->von), 30, true));
+		text = W(Kuerzen(offen[0]->text, 100, true));
+	} else {
+		titel = W(std::to_string(offen.size()) + " neue Nachrichten");
+		std::string von;
+		for (const std::string &a : absender)
+			von += (von.empty() ? "" : ", ") + AnzeigeName(a);
+		text = W("von " + Kuerzen(von, 100, true));
+	}
+	TrayBalloon(titel, text, !g_sip.calls().empty());
+}
+
+void LadenFertig(int gen, bool ok, const std::string &f, const std::vector<Seite> &seiten)
+{
+	if (gen != g_gen || !g_an)
+		return;
+	g_laedt = false;
+	std::vector<Nachricht> neu;
+	bool erstes = !g_m.initial();
+	for (const Seite &s : seiten)   // jede erfolgreich geholte Seite zählt, auch wenn eine spätere scheiterte
+		g_m.Uebernehmen(s, erstes, neu);
+	if (ok) {
+		g_m.InitialFertig();
+		g_fehler.clear();
+	} else {
+		g_fehler = W(f);
+		Log("Chat: Laden fehlgeschlagen (" + f + ")");
+	}
+	Anzeigen();
+	MarkiereGelesen();
+	if (ok)
+		Benachrichtigen(neu);
+	if (!ok) {
+		// später noch einmal versuchen (ein Ereignis aus dem Long-Poll kommt nur bei Änderungen)
+		if (!g_wiederholung) {
+			g_wiederholung = true;
+			RunInBackground([] {
+				Sleep(20000);
+				RunOnMain([] {
+					g_wiederholung = false;
+					ChatLaden();
+				});
+			});
+		}
+	} else if (g_nochmal) {
+		g_nochmal = false;
+		ChatLaden();
+	}
+}
+
+Ergebnis Holen(long long seit)
+{
+	Ergebnis e;
+	HttpResult r = ClientAPI::Chat(seit);
+	e.ok = r.ok() && ParseSeite(r.body, e.seite);
+	if (!e.ok)
+		e.fehler = r.error.empty() ? "Antwort von cme-web nicht lesbar" : r.error;
+	return e;
+}
+
+void ZieleLaden()
+{
+	if (!g_an)
+		return;
+	int gen = g_gen;
+	RunInBackground([gen] {
+		HttpResult r = ClientAPI::ChatZiele();
+		std::vector<Ziel> z;
+		bool ok = r.ok() && ParseZiele(r.body, z);
+		std::string err = ok ? "" : (r.error.empty() ? "Antwort von cme-web nicht lesbar" : r.error);
+		RunOnMain([gen, ok, z, err] {
+			if (gen != g_gen)
+				return;
+			if (ok) {
+				g_m.SetzeZiele(z);
+				g_zieleFehler.clear();
+			} else {
+				g_zieleFehler = W(err);
+			}
+			Anzeigen();
+		});
+	});
+}
+
+// --- Auswählen, Senden ---
+
+void Oeffnen(const std::string &nr)
+{
+	if (nr.empty() || nr == g_offen)
+		return;
+	g_offen = nr;
+	g_sendeFehler.clear();
+	if (g_win)
+		SetWindowTextW(g_eingabe, L"");
+	Anzeigen();
+	MarkiereGelesen();
+}
+
+void SendenAnfordern()
+{
+	std::string t = EingabeText();
+	if (g_offen.empty() || g_sendet || !KannSenden(t))
+		return;
+	g_sendet = true;
+	g_sendeFehler.clear();
+	UpdateEingabe();
+	std::string an = g_offen;
+	int gen = g_gen;
+	int zeichen = Laenge(t);
+	RunInBackground([an, t, gen, zeichen] {
+		HttpResult r = ClientAPI::ChatSenden(an, t);
+		Nachricht m;
+		bool ok = r.ok() && ParseGesendet(r.body, m);
+		std::string err = ok ? "" : (r.error.empty() ? "Antwort von cme-web nicht lesbar" : r.error);
+		if (ok)
+			Log("Chat: gesendet an " + an + " (" + std::to_string(zeichen) + " Zeichen)");   // nie der Text
+		RunOnMain([an, t, gen, ok, m, err] {
+			if (gen != g_gen)
+				return;
+			g_sendet = false;
+			if (ok) {
+				g_m.Gesendet(m);
+				if (EingabeText() == t && g_offen == an)   // inzwischen weitergetippt oder gewechselt: nichts löschen
+					SetWindowTextW(g_eingabe, L"");
+			} else {
+				g_sendeFehler = W(err);
+			}
+			Anzeigen();
+		});
+	});
+}
+
+void NeueNachricht()
+{
+	if (g_m.ziele().empty()) {
+		if (g_zieleFehler.empty())
+			g_zieleFehler = L"Keine Anschlüsse mit App";
+		UpdateStatus();
+		ZieleLaden();   // beim nächsten Klick stimmt die Liste vielleicht
+		return;
+	}
+	static bool offen = false;   // nicht verschachtelt öffnen
+	if (offen)
+		return;
+	struct Guard { Guard() { offen = true; } ~Guard() { offen = false; } } guard;
+	std::vector<Ziel> z = g_m.ziele();   // Kopie: das Menü lässt Nachrichten durch
+	HMENU m = CreatePopupMenu();
+	for (size_t i = 0; i < z.size(); i++) {
+		std::string t = z[i].name.empty() ? z[i].nummer : z[i].name + "  (" + z[i].nummer + ")";
+		AppendMenuW(m, MF_STRING, CMD_ZIEL_BASE + (UINT)i, W(t).c_str());
+	}
+	RECT rc{};
+	GetWindowRect(g_neu, &rc);
+	UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, rc.left, rc.bottom, 0, g_win, nullptr);
+	DestroyMenu(m);
+	PostMessageW(g_win, WM_NULL, 0, 0);
+	if (cmd >= CMD_ZIEL_BASE && cmd < CMD_ZIEL_BASE + z.size())
+		Oeffnen(z[cmd - CMD_ZIEL_BASE].nummer);
+}
+
+// --- Fenster ---
+
+void LayoutWin()
+{
+	if (!g_win || !g_status)   // WM_SIZE kommt schon während CreateWindowEx
+		return;
+	RECT rc;
+	GetClientRect(g_win, &rc);
+	int pad = S(10), bh = S(28), sh = S(20);
+	int lw = S(260);
+	if (lw > rc.right / 2)
+		lw = rc.right / 2;
+	int statusY = rc.bottom - pad - sh;
+	int listH = statusY - pad - bh - pad - pad;
+	if (listH < S(60))
+		listH = S(60);
+	MoveWindow(g_list, pad, pad, lw, listH, TRUE);
+	MoveWindow(g_neu, pad, pad + listH + pad, lw, bh, TRUE);
+	int rx = pad + lw + pad, rw = rc.right - rx - pad;
+	if (rw < S(100))
+		rw = S(100);
+	int inH = S(52), btnW = S(90);
+	int inTop = statusY - pad - inH;
+	int fehlerY = inTop - S(18) - S(2);
+	MoveWindow(g_kopf, rx, pad, rw, S(20), TRUE);
+	int vTop = pad + S(24), vH = fehlerY - S(4) - vTop;
+	MoveWindow(g_verlauf, rx, vTop, rw, vH < S(40) ? S(40) : vH, TRUE);
+	MoveWindow(g_sendefehler, rx, fehlerY, rw, S(18), TRUE);
+	MoveWindow(g_eingabe, rx, inTop, rw - btnW - pad, inH, TRUE);
+	MoveWindow(g_senden, rx + rw - btnW, inTop, btnW, bh, TRUE);
+	MoveWindow(g_zaehler, rx + rw - btnW, inTop + bh + S(2), btnW, S(18), TRUE);
+	MoveWindow(g_status, pad, statusY, rc.right - 2 * pad, sh, TRUE);
+	int w0 = lw * 2 / 5;   // Spalten der Liste
+	ListView_SetColumnWidth(g_list, 0, w0);
+	ListView_SetColumnWidth(g_list, 1, lw - w0 - GetSystemMetrics(SM_CXVSCROLL) - S(4));
+}
+
+LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+	switch (msg) {
+	case WM_SIZE:
+		LayoutWin();
+		return 0;
+	case WM_SHOWWINDOW:
+		if (wp) {
+			ChatLaden();
+			ZieleLaden();
+		}
+		break;
+	case WM_ACTIVATE:
+		if (LOWORD(wp) != WA_INACTIVE)
+			MarkiereGelesen();
+		break;
+	case WM_COMMAND:
+		switch (LOWORD(wp)) {
+		case ID_SENDEN:
+		case IDOK: SendenAnfordern(); return 0;
+		case IDCANCEL: ShowWindow(h, SW_HIDE); return 0;
+		case ID_NEU: NeueNachricht(); return 0;
+		case ID_EINGABE:
+			if (HIWORD(wp) == EN_CHANGE) {
+				g_sendeFehler.clear();   // neuer Text: alter Sendefehler gilt nicht mehr
+				UpdateEingabe();
+			}
+			return 0;
+		}
+		break;
+	case WM_CTLCOLORSTATIC:
+		if ((HWND)lp == g_sendefehler) {
+			SetTextColor((HDC)wp, RGB(0xC0, 0x20, 0x20));
+			SetBkMode((HDC)wp, TRANSPARENT);
+			return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+		}
+		break;
+	case WM_NOTIFY: {
+		auto *nm = (NMHDR *)lp;
+		if (nm->idFrom == ID_LIST && nm->code == LVN_ITEMCHANGED && !g_fuellt) {
+			auto *lv = (NMLISTVIEW *)lp;
+			if ((lv->uChanged & LVIF_STATE) && (lv->uNewState & LVIS_SELECTED) && lv->iItem >= 0 &&
+			    (size_t)lv->iItem < g_zeilen.size())
+				Oeffnen(g_zeilen[(size_t)lv->iItem]);
+		}
+		break;
+	}
+	case WM_CLOSE:
+		ShowWindow(h, SW_HIDE);
+		return 0;
+	}
+	return DefWindowProcW(h, msg, wp, lp);
+}
+
+} // namespace
+
+bool ChatAn() { return g_an; }
+
+int ChatUngelesen() { return g_an ? g_m.UngelesenGesamt() : 0; }
+
+void ChatAnAus(bool an)
+{
+	if (an == g_an)
+		return;
+	g_an = an;
+	if (!an) {
+		Zuruecksetzen();
+		if (g_win)
+			ShowWindow(g_win, SW_HIDE);
+		return;
+	}
+	ChatLaden();
+	ZieleLaden();
+}
+
+void ChatLaden()
+{
+	if (!g_an)
+		return;
+	Settings st = SettingsCopy();
+	if (!st.hasCmeWeb() || st.extensionNumber.empty())
+		return;
+	if (g_m.nummer() != st.extensionNumber) {   // andere Nummer: alles Gespeicherte gilt nicht mehr
+		Zuruecksetzen();
+		g_m.SetzeNummer(st.extensionNumber);
+	}
+	if (g_laedt) {
+		g_nochmal = true;   // läuft schon: danach noch einmal
+		return;
+	}
+	g_laedt = true;
+	g_nochmal = false;
+	long long seit = g_m.stand() < 0 ? 0 : g_m.stand();
+	int gen = g_gen;
+	RunInBackground([seit, gen] {
+		std::vector<Seite> seiten;
+		std::string f;
+		bool ok = SeitenAbrufen(Holen, seit, seiten, f);
+		RunOnMain([gen, ok, f, seiten] { LadenFertig(gen, ok, f, seiten); });
+	});
+}
+
+void ShowChat()
+{
+	if (!g_an)
+		return;
+	if (!g_win) {
+		WNDCLASSEXW wc{ sizeof(wc) };
+		wc.lpfnWndProc = Proc;
+		wc.hInstance = g_app.inst;
+		wc.lpszClassName = L"CMEPhoneChat";
+		wc.hIcon = g_app.icon;
+		wc.hIconSm = g_app.iconSmall;
+		wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+		wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+		RegisterClassExW(&wc);
+		g_win = CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, L"CME Phone – Nachrichten", WS_OVERLAPPEDWINDOW,
+		                        CW_USEDEFAULT, CW_USEDEFAULT, S(800), S(520), nullptr, nullptr, g_app.inst, nullptr);
+		g_list = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL |
+		                         LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER, 0, 0, 10, 10, g_win, (HMENU)(INT_PTR)ID_LIST,
+		                         g_app.inst, nullptr);
+		ListView_SetExtendedListViewStyle(g_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+		for (int i = 0; i < 2; i++) {
+			LVCOLUMNW col{};
+			col.mask = LVCF_WIDTH;
+			col.cx = S(100);
+			ListView_InsertColumn(g_list, i, &col);
+		}
+		g_neu = CreateWindowExW(0, L"BUTTON", L"Neue Nachricht", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 0,
+		                        10, 10, g_win, (HMENU)(INT_PTR)ID_NEU, g_app.inst, nullptr);
+		g_kopf = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP, 0, 0, 10, 10, g_win, nullptr,
+		                         g_app.inst, nullptr);
+		g_verlauf = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
+		                            ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 0, 0, 10, 10, g_win,
+		                            (HMENU)(INT_PTR)ID_VERLAUF, g_app.inst, nullptr);
+		SendMessageW(g_verlauf, EM_SETLIMITTEXT, 0x7FFFFFFE, 0);   // Standard wären 30000 Zeichen
+		g_sendefehler = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP, 0, 0, 10, 10, g_win,
+		                                (HMENU)(INT_PTR)ID_SENDEFEHLER, g_app.inst, nullptr);
+		// Enter sendet (Standardknopf), Strg+Enter fügt eine neue Zeile ein
+		g_eingabe = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
+		                            ES_MULTILINE | ES_AUTOVSCROLL, 0, 0, 10, 10, g_win, (HMENU)(INT_PTR)ID_EINGABE,
+		                            g_app.inst, nullptr);
+		SendMessageW(g_eingabe, EM_SETLIMITTEXT, 8000, 0);   // UTF-16-Einheiten; die Prüfung auf 2000 Zeichen steht im Senden-Knopf
+		g_senden = CreateWindowExW(0, L"BUTTON", L"Senden", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 0, 0, 10,
+		                           10, g_win, (HMENU)(INT_PTR)ID_SENDEN, g_app.inst, nullptr);
+		g_zaehler = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_CENTER, 0, 0, 10, 10, g_win,
+		                            (HMENU)(INT_PTR)ID_ZAEHLER, g_app.inst, nullptr);
+		g_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP, 0, 0, 10, 10, g_win,
+		                           nullptr, g_app.inst, nullptr);
+		SetDialogFont(g_win);
+		LayoutWin();
+		Anzeigen();
+	}
+	ShowWindow(g_win, SW_SHOWNORMAL);   // WM_SHOWWINDOW lädt Nachrichten und Anschlussliste
+	SetForegroundWindow(g_win);
+	SetFocus(g_offen.empty() ? g_list : g_eingabe);
+}
