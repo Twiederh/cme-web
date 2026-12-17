@@ -1030,8 +1030,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                                      "password": mob["password"]} if mob and mob.get("art") != "telefon" else {}),
                        deskphone={"user": s.get("exec_user", "cmephone"), "password": s.get("exec_password", "")},
                        recording={"available": bool(r), "mode": (r["settings"]().get("mode", "always") if r else "")},
-                       # Mit CME ist der Chat immer an: das Feld fehlt, die Antwort bleibt wie vorher (Apps: fehlt = an)
-                       **({"chat": app.config["CHAT_AN"]()} if ohne_cme else {}),
+                       chat=app.config["CHAT_AN"](),
                        **(push_key_info(name) if ohne_cme and mob else {}))
 
     @app.get("/client/v1/calls")

@@ -174,7 +174,10 @@ def register(app, db, cfgdir: Path, data: Path, notify_event, queue_push, mobile
         m = c.senden(ext, an, text)
         print(f"Chat: {ext} -> {an} ({len(m['text'])} Zeichen)", flush=True)
         ereignis([an, ext])
-        push(ext, m)
+        try:
+            push(ext, m)
+        except Exception as e:  # noqa: BLE001 - die Nachricht ist gespeichert, ein erneutes Senden gäbe ein Duplikat
+            print(f"Chat: Push an {an} gescheitert: {type(e).__name__}", flush=True)
         return jsonify(ok=True, nachricht=m)
 
     @app.post("/client/v1/chat/gelesen")

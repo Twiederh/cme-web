@@ -202,6 +202,24 @@ def test_geloeschter_empfaenger():
         DB.put("cme-phoneapp-mobile", MOB)
 
 
+def test_push_scheitert():
+    import shutil
+    leeren()
+    shutil.rmtree(OUTBOX, ignore_errors=True)
+    OUTBOX.write_text("blockiert")                                  # Outbox nicht beschreibbar
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            r = senden("21", "22", "GEHEIM-Pushfehler", device="MOBp1")
+    finally:
+        OUTBOX.unlink()
+    check(r.status_code == 200 and r.get_json()["ok"], "Push scheitert: trotzdem 200")
+    n = [x for x in K.abholen("22", 0)["nachrichten"] if x["text"] == "GEHEIM-Pushfehler"]
+    check(len(n) == 1 and n[0]["id"] == r.get_json()["nachricht"]["id"], "genau einmal gespeichert")
+    out = buf.getvalue()
+    check("Chat: Push an 22 gescheitert" in out and "GEHEIM" not in out, f"Protokoll ohne Text {out!r}")
+
+
 def test_modul_aus():
     DB.put("module", {"aus": ["chat"]})
     try:
@@ -213,7 +231,7 @@ def test_modul_aus():
                   f"404 {r.get_json()}")
     finally:
         DB.put("module", {"aus": []})
-    check("chat" not in c.get("/client/v1/info?ext=21", headers=H).get_json(), "mit CME: info unverändert (ohne Feld chat)")
+    check(c.get("/client/v1/info?ext=21", headers=H).get_json()["chat"] is True, "mit CME: info chat true")
     check(any(n["text"] == "Hallo Bert" for n in c.get("/client/v1/chat?ext=21&seit=0", headers=H).get_json()["nachrichten"]),
           "Daten bleiben")
 
