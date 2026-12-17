@@ -97,13 +97,28 @@ für `gesehen/`) ohne Änderung an den Compose-Dateien.
 - Quelle 172.16/12 für das Neustart-NOTIFY ist zu breit, wenn `HOST_IP` selbst in 172.16/12 liegt (`install.sh`
   erlaubt das): Ein LAN-Gerät, das von Port 5074 sendet, könnte Tischtelefone neu starten. Besser: nur `HOST_IP` oder
   eine feste Adresse von cme-web.
-- NOTIFYs über UDP ohne Wiederholung; ein 481 beendet das Abo ohne Prüfung der Quelle. `DIALOG_NOTIFY_PAUSE` gilt
-  auch beim Auffrischen, bei 404 wird nicht wiederholt.
+- Behoben (Gesamtprüfung): 481 und andere Antworten auf NOTIFYs gelten nur von Kamailio; `DIALOG_NOTIFY_PAUSE` nur
+  beim neuen Abo und per Timer (nicht mehr `sleep` im Empfangsthread unter der Sperre), spätere NOTIFYs desselben
+  Abos warten dahinter; 404 auf das erste NOTIFY → einmal ein neues volles. Sonst NOTIFYs über UDP ohne Wiederholung.
+- Behoben (Gesamtprüfung): Absenderprüfung `_von_kamailio` per `ipaddress` (HOST_IP, 127.0.0.1, 172.16.0.0/12 statt
+  jedes `172.*`, also nicht mehr öffentliche Netze wie 172.104/14); NOTIFYs gehen nur an Record-Route/Contact mit der
+  IP des Absenders oder HOST_IP, sonst an den Absender.
+- Behoben (Gesamtprüfung): `dialplan.xml` kennt alle internen Nummern der Anlage (Anschlüsse, Gruppen, Menüs,
+  Konferenzräume), nicht nur die Leitungen der Cisco-Telefone; sonst war z. B. Gruppe 210 an einem Telefon auf 21
+  nicht wählbar. **Die Telefone lesen `dialplan.xml` nur beim Neustart.**
+- Behoben (Gesamtprüfung): Die Telefondateien schreibt cme-web erst nach dem Speichern der Geräte und liest im
+  Abgleich alle 60 s die Geräte unter der Sperre (vorher konnte der Abgleich eine frische Datei mit altem Kennwort
+  überschreiben). Hochladen entpackt ohne die Sperre. Platzhalter in einem Durchgang (Name `{{KENNWORT}}` zeigte das
+  Kennwort). `gesehen/` höchstens 200 Dateien, HTTP mit 10 s Zeitlimit. Ohne Abo keine getvar-Rundreisen in
+  `Quelle`. ATA Port 2 (gemeldet als `ATA<MAC[2:]>01`): „Anlegen“ setzt MAC und Port 2 ein, wenn Port 1 bekannt ist.
 - Das annehmende Gerät wird nicht gesichert: nach einem Neustart von cme-web sieht es sein laufendes Gespräch wieder.
 - Testtelefone teilen eine IP. Die Anmeldung eines Geräts mit `+sip.instance` entfernt Contacts derselben Nummer von
   derselben privaten Adresse (gewollt für neu installierte Apps); in der Testanlage trifft das `LABa` beim Abmelden von
   `LABcis`. Jeder Ablauf meldet seine Telefone neu an.
-- Weitere kleine Punkte aus den Reviews (TFTP-Fristen und -Plätze, HTTP ohne Timeout, unbegrenzte `gesehen/`-Dateien,
-  Sperre beim Entpacken großer ZIPs, alte Firmware-Dateien bleiben beim Ersetzen liegen, Gerätenamen mit `-`/`_`
-  fallen still aus `X-CME-Ohne`) stehen im Ledger der Umsetzung.
-- Der Commit `777cbef` (Transporte TCP und TLS immer anlegen) kam von außerhalb dieses Plans auf den Branch.
+- Weitere kleine Punkte aus den Reviews (TFTP-Fristen und -Plätze, alte Firmware-Dateien bleiben beim Ersetzen
+  liegen, Gerätenamen mit `-`/`_` fallen still aus `X-CME-Ohne`) stehen im Ledger der Umsetzung. Bewusst offen:
+  `NEUSTART` 172.16/12 in Kamailio (wie `AST_CONTACT`/`CONF`), globales `MAX_CONTENT_LENGTH`, `_bestand` überschreibt
+  Hold, annehmendes Gerät nach einem Neustart von Kamailio nicht gemeldet.
+- Der Commit `777cbef` (Transporte TCP und TLS immer anlegen) kam von außerhalb dieses Plans auf den Branch: Asterisk
+  hat jetzt immer `transport-tcp` (5080) und `transport-tls` (5081), nur im Docker-Netz (veröffentlicht bleibt
+  5080/udp). Eine Änderung an Transporten braucht einen Neustart von Asterisk, ein reload reicht nicht.

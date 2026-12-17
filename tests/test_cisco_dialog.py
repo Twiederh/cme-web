@@ -89,8 +89,19 @@ check(hdr(n, "From") == hdr(antwort, "To"), "From = To der Antwort (mit unserem 
 check(hdr(n, "Event") == "dialog" and hdr(n, "Subscription-State").startswith("active;expires="), "Event/State")
 check(hdr(n, "Content-Type") == "application/dialog-info+xml", "Content-Type")
 check(int(hdr(n, "Content-Length")) == len(body(n).encode()), "Content-Length stimmt")
-check(cisco_dialog.ziel(subscribe("21", "LABa", "x"), ("1.2.3.4", 9)) == ("192.0.2.10", 5062), "Ziel: oberste Record-Route")
-check(cisco_dialog.ziel(subscribe("21", "LABa", "x", rr=False), ("1.2.3.4", 9)) == ("192.0.2.10", 5062), "Ziel: Contact")
+check(cisco_dialog.ziel(subscribe("21", "LABa", "x"), ("192.0.2.10", 9)) == ("192.0.2.10", 5062), "Ziel: oberste Record-Route")
+check(cisco_dialog.ziel(subscribe("21", "LABa", "x", rr=False), ("192.0.2.10", 9)) == ("192.0.2.10", 5062), "Ziel: Contact")
+check(cisco_dialog.ziel(subscribe("21", "LABa", "x"), ("1.2.3.4", 9), ("192.0.2.10",)) == ("192.0.2.10", 5062),
+      "Ziel: Record-Route auf HOST_IP")
+fremd_rr = subscribe("21", "LABa", "x").replace("Record-Route: <sip:192.0.2.10:5062;lr>", "Record-Route: <sip:203.0.113.7:5060;lr>")
+check(cisco_dialog.ziel(fremd_rr, ("192.0.2.10", 5062), ("192.0.2.10",)) == ("192.0.2.10", 5062),
+      "Ziel: Record-Route auf fremden Host gilt nicht (Contact von Kamailio)")
+fremd_alle = fremd_rr.replace("atpsh-11-1@192.0.2.10:5062", "x@angreifer.example:5060")
+check(cisco_dialog.ziel(fremd_alle, ("172.20.0.5", 5062), ("192.0.2.10",)) == ("172.20.0.5", 5062),
+      "Ziel: fremde Record-Route und Contact -> Absender (Kamailio)")
+_a = abos()
+_a.subscribe(fremd_alle, ("192.0.2.10", 5062))
+check(all(ab.ziel == ("192.0.2.10", 5062) for ab in _a.abos.values()), "Abo: NOTIFYs nie an den fremden Host")
 check(a.hat_abo("LABa") and a.hat_abo("laba") and not a.hat_abo("LABb"), "hat_abo")
 tag_a = re.search(r";tag=([^;>]+)", hdr(antwort, "To")).group(1)
 
@@ -422,6 +433,30 @@ q.alle()
 q.warten()
 check(not [t for _, t in gesendet if 'notify-state="full"' in body(t)], "volles NOTIFY nur einmal nach dem Laden")
 
+# Befund 8: ohne Abo keine getvar-Rundreisen; ein neues Abo holt den Stand nach
+a = abos()
+ami, gesendet = Ami(), []
+q = Quelle(a, ami, lambda liste: gesendet.extend(liste))
+ami.kanal("20", geraet="LABa")
+ami.kanal("22", geraet="LABa")
+aufrufe, _orig = [], ami.getvar
+ami.getvar = lambda ch, n: (aufrufe.append(n), _orig(ch, n))[1]
+q.handle({"Event": "UserEvent", "UserEvent": "AnlageNr", "Nummer": "21", "Uniqueid": "u-20", "Channel": K + "20"})
+q.handle(ev("Newstate", "20", ChannelState="6", ConnectedLineNum="0612345678"))
+q.handle(ev("BridgeEnter", "20", ConnectedLineNum="0699", ConnectedLineName="Neu"))
+q.handle(ev("Hold", "20"))
+q.handle(ev("Newstate", "22", ChannelState="6"))
+q.handle(ev("Hangup", "22"))
+check(aufrufe == [] and gesendet == [] and list(q.offen) == ["u-20"], "ohne Abo: keine getvar, nur gemerkt")
+antwort, notifies = a.subscribe(subscribe("21", "LABb", "abo-n8"), ("192.0.2.10", 5062))
+q._nach.join(2)
+check(an(gesendet) == [("abo-n8", "confirmed", True)], f"neues Abo: Gespräch nachgeholt, gehalten {an(gesendet)}")
+check("call-20" in body(gesendet[0][1]) and "0699" in body(gesendet[0][1]) and aufrufe and q.offen == {},
+      "nachgeschlagen mit der Gegenseite aus BridgeEnter")
+gesendet.clear()
+q.handle(ev("Hangup", "20"))
+check(an(gesendet) == [("abo-n8", "terminated", False)], "Hangup danach: terminated")
+
 # ---------- sharedline.Agent: SUBSCRIBE über den Socket ----------
 
 import sharedline
@@ -467,4 +502,70 @@ check(not agent2.cisco.hat_abo("LABa"), "fremde Quelle: kein Abo")
 # senden(): Liste von (Adresse, Text)
 agent.senden([(("127.0.0.1", kp), "NOTIFY sip:x SIP/2.0\r\n\r\n")])
 check(kam.recvfrom(65535)[0].decode().startswith("NOTIFY sip:x"), "Agent.senden")
+# Befund 2: Absender nur Kamailio (172.16.0.0/12, nicht 172.105.x), 481 nur von Kamailio
+check(agent._von_kamailio(("172.20.0.5", 1)) and agent._von_kamailio(("127.0.0.1", 1))
+      and not agent._von_kamailio(("172.105.1.1", 1)) and not agent._von_kamailio(("172.32.0.1", 1))
+      and not agent._von_kamailio(("127.0.0.2", 1)) and not agent._von_kamailio(("x", 1)), "_von_kamailio")
+antworten403 = []
+agent2._reply = lambda req, addr, status, extra=None: antworten403.append((addr, status))
+agent2._dialog_abo(subscribe("21", "LABa", "pub-a"), ("172.105.1.1", 5060))
+check(antworten403 == [(("172.105.1.1", 5060), "403 Forbidden")] and not agent2.cisco.hat_abo("LABa"),
+      "SUBSCRIBE von 172.105.1.1: 403, kein Abo")
+ab481 = next(ab for ab in agent.cisco.abos.values() if ab.call_id == "sock-a")
+antwort481 = ("SIP/2.0 481 Call/Transaction Does Not Exist\r\nVia: SIP/2.0/UDP 127.0.0.1;branch=z9hG4bKq\r\n"
+              "From: x;tag=a\r\nTo: y;tag=b\r\nCall-ID: sock-a\r\nCSeq: %d NOTIFY\r\nContent-Length: 0\r\n\r\n" % ab481.cseq)
+fremd.sendto(antwort481.encode(), ("127.0.0.1", agent.sock.getsockname()[1]))
+time.sleep(0.3)
+check(agent.cisco.hat_abo("LABa"), "481 von fremder Quelle: Abo bleibt")
+kam.sendto(antwort481.encode(), ziel)
+time.sleep(0.3)
+check(not agent.cisco.hat_abo("LABa"), "481 von Kamailio: Abo weg")
+
+# Befund 4: erstes NOTIFY per Timer (Empfang blockiert nicht), Reihenfolge, 404 -> einmal neu
+kam.settimeout(0.5)
+try:
+    while True:
+        kam.recvfrom(65535)
+except socket.timeout:
+    pass
+kam.settimeout(2)
+sharedline.DIALOG_NOTIFY_PAUSE = 0.4
+kam.sendto(subscribe("21", "LABb", "sock-b").replace("192.0.2.10:5062", f"127.0.0.1:{kp}").encode(), ziel)
+t0 = time.monotonic()
+r = kam.recvfrom(65535)[0].decode()
+check(r.startswith("SIP/2.0 200"), "neues Abo: 200 sofort")
+# während der Pause: ein zweites Abo wird sofort beantwortet (Empfangsthread frei), ein Gespräch wartet hinter dem ersten
+kam.sendto(subscribe("21", "LABc", "sock-c").replace("192.0.2.10:5062", f"127.0.0.1:{kp}").encode(), ziel)
+r2 = kam.recvfrom(65535)[0].decode()
+check(r2.startswith("SIP/2.0 403") and time.monotonic() - t0 < 0.3, "Empfang während der Pause nicht blockiert")
+with agent.cisco.lock:
+    agent.senden(agent.cisco.aendern(Gespraech("21", "LABa", "call-s2", "ast-2", "dev-2", "", "", False), None))
+n1 = kam.recvfrom(65535)[0].decode()
+n2 = kam.recvfrom(65535)[0].decode()
+check(time.monotonic() - t0 >= 0.35, "erstes NOTIFY nach der Pause")
+check(n1.startswith("NOTIFY ") and 'notify-state="full"' in n1 and "call-s2" in n2 and 'notify-state="partial"' in n2,
+      "Reihenfolge: volles NOTIFY vor dem wartenden Gespräch")
+ab_b = next(ab for ab in agent.cisco.abos.values() if ab.call_id == "sock-b")
+v = ab_b.version
+kam.sendto(("SIP/2.0 404 Not here\r\nVia: SIP/2.0/UDP 127.0.0.1;branch=z9hG4bKr\r\nFrom: x;tag=a\r\nTo: y;tag=b\r\n"
+            "Call-ID: sock-b\r\nCSeq: %s\r\nContent-Length: 0\r\n\r\n" % hdr(n1, "CSeq")).encode(), ziel)
+n3 = kam.recvfrom(65535)[0].decode()
+check(n3.startswith("NOTIFY ") and 'notify-state="full"' in n3 and "call-s2" in n3 and ab_b.version == v + 1,
+      "404 auf das erste NOTIFY: neues volles NOTIFY")
+kam.sendto(("SIP/2.0 404 Not here\r\nVia: SIP/2.0/UDP 127.0.0.1;branch=z9hG4bKr\r\nFrom: x;tag=a\r\nTo: y;tag=b\r\n"
+            "Call-ID: sock-b\r\nCSeq: %s\r\nContent-Length: 0\r\n\r\n" % hdr(n1, "CSeq")).encode(), ziel)
+kam.settimeout(0.8)
+try:
+    kam.recvfrom(65535)
+    check(False, "zweites 404: kein weiteres NOTIFY")
+except socket.timeout:
+    check(True, "zweites 404: kein weiteres NOTIFY")
+kam.settimeout(2)
+# Auffrischen: ohne Pause
+tag_sb = _tag_von = re.search(r";tag=([^;>\s]+)", hdr(r, "To")).group(1)
+kam.sendto(subscribe("21", "", "sock-b", to_tag=tag_sb, cseq=2).replace("192.0.2.10:5062", f"127.0.0.1:{kp}").encode(), ziel)
+t1 = time.monotonic()
+r = kam.recvfrom(65535)[0].decode()
+n4 = kam.recvfrom(65535)[0].decode()
+check(r.startswith("SIP/2.0 200") and n4.startswith("NOTIFY ") and time.monotonic() - t1 < 0.3, "Auffrischen: NOTIFY ohne Pause")
 print("alle ok")

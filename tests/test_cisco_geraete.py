@@ -97,6 +97,13 @@ check(cg.zeitzone("Europe/London") == "GMT Standard/Daylight Time", "Zone London
 check(cg.zeitzone("Mars/Olympus") == "Greenwich Standard Time", "Zone unbekannt")
 check(cg.zeitzone("") == "Greenwich Standard Time", "Zone leer")
 
+# Platzhalter nur einmal eingesetzt: Name "{{KENNWORT}}" zeigt nie das Kennwort
+t = cg.telefondatei("8845", {"name": "{{KENNWORT}}", "password": "geheimXYZ", "mac": "5006AB818C20", "port": 1},
+                    [{"nummer": "21", "anzeige": "{{KENNWORT}} {{HOST}}"}], UMG)
+check(t.count("geheimXYZ") == 1 and "<displayName>{{KENNWORT}} {{HOST}}</displayName>" in t
+      and "<authName>{{KENNWORT}}</authName>" in t, "eingesetzte Werte werden nicht erneut ersetzt")
+check(re.search(r"<versionStamp>\d+</versionStamp>", t), "Stand eingesetzt")
+
 # Wählplan
 dp = cg.dialplan(["21", "210", "12", "123", "11"])
 regeln = re.findall(r'MATCH="([^"]*)" Timeout="(\d)"', dp)
@@ -138,6 +145,11 @@ with tempfile.TemporaryDirectory() as td:
     check("<loadInformation></loadInformation>" in a and "<name>23</name>" in a, "ATA ohne Firmware, Nummer")
     check('MATCH="21" Timeout="0"' in (o / "dialplan.xml").read_text(), "Wählplan aus Nummern")
     check(not [p for p in o.rglob("*") if p.name.endswith(".tmp")], "keine Reste")
+    # interne Nummern der Anlage: Gruppe 210 neben der Leitung 21 (sonst wäre 210 am Telefon nicht wählbar)
+    cg.schreiben(o, doc, lambda n: "Name" + n, um, intern=["21", "210", "30", "23"])
+    r = dict(re.findall(r'MATCH="([^"]*)" Timeout="(\d)"', (o / "dialplan.xml").read_text()))
+    check(r.get("21") == "3" and r.get("210") == "0" and r.get("30") == "0" and r.get("23") == "0",
+          f"Leitung 21 wartet wegen Gruppe 210, 210 sofort: {r}")
     # zweiter Lauf: Gerät weg
     cg.schreiben(o, {}, lambda n: "", um)
     check(not (o / "SEP5006AB818C20.cnf.xml").exists(), "Gerät gelöscht -> Datei weg")

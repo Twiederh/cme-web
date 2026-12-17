@@ -88,12 +88,14 @@ def _hostport(uri: str) -> tuple[str, int] | None:
     return (m.group(1), int(m.group(2) or 5060)) if m else None
 
 
-def ziel(msg: str, addr) -> tuple[str, int]:
-    """Wohin die NOTIFYs eines Abos gehen: oberste Record-Route, sonst Contact (Kamailio), sonst der Absender."""
+def ziel(msg: str, addr, erlaubt=()) -> tuple[str, int]:
+    """Wohin die NOTIFYs eines Abos gehen: oberste Record-Route, sonst Contact (Kamailio), sonst der Absender.
+    Nur an Kamailio: Record-Route/Contact gelten nur mit der IP des (geprüften) Absenders oder einer aus `erlaubt`
+    (HOST_IP); ein Name oder eine fremde Adresse bekäme sonst Angaben zu den Gesprächen."""
     rr = _headers(msg, "Record-Route")
     for kandidat in ([rr[0].split(",")[0]] if rr else []) + [_header(msg, "Contact")]:
         hp = _hostport(_uri(kandidat)) if kandidat else None
-        if hp:
+        if hp and hp[0] in (addr[0], *erlaubt):
             return hp
     return tuple(addr)
 
@@ -153,6 +155,7 @@ class Abos:
         self.angenommen_von: dict[str, tuple[str, float]] = {}  # Call-ID -> (annehmendes Gerät, Zeit), Kamailio
         self.datei = Path(datei) if datei else None
         self.geladen: set[tuple[str, str, str]] = set()          # warten auf das volle NOTIFY nach dem Bestand
+        self.bei_neuem_abo: Callable[[], None] | None = None    # Quelle.nachholen
         self._gespeichert = ""
         self._laden()
 
@@ -271,13 +274,19 @@ class Abos:
             abo = Abo(geraet, nummer, _header(msg, "Call-ID"), _header(msg, "From"),
                       f"{_header(msg, 'To')};tag={_rnd(10)}", _uri(_header(msg, "Contact")) or f"sip:{nummer}@{self.domain}",
                       [r.strip() for h in _headers(msg, "Record-Route") for r in h.split(",") if r.strip()],
-                      ziel(msg, addr), 0.0)
+                      ziel(msg, addr, (self.host,)), 0.0)
             # ein neues Abo desselben Geräts ersetzt das alte (Neustart des Telefons)
             for k in [k for k, a in self.abos.items() if a.geraet.lower() == geraet.lower() and a.nummer == nummer]:
                 del self.abos[k]
             if expires:
                 print(f"Leitungsanzeige: {geraet} abonniert {nummer}", flush=True)
-            return self._annehmen(msg, abo, expires)
+            erg = self._annehmen(msg, abo, expires)
+            if expires and self.bei_neuem_abo:
+                try:
+                    self.bei_neuem_abo()
+                except Exception as e:  # noqa: BLE001
+                    print(f"Leitungsanzeige: Nachholen gescheitert ({type(e).__name__})", flush=True)
+            return erg
 
     def _annehmen(self, msg: str, abo: Abo, expires: int) -> tuple[str, list[str]]:
         abo.ablauf = self.uhr() + expires
@@ -393,6 +402,19 @@ class Abos:
                 self.geladen.discard(k)
             self._speichern()
 
+    def voll(self, call_id: str) -> list[tuple[tuple[str, int], str]]:
+        """Neues volles NOTIFY (neue Version und CSeq) an das Abo dieser Call-ID, z. B. wenn das erste mit 404 von
+        Kamailio zurückkam (topos kannte den Abo-Dialog noch nicht)"""
+        raus = []
+        with self.lock:
+            jetzt = self.uhr()
+            for k, abo in list(self.abos.items()):
+                if k[0] == call_id and abo.ablauf > jetzt:
+                    raus.append((abo.ziel, self._voll(abo)))
+            if raus:
+                self._speichern()
+        return raus
+
     def hat_abo(self, geraet: str) -> bool:
         """Hat das Gerät gerade ein gültiges dialog-Abo?"""
         jetzt = self.uhr()
@@ -420,6 +442,57 @@ class Quelle:
         self.weg: set[str] = set()                   # seit alle() aufgelegt
         self.gen = 0
         self._faden: threading.Thread | None = None
+        # Ohne Abo keine getvar-Rundreisen: verbundene Kanäle nur merken (Uniqueid -> [Kanal, Ereignis, gehalten]);
+        # das erste neue Abo lässt sie nachschlagen (nachholen), dann bekommt es den richtigen Stand
+        self.offen: dict[str, list] = {}
+        self._nlock = threading.Lock()              # nur für den Faden des Nachholens, hält nie andere Sperren
+        self._nach: threading.Thread | None = None
+        self._nochmal = False
+        abos.bei_neuem_abo = self.nachholen
+
+    def _noetig(self) -> bool:
+        return bool(self.abos.abos)
+
+    def _merken(self, uid: str, kanal: str, event: dict, gehalten: bool | None) -> None:
+        with self.lock:
+            e = self.offen.get(uid)
+            if e is None:
+                self.offen[uid] = [kanal, dict(event), bool(gehalten)]
+            elif gehalten is not None:
+                e[2] = gehalten
+
+    def nachholen(self) -> None:
+        """Neues Abo: gemerkte Kanäle im eigenen Faden nachschlagen (getvar blockiert; Aufruf unter Abos.lock)"""
+        with self._nlock:
+            if self._nach and self._nach.is_alive():
+                self._nochmal = True
+                return
+            self._nochmal = False
+            self._nach = threading.Thread(target=self._nachholen, daemon=True, name="leitungsanzeige-nachholen")
+            self._nach.start()
+
+    def _nachholen(self) -> None:
+        while True:
+            try:
+                with self.lock:
+                    gen, liste = self.gen, list(self.offen.items())
+                for uid, (kanal, event, _) in liste:
+                    if not self._noetig():
+                        break
+                    g = self._gespraech(uid, kanal, event, False)
+                    with self.lock:
+                        e = self.offen.get(uid)
+                        if gen != self.gen or e is None:
+                            continue
+                        del self.offen[uid]
+                        if g:
+                            self._setzen(uid, Gespraech(**{**g.__dict__, "gehalten": e[2]}))
+            except Exception as ex:  # noqa: BLE001
+                print(f"Leitungsanzeige: Nachholen gescheitert ({type(ex).__name__})", flush=True)
+            with self._nlock:
+                if not self._nochmal:
+                    return
+                self._nochmal = False
 
     def _raus(self, liste: list) -> None:
         """Senden; Aufruf unter self.abos.lock (Reihenfolge = Version/CSeq)"""
@@ -476,6 +549,7 @@ class Quelle:
                 self.gen += 1
                 self.bestand, self.nummer = None, {}
                 self.laufend.clear()
+                self.offen.clear()
                 with self.abos.lock:
                     self._raus(self.abos.alle_beenden())
             return
@@ -499,14 +573,27 @@ class Quelle:
                 self.nummer[uid] = event["Nummer"].strip()
         elif art == "Newstate" and event.get("ChannelState") == "6":
             # nur verbunden; Newchannel im Zustand 4 (Anrufer) und Klingeln (5) nie: early wird nicht gemeldet
-            if uid not in self.laufend and (g := self._gespraech(uid, kanal, event, False)):
+            if uid in self.laufend:
+                pass
+            elif not self._noetig():
+                self._merken(uid, kanal, event, None)
+            elif g := self._gespraech(uid, kanal, event, False):
                 self._setzen(uid, g)
         elif art in ("Hold", "Unhold"):
             alt = self.laufend.get(uid)
+            if alt is None and (uid in self.offen or not self._noetig()):
+                self._merken(uid, kanal, event, art == "Hold")
+                return
             g = Gespraech(**{**alt.__dict__, "gehalten": art == "Hold"}) if alt \
                 else self._gespraech(uid, kanal, event, art == "Hold")
             if g:
                 self._setzen(uid, g)
+        elif art == "BridgeEnter" and uid in self.offen:
+            nr, name = _bekannt(event.get("ConnectedLineNum", "")), _bekannt(event.get("ConnectedLineName", ""))
+            with self.lock:
+                e = self.offen.get(uid)
+                if e and _rufnummer(nr):
+                    e[1] = {**e[1], "ConnectedLineNum": nr, "ConnectedLineName": name}
         elif art == "BridgeEnter" and uid in self.laufend:
             alt = self.laufend[uid]
             nr, name = _bekannt(event.get("ConnectedLineNum", "")), _bekannt(event.get("ConnectedLineName", ""))
@@ -517,6 +604,7 @@ class Quelle:
         elif art == "Hangup":
             with self.lock:
                 self.nummer.pop(uid, None)
+                self.offen.pop(uid, None)
                 alt = self.laufend.pop(uid, None)
                 if self.bestand is not None or (self._faden and self._faden.is_alive()):
                     self.weg.add(uid)
@@ -533,6 +621,7 @@ class Quelle:
             self.gen += 1
             self.bestand, self.weg = [], set()
             self.laufend.clear()
+            self.offen.clear()
             with self.abos.lock:
                 self._raus(self.abos.alle_beenden())
         try:
@@ -552,6 +641,9 @@ class Quelle:
                     continue
                 with self.lock:
                     if gen != self.gen or uid in self.weg or uid in self.laufend:
+                        continue
+                    if not self._noetig():
+                        self._merken(uid, kanal, e, None)
                         continue
                 g = self._gespraech(uid, kanal, e, False)
                 if g:

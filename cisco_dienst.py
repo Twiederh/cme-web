@@ -26,6 +26,8 @@ from urllib.parse import unquote, urlsplit
 
 NETZE = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"))
 MELDEPAUSE = 60          # Sekunden je MAC zwischen zwei Meldungen
+GESEHEN_MAX = 200        # höchstens so viele Meldungen in gesehen/ (die ältesten fallen weg)
+HTTP_TIMEOUT = 10        # Sekunden je HTTP-Verbindung ohne Daten (sonst hält ein stummer Client einen Faden)
 GERAET = re.compile(r"^(?:SEP|ATA)([0-9A-Fa-f]{12})\.cnf\.xml$")
 TEXT = {".xml": "text/xml"}
 
@@ -95,6 +97,11 @@ class Dienst:
         with self._sperre:
             if jetzt - self._gemeldet.get(mac, -1e9) < MELDEPAUSE:
                 return
+            if len(self._gemeldet) >= GESEHEN_MAX:          # nur die letzte Minute zählt
+                for k in [k for k, t in self._gemeldet.items() if jetzt - t >= MELDEPAUSE]:
+                    del self._gemeldet[k]
+                if len(self._gemeldet) >= 4 * GESEHEN_MAX:  # Flut mit erfundenen MACs: nichts mehr melden
+                    return
             self._gemeldet[mac] = jetzt
         ziel = self.ordner / "gesehen"
         try:
@@ -103,8 +110,25 @@ class Dienst:
             tmp.write_text(json.dumps({"mac": mac, "datei": name, "adresse": adresse, "weg": weg,
                                        "zeit": time.strftime("%Y-%m-%dT%H:%M:%S%z")}), encoding="utf-8")
             os.replace(tmp, ziel / f"{mac}.json")
+            self._aufraeumen(ziel)
         except OSError as e:
             self.log(f"cisco: Meldung für {mac} nicht geschrieben ({e.__class__.__name__})")
+
+    def _aufraeumen(self, ziel: Path) -> None:
+        """gesehen/ auf GESEHEN_MAX Meldungen begrenzen, die ältesten (Änderungszeit) zuerst löschen"""
+        with self._sperre:
+            dateien = []
+            for p in ziel.glob("*.json"):
+                try:
+                    dateien.append((p.stat().st_mtime, p.name, p))
+                except OSError:
+                    pass
+            dateien.sort()
+            for _, _, p in dateien[:max(0, len(dateien) - GESEHEN_MAX)]:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
 
     def _protokoll(self, weg: str, adresse: str, name: str, status: int) -> None:
         self.log(f"cisco: {weg} {adresse} {_sauber(name)} {status}")
@@ -190,6 +214,7 @@ class Dienst:
 
         class H(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = HTTP_TIMEOUT
 
             def log_message(self, *a):
                 pass

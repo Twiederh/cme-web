@@ -101,8 +101,9 @@ async function api(path, opts = {}) {
   // Felder für Cisco-Telefone (Anlegen und „Übernehmen“ eines gesehenen Geräts); erscheinen nur bei Art „Cisco-Telefon“
   const ciscoFelder = (w = {}) => `<div class="row cisco-felder" ${w.sichtbar ? "" : "hidden"}>
       <div><label>Modell</label><select name="modell">${wahl([["8845", "Cisco 8845"], ["6901", "Cisco 6901"], ["ata", "Cisco ATA 192"]], w.modell || "8845")}</select></div>
-      <div><label>MAC-Adresse (12 Hexziffern)</label><input name="mac" maxlength="17" placeholder="009E1EAC45AF" value="${esc(w.mac || "")}" ${w.mac ? "readonly" : ""}></div>
-      <div class="cisco-port" ${w.modell === "ata" ? "" : "hidden"}><label>Port am ATA</label><select name="port">${wahl([["1", "1"], ["2", "2"]], "1")}</select></div></div>`;
+      <div><label>MAC-Adresse (12 Hexziffern)</label><input name="mac" maxlength="17" placeholder="009E1EAC45AF" value="${esc(w.mac || "")}" ${w.mac && !w.hinweis ? "readonly" : ""}></div>
+      <div class="cisco-port" ${w.modell === "ata" ? "" : "hidden"}><label>Port am ATA</label><select name="port">${wahl([["1", "1"], ["2", "2"]], w.port || "1")}</select></div></div>
+      ${w.hinweis ? `<div class="hint">${esc(w.hinweis)}</div>` : ""}`;
 
   const formGeraet = (a) => `<form data-form="geraet" data-key="${esc(a.nummer)}">
       <div class="row"><div><label>Art</label><select name="art">${wahl([["app", "App (iPhone, iPad, Mac, Android, Windows)"],
@@ -298,12 +299,20 @@ async function api(path, opts = {}) {
     const modellName = (m) => m === "ata" ? "Cisco ATA" : `Cisco ${m}`;
     const gesehen = (g) => {
       const id = esc(g.mac), vor = g.datei.startsWith("ATA") ? "ata" : "8845";
+      // Port 2 eines ATA fragt ATA<MAC ohne die ersten zwei Ziffern>01 an: echte MAC aus Port 1 (angelegt oder gesehen)
+      let mac = g.mac, port = "1", hinweis = "";
+      if (vor === "ata" && g.mac.endsWith("01")) {
+        const p1 = [...D.anschluesse.flatMap(a => a.geraete.filter(x => x.cisco && x.cisco.modell === "ata").map(x => x.cisco.mac)),
+          ...GESEHEN.filter(x => x.datei.startsWith("ATA") && x.mac !== g.mac).map(x => x.mac)].find(m => m.slice(2) === g.mac.slice(0, 10));
+        if (p1) { mac = p1; port = "2"; hinweis = `Port 2 des ATA ${p1}.`; }
+        else hinweis = "Ist das Port 2 eines ATA? Dann die MAC des ATA (Aufkleber, Port 1) eintragen und Port 2 wählen.";
+      }
       if (offen === `cisco/${g.mac}`) return `<form data-form="cisco-anlegen" data-key="${id}" class="geraet" style="display:block">
         <div class="row"><div><label>Als</label><select name="wie"><option value="neu">neues Tischtelefon</option>${telefone.map(t =>
             `<option value="${esc(t)}">vorhandenes: ${esc(t)}</option>`).join("")}</select></div>
           <div class="neu-name"><label>Gerätename</label><input name="name" required maxlength="20" pattern="[A-Za-z0-9]{3,20}" title="3 bis 20 Buchstaben und Ziffern"></div>
           <div class="neu-nr"><label>Nummer</label><select name="nummer">${wahl(D.anschluesse.map(a => [a.nummer, `${a.nummer} ${a.name}`]))}</select></div></div>
-        ${ciscoFelder({ sichtbar: true, modell: vor, mac: g.mac })}
+        ${ciscoFelder({ sichtbar: true, modell: vor, mac, port, hinweis })}
         <div class="actions"><button class="primary" type="submit">Anlegen</button>
           <button type="button" class="small" data-act="auf" data-id="cisco/${id}">Abbrechen</button></div><div class="msg"></div></form>`;
       return `<div class="geraet">Neues Gerät gesehen: <span class="mono">${esc(g.mac)}</span>

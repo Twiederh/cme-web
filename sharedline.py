@@ -22,6 +22,7 @@ Braucht einen UDP-Port, den CME und Flexisip erreichen: SHARED_LINE_PORT (Standa
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import random
@@ -42,6 +43,7 @@ BASE = Path(__file__).resolve().parent
 
 EXPIRES = 600
 DIALOG_NOTIFY_PAUSE = 0.2       # Sekunden zwischen 200 auf ein dialog-SUBSCRIBE und dem ersten NOTIFY (topos)
+KAMAILIO_NETZ = ipaddress.ip_network("172.16.0.0/12")    # Docker-Netze (Kamailio, Testanlage); nicht 172.104/14 o. ä.
 # Anmeldungen der Apps (iPhone/iPad) bei Flexisip: im Hintergrund erneuert iOS sie nicht – sie müssen bis zum
 # nächsten Öffnen der App gelten, sonst antwortet Flexisip auf Anrufe mit 404 und es gibt keinen Push.
 APP_MAX_EXPIRES = 7 * 24 * 3600
@@ -251,6 +253,11 @@ class Agent:
         self.gespraeche: dict[str, tuple[str, float]] = {}
         self.on_gespraech = None    # (nummer, call_id, "spricht" | None)
         self.cisco = None           # cisco_dialog.Abos: dialog-Abos der Tischtelefone (nur ohne CME)
+        # Erstes NOTIFY eines neuen dialog-Abos geht erst nach DIALOG_NOTIFY_PAUSE (Timer, nicht im Empfangsthread);
+        # bis dahin warten weitere NOTIFYs desselben Abos (Call-ID) dahinter. Kommt es mit 404 zurück, einmal neu.
+        self._wartend: dict[str, list] = {}
+        self._erst: dict[tuple[str, int], float] = {}     # (Call-ID, CSeq) des ersten NOTIFY -> Zeit
+        self._wlock = threading.Lock()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("0.0.0.0", port))
         threading.Thread(target=self._recv_loop, daemon=True, name="sharedline-recv").start()
@@ -260,16 +267,63 @@ class Agent:
     def _send(self, text: str) -> None:
         self.sock.sendto(text.encode(), (self.cme, 5060))
 
+    def _senden_jetzt(self, addr, text: str) -> None:
+        try:
+            self.sock.sendto(text.encode(), tuple(addr))
+        except OSError as e:
+            print(f"sharedline: NOTIFY nicht gesendet ({type(e).__name__})", flush=True)
+
     def senden(self, liste: list) -> None:
-        """NOTIFYs der Leitungsanzeige (cisco_dialog): [(Adresse, Text), …]"""
-        for addr, text in liste:
+        """NOTIFYs der Leitungsanzeige (cisco_dialog): [(Adresse, Text), …]. Wartet das erste NOTIFY eines Abos noch,
+        kommen spätere derselben Call-ID dahinter (Reihenfolge = Version/CSeq)."""
+        with self._wlock:
+            for addr, text in liste:
+                w = self._wartend.get(_header(text, "Call-ID"))
+                if w is not None:
+                    w.append((addr, text))
+                else:
+                    self._senden_jetzt(addr, text)
+
+    def _erst_senden(self, call_id: str) -> None:
+        """Timer nach DIALOG_NOTIFY_PAUSE: das erste NOTIFY eines Abos und alles, was dahinter wartet"""
+        with self._wlock:
+            liste = self._wartend.pop(call_id, [])
+            jetzt = time.time()
+            for k in [k for k, t in self._erst.items() if t + 30 < jetzt]:
+                del self._erst[k]
+            for i, (addr, text) in enumerate(liste):
+                if i == 0:
+                    m = re.match(r"(\d+)", _header(text, "CSeq"))
+                    if m:
+                        self._erst[(call_id, int(m.group(1)))] = jetzt
+                self._senden_jetzt(addr, text)
+
+    def _erst_antwort(self, call_id: str, cseq: int, status: str) -> None:
+        """Antwort auf ein NOTIFY: war es das erste eines Abos und kam 404 (Kamailio kannte den Abo-Dialog noch
+        nicht), einmal ein neues volles NOTIFY nach der Pause"""
+        with self._wlock:
+            if self._erst.pop((call_id, cseq), None) is None or status != "404":
+                return
+
+        def nochmal() -> None:
             try:
-                self.sock.sendto(text.encode(), tuple(addr))
-            except OSError as e:
-                print(f"sharedline: NOTIFY nicht gesendet ({type(e).__name__})", flush=True)
+                with self.cisco.lock:
+                    self.senden(self.cisco.voll(call_id))
+            except Exception as e:  # noqa: BLE001
+                print(f"sharedline: dialog-NOTIFY nicht wiederholt ({type(e).__name__})", flush=True)
+        print("sharedline: erstes dialog-NOTIFY mit 404 zurück, noch einmal", flush=True)
+        t = threading.Timer(DIALOG_NOTIFY_PAUSE, nochmal)
+        t.daemon = True
+        t.start()
 
     def _von_kamailio(self, addr) -> bool:
-        return addr[0] in (self.host, "127.0.0.1") or addr[0].startswith("172.")
+        """Absender ist Kamailio: HOST_IP, 127.0.0.1 oder ein Docker-Netz (172.16.0.0/12)"""
+        if addr[0] in (self.host, "127.0.0.1"):
+            return True
+        try:
+            return ipaddress.ip_address(addr[0]) in KAMAILIO_NETZ
+        except ValueError:
+            return False
 
     def _dialog_abo(self, msg: str, addr) -> None:
         """SUBSCRIBE Event: dialog eines Tischtelefons, von Kamailio (X-CME-Geraet) -> cisco_dialog"""
@@ -285,12 +339,19 @@ class Agent:
                 self._reply(msg, addr, "500 Server Internal Error")
                 return
             self.sock.sendto(antwort.encode(), addr)
-            if notifies and antwort.startswith("SIP/2.0 2"):
-                # Kamailio (topos) kennt den Abo-Dialog erst, wenn es die 200 verarbeitet hat; ein NOTIFY im selben
-                # Augenblick beantwortete es mit 404 (Testanlage, Ablauf S28). Unter der Sperre warten, damit kein
-                # späteres NOTIFY desselben Abos vorher hinausgeht.
-                time.sleep(DIALOG_NOTIFY_PAUSE)
-            self.senden([(cisco_dialog.ziel(msg, addr), n) for n in notifies])
+            ziel = cisco_dialog.ziel(msg, addr, (self.host,))
+            if notifies and antwort.startswith("SIP/2.0 2") and not cisco_dialog._tag(_header(msg, "To")):
+                # Neues Abo: Kamailio (topos) kennt den Abo-Dialog erst, wenn es die 200 verarbeitet hat; ein NOTIFY
+                # im selben Augenblick beantwortete es mit 404 (Testanlage, Ablauf S28). Deshalb per Timer nach der
+                # Pause; spätere NOTIFYs desselben Abos warten dahinter (senden). Auffrischen geht sofort.
+                cid = _header(msg, "Call-ID")
+                with self._wlock:
+                    self._wartend.setdefault(cid, []).extend((ziel, n) for n in notifies)
+                t = threading.Timer(DIALOG_NOTIFY_PAUSE, self._erst_senden, (cid,))
+                t.daemon = True
+                t.start()
+            else:
+                self.senden([(ziel, n) for n in notifies])
 
     def _angenommen(self, msg: str, addr) -> None:
         """Kamailio meldet, welches Gerät einen Anruf von Asterisk angenommen hat (Leitungsanzeige)"""
@@ -319,11 +380,15 @@ class Agent:
                 m = re.match(r"(\d+)\s+(\w+)", _header(msg, "CSeq"))
                 if m:
                     w = self.waiting.get((_header(msg, "Call-ID"), int(m.group(1))))
-                    if w and not msg.split()[1].startswith("1"):
+                    code = msg.split()[1]
+                    if w and not code.startswith("1"):
                         w[1].append(msg)
                         w[0].set()
-                    elif self.cisco is not None and m.group(2).upper() == "NOTIFY" and msg.split()[1] == "481":
-                        self.cisco.weg(_header(msg, "Call-ID"))     # das Telefon kennt das Abo nicht mehr
+                    elif self.cisco is not None and m.group(2).upper() == "NOTIFY" and not code.startswith("1") \
+                            and self._von_kamailio(addr):
+                        if code == "481":
+                            self.cisco.weg(_header(msg, "Call-ID"))     # das Telefon kennt das Abo nicht mehr
+                        self._erst_antwort(_header(msg, "Call-ID"), int(m.group(1)), code)
             elif msg.startswith("SUBSCRIBE") and self.cisco is not None \
                     and _header(msg, "Event").split(";")[0].strip().lower() == "dialog":
                 self._dialog_abo(msg, addr)
@@ -342,7 +407,7 @@ class Agent:
             elif msg.startswith("NOTIFY") and _header(msg, "Event").lower() == "x-cme-gespraech":
                 # Kamailio meldet Beginn/Ende eines Gesprächs einer App an eine Adresse (läuft an Asterisk/CME vorbei)
                 self._reply_ok(msg, addr)
-                if addr[0] in (self.host, "127.0.0.1") or addr[0].startswith("172."):
+                if self._von_kamailio(addr):
                     try:
                         self._gespraech(msg)
                     except Exception as e:  # noqa: BLE001

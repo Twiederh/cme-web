@@ -4,6 +4,7 @@ Nur mit ANLAGE=asterisk (anlage_asterisk.register). phoneapp.py kennt kein Cisco
 `CISCO_PRUEFEN` (Prüfung beim Anlegen) und `CISCO_NEU` (nach jeder Änderung der Geräte), die hier gesetzt werden."""
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -50,9 +51,12 @@ def pfad_pruefen(name: str) -> tuple[str, ...]:
     return teile
 
 
-def hochladen(ordner: Path, name: str, stream) -> list[str]:
+def hochladen(ordner: Path, name: str, stream, sperre=None, fertig_fn=None) -> list[str]:
     """Legt eine Einzeldatei oder den Inhalt eines ZIP unter `ordner` ab. Alles oder nichts: zuerst in einen
-    Ordner im selben Dateisystem, dann umbenennen. Gibt die abgelegten relativen Pfade zurück."""
+    Ordner im selben Dateisystem, dann umbenennen. Gibt die abgelegten relativen Pfade zurück.
+
+    Entpackt wird ohne `sperre` (bis 300 MB dauern; sonst warteten Gerätänderungen und damit phoneapp); nur die
+    Prüfung der Ziele, das Umbenennen und `fertig_fn(fertig)` (Firmware-Dokument) laufen unter der Sperre."""
     ordner.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=".hochladen-", dir=str(ordner)))
     try:
@@ -101,22 +105,26 @@ def hochladen(ordner: Path, name: str, stream) -> list[str]:
                 shutil.copyfileobj(stream, f, 1 << 20)
             dateien.append((teile, ziel))
         ziele = [(teile, quelle, ordner.joinpath(*teile)) for teile, quelle in dateien]
-        for teile, quelle, endziel in ziele:         # vorher: keine Datei wo ein Ordner hin soll und umgekehrt
-            kette = [endziel, *endziel.parents]
-            for q in kette[:kette.index(ordner)]:
-                if q.is_symlink() or (q.exists() and q != endziel and not q.is_dir()) \
-                        or (q == endziel and q.exists() and not q.is_file()):
-                    raise AppError(f"Unzulässige Datei: {'/'.join(teile)[:80]}")
-        fertig = []
-        try:
-            for teile, quelle, endziel in ziele:
-                os.chmod(quelle, 0o644)
-                endziel.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(quelle, endziel)
-                fertig.append("/".join(teile))
-        except OSError as e:
-            print(f"Cisco: Hochladen teilweise abgelegt ({type(e).__name__})", flush=True)
-            raise AppError(f"Teilweise abgelegt ({len(fertig)} von {len(ziele)} Dateien), der Rest ließ sich nicht ablegen.") from None
+        for _, quelle, _ in ziele:
+            os.chmod(quelle, 0o644)
+        with sperre or contextlib.nullcontext():
+            for teile, quelle, endziel in ziele:     # vorher: keine Datei wo ein Ordner hin soll und umgekehrt
+                kette = [endziel, *endziel.parents]
+                for q in kette[:kette.index(ordner)]:
+                    if q.is_symlink() or (q.exists() and q != endziel and not q.is_dir()) \
+                            or (q == endziel and q.exists() and not q.is_file()):
+                        raise AppError(f"Unzulässige Datei: {'/'.join(teile)[:80]}")
+            fertig = []
+            try:
+                for teile, quelle, endziel in ziele:
+                    endziel.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(quelle, endziel)
+                    fertig.append("/".join(teile))
+            except OSError as e:
+                print(f"Cisco: Hochladen teilweise abgelegt ({type(e).__name__})", flush=True)
+                raise AppError(f"Teilweise abgelegt ({len(fertig)} von {len(ziele)} Dateien), der Rest ließ sich nicht ablegen.") from None
+            if fertig_fn:
+                fertig_fn(fertig)
         return fertig
     finally:
         shutil.rmtree(stage, ignore_errors=True)
@@ -184,19 +192,26 @@ def register(app, an) -> dict:
         return {k: (doc.get(k) if doc.get(k) and (ordner / f"{doc[k]}.loads").is_file() else None)
                 for k in cisco_geraete.MODELLE}
 
+    def intern() -> list[str]:
+        """Alle internen Nummern der Anlage (Wählplan der Telefone: eine Nummer, die Anfang einer anderen ist, wartet)"""
+        d = an.daten()
+        return [str(x) for x in ([a["nummer"] for a in d.anschluesse] + [g["nummer"] for g in d.gruppen]
+                                 + [m["number"] for m in d.menues] + [r["number"] for r in d.konferenzen])]
+
     def dateien_neu(m: dict | None = None) -> None:
-        """Schreibt die Telefondateien neu (nur geänderte werden angefasst)."""
-        if m is None:
-            m = app.config["PHONEAPP_MOBILE"]["mobiles"]()
+        """Schreibt die Telefondateien neu. Ohne `m` liest es die Geräte erst unter der Sperre: Der Abgleich alle
+        60 s überschreibt so nie eine frische Datei mit einem älteren Stand (Nummer, Kennwort)."""
         ordner = cisco_dir()
-        if not any(v.get("cisco") for v in m.values()) and not ordner.exists():
-            return
         with sperre:
+            if m is None:
+                m = app.config["PHONEAPP_MOBILE"]["mobiles"]()
+            if not any(v.get("cisco") for v in m.values()) and not ordner.exists():
+                return
             try:
                 cisco_geraete.schreiben(
                     ordner, m, anzeige_fn(),
                     {"host": os.environ.get("VM_HOST_IP", "").strip(), "tz": os.environ.get("TZ", ""),
-                     "firmware": firmware()})
+                     "firmware": firmware()}, intern())
                 zustand["letzter_fehler"] = ""
             except (OSError, KeyError, ValueError) as e:
                 meldung = type(e).__name__
@@ -215,23 +230,26 @@ def register(app, an) -> dict:
                 print(f"Cisco: Neustart von {n} gescheitert ({type(e).__name__})", flush=True)
 
     def neu(m: dict, neustart=()):
-        """Haken von phoneapp.mobile_save (vor dem Speichern): Nummer der Leitung angleichen, Dateien schreiben.
-        Gibt die Funktion zurück, die nach dem Speichern die Telefone mit geänderter Nummer oder geändertem
-        Kennwort neu starten lässt. Ein Fehler hier verhindert nie das Speichern."""
+        """Haken von phoneapp.mobile_save (vor dem Speichern): Nummer der Leitung angleichen. Gibt die Funktion zurück,
+        die nach dem Speichern die Dateien schreibt (aus dem gespeicherten Stand, unter der Sperre) und die Telefone
+        mit geänderter Nummer oder geändertem Kennwort neu starten lässt. Ein Fehler hier verhindert nie das Speichern."""
         try:
             for v in m.values():
                 c = v.get("cisco")
                 if c:
                     c["leitungen"] = [{"nummer": str(v["number"])}] + list(c.get("leitungen") or [])[1:]
-            dateien_neu(m)
             namen = [n for n in neustart if (m.get(n) or {}).get("cisco")]
         except Exception as e:  # noqa: BLE001
             print(f"Cisco: Telefondateien nicht geschrieben ({type(e).__name__})", flush=True)
             return None
-        if not namen:
-            return None
 
         def danach() -> None:
+            try:
+                dateien_neu()
+            except Exception as e:  # noqa: BLE001
+                print(f"Cisco: Telefondateien nicht geschrieben ({type(e).__name__})", flush=True)
+            if not namen:
+                return
             try:
                 if ASYNC:
                     threading.Thread(target=neustarten, args=(namen,), daemon=True, name="cisco-neustart").start()
@@ -244,7 +262,7 @@ def register(app, an) -> dict:
     app.config["MAX_CONTENT_LENGTH"] = max(app.config.get("MAX_CONTENT_LENGTH") or 0, MAX_HOCHLADEN)
     app.config["CISCO_PRUEFEN"] = pruefen
     app.config["CISCO_NEU"] = neu
-    app.config["CISCO"] = {"dateien_neu": dateien_neu}
+    app.config["CISCO"] = {"dateien_neu": dateien_neu, "sperre": sperre}
 
     def mobil():
         return app.config["PHONEAPP_MOBILE"]
@@ -284,6 +302,8 @@ def register(app, an) -> dict:
             c = v.get("cisco")
             if c:
                 s.add(c["mac"])
+                if c.get("modell") == "ata" and int(c.get("port") or 1) == 2:   # Port 2 meldet ATA<MAC[2:]>01
+                    s.add(c["mac"][2:] + "01")
         return s
 
     def ausgeblendet() -> set[str]:
@@ -350,12 +370,8 @@ def register(app, an) -> dict:
         if f is None or not f.filename:
             raise AppError("Keine Datei gewählt.")
         name = f.filename
-        with sperre:
-            try:
-                fertig = hochladen(cisco_dir(), name, f.stream)
-            except OSError as e:
-                print(f"Cisco: Hochladen gescheitert ({type(e).__name__})", flush=True)
-                raise AppError("Die Datei ließ sich nicht ablegen.") from None
+
+        def firmware_merken(fertig: list[str]) -> None:      # unter der Sperre, gleich nach dem Ablegen
             neu_fw = {}
             for p in fertig:
                 if p.lower().endswith(".loads") and "/" not in p:
@@ -366,6 +382,11 @@ def register(app, an) -> dict:
                 doc = db.get("cisco", {})
                 doc["firmware"] = {**doc.get("firmware", {}), **neu_fw}
                 db.put("cisco", doc)
+        try:
+            fertig = hochladen(cisco_dir(), name, f.stream, sperre, firmware_merken)
+        except OSError as e:
+            print(f"Cisco: Hochladen gescheitert ({type(e).__name__})", flush=True)
+            raise AppError("Die Datei ließ sich nicht ablegen.") from None
         print(f"Cisco: {len(fertig)} Datei(en) abgelegt", flush=True)
         dateien_neu()
         return jsonify(ok=True, dateien=len(fertig), **uebersicht())

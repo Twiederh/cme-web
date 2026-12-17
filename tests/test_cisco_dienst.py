@@ -1,6 +1,6 @@
 """Dienst cisco (cisco_dienst.py): TFTP und HTTP auf 127.0.0.1 mit freien Ports.
 Start: tests/run.sh test_cisco_dienst"""
-import json, os, socket, struct, sys, tempfile
+import json, os, socket, struct, sys, tempfile, time
 from pathlib import Path
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
@@ -148,6 +148,19 @@ check(cisco_dienst.rechte_abgeben(x) is False and x.aufrufe == [], "nicht root: 
 x = Sys(0)
 check(cisco_dienst.rechte_abgeben(x) is True and x.aufrufe == [("groups", []), ("gid", 10001), ("uid", 10001)],
       "root: Gruppen leer, gid vor uid, 10001")
+
+# gesehen/ begrenzt (die ältesten fallen weg), _gemeldet wächst nicht ohne Ende, HTTP mit Zeitlimit
+cisco_dienst.GESEHEN_MAX = 4
+for i in range(8):
+    zeit[0] = 1000 + i
+    d.melden("SEP0000000000%02d.cnf.xml" % i, "127.0.0.1", "http")
+    time.sleep(0.01)
+namen = sorted(p.name for p in (ordner / "gesehen").glob("*.json"))
+check(len(namen) == 4 and "000000000007.json" in namen and "000000000000.json" not in namen, f"gesehen/ begrenzt {namen}")
+zeit[0] = 5000
+d.melden("SEP0000000000AA.cnf.xml", "127.0.0.1", "http")
+check(len(d._gemeldet) <= 4, f"_gemeldet aufgeräumt ({len(d._gemeldet)})")
+check(d._handler().timeout == cisco_dienst.HTTP_TIMEOUT == 10, "HTTP-Zeitlimit 10 s")
 
 d.stop()
 print("alles in Ordnung")

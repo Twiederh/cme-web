@@ -3,6 +3,7 @@
 Ohne Flask, ohne Netz. Die Vorlagen unter cisco/vorlagen/ enthalten nur Platzhalter; hier werden
 Werte eingesetzt (immer escaped). Geschrieben wird atomar in das Volume `cisco`."""
 import os
+import re
 import zlib
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -130,21 +131,31 @@ def telefondatei(modell, geraet, leitungen, umgebung):
     x = _vorlage(modell)
     a, b = x.index("<sipLines>") + len("<sipLines>"), x.index("</sipLines>")
     block = x[a:b].strip("\n")
+    # Ein Durchgang je Teil: eingesetzte Werte werden nie erneut als Platzhalter gelesen (Name "{{KENNWORT}}")
+    werte = {"HOST": umgebung["host"], "TRANSPORT": _TRANSPORT[modell], "CODEC": _CODEC[modell],
+             "ZEITZONE": zeitzone(umgebung.get("tz")), "LOAD": umgebung.get("firmware") or "", "STAMP": _STAMP}
     zeilen = []
     for i, ln in enumerate(leitungen, 1):
-        z = block
-        for k, v in (("{{INDEX}}", str(i)), ("{{NAME}}", ln["nummer"]), ("{{LABEL}}", ln["nummer"]),
-                     ("{{ANZEIGE}}", ln.get("anzeige", "")), ("{{AUTHNAME}}", geraet["name"]),
-                     ("{{KENNWORT}}", geraet["password"])):
-            z = z.replace(k, escape(str(v)))
-        zeilen.append(z)
-    x = x[:a] + "\n" + "\n".join(zeilen) + "\n" + x[b:]
-    for k, v in (("{{HOST}}", umgebung["host"]), ("{{TRANSPORT}}", _TRANSPORT[modell]),
-                 ("{{CODEC}}", _CODEC[modell]), ("{{ZEITZONE}}", zeitzone(umgebung.get("tz"))),
-                 ("{{LOAD}}", umgebung.get("firmware") or "")):
-        x = x.replace(k, escape(str(v)))
+        zeilen.append(_einsetzen(block, {"INDEX": str(i), "NAME": ln["nummer"], "LABEL": ln["nummer"],
+                                         "ANZEIGE": ln.get("anzeige", ""), "AUTHNAME": geraet["name"],
+                                         "KENNWORT": geraet["password"]}))
+    x = _einsetzen(x[:a], werte) + "\n" + "\n".join(zeilen) + "\n" + _einsetzen(x[b:], werte)
     # Stand der Datei: ändert sich mit dem Inhalt
-    return x.replace("{{STAMP}}", str(zlib.crc32(x.encode("utf-8"))))
+    return x.replace(_STAMP, str(zlib.crc32(x.replace(_STAMP, "{{STAMP}}").encode("utf-8"))))
+
+
+_STAMP = "\0STAMP\0"        # Platzhalter bis zur Prüfsumme; NUL entfernt _einsetzen aus allen Werten
+_PLATZ = re.compile(r"\{\{([A-Z]+)\}\}")
+
+
+def _einsetzen(text, werte):
+    """Platzhalter {{X}} in einem Durchgang ersetzen (escaped; _STAMP roh); unbekannte bleiben stehen."""
+    def ersetzen(m):
+        k = m.group(1)
+        if k not in werte:
+            return m.group(0)
+        return werte[k] if werte[k] is _STAMP else escape(str(werte[k]).replace("\0", ""))
+    return _PLATZ.sub(ersetzen, text)
 
 
 def _atomar(pfad, text, modus):
@@ -161,12 +172,13 @@ def _atomar(pfad, text, modus):
             tmp.unlink()
 
 
-def schreiben(ordner, geraete, anzeige, umgebung):
+def schreiben(ordner, geraete, anzeige, umgebung, intern=()):
     """Schreibt alle Telefondateien plus dialplan.xml, softkey_cme.xml und SIP_Germany/g3-tones.xml.
 
     geraete = Dokument cme-phoneapp-mobile ({name: {"number", "password", "cisco": {...}}}, nur
     Einträge mit `cisco` zählen); anzeige(nummer) -> Name des Anschlusses;
-    umgebung = {"host", "tz", "firmware": {modell: Name oder None}}.
+    umgebung = {"host", "tz", "firmware": {modell: Name oder None}}; intern = alle internen Nummern der Anlage
+    (Anschlüsse, Gruppen, Menüs, Konferenzräume) für den Wählplan, zusätzlich zu den Leitungen der Geräte.
     Löscht SEP*/ATA*.cnf.xml ohne Gerät; fremde Dateien bleiben. Gibt die geschriebenen Namen zurück."""
     ordner = Path(ordner)
     firm = umgebung.get("firmware") or {}
@@ -185,7 +197,7 @@ def schreiben(ordner, geraete, anzeige, umgebung):
                             {"host": umgebung["host"], "tz": umgebung.get("tz"), "firmware": firm.get(modell)})
         _atomar(ordner / datei, text, 0o640)
         fertig.add(datei)
-    _atomar(ordner / "dialplan.xml", dialplan(nummern), 0o644)
+    _atomar(ordner / "dialplan.xml", dialplan(nummern + [str(n) for n in intern]), 0o644)
     _atomar(ordner / "softkey_cme.xml", softkeys(), 0o644)
     _atomar(ordner / "SIP_Germany" / "g3-tones.xml", TOENE.read_bytes(), 0o644)
     fertig |= {"dialplan.xml", "softkey_cme.xml", "SIP_Germany/g3-tones.xml"}

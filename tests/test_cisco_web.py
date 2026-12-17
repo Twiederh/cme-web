@@ -372,4 +372,48 @@ s, j = hoch("k.zip", zipbytes([("Neu2.raw", "a"), ("Ordner.raw", "<x/>")]))
 check(s == 400 and not (CD / "Neu2.raw").exists(), f"Ordner statt Datei: nichts abgelegt {j}")
 (CD / "Ordner.raw").rmdir()
 (CD / "Desktops" / "Datei").unlink()
+# Befund 1: Wählplan der Telefone kennt alle internen Nummern (Gruppe 210 neben Leitung 21)
+s, j = api("put", "/api/anlage/gruppe/210", json={"neu": True, "name": "Team", "mitglieder": ["21"], "sekunden": 20})
+check(s == 200, f"Gruppe 210 angelegt {j}")
+app.config["CISCO"]["dateien_neu"]()
+import re as _re
+r = dict(_re.findall(r'MATCH="([^"]*)" Timeout="(\d)"', (CD / "dialplan.xml").read_text()))
+check(r.get("21") == "3" and r.get("210") == "0" and r.get("22") == "0", f"21 wartet, 210 sofort: {r}")
+
+# Befund 3: Abgleich zwischen Haken und Speichern überschreibt nie mit dem alten Stand
+m = json.loads(json.dumps(app.config["PHONEAPP_MOBILE"]["mobiles"]()))
+alt_pw = m["LAB8845"]["password"]
+m["LAB8845"]["password"] = "frischXYZ123"
+danach = app.config["CISCO_NEU"](m, ())
+check("frischXYZ123" not in d8845.read_text(), "Haken schreibt noch nicht (vor dem Speichern)")
+app.config["CISCO"]["dateien_neu"]()             # Abgleich alle 60 s im falschen Augenblick
+an.db.put("cme-phoneapp-mobile", m)               # phoneapp.mobile_save speichert
+check(danach is not None, "Haken liefert den Schritt nach dem Speichern")
+danach()
+check("frischXYZ123" in d8845.read_text() and alt_pw not in d8845.read_text(), "Datei hat den gespeicherten Stand")
+m["LAB8845"]["password"] = alt_pw
+an.db.put("cme-phoneapp-mobile", m)
+app.config["CISCO"]["dateien_neu"]()
+
+# Befund 5: Entpacken ohne die Sperre, Ablegen mit ihr
+sp = app.config["CISCO"]["sperre"]
+beim_lesen = []
+
+
+class Strom(io.BytesIO):
+    def read(self, *a):
+        beim_lesen.append(sp.locked())
+        return super().read(*a)
+
+
+unter = []
+fertig = cisco_web.hochladen(CD, "Sperre.raw", Strom(b"x" * 10), sp, lambda f: unter.append((sp.locked(), f)))
+check(fertig == ["Sperre.raw"] and beim_lesen and not any(beim_lesen), f"Lesen ohne Sperre {beim_lesen}")
+check(unter == [(True, ["Sperre.raw"])], f"Ablegen und Firmware-Dokument unter der Sperre {unter}")
+(CD / "Sperre.raw").unlink()
+# Befund 10: ATA Port 2 erscheint als ATA<MAC[2:]>01; angelegt verschwindet die Meldung
+(CD / "gesehen").mkdir(exist_ok=True)
+(CD / "gesehen" / "BBCCDDEEFF01.json").write_text(json.dumps({"datei": "ATABBCCDDEEFF01.cnf.xml", "adresse": "a", "weg": "tftp", "zeit": 5}))
+s, j = api("get", "/api/cisco/gesehen")
+check("BBCCDDEEFF01" not in [x["mac"] for x in j], f"Port 2 des angelegten ATA AABBCCDDEEFF nicht als neu gemeldet {j}")
 print("alle Prüfungen bestanden")
