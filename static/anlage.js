@@ -88,7 +88,7 @@ async function api(path, opts = {}) {
         ${z && !z.notruf ? '<div class="msg bad">Keine Notrufleitung vor Ort: Im Notbetrieb gibt es keinen Notruf.</div>' : ""}
         ${knopf("entkoppeln", "Entkoppeln", "small danger")}${meld}${auf}`;
     }
-    const k = KOPPLUNG[sid], offenBis = s.kopplung_bis && s.kopplung_bis * 1000 > Date.now() ? s.kopplung_bis : k && k.bis * 1000 > Date.now() ? k.bis : 0;
+    const k = KOPPLUNG[sid], offenBis = s.kopplung_bis && s.kopplung_bis * 1000 > Date.now() ? s.kopplung_bis : 0;   // der Server entscheidet, ob ein Code offen ist
     if (offenBis) {
       return `<div class="muted">Code gültig bis ${uhrzeit(offenBis)}</div>
         ${k ? `<div class="geraet"><input class="mono" readonly value="${esc(k.befehl)}" style="flex:1;min-width:260px" onclick="this.select()"><button class="small" data-proxy="kopieren" data-id="${sid}">Kopieren</button></div>
@@ -129,6 +129,7 @@ async function api(path, opts = {}) {
     if (art === "verwerfen") { await api(basis + "/kopplung", { method: "DELETE" }); delete KOPPLUNG[sid]; return load(); }
     if (art === "entkoppeln") {
       if (!confirm("Telefone dort gehen in den Notbetrieb, bis der Proxy neu gekoppelt ist.")) return;
+      delete KOPPLUNG[sid];
       const r = await api(basis + "/proxy", { method: "DELETE" });
       if (!r.ok) PMELDUNG[sid] = { ok: false, text: r.error || "Fehler" };
       return load();
@@ -140,8 +141,8 @@ async function api(path, opts = {}) {
     }
     if (!j.ok) { PMELDUNG[sid] = { ok: false, text: j.error || "Fehler" }; return render(); }
     KOPPLUNG[sid] = { befehl: j.befehl, bis: j.gueltig_bis };
+    await load();           // holt kopplung_bis vom Server, erst dann zeigt die Karte den Befehl
     if (j.auftrag) return auftragVerfolgen(j.auftrag, sid);
-    return load();
   }
   document.addEventListener("click", (e) => {
     const b = e.target.closest("#standort-card button[data-proxy]");
@@ -429,6 +430,10 @@ async function api(path, opts = {}) {
     const [j, sl] = await Promise.all([api("/api/anlage"), api("/api/sharedline")]);
     if (!j.ok) { hinweis(j.error || "Fehler beim Laden"); return; }
     D = j;
+    for (const sid of Object.keys(KOPPLUNG)) {      // gemerkte Befehle nur, solange der Server den Code noch als offen meldet (benutzt, verworfen, abgelaufen, entkoppelt, gelöscht)
+      const st = D.standorte.find(x => String(x.id) === sid);
+      if (!st || st.proxy || !(st.kopplung_bis && st.kopplung_bis * 1000 > Date.now())) delete KOPPLUNG[sid];
+    }
     if (window.UMGEBUNG && !AGENT) AGENT = !!(await window.UMGEBUNG.laden());
     if (D.standorte.some(s => s.proxy) && Date.now() - ZUSTAND_UM >= 30000) await zustandLaden();
     modulSichtbar(j.module || {});
