@@ -2813,12 +2813,19 @@ def gegen_auflegen() -> None:
     warten(lambda: gegen_gespraeche() == 0, "Gegenstelle hängt noch", 5)
 
 
-def gegen_ruft(name: str, von: str = "anlage", ziel: str = "", adresse: str = "", dauer: int = 30) -> None:
+def gegen_ruft(name: str, von: str = "anlage", ziel: str = "", adresse: str = "", dauer: int = 30,
+               vorlauf: float = 0) -> None:
     """Gegenstelle ruft <name>@anlage.test als bob@fremd.test (von="gesperrt": bob@a.gesperrt.test) und spielt nach
-    dem Annehmen Echo; ziel/adresse: gefälschte X-CME-Ziel/X-CME-Adresse; dauer: Klingeldauer in s"""
+    dem Annehmen Echo; ziel/adresse: gefälschte X-CME-Ziel/X-CME-Adresse; dauer: Klingeldauer in s; vorlauf: Wartezeit
+    in s nach dem 200, bevor die Brücke steht (D10)"""
     variablen = ([f"VON={von}", f"DAUER={dauer}"] + [f"__ZIELKOPF={ziel}"] * bool(ziel)
-                 + [f"__ADRKOPF={adresse}"] * bool(adresse))
+                 + [f"__ADRKOPF={adresse}"] * bool(adresse) + [f"__VORLAUF={vorlauf}"] * bool(vorlauf))
+    # Codecs alaw: Der Local-Kanal spräche sonst slin, Dial setzte am Kanal zur Anlage eine Umrechnung alaw → slin.
+    # Kam das erste RTP-Paket der Anlage (eigene SSRC und Folgenummer, vor ihrer nativen Brücke) schon vor der
+    # Brücke an, lieferte diese Umrechnung danach nur noch Null-Frames: Die Gegenstelle empfing, schickte aber
+    # nichts zurück, D9 hörte kein Echo (17.12.). Ohne Umrechnung tritt das nicht auf.
     gegen(f"Action: Originate\r\nChannel: Local/ruf-{name}@raus\r\nApplication: Echo\r\nAsync: true\r\n"
+          "Codecs: alaw\r\n"
           f"Timeout: {(dauer + 10) * 1000}\r\n"
           "CallerID: <bob>" + "".join(f"\r\nVariable: {v}" for v in variablen))
 
@@ -3114,6 +3121,25 @@ def d9_klingelt_laenger(lab):
     ra.hangup()
     warten(lambda: gegen_wert("ende").startswith("ANSWER"), f"Gegenstelle: {gegen_wert('ende')}", 5)
     return f"ok, angenommen nach {time.time() - start:.0f} s"
+
+
+@adresslauf()
+def d10_erstes_paket(lab):
+    """Wie D9 im ungünstigen Fall: Das erste RTP-Paket der Anlage (andere SSRC und Folgenummer, so schickt es Asterisk
+    vor seiner nativen Brücke) kommt bei der Gegenstelle an, bevor deren Brücke steht. Das Echo muss trotzdem kommen
+    (vorher lieferte die Umrechnung alaw → slin am Kanal der Gegenstelle danach nur Null-Frames, D9 sporadisch rot)"""
+    a, b = lab.phone("LABa"), lab.phone("LABb")
+    a.erstes_fremd = True
+    try:
+        ra, rb = eingehend(lab, a, b, vorlauf=0.3)
+        ra.answer()
+        check(rb.wait_state("ended"), "LABb klingelt weiter")
+        echo(ra)
+        ra.hangup()
+    finally:
+        a.erstes_fremd = False
+    warten(lambda: gegen_wert("ende").startswith("ANSWER"), f"Gegenstelle: {gegen_wert('ende')}", 5)
+    return "ok, Echo trotz frühem fremdem Paket"
 
 
 # --- Standort-Proxy (Abläufe P): nur mit STANDORT (los.sh setzt es und koppelt den zweiten Standort) ---

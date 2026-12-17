@@ -169,8 +169,10 @@ class Dialog:
                             beginn = zeit
                         kopf, zeit = 101 | (0x80 if nr == 0 else 0), beginn
                         daten = struct.pack("!BBH", ziffer, 0x8A if ende else 0x0A, (min(nr, 8) + 1) * 160)
+                fremd = seq == 0 and self.phone.erstes_fremd
                 try:
-                    self.rtp.sendto(struct.pack("!BBHII", 0x80, kopf, seq & 0xFFFF, zeit, ssrc) + daten, self.remote_rtp)
+                    self.rtp.sendto(struct.pack("!BBHII", 0x80, kopf, 17589 if fremd else seq & 0xFFFF, zeit,
+                                                ssrc ^ 0x5A5A5A5A if fremd else ssrc) + daten, self.remote_rtp)
                 except OSError:
                     pass
                 seq += 1
@@ -291,6 +293,8 @@ class Phone:
         self.texte: list[str] = []                    # empfangene SIP-Nachrichten (MESSAGE)
         self.notifies: list[Message] = []             # Nachrichtenanzeige (Event: message-summary)
         self.hz = 0                                   # > 0: hörbarer Ton für Menschen statt des festen Werts
+        self.erstes_fremd = False                     # erstes RTP-Paket mit anderer SSRC und Folgenummer (wie Asterisk vor
+                                                      # seiner nativen Brücke, Ablauf D10)
         self.dialogs: dict[str, Dialog] = {}
         self.incoming: queue.Queue[Dialog] = queue.Queue()
         self.pending: dict[str, queue.Queue] = {}
