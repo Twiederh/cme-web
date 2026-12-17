@@ -27,7 +27,9 @@ def pruefe_text(text: str) -> str:
     if len(t) > MAX_TEXT:
         raise ChatFehler("Text zu lang (höchstens 2000 Zeichen).")
     for z in t:
-        if z not in "\n\t" and unicodedata.category(z) == "Cc":
+        # Cs: einzelne Surrogate (JSON "\ud800") brächten sqlite zum Absturz
+        k = unicodedata.category(z)
+        if k == "Cs" or (k == "Cc" and z not in "\n\t"):
             raise ChatFehler("Text enthält ungültige Zeichen.")
     return t
 

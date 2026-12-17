@@ -119,7 +119,7 @@ def liste(client=None):
 
 
 # --- Modulliste ---
-check(set(modul.MODULE) == {"voicemail", "ansagemenue", "konferenzen", "telefonbuch", "sprache", "aufzeichnung", "abschrift"},
+check(set(modul.MODULE) == {"voicemail", "ansagemenue", "konferenzen", "telefonbuch", "chat", "sprache", "aufzeichnung", "abschrift"},
       "feste Kennungen")
 check({k for k, m in modul.MODULE.items() if m["container"]} == {"sprache", "aufzeichnung", "abschrift"}, "Container-Module")
 check(modul.MODULE["abschrift"]["bedarf"] == {"speicher_mb": 1500, "platz_mb": 3000, "ports": [], "hinweis": "2 Prozessorkerne"},
@@ -224,6 +224,15 @@ check(schalten("konferenzen", True)[0] == 200 and ext.read_bytes() == vorher_ext
 vorher_ext = ext.read_bytes()
 check(schalten("telefonbuch", False)[0] == 200 and ext.read_bytes() == vorher_ext, "Telefonbuch aus: Wählplan gleich")
 check(schalten("telefonbuch", True)[0] == 200, "Telefonbuch wieder an")
+
+# --- Chat: kein Einfluss auf den Wählplan, Schalter in /client/v1/info ---
+vorher_ext = ext.read_bytes()
+H_APP = {"Authorization": "Bearer " + c.get("/api/phoneapp").get_json()["token"]}
+check(c.get("/client/v1/info?ext=21", headers=H_APP).get_json()["chat"] is True, "Chat an: info chat true")
+check(schalten("chat", False)[0] == 200 and ext.read_bytes() == vorher_ext, "Chat aus: Wählplan gleich")
+check(c.get("/client/v1/info?ext=21", headers=H_APP).get_json()["chat"] is False, "Chat aus: info chat false")
+check(c.get("/client/v1/chat?ext=21", headers=H_APP).status_code == 404, "Chat aus: 404")
+check(schalten("chat", True)[0] == 200, "Chat wieder an")
 
 # --- Spracherkennung (Container) ---
 ok("menue", str(mid), name="Hauptmenü", number="200", tts=TTS, sprache=True, namen=True,

@@ -34,6 +34,7 @@ from flask import Response, jsonify, request, send_file
 
 import auth
 import domains
+import chat_web
 import praesenz_web
 from db import open_db
 
@@ -1029,6 +1030,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                                      "password": mob["password"]} if mob and mob.get("art") != "telefon" else {}),
                        deskphone={"user": s.get("exec_user", "cmephone"), "password": s.get("exec_password", "")},
                        recording={"available": bool(r), "mode": (r["settings"]().get("mode", "always") if r else "")},
+                       # Mit CME ist der Chat immer an: das Feld fehlt, die Antwort bleibt wie vorher (Apps: fehlt = an)
+                       **({"chat": app.config["CHAT_AN"]()} if ohne_cme else {}),
                        **(push_key_info(name) if ohne_cme and mob else {}))
 
     @app.get("/client/v1/calls")
@@ -1307,6 +1310,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         with events_cv:
             events_cv.notify_all()
     app.config["PRAESENZ"].beobachter.append(praesenz_geaendert)
+    chat_web.register(app, db, cfgdir, data, notify_event, queue_push, mobiles, signed_off, demo)
 
     @app.get("/client/v1/events")
     def client_events():

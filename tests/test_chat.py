@@ -109,6 +109,17 @@ def test_stand_sinkt_nie():
           "neue Nachricht mit größerem Stand, alter Client sieht sie")
 
 
+def test_einzelnes_surrogat_abgelehnt():
+    check(fehler("a\ud800b") == "Text enthält ungültige Zeichen.", "einzelnes Surrogat abgelehnt")
+    c, _, _ = neu()
+    try:
+        c.senden("21", "22", "\udc00")
+        check(False, "senden mit Surrogat muss scheitern")
+    except C.ChatFehler:
+        check(True, "senden mit Surrogat -> ChatFehler")
+    check(C.pruefe_text("😀") == "😀", "Emoji (gültiges Paar) bleibt ok")
+
+
 def test_normalisierung():
     c, _, _ = neu()
     c.senden("+4961874191283", "22", "Hallo")
