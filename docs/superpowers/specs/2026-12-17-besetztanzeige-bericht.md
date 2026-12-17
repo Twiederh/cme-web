@@ -1,6 +1,6 @@
 # Besetztanzeige mit Kalender – Bericht (17.12.)
 
-Zweig `besetztanzeige` (ab `main` 3456612, nicht gepusht, nicht ausgerollt). Entwurf: `2026-12-16-blf-chat-domains-design.md`, Schritt 2. Plan: `docs/superpowers/plans/2026-12-16-besetztanzeige.md`. Die Commits 2e84d26 (PCMU vor PCMA) und 9c0e3dd (Cisco-Kurzwahl) stammen vom Nutzer und gehören nicht dazu.
+Entstanden im Zweig `besetztanzeige` (ab `main` 3456612); gilt ab dem Merge in `main`, noch nicht ausgerollt. Entwurf: `2026-12-16-blf-chat-domains-design.md`, Schritt 2. Plan: `docs/superpowers/plans/2026-12-16-besetztanzeige.md`. Die Commits 2e84d26 (PCMU vor PCMA) und 9c0e3dd (Cisco-Kurzwahl) stammen vom Nutzer und gehören nicht dazu.
 
 ## Was gebaut ist
 
@@ -34,10 +34,10 @@ Zweig `besetztanzeige` (ab `main` 3456612, nicht gepusht, nicht ausgerollt). Ent
 
 ## Tests
 
-- Neue Python-Tests: `test_praesenz`, `test_kalender`, `test_kalender_abruf`, `test_praesenz_api`, `test_praesenz_ami`, dazu Ergänzungen in `test_sharedline`, `test_waehlplan`, `test_kamailio_cfg`. `tests/run.sh` grün (zuletzt 53 Dateien in den Aufgaben 8 und 9).
+- Neue Python-Tests: `test_praesenz`, `test_kalender`, `test_kalender_abruf`, `test_praesenz_api`, `test_praesenz_ami`, dazu Ergänzungen in `test_sharedline`, `test_waehlplan`, `test_kamailio_cfg`. `tests/run.sh` grün (alle 53 Dateien `tests/test_*.py`).
 - `kamailio -c` mit und ohne `WITH_EXT`, `ANLAGE=asterisk` und `cme`: viermal ok.
 - Testanlage: P1–P7 einzeln grün (Anruf und Long-Poll, Halten, zwei Geräte, unsichtbar/fest, `**22`, ICS-Kalender, Adressanruf an die Gegenstelle). **Erster voller Lauf 112/113** (D9 einmal rot: kein RTP kurz nach dem Annehmen nach 37 s Klingeln, danach allein zweimal grün; D9 fasst Präsenz nicht an), `OHNE_EXT=1` 5/5.
-- **Zweiter voller Lauf: AUSSTEHEND**
+- Zweiter voller Lauf: 113/113 grün (17.12., einschließlich D9, angenommen nach 37 s, und P1–P7), `OHNE_EXT=1` 5/5, rc 0.
 - Builds: Mac 712 installiert, iOS 714 nur kompiliert. Windows: nicht gebaut (kein Windows-Rechner mit MSVC erreichbar, Ruling Q); `kollegen_logik.h` wurde mit clang++ gebaut und getestet, der Rest nur per Review.
 
 ## Grenzen
@@ -50,6 +50,12 @@ Zweig `besetztanzeige` (ab `main` 3456612, nicht gepusht, nicht ausgerollt). Ent
 - Kein Push für Präsenz; Anzeige nur bei geöffneter Liste. Ein Gerät kann mit dem App-Schlüssel Auswahl und „unsichtbar“ fremder Nummern setzen.
 - Offene kleinere Punkte aus den Reviews (Auswahl): `einstellungen()` gibt das Kalender-Objekt ohne Kopie zurück; PUT `/mein` nicht atomar; App-Auswahl legt Einträge für nicht existierende Nummern an; Quellen-POST blockiert einen Waitress-Thread bis 15 s; Fax-Abfrage (5 s) zeichnet die Karte neu, Eingaben gehen verloren; Mac/iOS: `laden()` mit `guard !laedt` kann das Nachladen überspringen, `.yellow` schwach lesbar, Übernehmen-Karte bei gewähltem Tab Kollegen erst nach Wechsel sichtbar, `/me` von unterwegs nicht erreichbar; Windows: `since` bleibt bei `last == 0` 0 (2-s-Takt statt Long-Poll bis zum ersten Ereignis), Aktiv-Wechsel erst nach dem laufenden 25-s-Poll.
 
+## Schalter und Korrekturen aus der Gesamtprüfung
+
+- **`PRAESENZ_CME`** (Umgebung von cme-web, Standard an): `0` (auch `nein`, `aus`) = keine presence-Abos an die CME; Kollegen mit CME zeigen dann `unbekannt` (außer Kamailio- und Kalenderquellen). In den Compose-Dateien nicht eingetragen (dort stehen keine vergleichbaren Schalter); bei Bedarf in der Umgebung des Stacks setzen. Die presence-Abos hängen zusätzlich am Schalter „enabled“ der Shared Line: Ist die Shared Line aus, gibt es keine Abos und mit CME überall `unbekannt`.
+- Die Anschlussliste (`Praesenz._nummern`) liest nach Ablauf von 60 s in einem Hintergrundfaden neu, nie unter dem globalen Lock und nie im Empfangsfaden der Shared Line; bis dahin gilt der alte Stand. Der Zeitstempel wird beim Anstoßen gesetzt, ein Fehler wird frühestens nach 60 s wiederholt (eine Warnung je Intervall). Nur das allererste Lesen läuft gleich.
+- Kalender-Umleitungen werden nicht automatisch befolgt: höchstens 3, jede Station mit der Prüfung der Start-URL (Schema, Host; `http` nur mit `KALENDER_HTTP_ERLAUBT=1`), nie von https auf http; beim Wechsel auf einen anderen Host gehen die Zugangsdaten nicht mit.
+
 ## Nicht geprüft
 
 - **Handtests der Apps gegen docker01:** warten auf das Ausrollen (Mac-UI nur gebaut, iPhone-Installation und Handtest durch den Nutzer, Windows ungebaut). Die Prüfliste steht in den Berichten zu Aufgabe 10 bis 12.
@@ -58,6 +64,8 @@ Zweig `besetztanzeige` (ab `main` 3456612, nicht gepusht, nicht ausgerollt). Ent
 - Karten im Browser: Benutzerseite und Tab Benutzer nur mit der CME-Demo gesehen, ohne CME im Tab Benutzer nicht.
 - Heranholen gibt es nur ohne CME; Pickup ist gegen echtes Asterisk in der Testanlage bestätigt (P5), nicht mit Tischtelefonen.
 - Webex-/Adressanruf an die eigene Adresse mit CME (nicht getestet, braucht kein Gespräch zu stören).
+- Heranholen mit Tischtelefonen (nur Asterisk-Pickup in der Testanlage).
+- Gesamtprüfung und Korrekturen (17.12.): presence-Abos an die CME mit dem Contact der Sonde (`sip:cme-web@<host>:<port>`), nicht dem der Shared-Line-Teilnehmer; der fertige Code gegen die echte CME bleibt trotzdem ungeprüft, der erste Deploy gehört in eine ruhige Zeit (Prüfliste: `show presence subscription summary`, Halten am 8845, Übernehmen in der App, kein `Fork Leg`).
 
 ## Beim Ausrollen
 
