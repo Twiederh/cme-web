@@ -69,6 +69,84 @@ async function api(path, opts = {}) {
 // ---------- Tab „Anlage“ ----------
 (() => {
   let D = null, APPS = {}, offen = "", kopie = null;   // offen: welche Zeile ein Formular zeigt, z. B. "anschluss/21"; kopie: Werte für „Leitung anlegen“ nach „Kopieren“
+  // Standort-Proxy: Zustand je Standort (alle 30 s), frisch erzeugte Kopplungen (der Befehl wird nur einmal herausgegeben) und Agent-Auftrag
+  let AGENT = false, ZUSTAND = {}, ZUSTAND_UM = 0, AUFTRAG = null;
+  const KOPPLUNG = {}, PMELDUNG = {};       // Standort-ID → {befehl, bis} bzw. {ok, text}
+  const uhrzeit = (t) => new Date(t * 1000).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+  const tunnelBadge = (z) => !z || z.tunnel === "unbekannt" ? badge("", "Tunnel unbekannt")
+    : z.tunnel === "ok" ? badge("ok", "Tunnel steht")
+    : badge("bad", `Tunnel weg seit ${z.seit ? uhrzeit(z.seit) : z.handshake ? uhrzeit(Date.now() / 1000 - z.handshake) : "Start"}`);
+  function proxyZelle(s) {
+    const sid = s.id, m = PMELDUNG[sid], knopf = (art, text, cls = "small") => `<button class="${cls}" data-proxy="${art}" data-id="${sid}" ${AUFTRAG ? "disabled" : ""}>${text}</button>`;
+    const meld = m ? `<div class="msg ${m.ok ? "ok" : "bad"}">${esc(m.text)}</div>` : "";
+    const auf = AUFTRAG && AUFTRAG.sid === sid ? `<div class="msg ok">${esc(AUFTRAG.text)}<ul style="margin:4px 0 0">${AUFTRAG.schritte.map(t => `<li>${esc(t)}</li>`).join("")}</ul></div>` : "";
+    if (s.proxy) {
+      const z = ZUSTAND[sid];
+      return `<div>${tunnelBadge(z)} <span class="mono">${esc(s.wg_ip || "")}</span></div>
+        <div class="muted">${z ? `Abruf ${z.abruf === "nie" ? "noch nie" : esc(z.zuletzt || "")}${z.abruf === "alt" ? " (zu alt)" : ""} · ${z.geraete === null ? "Geräte unbekannt" : `${z.geraete} Gerät${z.geraete === 1 ? "" : "e"} angemeldet`}`
+          : s.zuletzt ? `Abruf ${esc(s.zuletzt)}` : "noch kein Abruf"}</div>
+        ${z && !z.notruf ? '<div class="msg bad">Keine Notrufleitung vor Ort: Im Notbetrieb gibt es keinen Notruf.</div>' : ""}
+        ${knopf("entkoppeln", "Entkoppeln", "small danger")}${meld}${auf}`;
+    }
+    const k = KOPPLUNG[sid], offenBis = s.kopplung_bis && s.kopplung_bis * 1000 > Date.now() ? s.kopplung_bis : k && k.bis * 1000 > Date.now() ? k.bis : 0;
+    if (offenBis) {
+      return `<div class="muted">Code gültig bis ${uhrzeit(offenBis)}</div>
+        ${k ? `<div class="geraet"><input class="mono" readonly value="${esc(k.befehl)}" style="flex:1;min-width:260px" onclick="this.select()"><button class="small" data-proxy="kopieren" data-id="${sid}">Kopieren</button></div>
+          <div class="hint">Auf dem Rechner am Standort als root ausführen. An der Zentrale muss UDP 51820 von außen erreichbar sein (Portweiterleitung).</div>` : ""}
+        ${knopf("verwerfen", "Verwerfen")}${meld}${auf}`;
+    }
+    return (AGENT ? knopf("koppeln", "Proxy koppeln") : '<span class="muted">–</span>') + meld + auf;
+  }
+  async function auftragVerfolgen(id, sid) {
+    AUFTRAG = { id, sid, text: "Wird übernommen …", schritte: [] };
+    render();
+    for (let fehler = 0; ;) {
+      await new Promise(r => setTimeout(r, 2000));
+      const j = await api(`/api/dienste/auftrag/${id}`);
+      if (!j.ok || !j.auftrag) {
+        if (j.error === "Auftrag unbekannt" || ++fehler > 30) break;
+        AUFTRAG.text = "Dienste starten neu, einen Moment …"; render(); continue;
+      }
+      fehler = 0;
+      AUFTRAG.schritte = j.auftrag.schritte || [];
+      AUFTRAG.text = "Wird übernommen …";
+      if (j.auftrag.zustand === "fehler") { PMELDUNG[sid] = { ok: false, text: j.auftrag.meldung || "Einschalten des Tunnels fehlgeschlagen." }; break; }
+      if (j.auftrag.zustand === "fertig") break;
+      render();
+    }
+    AUFTRAG = null;
+    await load();
+  }
+  async function zustandLaden() {
+    ZUSTAND_UM = Date.now();
+    const j = await api("/api/anlage/standorte/status");
+    ZUSTAND = j.ok ? Object.fromEntries((j.standorte || []).map(z => [z.id, z])) : {};
+  }
+  async function proxyAktion(b) {
+    const sid = Number(b.dataset.id), art = b.dataset.proxy, basis = `/api/anlage/standort/${sid}`;
+    delete PMELDUNG[sid];
+    if (art === "kopieren") { b.textContent = await kopieren(KOPPLUNG[sid].befehl) ? "Kopiert" : "Bitte markieren"; return; }
+    if (art === "verwerfen") { await api(basis + "/kopplung", { method: "DELETE" }); delete KOPPLUNG[sid]; return load(); }
+    if (art === "entkoppeln") {
+      if (!confirm("Telefone dort gehen in den Notbetrieb, bis der Proxy neu gekoppelt ist.")) return;
+      const r = await api(basis + "/proxy", { method: "DELETE" });
+      if (!r.ok) PMELDUNG[sid] = { ok: false, text: r.error || "Fehler" };
+      return load();
+    }
+    let j = await api(basis + "/kopplung", { method: "POST", body: "{}" });
+    if (!j.ok && j.bestaetigen) {
+      if (!confirm([].concat(j.bestaetigen).join("\n\n") + "\n\nTrotzdem fortfahren?")) return;
+      j = await api(basis + "/kopplung", { method: "POST", body: JSON.stringify({ bestaetigt: true }) });
+    }
+    if (!j.ok) { PMELDUNG[sid] = { ok: false, text: j.error || "Fehler" }; return render(); }
+    KOPPLUNG[sid] = { befehl: j.befehl, bis: j.gueltig_bis };
+    if (j.auftrag) return auftragVerfolgen(j.auftrag, sid);
+    return load();
+  }
+  document.addEventListener("click", (e) => {
+    const b = e.target.closest("#standort-card button[data-proxy]");
+    if (b) proxyAktion(b);
+  });
   const url = (art, key) => `/api/anlage/${art}/${encodeURIComponent(key)}`;
   const geraetUrl = (name, was = "") => `/api/phoneapp/mobiles/${encodeURIComponent(name)}${was}`;
   const zeit = (t) => new Date(t * 1000).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
@@ -256,14 +334,12 @@ async function api(path, opts = {}) {
         || `<tr><td colspan="4" class="empty">Noch keine Rufnummer.</td></tr>`}</tbody></table>
       ${D.leitungen.length && D.anschluesse.length ? neu("rufnummer", "Rufnummer anlegen", formRufnummer)
         : '<div class="body muted">Zuerst eine Leitung und einen Anschluss anlegen.</div>'}`;
-    // Standort-Proxy (standort_proxy.py): Tunneladresse und letzter Abruf; gekoppelt wird in T2 über die Oberfläche
-    const proxy = (s) => s.proxy && s.wg_ip ? `<span class="mono">${esc(s.wg_ip)}</span>${s.zuletzt ? ` <span class="muted">Abruf ${esc(s.zuletzt)}</span>` : ' <span class="muted">noch kein Abruf</span>'}`
-      : '<span class="muted">–</span>';
-    const mitProxy = D.standorte.some(s => s.proxy);
+    // Standort-Proxy (standort_proxy.py, standort_status.py): Kopplung, Tunnel, Abruf, Geräte, Notrufweg
+    const mitProxy = D.standorte.some(s => s.proxy) || AGENT;
     $("#standort-card").innerHTML = `<h2>Standorte <span class="count">(${D.standorte.length})</span></h2>
-      <table><thead><tr><th>Name</th><th>Vorwahl</th><th>Notrufleitung</th>${mitProxy ? "<th>Standort-Proxy</th>" : ""}<th></th></tr></thead><tbody>
+      <table><thead><tr><th>Name</th><th>Vorwahl</th><th>Notrufleitung</th>${mitProxy ? "<th>Proxy</th>" : ""}<th></th></tr></thead><tbody>
       ${D.standorte.map(s => `<tr><td>${esc(s.name)}</td><td class="mono">${s.vorwahl ? "0" + esc(s.vorwahl) : '<span class="muted">–</span>'}</td>
-        <td>${s.notruf_leitung === null ? badge("bad", "fehlt") : esc(leitungName(s.notruf_leitung))}</td>${mitProxy ? `<td>${proxy(s)}</td>` : ""}<td>${knoepfe("standort", s.id)}</td></tr>
+        <td>${s.notruf_leitung === null ? badge("bad", "fehlt") : esc(leitungName(s.notruf_leitung))}</td>${mitProxy ? `<td>${proxyZelle(s)}</td>` : ""}<td>${knoepfe("standort", s.id)}</td></tr>
         ${offen === `standort/${s.id}` ? `<tr><td colspan="${mitProxy ? 5 : 4}">${formStandort(s)}</td></tr>` : ""}`).join("")}</tbody></table>
       ${neu("standort", "Standort anlegen", formStandort)}
       ${window.UMGEBUNG ? `<div class="body" id="standort-proxy-einst" hidden><h3>Standort-Proxys</h3>
@@ -353,6 +429,8 @@ async function api(path, opts = {}) {
     const [j, sl] = await Promise.all([api("/api/anlage"), api("/api/sharedline")]);
     if (!j.ok) { hinweis(j.error || "Fehler beim Laden"); return; }
     D = j;
+    if (window.UMGEBUNG && !AGENT) AGENT = !!(await window.UMGEBUNG.laden());
+    if (D.standorte.some(s => s.proxy) && Date.now() - ZUSTAND_UM >= 30000) await zustandLaden();
     modulSichtbar(j.module || {});
     APPS = Object.fromEntries((sl.apps || []).map(a => [a.name.toLowerCase(), a]));
     hinweis(j.meldung);
@@ -482,6 +560,7 @@ async function api(path, opts = {}) {
   });
 
   window.anlageLaden = load;
+  addEventListener("load", load);   // umgebung.js ist erst danach da (Agent erkennen)
   addEventListener("hashchange", () => { if (["#anlage", "#einstellungen"].includes(location.hash) && !offen) load(); });
   load();
   if (window.domainKarte) window.domainKarte(document.getElementById("domain-card"));
