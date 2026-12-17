@@ -12,6 +12,9 @@
 #                                  zweiter Lauf neben einem anderen: eigenes Compose-Projekt, eigene Images,
 #                                  eigene Netze und Protokolle (Standard anlagetest, 172.30.78, 172.30.81)
 # Abläufe C (Chat intern): C1 Nachricht und Ereignis, C2 gelesen, C3 Grenzen, C4 Modul aus/an und kein Text im Protokoll
+# Abläufe Z (Cisco-Telefone, Dienst cisco im Netzwerkraum der Anlage): Z1 Telefondatei per TFTP 69/HTTP 6970 und
+#   gesehene MAC, Z2 Alarm-REFER, Z3 Leitungsanzeige, Z4 fremdes Abo/ohne Anmeldung, Z5 „Forts.“ ohne neuen Anruf beim Amt,
+#   Z6 Hinweis-Anruf lässt das Telefon mit Abo aus, Z7 Neustart nur am Gerät
 # Abläufe P (Standort-Proxy, zweiter Standort im Netz STANDORT_NETZ mit Proxy, Tunnel und Fritz!Box-Attrappe):
 #   P0 Tunnel und Abruf, P1 Anmeldung über den Proxy, P2 Gespräch, P3 Halten/*8/Übernehmen, P4 zwei Telefone einer
 #   Nummer, P5 Fritz!Box-Leitung, P6 Notbetrieb intern, P7 Notruf vor Ort (NOTRUF_TEST, nie 110/112), P8 Grenzen im
@@ -144,7 +147,7 @@ print("offen=%d ids=%s" % (len(ids), ",".join(ids)) if "2:ok" in a else "offen=f
 }
 # Protokoll der Zentrale-Kamailio für die Abläufe (Abbruch-Push in P12) in das Volume, das der Test liest
 kamailio_log() {
-  dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep -a -E "Push an|F2B|Quelle|Parameter line" |
+  dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep -a -E "Push an|F2B|Quelle|Parameter line|Cisco-Alarm" |
     dc exec -T standort-wg sh -c 'cat >/data/wg/.zentrale.log && mv /data/wg/.zentrale.log /data/wg/zentrale.log'
 }
 # Protokoll von cme-web (Ablauf C4: der Text einer Chat-Nachricht darf nicht darin stehen)

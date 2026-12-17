@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -27,7 +28,7 @@ KEY = ""
 AMT, FREMD = os.environ.get("AMT", ""), os.environ.get("FREMD", "")
 TON_AMT = 0x77                  # Ansage des simulierten Amts (amt/start.sh)
 TONES = {"LABa": 0x11, "LABb": 0x22, "LABc": 0x33, "LABd": 0x44, "LABgig": 0x66, "LABs1": 0x1A, "LABs2": 0x2A,
-         "LABs3": 0x3A}
+         "LABs3": 0x3A, "LABcis": 0x5A}
 # Telefone am zweiten Standort (LABs…): binden im LAN des Standorts und melden sich am Proxy an (.2:5060)
 STANDORT_NETZ = os.environ.get("STANDORT_NETZ", "")
 PROXY = (f"{STANDORT_NETZ}.2", 5060)
@@ -4301,6 +4302,241 @@ def c4_modul_und_protokoll(lab):
         check(t not in log, f"{t!r} steht im Protokoll von cme-web")
 
 
+# ---- Abläufe Z: Cisco-Telefone (Dienst cisco, Leitungsanzeige, Alarm, Neustart) ----
+# LABcis: Cisco 8845 der 21, erst in den Abläufen Z angelegt (andere Abläufe sehen es nicht). MACs nur ausgedacht
+# (lokal verwaltet, 02:…), keine echten Geräte.
+CISCO = ("LABcis", "21", "02CE00008845")
+CISCO_UNBEKANNT = "02CE0000BEEF"
+CISCO_NS = "urn:x-cisco:parmams:xml:ns:dialog-info:dialog:callinfo-dialog"
+
+
+def cisco_telefon(lab) -> Phone:
+    """LABcis per Schnittstelle als Cisco-Telefon anlegen (einmal je Lauf) und wie ein 8845 anmelden
+    (+sip.instance mit der MAC). Kamailio liest neue Kennwörter erst nach bis zu 20 s."""
+    name, nr, mac = CISCO
+    if name not in DEVICES:
+        haben = {g["name"] for g in ruf("GET", "/api/phoneapp/mobiles")["devices"]}
+        if name in haben:                       # stehen gelassene Anlage (BLEIBT): Kennwort nur einmal zu sehen
+            ruf("POST", f"/api/phoneapp/mobiles/{name}/password", {})
+        else:
+            ruf("POST", "/api/phoneapp/mobiles", {"name": name, "dn": nr, "art": "telefon",
+                                                  "cisco": {"modell": "8845", "mac": mac}})
+        DEVICES[name] = (nr, ruf("GET", f"/api/phoneapp/mobiles/{name}/zugang")["password"])
+    instanz = f';+sip.instance="<urn:uuid:00000000-0000-0000-0000-{mac.lower()}>"'
+    ende = time.time() + 45
+    while True:
+        try:
+            return lab.phone(name, kontakt_extra=instanz)
+        except Fehler:
+            if time.time() > ende:
+                raise
+            time.sleep(1)
+
+
+def tftp_holen(name: str) -> bytes:
+    """Datei per TFTP (Port 69 an HOST_IP, octet, Blöcke zu 512) holen; die Antwort muss von einem neuen Port kommen"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(3)
+    try:
+        s.sendto(b"\0\1" + name.encode() + b"\0octet\0", (HOST_IP, 69))
+        daten, block = b"", 1
+        while True:
+            try:
+                pkt, addr = s.recvfrom(4096)
+            except socket.timeout:
+                raise Fehler(f"TFTP {name}: keine Antwort") from None
+            check(addr[1] != 69, "TFTP antwortet von Port 69 statt von einem neuen")
+            op = int.from_bytes(pkt[:2], "big")
+            if op == 5:
+                raise Fehler(f"TFTP {name}: Fehler {int.from_bytes(pkt[2:4], 'big')}")
+            check(op == 3, f"TFTP {name}: unerwartetes Paket {op}")
+            s.sendto(b"\0\4" + pkt[2:4], addr)
+            if int.from_bytes(pkt[2:4], "big") == block:
+                daten += pkt[4:]
+                block += 1
+                if len(pkt) - 4 < 512:
+                    return daten
+    finally:
+        s.close()
+
+
+def http_holen(name: str):
+    """(Status, Content-Type, HTTP-Version, Inhalt) von HTTP 6970"""
+    try:
+        with urllib.request.urlopen(f"http://{HOST_IP}:6970/{name}", timeout=5) as a:
+            return a.status, a.headers.get("Content-Type", ""), a.version, a.read()
+    except urllib.error.HTTPError as e:
+        return e.code, "", 0, b""
+
+
+def dialoge(p: Phone, call_id: str) -> list[str]:
+    """<dialog>-Elemente zum Gespräch call_id in den dialog-NOTIFYs an p, in der Reihenfolge des Eingangs"""
+    return [x for m in p.dialog_notifies for x in re.findall(r"<dialog [^>]*>.*?</dialog>", m.body, re.S)
+            if f'call-id="{call_id}"' in x]
+
+
+@scenario
+def z1_dateien(lab):
+    """Cisco-Telefon anlegen: Telefondatei per TFTP und HTTP, mit Nummer, ohne fremdes Kennwort; unbekannte MAC wird
+    als gesehen gemeldet"""
+    b = cisco_telefon(lab)
+    datei = f"SEP{CISCO[2]}.cnf.xml"
+    warten(lambda: http_holen(datei)[0] == 200, f"{datei} nicht über HTTP 6970", 10)
+    status, typ, version, inhalt = http_holen(datei)
+    check(version == 11, f"HTTP-Version {version}")
+    check(typ.startswith("text/xml"), f"Content-Type {typ!r}")
+    check(tftp_holen(datei) == inhalt, "TFTP liefert einen anderen Inhalt als HTTP")
+    text = inhalt.decode("utf-8")
+    check(f"<name>{CISCO[1]}</name>" in text and f"<authName>{CISCO[0]}</authName>" in text,
+          "Nummer oder Anmeldename fehlen in der Telefondatei")
+    check(f"<authPassword>{b.password}</authPassword>" in text, "eigenes Kennwort fehlt in der Telefondatei")
+    for name, (_, kennwort) in DEVICES.items():
+        check(name == CISCO[0] or kennwort not in text, f"Kennwort von {name} steht in der Telefondatei")
+    check(f"<processNodeName>{HOST_IP}</processNodeName>" in text and "<transportLayerProtocol>1<" in text,
+          "Server oder Transport (TCP) falsch")
+    check("<loadInformation></loadInformation>" in text, "loadInformation ohne hochgeladene Firmware nicht leer")
+    check(http_holen("../etc/passwd")[0] == 404 and http_holen("gesehen/x.json")[0] == 404, "Pfad außerhalb geliefert")
+    # unbekanntes Telefon fragt nach seiner Datei: binnen 15 s in der Liste „gesehen“, das angelegte nie
+    unbekannt = f"SEP{CISCO_UNBEKANNT}.cnf.xml"
+    try:
+        tftp_holen(unbekannt)
+        raise Fehler(f"{unbekannt} geliefert, obwohl es das Gerät nicht gibt")
+    except Fehler as e:
+        check("Fehler" in str(e), str(e))
+    check(http_holen(unbekannt)[0] == 404, f"{unbekannt} über HTTP nicht 404")
+    warten(lambda: CISCO_UNBEKANNT in {x["mac"] for x in ruf("GET", "/api/cisco/gesehen")},
+           "unbekannte MAC nicht unter gesehen", 15)
+    check(CISCO[2] not in {x["mac"] for x in ruf("GET", "/api/cisco/gesehen")}, "angelegtes Gerät unter gesehen")
+
+
+@scenario
+def z2_alarm(lab):
+    """Alarm-REFER des 8845 (beim Start nach einem Fehler): 202, nicht weitergeleitet, kein F2B"""
+    b = cisco_telefon(lab)
+    vorher = len(zentrale_log("F2B"))
+    alarm = ('<?xml version="1.0" encoding="UTF-8"?><x-cisco-alarm><Alarm Name="LastOutOfServiceInformation">'
+             '<ProductID>Testgerät</ProductID><Reason>1</Reason></Alarm></x-cisco-alarm>')
+    r = b.anfrage("REFER", b.number, alarm, "application/x-cisco-alarm+xml",
+                  ("Refer-To: <cid:alarm@anlage.test>", "Content-Disposition: session;handling=required"))
+    check(r and r.status == 202, f"Alarm-REFER: {r.start if r else 'keine Antwort'}")
+    r = b.anfrage("REFER", b.number, extra=("Refer-To: <sip:22@anlage.test>",))
+    check(r and r.status == 403, f"REFER ohne Gespräch: {r.start if r else 'keine Antwort'}")
+    log = zentrale_log("")
+    check(any(f"cisco-alarm von {CISCO[0].lower()} bestätigt" in z.lower() for z in log), "Kamailio meldet den Alarm nicht")
+    check(len([z for z in log if "F2B" in z]) == vorher, "F2B im Protokoll von Kamailio")
+
+
+@scenario
+def z3_leitungsanzeige(lab):
+    """B (Cisco, 21) abonniert dialog; A (21) ruft 22 an: B sieht confirmed, gehalten (pval="no"), terminated"""
+    b = cisco_telefon(lab)
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    check(b.abonnieren() == 200, "dialog-Abo nicht angenommen")
+    m = b.wait_notify(3, "dialog")
+    check(m, "kein erstes NOTIFY")
+    check('notify-state="full"' in m.body and CISCO_NS in m.body, f"erstes NOTIFY: {m.body[:300]}")
+    check(m.header("content-type").startswith("application/dialog-info+xml"), f"Content-Type {m.header('content-type')}")
+    da, dc = connect(a, c)
+    time.sleep(1.5)
+    cid = da.call_id
+    check(anzeige_von(b, cid) == ["confirmed"], f"Gespräch nicht angezeigt: {anzeige_von(b, cid)}")
+    x = dialoge(b, cid)[-1]
+    check(f'local-tag="{da.remote_tag}"' in x and f'remote-tag="{da.local_tag}"' in x, f"Tags: {x[:300]}")
+    check("<call:orientation>From</call:orientation>" in x and "sip:22@" in x, f"Gegenstelle: {x[:400]}")
+    halten(da)
+    time.sleep(1)
+    check(anzeige_von(b, cid)[-1:] == ["gehalten"] and 'pval="no"' in dialoge(b, cid)[-1],
+          f"Halten nicht angezeigt: {anzeige_von(b, cid)}")
+    check(da.resume() == 200, "Fortsetzen abgelehnt")
+    time.sleep(1)
+    check(anzeige_von(b, cid)[-1:] == ["confirmed"], f"Fortsetzen nicht angezeigt: {anzeige_von(b, cid)}")
+    da.hangup()
+    check(dc.wait_state("ended"), "22 spricht nach dem Auflegen weiter")
+    time.sleep(1)
+    check(anzeige_von(b, cid)[-1:] == ["terminated"], f"Ende nicht angezeigt: {anzeige_von(b, cid)}")
+    check("early" not in anzeige_von(b, cid), f"early gemeldet: {anzeige_von(b, cid)}")
+    versionen = [int(re.search(r'version="(\d+)"', m.body).group(1)) for m in b.dialog_notifies]
+    check(versionen == sorted(set(versionen)), f"version nicht steigend: {versionen}")
+
+
+@scenario
+def z4_abo_fremd(lab):
+    """dialog-Abo auf eine fremde Nummer: 403; ohne Anmeldung: 407; cme-web schickt in beiden Fällen nichts"""
+    b = cisco_telefon(lab)
+    r = b.subscribe("dialog", 3600, nummer="22")
+    check(r and r.status == 403, f"Abo auf 22: {r.start if r else 'keine Antwort'}")
+    r = b.subscribe("dialog", 3600, auth=False)
+    check(r and r.status == 407, f"Abo ohne Anmeldung: {r.start if r else 'keine Antwort'}")
+    check(b.wait_notify(2, "dialog") is None, "NOTIFY trotz abgelehntem Abo")
+
+
+@amtslauf
+def z5_fortsetzen(lab):
+    """„Forts.“: B schickt mit den Angaben aus dem NOTIFY ein INVITE mit Replaces an die Nummer der Gegenstelle und hat
+    das Gespräch; A bekommt BYE, beim Amt kommt kein neuer Anruf an"""
+    b, a = cisco_telefon(lab), lab.phone("LABa")
+    check(b.abonnieren() == 200, "dialog-Abo nicht angenommen")
+    vorher = len(gesehen())
+    da = waehlen(a, ECHO)
+    check(len(gesehen()) == vorher + 1, "Anruf kam nicht beim Amt an")
+    halten(da)
+    time.sleep(1)
+    check(anzeige_von(b, da.call_id)[-1:] == ["gehalten"], f"Halten nicht angezeigt: {anzeige_von(b, da.call_id)}")
+    x = dialoge(b, da.call_id)[-1]
+    lt, rt = re.search(r'local-tag="([^"]+)"', x).group(1), re.search(r'remote-tag="([^"]+)"', x).group(1)
+    nummer = re.search(r"<remote><identity[^>]*>sip:([^@<]+)@", x).group(1)
+    d = b.call(nummer, f"{da.call_id};to-tag={lt};from-tag={rt}")
+    check(d.wait_state("up"), f"Forts.: {d.state}, Status {d.status}")
+    check(da.wait_state("ended") and da.bye is not None, "LABa bekam kein BYE")
+    echo(d, "nach Forts.: ")
+    check(len(gesehen()) == vorher + 1, f"das Amt sah einen neuen Anruf ({nummer})")
+    check(amt_gespraeche() == 1, "beim Amt läuft nicht genau ein Gespräch")
+    time.sleep(1)
+    check(anzeige_von(b, da.call_id)[-1:] == ["terminated"], f"altes Gespräch nicht beendet: {anzeige_von(b, da.call_id)}")
+    d.hangup()
+    return f"ok, Forts. an {nummer}"
+
+
+@scenario
+def z6_hinweis_cisco(lab):
+    """Hinweis-Anruf: das Cisco-Telefon mit Abo zeigt das gehaltene Gespräch und klingelt nicht, das Gigaset (21, ohne
+    Abo) klingelt"""
+    b = cisco_telefon(lab)
+    a, c, gig = lab.phone("LABa"), lab.phone("LABc"), lab.phone("LABgig")
+    check(b.abonnieren() == 200, "dialog-Abo nicht angenommen")
+    da, dc = connect(a, c)
+    halten(da)
+    r = gig.wait_incoming(6)
+    check(r, "LABgig (ohne Abo) klingelt nicht")
+    check("Gehalten:" in r.invite.header("from"), f"Anzeige: {r.invite.header('from')}")
+    check(b.incoming.empty(), "Cisco-Telefon mit Abo klingelt beim Hinweis-Anruf")
+    check(anzeige_von(b, da.call_id)[-1:] == ["gehalten"], f"gehalten nicht angezeigt: {anzeige_von(b, da.call_id)}")
+    check(da.resume() == 200 and r.wait_state("ended", 2), "klingelt nach dem Fortsetzen weiter")
+    check(b.incoming.empty(), "Cisco-Telefon klingelt")
+
+
+@scenario
+def z7_neustart(lab):
+    """Neustart per Schnittstelle: NOTIFY service-control (action=restart) nur an dieses Gerät, nicht an das andere
+    Telefon derselben Nummer"""
+    b, gig = cisco_telefon(lab), lab.phone("LABgig")
+    time.sleep(0.5)
+    for p in (b, gig):
+        while p.wait_notify(0.1):
+            pass
+    r = ruf("POST", f"/api/cisco/neustart/{CISCO[0]}", {})
+    check(r.get("gesendet") is True, f"Neustart nicht zugestellt: {r}")
+    m = b.wait_notify(5, "service-control")
+    check(m and m.body.startswith("action=restart"), f"kein Neustart am Telefon: {m.body if m else None}")
+    check("x-cme-geraet" not in {k.lower() for k, _ in m.headers}, "X-CME-Geraet bis zum Telefon durchgereicht")
+    check(gig.wait_notify(2, "service-control") is None, "LABgig (gleiche Nummer) bekam den Neustart auch")
+    try:
+        ruf("POST", "/api/cisco/neustart/LABgig", {})
+        raise Fehler("Neustart eines Telefons ohne Cisco-Angaben angenommen")
+    except RuntimeError as e:
+        check(": 400 " in str(e), str(e))
+
+
 def anrufen(number: str, dauer: float = 600) -> None:
     lab = Lab()
     try:
@@ -4402,3 +4638,4 @@ def main(args: list[str]) -> int:
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
+

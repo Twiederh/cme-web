@@ -1,0 +1,107 @@
+# Cisco-Telefone in der Anlage ohne CME – Bericht (17.12.2026)
+
+Branch `cisco-telefone` (nicht gepusht), Entwurf `2026-12-17-cisco-telefone-anlage-design.md`, Plan
+`docs/superpowers/plans/2026-12-17-cisco-telefone-anlage.md`, Grundlage Prüfbericht `2026-12-16-cisco-telefone-pruefung.md`.
+
+## Ergebnis
+
+Cisco 8845/88xx, 6901 und ATA192 (Port 1/2) lassen sich in cme-web anlegen. cme-web erzeugt Telefondatei und Zugang,
+der neue Dienst `cisco` liefert die Dateien per TFTP und HTTP aus und meldet unbekannte Geräte. Das 8845 bekommt die
+Gespräche der anderen Geräte seiner Nummer als dialog-NOTIFY im Format der CME (Belegt, Gehalten, „Forts.“). Der
+Hinweis-Anruf beim Halten lässt Telefone mit Leitungsanzeige aus. Alles nur mit `ANLAGE=asterisk`; mit CME bleibt
+`kamailio.cfg` Zeichen für Zeichen gleich, Feld `cisco` und Routen gibt es dort nicht.
+
+In der Testanlage laufen alle Abläufe dazu grün (Z1–Z7, S28, S29). Mit echten Geräten ist noch nichts geprüft.
+
+## Was gebaut wurde (Tasks 1–8)
+
+| Teil | Dateien | Kurz |
+|---|---|---|
+| Telefondatei | `cisco_geraete.py`, `cisco/vorlagen/{8845,6901,ata}.xml`, `tests/daten/cisco/` | Vorlagen ohne Kennwörter, MACs, Adressen; Ersetzen nur in `<sipLines>`; `loadInformation` leer ohne Firmware; `dialplan.xml`, `softkey_cme.xml`, `SIP_Germany/g3-tones.xml` |
+| Daten und Oberfläche | `cisco_web.py`, `phoneapp.py`, `static/anlage.html/.js` | Feld `cisco` am Tischtelefon, Neustart nach Änderung, gesehene Geräte, Hochladen von Firmware/Tönen/Hintergründen, eigener Tab „Cisco-Telefone“ |
+| Dienst `cisco` | `cisco_dienst.py`, Compose (Installation: Modul/Profil `cisco`, Anlagen-Stack, Testanlage), `agent.py`, `modul.py` | TFTP 69, HTTP/1.1 6970, nur `HOST_IP`, nur private Absender, root nur zum Binden, dann uid 10001 |
+| Kamailio | `kamailio/kamailio.cfg.template` (`WITH_ASTERISK`) | Alarm-REFER 202, `DIALOG_ABO`, `NEUSTART`, `ANGENOMMEN_MELDEN`, Auslassen im `HINWEIS_RUF` |
+| Leitungsanzeige | `cisco_dialog.py`, `sharedline.py`, `anlage_asterisk.py`, `halten.py` | Abos, NOTIFY im CME-Format, nur Gespräche der anderen Geräte, Abos überleben Neustart |
+| Testanlage | `tests/anlage/szenarien.py`, `sipclient.py`, `los.sh` | S28, S29, Z1–Z7 |
+
+## Entscheidungen während der Umsetzung
+
+- **Eigener Tab „Cisco-Telefone“** statt Karten im Tab Anlage (Vorgabe des Nutzers am 17.12.: inhaltlich abgegrenzte
+  Tabs statt Scrollen). „+ Gerät“ im Tab Anlage bekam die Art „Cisco-Telefon“.
+- **Rechte des Dienstes:** Er startet als root, bindet Port 69 und 6970 und wechselt dann per `setgroups([])`, `setgid`,
+  `setuid` auf uid 10001. Compose: `cap_drop ALL`, `cap_add NET_BIND_SERVICE, SETUID, SETGID`, kein `DAC_OVERRIDE`.
+  Das Volume `cisco` ist nur lesbar eingehängt, schreibbar ist allein `gesehen/` (`volume.subpath`, Compose ≥ 2.26).
+- **Neustart-NOTIFY:** Kamailio nimmt `NOTIFY Event: service-control` nur per UDP von Quellport 5074 an `APP_PORT`
+  (5062) und nur von `HOST_IP` oder 172.16/12 an (dieselbe Vertrauensgrenze wie für Asterisk und den Warteraum),
+  und nur mit `X-CME-Geraet`. Es geht allein an den Contact dieses Geräts.
+- **Annehmendes Gerät:** Asterisk weiß nicht, welches Gerät hinter Kamailio angenommen hat. Kamailio meldet es bei der
+  200 mit `NOTIFY Event: x-cme-angenommen` (`X-CME-Call`, `X-CME-Geraet`) an cme-web, das Gespräch geht dann nur an die
+  anderen Geräte. Ohne Meldung bekommen alle Abos das Gespräch (lieber doppelt als „frei“ trotz Gespräch).
+- **Abos überleben einen Neustart von cme-web:** `cisco-dialog-abos.json` im Konfigurationsordner (0600, atomar, ohne
+  Gespräche). Danach bekommt jedes Abo einmal ein volles NOTIFY aus dem Bestand.
+- **`DIALOG_NOTIFY_PAUSE` 0,2 s:** Das erste NOTIFY direkt nach der 200 auf das SUBSCRIBE beantwortete Kamailio mit
+  `404 Not here`, weil topos den Abo-Dialog in dem Augenblick noch nicht kannte (Mitschnitt; dasselbe NOTIFY später: 200).
+- **Wählplan des Telefons:** statt Mustern je erster Ziffer eine genaue Regel je interner Nummer; 110/112 zuerst ohne
+  Wartezeit; eine Nummer, die Präfix einer anderen oder von 110/112 ist, wartet 3 s.
+- **Gesehene Geräte** meldet der Dienst als Datei `gesehen/<MAC>.json` im Volume, nicht per `POST` an cme-web wie im
+  Entwurf.
+
+## Testanlage
+
+Test-Cisco-Telefon `LABcis` (Nummer 21, fiktive lokal verwaltete MAC, `+sip.instance` aus der MAC), über die
+Schnittstelle angelegt wie ein echtes. Abläufe (Buchstabe Z):
+
+| Ablauf | Prüft |
+|---|---|
+| Z1 | Datei per TFTP (Antwort von neuem Port) und HTTP/1.1 `text/xml`, Nummer drin, kein fremdes Kennwort; unbekannte MAC binnen 15 s unter `GET /api/cisco/gesehen` |
+| Z2 | Alarm-REFER → 202, Log „Cisco-Alarm von … bestätigt“, kein `F2B`; REFER ohne Dialog sonst 403 |
+| Z3 | Abo auf 21; A (21) ruft 22 → `confirmed`, Halten → `pval="no"`, Auflegen → `terminated` |
+| Z4 | Abo auf eine fremde Nummer → 403, ohne Anmeldung → 407 |
+| Z5 | A (21) ruft nach draußen und hält; B schickt „Forts.“ (INVITE mit Replaces aus dem NOTIFY) → B hat das Gespräch, Ton in beide Richtungen, A bekommt BYE, beim Amt kein neuer Anruf, Anzeige `terminated` |
+| Z6 | Hinweis-Anruf: Cisco mit Abo klingelt nicht, die Gigaset-Attrappe (21, ohne Abo) schon; Fortsetzen beendet das Klingeln |
+| Z7 | `POST /api/cisco/neustart/<name>` → `action=restart` nur an dieses Gerät, ohne `X-CME-Geraet`; das andere Telefon der Nummer bekommt nichts; Nicht-Cisco-Gerät → 400 |
+| S28 | Leitungsanzeige: das annehmende Gerät sieht sein eigenes Gespräch nicht |
+| S29 | Hinweis-Anruf mit und ohne Abo, nach Abo-Ende klingelt das Telefon wieder |
+
+Gefunden beim ersten Lauf (beides Fehler im Test, nicht im Produkt):
+- Z2 verglich eine gemischt geschriebene Zeichenkette mit einer klein geschriebenen.
+- Z5: Der Testton von `LABcis` war 0x55, in A-law Stille; `sipclient` filtert Stille. Jetzt 0x5A. Gegenprobe mit einer
+  App (Übernehmen eines Gesprächs nach draußen mit und ohne Halten) hatte Ton.
+
+Ergebnisse:
+- Z1–Z7 einzeln: alle grün (zweiter Lauf, nach den beiden Testkorrekturen), rc 0.
+- Voller Lauf: 145/145 grün, dazu angehängt `OHNE_EXT=1` 5/5 und `OHNE_STANDORTE=1` 11/11, rc 0 (Projekt `anlagetest-c8`).
+- `tests/run.sh`: 64/64 ok, rc 0.
+
+Der Dienst `cisco` lief in der Testanlage im echten Stack (Override im Netzwerkraum der Anlage, `volume.subpath`
+für `gesehen/`) ohne Änderung an den Compose-Dateien.
+
+## Nicht geprüft
+
+- **Echte Geräte.** Am Prüfstand: erst `tools/cisco_pruef.py` beenden (sonst ist Port 69 belegt), dann die Geräte über
+  „Anlegen → vorhandenes Tischtelefon“ übernehmen: 8845 (21), 6901 + ATA-Port 1 (22), ATA-Port 2 (23). Zu prüfen:
+  Bereitstellung über den Dienst, deutsche Töne, Wählplan (`dialplan.xml`) und Softkey-IDs (nur am Gerät prüfbar),
+  LED und „Forts.“ am 8845 bei einem Gespräch auf 21 über eine App, Neustart per Knopf, Hochladen einer Firmware.
+- Installation mit Modul `cisco` auf einem echten Server (Agent, Profil), Port 69 im Host-Netz eines echten Servers.
+- Tab „Cisco-Telefone“ nur in einem Wegwerf-Container im Browser gesehen, nicht in der Testanlage.
+
+## Bekannte Grenzen und offene Kleinigkeiten
+
+- Bei Anrufen nach draußen meldet Asterisk als Gegenseite `s` (`ConnectedLineNum` des Dial mit
+  `b(amt-kanal^s^1)`), das NOTIFY nennt dann `sip:s@…`. Das 8845 zeigt vermutlich „s“; „Forts.“ geht trotzdem, weil
+  `NUR_EIGENE` die Ziel-URI auf `uebernehmen` umschreibt (Z5).
+- Ein aus der Datei geladenes Abo gilt bis zu seinem Ablauf als aktiv. Hat das Telefon es in Wahrheit nicht mehr,
+  klingelt es so lange beim Hinweis-Anruf nicht.
+- Quelle 172.16/12 für das Neustart-NOTIFY ist zu breit, wenn `HOST_IP` selbst in 172.16/12 liegt (`install.sh`
+  erlaubt das): Ein LAN-Gerät, das von Port 5074 sendet, könnte Tischtelefone neu starten. Besser: nur `HOST_IP` oder
+  eine feste Adresse von cme-web.
+- NOTIFYs über UDP ohne Wiederholung; ein 481 beendet das Abo ohne Prüfung der Quelle. `DIALOG_NOTIFY_PAUSE` gilt
+  auch beim Auffrischen, bei 404 wird nicht wiederholt.
+- Das annehmende Gerät wird nicht gesichert: nach einem Neustart von cme-web sieht es sein laufendes Gespräch wieder.
+- Testtelefone teilen eine IP. Die Anmeldung eines Geräts mit `+sip.instance` entfernt Contacts derselben Nummer von
+  derselben privaten Adresse (gewollt für neu installierte Apps); in der Testanlage trifft das `LABa` beim Abmelden von
+  `LABcis`. Jeder Ablauf meldet seine Telefone neu an.
+- Weitere kleine Punkte aus den Reviews (TFTP-Fristen und -Plätze, HTTP ohne Timeout, unbegrenzte `gesehen/`-Dateien,
+  Sperre beim Entpacken großer ZIPs, alte Firmware-Dateien bleiben beim Ersetzen liegen, Gerätenamen mit `-`/`_`
+  fallen still aus `X-CME-Ohne`) stehen im Ledger der Umsetzung.
+- Der Commit `777cbef` (Transporte TCP und TLS immer anlegen) kam von außerhalb dieses Plans auf den Branch.
