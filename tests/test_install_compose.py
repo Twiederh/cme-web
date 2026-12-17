@@ -91,7 +91,8 @@ ALT = {"web": "anlage-web", "asterisk": "anlage-asterisk", "kamailio": "anlage-k
 ERLAUBT_NEU = {"web": {"AGENT_URL", "AGENT_TOKEN", "TRAEFIK_IP", "VERWALTUNG_NETZE", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN",
                        "CME_ACME_SERVER", "LEGO_CA_CERTIFICATES",     # beide nur im Ende-zu-Ende-Test gesetzt
                        "HOST_IP",                                     # zählt als Verwaltungsnetz (zugriff.py)
-                       "PUSH_ZENTRALE_URL"},                          # B4: zentraler Push-Dienst (Überwachung)
+                       "PUSH_ZENTRALE_URL",                           # B4: zentraler Push-Dienst (Überwachung)
+                       "IMAGE_TAG"},                                  # T2: Version für Standort-Proxys
                "relay": {"PUSH_ZENTRALE_URL"},                        # B4: Weiterleitung ohne eigenen APNs-Schlüssel
                "kamailio": {"SIP_GW_NAME", "SIP_PUBLIC_DOMAIN"},
                "rtpengine": {"SIP_GW_NAME", "SIP_PUBLIC_DOMAIN", "SIP_PUBLIC_IP"}}
@@ -110,6 +111,7 @@ for k in ("CME_ACME_SERVER", "LEGO_CA_CERTIFICATES"):
     check(neu["services"]["web"]["environment"][k] == "${%s:-}" % k, f"web: {k} im Betrieb leer (Testhilfe)")
 check(neu["services"]["web"]["environment"]["AGENT_URL"] == "http://${NETZ}.13:9095", "web: AGENT_URL")
 check(neu["services"]["web"]["environment"]["AGENT_TOKEN"].startswith("${AGENT_TOKEN"), "web: AGENT_TOKEN aus .env")
+check(neu["services"]["web"]["environment"].get("IMAGE_TAG") == "${IMAGE_TAG}", "web: IMAGE_TAG (Version für Standort-Proxys)")
 
 # Module: Profile laut agent.MODULE
 for modul, dienst in agent.MODULE.items():

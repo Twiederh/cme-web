@@ -66,6 +66,7 @@ services:
       VM_REC_DIR: /data/recordings          # fertige Aufnahmen (Recorder)
       AUFNAHME_EINGANG: /data/aufnahme      # Eingang des Recorders: hier legt cme-web <id>.info.json ab
       WG_NETZ: ${WG_NETZ:-10.99.0}          # Tunnelnetz der Standort-Proxys (wie Dienst wg)
+      IMAGE_TAG: ${IMAGE_TAG}               # Version für Standort-Proxys (Kopplung, Abruf, Befehl von install.sh)
       AGENT_URL: http://${NETZ}.13:9095     # Dienste-Agent (Status, Protokoll, Neustart, Module, Update, Sicherung)
       AGENT_TOKEN: ${AGENT_TOKEN:?AGENT_TOKEN setzen}
       TZ: Europe/Berlin
