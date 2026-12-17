@@ -30,6 +30,8 @@ final class LobbyWatcher: NSObject {
         var ext = ""
         var failures = 0
         var lastOk = Date()
+        /// zuletzt gemeldeter Stand der Besetztanzeige (unabhängig davon, ob das Laden der Liste klappte)
+        var pStand: Int?
         while !Task.isCancelled {
             let s = PhoneSettings.shared
             let now = s.extensionNumber.trimmingCharacters(in: .whitespaces)
@@ -40,9 +42,17 @@ final class LobbyWatcher: NSObject {
             do {
                 // Präsenz nur bei geöffnetem Menüfenster mitfragen, sonst wie bisher
                 let kollegen = KollegenModell.shared
+                let beginn = Date()
                 let r = try await ClientAPI.events(ext: ext, since: since, wait: since == 0 ? 0 : 25,
-                                                   praesenz: kollegen.aktiv ? (kollegen.stand ?? -1) : nil)
-                if kollegen.aktiv, let p = r.praesenz, p != kollegen.stand { kollegen.laden() }
+                                                   praesenz: kollegen.aktiv ? (pStand ?? -1) : nil)
+                if kollegen.aktiv, let p = r.praesenz {
+                    if p != kollegen.stand { kollegen.laden() }
+                    pStand = p
+                }
+                // Absicherung: sofortige Antwort ohne Ereignisse darf nie zur Dauerabfrage werden
+                if since > 0, r.events.isEmpty, Date().timeIntervalSince(beginn) < 1 {
+                    try? await Task.sleep(for: .seconds(2))
+                }
                 if since == 0 { SIPManager.shared.log("Lobby: warte auf Mitteilungen für \(ext)") }
                 // cme-web bewahrt Ereignisse 10 min auf. Nach einer längeren Lücke (Ruhezustand) kann ein "heldEnd"
                 // fehlen, der Toast bliebe sonst stehen.
