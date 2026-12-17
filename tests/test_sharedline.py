@@ -284,10 +284,191 @@ def test_gespraech_ohne_ende_wird_nach_8_stunden_vergessen():
 
 
 
+# ---------- presence (Gesprächszustand für die Besetztanzeige) ----------
+
+from pathlib import Path as _P
+
+_PRES = _P(__file__).parent / "daten" / "cme-presence"
+
+
+def test_parse_presence_echte_bodies():
+    assert sharedline.parse_presence((_PRES / "frei.xml").read_text()) == "frei"
+    assert sharedline.parse_presence((_PRES / "spricht.xml").read_text()) == "spricht"
+
+
+def test_parse_presence_namensraum_statt_praefix():
+    xml = (_PRES / "spricht.xml").read_text().replace("e:", "x:").replace("xmlns:e=", "xmlns:x=")
+    assert sharedline.parse_presence(xml) == "spricht"
+    # gleicher Name in fremdem Namensraum zählt nicht
+    fremd = (_PRES / "spricht.xml").read_text().replace("urn:ietf:params:xml:ns:pidf:status:rpid", "urn:andere")
+    assert sharedline.parse_presence(fremd) == "frei"
+
+
+def test_parse_presence_kaputt_oder_leer():
+    for body in ("", "   ", "<presence", "kein xml", "<andere/>", '<presence xmlns="urn:ietf:params:xml:ns:pidf"/>'):
+        assert sharedline.parse_presence(body) is None
+
+
+class _PresCme:
+    """Fake-CME für presence: antwortet mit `code` und schickt NOTIFYs, beides von einer ANDEREN Absenderadresse."""
+
+    def __init__(self, code="202 Accepted", bodies=()):
+        self.empfang = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.empfang.bind(("127.0.0.1", 0))
+        self.absender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.absender.bind(("127.0.0.2", 0))
+        self.code, self.bodies = code, list(bodies)
+        self.subscribe, self.ok = [], []
+        threading.Thread(target=self.run, args=(self.empfang,), daemon=True).start()
+        threading.Thread(target=self.run, args=(self.absender,), daemon=True).start()   # 200 OK geht an die Quelle
+
+    def run(self, sock):
+        while True:
+            try:
+                data, addr = sock.recvfrom(65535)
+            except OSError:
+                return
+            msg = data.decode()
+            if msg.startswith("SUBSCRIBE"):
+                self.subscribe.append(msg)
+                h = dict(re.findall(r"^(Via|From|To|Call-ID|CSeq):\s*(.*)$", msg, re.M))
+                to = h["To"] if "tag=" in h["To"] else h["To"] + ";tag=cme1"
+                self.absender.sendto((f"SIP/2.0 {self.code}\r\nVia: {h['Via']}\r\nFrom: {h['From']}\r\nTo: {to}\r\n"
+                                      f"Call-ID: {h['Call-ID']}\r\nCSeq: {h['CSeq']}\r\nExpires: 600\r\n"
+                                      "Content-Length: 0\r\n\r\n").encode(), addr)
+                if self.code.startswith("2") and "Expires: 0" not in msg:
+                    for i, (body, state) in enumerate(self.bodies):
+                        time.sleep(0.05)
+                        self.absender.sendto((
+                            f"NOTIFY sip:cme-web@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 192.168.2.4;branch=z9hG4bKn{i}\r\n"
+                            f"From: {to}\r\nTo: {h['From']}\r\nCall-ID: {h['Call-ID']}\r\nCSeq: {101 + i} NOTIFY\r\n"
+                            f"Event: presence\r\nSubscription-State: {state}\r\n"
+                            f"Content-Type: application/pidf+xml\r\nContent-Length: {len(body)}\r\n\r\n{body}"
+                        ).encode(), addr)
+            elif msg.startswith("SIP/2.0 200"):
+                self.ok.append(msg)
+
+
+def _pres_agent(monkeypatch, cme):
+    agent = sharedline.Agent("127.0.0.1", "127.0.0.1", 0)
+    port = cme.empfang.getsockname()[1]
+    monkeypatch.setattr(agent, "_send", lambda t: agent.sock.sendto(t.encode(), ("127.0.0.1", port)))
+    agent.port = agent.sock.getsockname()[1]
+    ereignisse, quelle = [], []
+    agent.on_cme_gespraech = lambda n, z: ereignisse.append((n, z))
+    agent.on_cme_quelle = quelle.append
+    return agent, ereignisse, quelle
+
+
+def _warte(bedingung, sek=3):
+    ende = time.time() + sek
+    while time.time() < ende and not bedingung():
+        time.sleep(0.02)
+    return bedingung()
+
+
+def test_presence_abo_202_notify_gespraech_andere_absenderadresse(monkeypatch):
+    frei, spricht = (_PRES / "frei.xml").read_text(), (_PRES / "spricht.xml").read_text()
+    cme = _PresCme("202 Accepted", [(frei, "active;expires=600"), (spricht, "active;expires=590"),
+                                    (frei, "active;expires=580")])
+    agent, ereignisse, quelle = _pres_agent(monkeypatch, cme)
+    agent.beobachten({"+4961874191283"})
+    assert _warte(lambda: len(ereignisse) >= 3), ereignisse
+    assert ereignisse[:3] == [("+4961874191283", None), ("+4961874191283", "spricht"), ("+4961874191283", None)]
+    assert quelle in ([True], [False, True]), quelle
+    st = agent.presence_status()
+    assert st[0]["state"] == "aktiv" and st[0]["zustand"] == "frei"
+    sub = cme.subscribe[0]
+    assert sub.startswith("SUBSCRIBE sip:+4961874191283@127.0.0.1 SIP/2.0")
+    assert "Event: presence" in sub and "Accept: application/pidf+xml" in sub and "Expires: 600" in sub
+    assert "From: <sip:cme-web@127.0.0.1>" in sub
+    assert _warte(lambda: len(cme.ok) >= 3), "NOTIFYs nicht bestätigt"
+    # nicht mehr gewünscht -> Expires 0, Kanal weg
+    agent.beobachten(set())
+    assert "Expires: 0" in cme.subscribe[-1]
+    assert ereignisse[-1] == ("+4961874191283", None) and quelle[-1] is False
+
+
+def test_presence_notify_fremder_dialog_wird_ignoriert(monkeypatch):
+    cme = _PresCme("200 OK", [])
+    agent, ereignisse, _quelle = _pres_agent(monkeypatch, cme)
+    agent.beobachten({"+49"})
+    sub = agent.pres["+49"]
+    body = (_PRES / "spricht.xml").read_text()
+    for cid, tag in (("andere-call-id", sub.to_tag), (sub.call_id, "falsch")):
+        agent._presence_notify(f"NOTIFY sip:x SIP/2.0\r\nFrom: <sip:x>;tag={tag}\r\nCall-ID: {cid}\r\n"
+                               f"Event: presence\r\nSubscription-State: active\r\n\r\n{body}")
+    assert ereignisse == []
+
+
+def test_presence_403_ist_kein_zustand(monkeypatch):
+    cme = _PresCme("403 Forbidden")
+    agent, ereignisse, quelle = _pres_agent(monkeypatch, cme)
+    agent.beobachten({"+4961874191283"})
+    st = agent.presence_status()[0]
+    assert st["state"] == "Fehler" and "403" in st["error"] and st["zustand"] is None
+    assert ereignisse == [("+4961874191283", None)]       # kein Kanal, kein "spricht"
+    assert quelle in ([], [False]) and agent._cme_quelle is not True
+
+
+def test_presence_keine_antwort_nach_drei_versuchen(monkeypatch):
+    agent = sharedline.Agent("127.0.0.1", "127.0.0.1", 0)
+    gesendet = []
+    monkeypatch.setattr(agent, "_send", gesendet.append)
+
+    class Nie:
+        def __init__(self): pass
+        def wait(self, _t): return False
+        def set(self): pass
+    monkeypatch.setattr(sharedline.threading, "Event", Nie)
+    ereignisse = []
+    agent.on_cme_gespraech = lambda n, z: ereignisse.append((n, z))
+    agent.beobachten({"+49"})
+    assert len(gesendet) == 3
+    st = agent.presence_status()[0]
+    assert st["state"] == "Fehler" and st["error"] == "Zeitüberschreitung" and st["zustand"] is None
+    assert ereignisse == [("+49", None)]
+    assert agent.pres["+49"].next > time.time()           # erst in einer Minute wieder
+
+
+def test_presence_beendet_durch_cme(monkeypatch):
+    spricht = (_PRES / "spricht.xml").read_text()
+    cme = _PresCme("200 OK", [(spricht, "active;expires=600"), ("", "terminated;reason=timeout")])
+    agent, ereignisse, quelle = _pres_agent(monkeypatch, cme)
+    agent.beobachten({"+49"})
+    assert _warte(lambda: len(ereignisse) >= 2), ereignisse
+    assert ereignisse == [("+49", "spricht"), ("+49", None)]
+    assert quelle[-1] is False
+
+
+class _Monkey:
+    """Minimaler Ersatz für pytests monkeypatch (im Testimage ist pytest nicht da)."""
+
+    def __init__(self):
+        self.undo = []
+
+    def setattr(self, obj, name, wert):
+        self.undo.append((obj, name, getattr(obj, name)))
+        setattr(obj, name, wert)
+
+    def zurueck(self):
+        for obj, name, alt in reversed(self.undo):
+            setattr(obj, name, alt)
+
+
 if __name__ == "__main__":
-    # pytest ist im Testimage nicht da: Tests ohne Fixtures (monkeypatch) laufen hier direkt
     import inspect
     for n, f in list(globals().items()):
-        if n.startswith("test_") and not inspect.signature(f).parameters:
-            f()
+        if n.startswith("test_"):
+            par = list(inspect.signature(f).parameters)
+            if par == []:
+                f()
+            elif par == ["monkeypatch"]:
+                m = _Monkey()
+                try:
+                    f(m)
+                finally:
+                    m.zurueck()
+            else:
+                print(f"übersprungen: {n}")
     print("alle ok")
