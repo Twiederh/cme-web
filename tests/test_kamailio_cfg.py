@@ -215,6 +215,11 @@ assert "#!define WITH_ASTERISK" in ohne
 cme = erzeugen(ANLAGE="cme", STANDORTE="1", ADRESSE_DA="1")
 assert "#!define WITH_STANDORTE" not in cme and "listen=tcp:10.99.0.1" not in cme
 assert "#!define WITH_ASTERISK" not in cme
+# server_id je Start zufällig (rtpengine-Cookie), nur ohne CME
+import re as _re
+ids = [_re.search(r"^server_id=([0-9]+)$", erzeugen(ANLAGE="asterisk", ADRESSE_DA="1"), _re.M) for _ in range(2)]
+assert all(ids) and ids[0].group(1) != ids[1].group(1), ids
+assert "server_id" not in cme
 # Adresse kommt nicht (wg läuft nicht): ohne Standorte starten, nicht hängen bleiben
 spaet = erzeugen(ANLAGE="asterisk", STANDORTE="1", ADRESSE_DA="0")
 assert "#!define WITH_STANDORTE" not in spaet and "listen=tcp:10.99.0.1:5060" not in spaet

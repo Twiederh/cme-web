@@ -73,7 +73,14 @@ anlegen() {   # $1 = eigene Adresse mit /24
 abgleichen() {   # $1 = Text der Peers
   (umask 077 && {
     printf '[Interface]\nPrivateKey = %s\n' "$(cat "$WG_DATA/private.key")"
-    if [ "$ROLLE" = zentrale ]; then printf 'ListenPort = %s\n' "$WG_PORT"; fi
+    if [ "$ROLLE" = zentrale ]; then printf 'ListenPort = %s\n' "$WG_PORT"
+    else
+      # Standort: den einmal zufällig gewählten Port behalten. Ohne ListenPort bindet syncconf bei jedem Takt
+      # einen neuen; die Zentrale schickte dann bis zum nächsten Paket des Standorts an den alten Port, Anfragen
+      # der Zentrale (Anrufe an Telefone am Standort) gingen bis zu 10 s verloren.
+      lp=$(wg show "$WG_IF" listen-port 2>/dev/null || true)
+      case "$lp" in ''|0|*[!0-9]*) ;; *) printf 'ListenPort = %s\n' "$lp" ;; esac
+    fi
     printf '\n%s\n' "$1"
   } >"$CONF.tmp") && mv "$CONF.tmp" "$CONF"
   wg syncconf "$WG_IF" "$CONF"

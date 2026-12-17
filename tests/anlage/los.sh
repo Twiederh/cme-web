@@ -83,7 +83,7 @@ done
 # Tunnel prüfen (Ablauf P0): Ping zur Zentrale und letzter Handshake, Ergebnis in das Volume, das der Test liest
 tunnel_pruefen() {
   dc exec -T standort-wg sh -c '{ if ping -c1 -W2 10.99.0.1 >/dev/null 2>&1; then echo ping=ok; else echo ping=fehler; fi
-    echo "handshake=$(wg show cme-wg latest-handshakes | awk "{print \$2}")"; } >/data/wg/.pruefung.tmp && mv /data/wg/.pruefung.tmp /data/wg/pruefung'
+    echo "handshake=$(wg show cme-wg latest-handshakes | awk "{print \$2}")"; echo "port=$(wg show cme-wg listen-port)"; } >/data/wg/.pruefung.tmp && mv /data/wg/.pruefung.tmp /data/wg/pruefung'
 }
 # Anfrage aus dem Tunnel ohne X-CME-Quelle (Ablauf P13): neues INVITE über TCP an die Zentrale, erste endgültige Antwort
 tunnel_anfrage() {

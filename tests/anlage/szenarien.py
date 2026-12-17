@@ -3033,6 +3033,11 @@ def p0_tunnel(lab):
     """Tunnel Zentrale <-> Standort steht, Abruf der Standortdaten läuft, Tunnel aus und wieder an"""
     t = tunnel_wird("ok", 30)
     check(t.get("handshake", "0").isdigit() and int(t["handshake"]) > 0, f"kein Handshake in wg show ({t})")
+    # Port des Standorts bleibt über die Abgleiche (alle 10 s) gleich, sonst erreicht die Zentrale ihn bis zum
+    # nächsten Paket des Standorts nicht
+    time.sleep(11)
+    t2 = tunnel()
+    check(t2.get("port") == t.get("port") and t.get("port", "0") != "0", f"UDP-Port des Standorts wechselt: {t} -> {t2}")
     notruf = STANDORT_WG / "notruf.json"
     warten(notruf.exists, "notruf.json fehlt nach 70 s", 70)
     daten = json.loads(notruf.read_text())

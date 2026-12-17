@@ -252,6 +252,10 @@ sed -e "s|\${HOST_IP}|${HOST_IP}|g" -e "s|\${HOST_IP_RE}|${HOST_IP_RE}|g" -e "s|
 # Zugang von außen einschalten (Präprozessor: #!ifdef WITH_EXT)
 [ "$EXT" = 1 ] && sed -i '1a #!define WITH_EXT' /run/kamailio/kamailio.cfg
 [ "$ANLAGE" = asterisk ] && sed -i '1a #!define WITH_ASTERISK' /run/kamailio/kamailio.cfg
+# Ohne CME: server_id bei jedem Start neu. rtpengine erkennt Befehle am Cookie "<server_id>_<pid>_<Zähler>" als
+# Wiederholung; nach einem Neustart im Container wiederholen sich pid und Zähler, rtpengine gab sonst die gespeicherte
+# Antwort eines alten Befehls zurück (Gespräch ohne Ton). Mit CME bleibt die Datei unverändert.
+[ "$ANLAGE" = asterisk ] && sed -i "1a server_id=$(( $(od -An -N4 -tu4 /dev/urandom) % 2000000000 + 1 ))" /run/kamailio/kamailio.cfg
 # Standorte (Präprozessor: #!ifdef WITH_STANDORTE, nur zusammen mit WITH_ASTERISK) und Socket im Tunnel
 [ "$STANDORT" = 1 ] && sed -i -e '1a #!define WITH_STANDORTE' -e "1a listen=tcp:${WG_IP}:5060" /run/kamailio/kamailio.cfg
 if grep -n '\${' /run/kamailio/kamailio.cfg; then
