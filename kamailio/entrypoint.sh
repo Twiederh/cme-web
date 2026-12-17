@@ -239,6 +239,10 @@ TLSDIR=/run/kamailio/tls
 VORLAGE="${KAMAILIO_VORLAGE:-/usr/local/share/kamailio/kamailio.cfg.template}"
 # Standort-Proxys (cme-web: Datei standorte, "<id> <wg_ip>"), nur ohne CME mit STANDORTE=1
 STANDORTE_DATEI="${STANDORTE_FILE:-/data/push/standorte}"
+# Leitungen nach draußen ohne CME: Kamailio nimmt sie auf HOST_IP:LEITUNG_PORT an (Asterisk nur im Docker-Netz).
+# cme-web schreibt die Adressen der Leitungen ohne Anmeldung ("<ip> <leitung>", htable lip)
+LEITUNG_PORT="${LEITUNG_PORT:-5080}"
+LEITUNGEN_DATEI="${LEITUNGEN_FILE:-/data/push/leitungen}"
 
 # Standorte: Tunnel cme-wg (Dienst wg) mit ${WG_NETZ}.1. Kamailio hört dort auf TCP 5060 (Geräte und Leitungen hinter
 # den Standort-Proxys) und braucht die Adresse schon beim Start: bis WG_WARTEN (30) s warten. Kommt sie nicht, startet
@@ -291,6 +295,8 @@ fi
 
 python3 /usr/local/bin/passwd2htable.py --aliases "$ALIASES" "$DBDIR" >/dev/null || true
 python3 /usr/local/bin/passwd2htable.py --conf "$CONFERENCES" "$DBDIR" >/dev/null || true
+python3 /usr/local/bin/passwd2htable.py --leitungen "$LEITUNGEN_DATEI" "$DBDIR" >/dev/null || \
+  { [ -f "$DBDIR/leitung_ip" ] || printf 'key_name(str) key_type(int) value_type(int) key_value(str) expires(int)\n' > "$DBDIR/leitung_ip"; }
 python3 /usr/local/bin/passwd2htable.py --standorte "$STANDORTE_DATEI" "$DBDIR" >/dev/null || \
   { [ -f "$DBDIR/standort_wg" ] || printf 'key_name(str) key_type(int) value_type(int) key_value(str) expires(int)\n' > "$DBDIR/standort_wg"; }
 # Rückruf-Kürzel für Anrufer draußen (htable xn): "XN:"-Zeilen aus dem Protokoll (siehe unten), 90 Tage
@@ -354,7 +360,7 @@ sed -e "s|\${HOST_IP}|${HOST_IP}|g" -e "s|\${HOST_IP_RE}|${HOST_IP_RE}|g" -e "s|
     -e "s|\${EXT_NAME}|${EXT_NAME_K:-invalid}|g" -e "s|\${EXT_TCP_PORT}|${EXT_TCP_PORT}|g" -e "s|\${EXT_TLS_PORT}|${EXT_TLS_PORT}|g" \
     -e "s|\${EXT_ADV_TCP}|${EXT_ADV_TCP}|g" -e "s|\${EXT_ADV_TLS}|${EXT_ADV_TLS}|g" -e "s|\${CME_EXT_PORT}|${CME_EXT_PORT}|g" \
     -e "s|\${EXT_UDP_PORT}|${EXT_UDP_PORT}|g" -e "s|\${EXT_ADV_UDP}|${EXT_ADV_UDP}|g" -e "s|\${CONF_PORT}|${CONF_PORT}|g" -e "s|\${ASTERISK_SIP}|${ASTERISK_SIP}|g" \
-    -e "s|\${WG_IP}|${WG_IP}|g" -e "s|\${WG_NETZ_RE}|${WG_NETZ_RE}|g" \
+    -e "s|\${WG_IP}|${WG_IP}|g" -e "s|\${WG_NETZ_RE}|${WG_NETZ_RE}|g" -e "s|\${LEITUNG_PORT}|${LEITUNG_PORT}|g" \
     "$VORLAGE" > /run/kamailio/kamailio.cfg
 # Zugang von außen einschalten (Präprozessor: #!ifdef WITH_EXT)
 [ "$EXT" = 1 ] && sed -i '1a #!define WITH_EXT' /run/kamailio/kamailio.cfg
@@ -377,6 +383,35 @@ echo "kamailio: Apps ${HOST_IP}:${APP_PORT}, CME ${CME_IP}:${CME_PORT} über ${H
 # nur die Datei erzeugen (tests/test_kamailio_cfg.py)
 [ "${1:-}" = "erzeugen" ] && exit 0
 
+# Ohne CME gehört Port LEITUNG_PORT jetzt Kamailio (früher veröffentlichte Asterisk ihn). Läuft beim Update noch der
+# alte Asterisk-Container, ist er kurz belegt: bis 30 s warten, dann beenden (Docker startet neu)
+leitung_port_frei() {
+  python3 - "$HOST_IP" "$LEITUNG_PORT" <<'PORTPY'
+import socket, sys
+for art in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+    s = socket.socket(socket.AF_INET, art)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        s.bind((sys.argv[1], int(sys.argv[2])))
+    except OSError:
+        sys.exit(1)
+    finally:
+        s.close()
+PORTPY
+}
+if [ "$ANLAGE" = asterisk ]; then
+  frei=0
+  for i in $(seq 1 30); do
+    leitung_port_frei && { frei=1; break; }
+    [ "$i" = 1 ] && echo "kamailio: Port ${LEITUNG_PORT} noch belegt (alter Asterisk?) - warte bis 30 s" >&2
+    sleep 1
+  done
+  if [ "$frei" != 1 ]; then
+    echo "kamailio: Port ${LEITUNG_PORT} noch belegt (alter Asterisk?) - Abbruch" >&2
+    exit 1
+  fi
+fi
+
 # fail2ban: Fehlversuche aus dem Internet (Kamailio-Zeilen "F2B: … von <IP>", route F2B) – nach F2B_MAXRETRY
 # Versuchen in F2B_FINDTIME wird die Adresse für F2B_BANTIME an den Ports von draußen gesperrt (nftables, eigene
 # Tabelle). Braucht cap_add NET_ADMIN; F2B=0 schaltet ab. Sperren stehen in $DATA/fail2ban.sqlite3.
@@ -389,6 +424,10 @@ if [ "$EXT" = 1 ] && [ "${F2B:-1}" = 1 ] && command -v fail2ban-server >/dev/nul
     echo "kamailio: fail2ban aus – nftables nicht erlaubt (im Stack cap_add: NET_ADMIN setzen)" >&2
   fi
 fi
+F2B_TCP="${EXT_TCP_PORT},${EXT_TLS_PORT}"
+F2B_UDP="${EXT_UDP_PORT}"
+# ohne CME kommen auch die Leitungen von draußen (Anrufe mit unbekanntem Kürzel: route VON_LEITUNG)
+[ "$ANLAGE" = asterisk ] && F2B_TCP="${F2B_TCP},${LEITUNG_PORT}" && F2B_UDP="${F2B_UDP},${LEITUNG_PORT}"
 if [ "$F2B_ON" = 1 ]; then
   : > "$F2BLOG"
   rm -f /etc/fail2ban/jail.d/*.conf /etc/fail2ban/jail.d/*.local
@@ -419,8 +458,8 @@ bantime = ${F2B_BANTIME:-1d}
 bantime.increment = true
 bantime.maxtime = 4w
 ignoreip = $IGNORE
-action = nftables[type=multiport, actname=nft-tcp, name=cme-sip-tcp, port="${EXT_TCP_PORT},${EXT_TLS_PORT}", protocol=tcp]
-         nftables[type=multiport, actname=nft-udp, name=cme-sip-udp, port="${EXT_UDP_PORT}", protocol=udp]
+action = nftables[type=multiport, actname=nft-tcp, name=cme-sip-tcp, port="${F2B_TCP}", protocol=tcp]
+         nftables[type=multiport, actname=nft-udp, name=cme-sip-udp, port="${F2B_UDP}", protocol=udp]
 F2BJ
   mkdir -p /run/fail2ban
   ok=0
@@ -432,7 +471,7 @@ F2BJ
     done
   fi
   if [ "$ok" = 1 ]; then
-    echo "kamailio: fail2ban an – ${F2B_MAXRETRY:-10} Fehlversuche in ${F2B_FINDTIME:-1h} sperren TCP ${EXT_TCP_PORT},${EXT_TLS_PORT}/UDP ${EXT_UDP_PORT} für ${F2B_BANTIME:-1d}"
+    echo "kamailio: fail2ban an – ${F2B_MAXRETRY:-10} Fehlversuche in ${F2B_FINDTIME:-1h} sperren TCP ${F2B_TCP}/UDP ${F2B_UDP} für ${F2B_BANTIME:-1d}"
   else
     echo "kamailio: fail2ban startet nicht:" >&2
     fail2ban-client -t >&2 || true
@@ -478,6 +517,10 @@ while kill -0 $KPID 2>/dev/null; do
   if out=$(python3 /usr/local/bin/passwd2htable.py --conf "$CONFERENCES" "$DBDIR" 2>/dev/null) && [ "$out" = "changed" ]; then
     kamcmd -s unix:/run/kamailio/kamailio_ctl htable.reload conf >/dev/null 2>&1 || true
     echo "kamailio: Konferenzräume (Jitsi) aktualisiert"
+  fi
+  if out=$(python3 /usr/local/bin/passwd2htable.py --leitungen "$LEITUNGEN_DATEI" "$DBDIR" 2>/dev/null) && [ "$out" = "changed" ]; then
+    kamcmd -s unix:/run/kamailio/kamailio_ctl htable.reload lip >/dev/null 2>&1 || true
+    echo "kamailio: Adressen der Leitungen ohne Anmeldung aktualisiert"
   fi
   if out=$(python3 /usr/local/bin/passwd2htable.py --standorte "$STANDORTE_DATEI" "$DBDIR" 2>/dev/null) && [ "$out" = "changed" ]; then
     kamcmd -s unix:/run/kamailio/kamailio_ctl htable.reload standort >/dev/null 2>&1 || true

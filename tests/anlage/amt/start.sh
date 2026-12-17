@@ -7,7 +7,9 @@ printf 'load => res_pjsip_registrar.so\nload => app_echo.so\nload => app_senddtm
 sed -i 's/^\[options\]$/[options]\nlive_dangerously = yes/' /etc/asterisk/asterisk.conf
 # codecs=slin16: Asterisk schickt immer 16 kHz (der Codec heißt bei 8 und 16 kHz "slin", der Dienst sieht die Rate nicht)
 printf '[sprache]\ntype=client\nurl=ws://%s\nprotocol=speech_to_text\ncodecs=slin16\n' "$SPRACHE" > /etc/asterisk/aeap.conf
-for f in pjsip extensions manager; do sed "s|@KENNWORT@|$AMI_SECRET|g" "/amt/$f.conf" > "/etc/asterisk/$f.conf"; done
+for f in pjsip extensions manager; do
+  sed -e "s|@KENNWORT@|$AMI_SECRET|g" -e "s|@ANLAGE_IP@|$ANLAGE_IP|g" "/amt/$f.conf" > "/etc/asterisk/$f.conf"
+done
 # 4 s festes A-law-Byte, so erkennt das Test-Telefon die Ansage (TON_AMT in szenarien.py)
 python3 -c 'open("/tmp/ton.alaw", "wb").write(bytes([0x77]) * 32000)'
 # Ablauf M8: 6 s lange Ansage, 3 s Stille nach einem gesprochenen Wort (sonst sieht die Erkennung kein Wortende)

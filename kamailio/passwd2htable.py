@@ -145,6 +145,25 @@ def standorte(src: Path, dbdir: Path) -> int:
     return 0
 
 
+LEITUNG_IP = re.compile(r"^((?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}"
+                        r"(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])) ([0-9]{1,9})$")
+
+
+def leitungen(src: Path, dbdir: Path) -> int:
+    """cme-web: leitungen ("<ip> <leitung>", Leitungen ohne Anmeldung) -> Tabelle leitung_ip (htable lip, ip=<ip>)"""
+    try:
+        lines = src.read_text().splitlines()
+    except OSError:
+        lines = []
+    data = {}
+    for raw in lines:
+        m = LEITUNG_IP.match(raw.strip())
+        if m:
+            data[f"ip={m.group(1)}"] = m.group(2)
+    print("changed" if write_tables(dbdir, [("leitung_ip", data)]) else "unchanged")
+    return 0
+
+
 CALLBACK = re.compile(r"XN: (\*9[0-9]{8}) ([a-z0-9._+%!~-]{1,64}@[a-z0-9.-]{1,200}) ([a-z0-9._+-]{1,64}) ([0-9]{9,11})\s*$")
 CALLBACK_DAYS = 90
 
@@ -182,6 +201,8 @@ def callbacks(src: Path, dbdir: Path, now=None) -> int:
 def main() -> int:
     if sys.argv[1] == "--callbacks":
         return callbacks(Path(sys.argv[2]), Path(sys.argv[3]))
+    if sys.argv[1] == "--leitungen":
+        return leitungen(Path(sys.argv[2]), Path(sys.argv[3]))
     if sys.argv[1] == "--standorte":
         return standorte(Path(sys.argv[2]), Path(sys.argv[3]))
     if sys.argv[1] == "--conf":

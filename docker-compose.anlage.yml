@@ -5,7 +5,8 @@
 # Spracherkennung (Dienst sprache) braucht keinen Port auf dem Host.
 # Aufzeichnung (Dienst anlage-recorder, Image cme-recorder): Asterisk schreibt in das Volume aufnahmen, der Recorder
 # macht daraus MP3 und JSON im Volume recordings (Tab Aufzeichnung). Ohne Port; Abschrift nur mit WHISPER_URL.
-# Ports auf dem Host: TCP WEB_PORT, 5072 (Local Push); TCP/UDP 5062 (Geräte); UDP 5064, 5066, 5068, 5074, 5080, 40000-40399
+# Ports auf dem Host: TCP WEB_PORT, 5072 (Local Push); TCP/UDP 5062 (Geräte); TCP/UDP 5080 (Kamailio, Leitungen);
+# UDP 5064, 5066, 5068, 5074, 40000-40399. Asterisk (5080/5082) ist nur im Docker-Netz erreichbar.
 name: anlage
 
 services:
@@ -73,7 +74,6 @@ services:
       TZ: Europe/Berlin
     ports:
       # mit Adresse davor: nur im LAN, nicht auf öffentlichen IPv6-Adressen des Hosts
-      - "${HOST_IP}:5080:5080/udp"
       - "${HOST_IP}:40200-40399:40200-40399/udp"
     volumes:
       - config:/etc/asterisk/cme

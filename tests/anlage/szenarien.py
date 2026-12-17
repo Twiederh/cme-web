@@ -3921,7 +3921,8 @@ def p17_leitung_vom_falschen_standort(lab):
 
 @scenario
 def a18_leitung_am_standort_nur_von_kamailio(lab):
-    """Fremdes Gerät (Weiterleitung `fremd`, eigene Adresse) schickt ein INVITE direkt an Asterisk (HOST_IP:5080) mit dem
+    """Fremdes Gerät (Weiterleitung `fremd`, eigene Adresse) schickt ein INVITE direkt an Asterisk (ASTERISK:5080, nur
+    im Docker-Netz; HOST_IP:5080 gehört seit Task 6b Kamailio) mit dem
     line-Kürzel der Fritz!Box-Leitung am Standort: Asterisk erkennt die Leitung, lehnt aber nach der acl ab (403 oder
     401), kein Kanal der Leitung, nichts bei der Attrappe, keine Antwort mit Ton. Gegenprobe: echter Anruf der Fritz!Box
     über Kamailio klingelt weiter (P5, P7, P15 laufen danach grün)"""
@@ -3938,7 +3939,7 @@ def a18_leitung_am_standort_nur_von_kamailio(lab):
     stati = []
     try:
         for ziel in (einr.FRITZ_NR, "0301234567"):
-            d = p.call(f"{ziel}@{HOST_IP}:5080;line={k}")
+            d = p.call(f"{ziel}@{os.environ['ASTERISK']}:5080;line={k}")
             ende = time.time() + 8
             while d.state not in ("ended", "up") and time.time() < ende:
                 check(not leitungskanal(lid), f"{ziel}: Kanal der Leitung {lid}")
@@ -3962,6 +3963,102 @@ def a18_leitung_am_standort_nur_von_kamailio(lab):
     echo(r, "Fritz!Box herein: ")
     r.hangup()
     return f"ok, direkt {stati}"
+
+
+def fremd_ruft(port: int, uri: str, lid: int, extra: tuple = ()) -> int:
+    """LABc über die Weiterleitung `fremd` (eigene Adresse): 5099 -> ASTERISK:5080, 5098 -> ASTERISK:5082,
+    5097 -> HOST_IP:5080 (Kamailio). Nie ein Kanal der Leitung lid; Ergebnis: Status (408 = keine Antwort)"""
+    nummer, kennwort = DEVICES["LABc"]
+    p = Phone("LABc", nummer, kennwort, (FREMD, port), DOMAIN, HOST_IP, 0, 0x55)
+    try:
+        d = p.call(uri, extra=extra)
+        ende = time.time() + 8
+        while d.state not in ("ended", "up") and time.time() < ende:
+            check(not leitungskanal(lid), f"{uri} über {port}: Kanal der Leitung {lid}")
+            time.sleep(0.2)
+        if d.state == "up":
+            d.hangup()
+        check(d.state != "up", f"{uri} über {port}: angenommen")
+        return d.status or 408
+    finally:
+        p.running = False
+        p.sock.close()
+
+
+@amtslauf
+def a19_leitung_nur_ueber_kamailio(lab):
+    """Leitungen nach draußen gehen über Kamailio (HOST_IP:5080), Asterisk ist nur im Docker-Netz. Fremdes Gerät mit
+    dem line-Kürzel von Leitung 1 direkt an Asterisk (5082 und 5080): kein Kanal, nichts klingelt. An Kamailio von
+    falscher Adresse: 403 „Leitung unbekannt“, Kürzel nicht im Protokoll. Ohne line: 403. Gegenprobe: Anruf des Amts
+    klingelt an 21, Leitung 1 ist beim Amt unter HOST_IP:5080 angemeldet"""
+    a = lab.phone("LABa")
+    aor = amt_befehl("pjsip show aor konto1")
+    k = line_kuerzel(aor)
+    check(k, "Amt kennt kein line-Kürzel von konto1")
+    check(re.search(rf"\bcontact\s*:\s*sip:konto1@{re.escape(HOST_IP)}:5080;line=", aor),
+          f"Leitung 1 nicht unter {HOST_IP}:5080 angemeldet: {aor!r}")
+    asterisk, vorher_amt = os.environ["ASTERISK"], len(gesehen())
+    stati = {}
+    for port, host in ((5098, f"{asterisk}:5082"), (5099, f"{asterisk}:5080")):
+        s = fremd_ruft(port, f"{NR1}@{host};line={k}", 1)
+        check(s in (401, 403, 408), f"direkt an {host}: Status {s}")
+        stati[host] = s
+    vorher_log = len(zentrale_log("Leitung 1 unbekannt"))
+    s = fremd_ruft(5097, f"{NR1}@{HOST_IP}:5080;line={k}", 1)
+    check(s == 403, f"an Kamailio mit Kürzel von fremder Adresse: Status {s} statt 403")
+    zeilen = zentrale_log("Leitung 1 unbekannt")
+    check(len(zeilen) > vorher_log and f"von {FREMD}:" in zeilen[-1], f"Protokoll: {zeilen[-1:]}")
+    check(all(k not in z for z in zentrale_log("")), "Kürzel im Protokoll von Kamailio")
+    s = fremd_ruft(5097, f"{NR1}@{HOST_IP}:5080", 1)
+    check(s == 403, f"an Kamailio ohne Kürzel: Status {s} statt 403")
+    check(not a.wait_incoming(1), "LABa klingelt beim fremden Anruf")
+    check(len(gesehen()) == vorher_amt, f"beim Amt angekommen: {gesehen()[vorher_amt:]}")
+    amt_ruft()
+    r = a.wait_incoming(10)
+    check(r, "Anruf des Amts über Kamailio klingelt nicht an 21")
+    check("sip:+491701234567@" in r.invite.header("from"), f"Anrufer: {r.invite.header('from')}")
+    r.answer()
+    echo(r, "Amt herein: ")
+    r.hangup()
+    return f"ok, direkt {stati}, Kamailio 403"
+
+
+@amtslauf
+def a20_leitung_ohne_anmeldung(lab):
+    """Leitung 2 ohne Anmeldung: Kamailio erkennt sie an der Adresse des Amts (Datei leitungen von cme-web, htable lip)
+    und nennt sie Asterisk in X-CME-Amt-Leitung. Amt ruft über `trunk` (ohne line) NR2 an: Gruppe 30 klingelt,
+    Anrufer richtig. 21 wählt über Leitung 2: das Amt sieht den Zugang trunk. Dieselbe Kopfzeile von einem fremden
+    Gerät direkt an Asterisk: kein Kanal. Danach Leitung 2 wieder mit Anmeldung"""
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    try:
+        leitung(2, anmelden=0, benutzer="")
+        warten(lambda: zustand(2) == "ohne Anmeldung", f"Leitung 2 ohne Anmeldung: {zustand(2)}", 90)
+        time.sleep(22)                             # Kamailio liest die Datei leitungen alle 20 s
+        s = fremd_ruft(5099, f"{NR2}@{os.environ['ASTERISK']}:5080", 2, extra=("X-CME-Amt-Leitung: 2",))
+        check(s in (401, 403, 408), f"Kopfzeile direkt an Asterisk: Status {s}")
+        check(not c.wait_incoming(1), "Gruppe klingelt beim fremden Anruf")
+        amt_ruft(NR2, "trunk", "01701234567")
+        ra, rb, rc = a.wait_incoming(10), b.wait_incoming(5), c.wait_incoming(5)
+        check(ra and rb and rc, "die Gruppe klingelt nicht beim Anruf über die Leitung ohne Anmeldung")
+        check("sip:+491701234567@" in rc.invite.header("from"), f"Anrufer: {rc.invite.header('from')}")
+        check(leitungskanal(2), "kein Kanal der Leitung 2")
+        rc.answer()
+        echo(rc, "Amt herein ohne Anmeldung: ")
+        rc.hangup()
+        for x in (ra, rb):
+            x.hangup()
+        warten(lambda: amt_gespraeche() == 0, "das Amt hat das Gespräch noch", 5)
+        ruf("PUT", "/api/anlage/anschluss/21", {"name": "Thomas", "standort": 1, "abgehend": NR2})
+        d = waehlen(a, ECHO)
+        g = gesehen()[-1]
+        check(g[3] == "trunk", f"Amt sieht {g}")
+        echo(d, "hinaus ohne Anmeldung: ")
+        d.hangup()
+    finally:
+        leitung(2, anmelden=1, benutzer="konto2", kennwort=os.environ["AMT_KENNWORT"])
+        ruf("PUT", "/api/anlage/anschluss/21", {"name": "Thomas", "standort": 1, "abgehend": NR1})
+    warten(lambda: zustand(2) == "angemeldet", f"Leitung 2 meldet sich nicht wieder an: {zustand(2)}", 45)
+    return "ok, herein und hinaus über trunk"
 
 
 def los_sh(befehl: str, datei: str, sekunden: float = 60) -> str:

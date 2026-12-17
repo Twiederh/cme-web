@@ -158,7 +158,7 @@ print("offen=%d ids=%s" % (len(ids), ",".join(ids)) if "2:ok" in a else "offen=f
 }
 # Protokoll der Zentrale-Kamailio für die Abläufe (Abbruch-Push in P12) in das Volume, das der Test liest
 kamailio_log() {
-  dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep -a -E "Push an|F2B|Quelle|Parameter line|nicht zu Standort" |
+  dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep -a -E "Push an|F2B|Quelle|Parameter line|nicht zu Standort|Leitung" |
     dc exec -T standort-wg sh -c 'cat >/data/wg/.zentrale.log && mv /data/wg/.zentrale.log /data/wg/zentrale.log'
 }
 # Anmeldungen, die sich der Proxy für den Notbetrieb merkt (htable lokal, Abläufe P6–P10): Tabelle samt Ablaufzeit

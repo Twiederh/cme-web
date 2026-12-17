@@ -22,7 +22,8 @@
 #   STANDORTE (1 = Dienst wg läuft, Tunnel zu Standort-Proxys), WG_NETZ (Tunnelnetz, Standard 10.99.0); beide im Tab
 #   Einstellungen, Karte Standorte (über den Agent).
 # Ports auf dem Host: TCP 80 und 443 (Traefik), TCP WEB_PORT, UDP 51820 (wg, nur mit Standorten), UDP 5074 (Anmeldungen der Apps), TCP/UDP 5062 (Geräte), UDP 5064, 5066, 5068,
-# 5080, 40000-40399. Der Agent hat keinen Port auf dem Host (nur ${NETZ}.13:9095 im internen Netz).
+# TCP/UDP 5080 (Kamailio, Leitungen nach draußen), UDP 40000-40399. Asterisk ist nur im Docker-Netz erreichbar. Der
+# Agent hat keinen Port auf dem Host (nur ${NETZ}.13:9095 im internen Netz).
 name: cme
 
 services:
@@ -137,7 +138,6 @@ services:
       TZ: Europe/Berlin
     ports:
       # mit Adresse davor: nur im LAN, nicht auf öffentlichen IPv6-Adressen des Hosts
-      - "${HOST_IP}:5080:5080/udp"
       - "${HOST_IP}:40200-40399:40200-40399/udp"
     volumes:
       - config:/etc/asterisk/cme

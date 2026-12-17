@@ -374,4 +374,45 @@ for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}):
     ga = "\n".join(r["route[GERAET_ADR]"])
     assert "{re.subst,/;line" in ga and 'sl_send_reply("403", "Parameter line nicht erlaubt");' in ga
     assert r["request_route"].index("route(GERAET_ADR);") < r["request_route"].index("route(WITHINDLG);")
+
+# Leitungen nach draußen über Kamailio (Task 6b, nur WITH_ASTERISK): Asterisk nur im Docker-Netz, Kamailio auf 5080
+for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}, {"WITH_ASTERISK", "WITH_STANDORTE"},
+                {"WITH_ASTERISK", "WITH_STANDORTE", "WITH_EXT"}):
+    zeilen = auswerten(NEU, gesetzt)
+    text, r = "\n".join(zeilen), routen(zeilen)
+    assert "listen=udp:${HOST_IP}:${LEITUNG_PORT}" in zeilen and "listen=tcp:${HOST_IP}:${LEITUNG_PORT}" in zeilen
+    assert 'modparam("htable", "htable", "lr=>size=6;autoexpire=600;")' in text
+    assert 'modparam("htable", "htable", "lip=>size=6;dbtable=leitung_ip;")' in text
+    haupt = r["request_route"]
+    # Kopfzeile der Leitungen ohne Anmeldung: aus jeder Anfrage entfernt, bevor irgendetwas sie weiterleitet
+    assert haupt.index('remove_hf("X-CME-Amt-Leitung");') < haupt.index("route(ZU_LEITUNG);")
+    assert haupt.index("route(ZU_LEITUNG);") < haupt.index("route(GERAET_ADR);")
+    assert haupt.index("route(VON_LEITUNG);") < haupt.index("route(GERAET_ADR);")
+    zl = "\n".join(r["route[ZU_LEITUNG]"])
+    assert '$si != "${CME_IP}" || $sp != 5082' in zl and "cme-ln" in zl and "cme-st" in zl
+    assert "force_send_socket(udp:${HOST_IP}:${LEITUNG_PORT});" in zl and "force_send_socket(tcp:${HOST_IP}:${LEITUNG_PORT});" in zl
+    assert "rtpengine" not in zl
+    vl = "\n".join(r["route[VON_LEITUNG]"])
+    assert '$Rp != ${LEITUNG_PORT}' in vl and 'sl_send_reply("403", "Leitung unbekannt");' in vl
+    assert 'append_hf("X-CME-Amt-Leitung: $sht(lip=>' in vl
+    assert '$du = "sip:${CME_IP}:5082;transport=udp";' in vl and "force_send_socket(udp:${HOST_IP}:${CME_SIDE_PORT});" in vl
+    assert "rtpengine" not in vl and 'remove_hf("X-CME-Geraet");' in vl and 'remove_hf("X-CME-Ziel");' in vl
+    # Kürzel nie ins Protokoll: in keiner xlog-Zeile der beiden Routen
+    assert not any("xlog" in z and ("lk" in z or "line" in z) for z in r["route[VON_LEITUNG]"] + r["route[ZU_LEITUNG]"])
+    assert any("$sht(lr=>q=" in z for z in r["onreply_route[LEITUNG_REG]"])
+
+leit = erzeugen(ANLAGE="asterisk", ADRESSE_DA="1")
+assert "listen=udp:172.30.78.20:5080" in leit and "listen=tcp:172.30.78.20:5080" in leit
+assert "listen=udp:172.30.78.20:5070" in erzeugen(ANLAGE="asterisk", ADRESSE_DA="1", LEITUNG_PORT="5070")
+
+# Datei leitungen (cme-web) -> htable lip (ip=<adresse> -> Leitung), nur IPv4 und Ziffern
+(TMP / "leitungen").write_text("10.0.0.5 3\n10.0.0.7 6\nkaputt\n1.2.3 4\n10.0.0.8 x\n300.0.0.1 5\n10.0.0.9 7; x\n")
+r = subprocess.run([sys.executable, "-I", str(ROOT / "kamailio/passwd2htable.py"), "--leitungen", str(TMP / "leitungen"),
+                    str(TMP / "db")], capture_output=True, text=True)
+assert r.returncode == 0 and r.stdout.strip() == "changed", r
+tab = (TMP / "db/leitung_ip").read_text().splitlines()
+assert tab[1:] == ["ip=10.0.0.5:0:0:3:0", "ip=10.0.0.7:0:0:6:0"], tab
+r = subprocess.run([sys.executable, "-I", str(ROOT / "kamailio/passwd2htable.py"), "--leitungen", str(TMP / "fehlt"),
+                    str(TMP / "db")], capture_output=True, text=True)
+assert r.returncode == 0 and r.stdout.strip() == "changed" and (TMP / "db/leitung_ip").read_text().count("\n") == 1
 print("ok")

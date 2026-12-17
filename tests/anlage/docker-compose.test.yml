@@ -34,6 +34,7 @@ services:
       MENUE_SPRACHE_ERSATZ: "6"   # kein Internet für die Stimmen: 6 s Stille statt Piper (Sätze 1 s), Sprechen
                                   # während der Ansage bricht sie hörbar früher ab (Ablauf M10)
       NOTRUF_TEST: "9110"         # Notrufziel für den Notbetrieb am Standort (Abläufe P7): nie echte 110/112 wählen
+      LEITUNG_MEDIEN_IP: ${NETZ:-172.30.77}.10   # keine veröffentlichten Ports: Medien der Leitungen direkt an Asterisk
   anlage-asterisk:
     build: ./asterisk
     image: ${PROJEKT:-anlagetest}-asterisk
@@ -84,6 +85,7 @@ services:
     entrypoint: ["sh", "/amt/start.sh"]
     environment:
       AMI_SECRET: ${AMI_SECRET}
+      ANLAGE_IP: ${HOST_IP}               # Leitung ohne Anmeldung (trunk, Ablauf A20) über Kamailio
       TZ: Europe/Berlin
       SPRACHE: ${NETZ:-172.30.77}.12:9091
     volumes:
@@ -178,6 +180,7 @@ services:
     command: python -u /anlage/fremd.py
     environment:
       ZIEL: ${NETZ:-172.30.77}.10
+      HOST_IP: ${HOST_IP}
     volumes:
       - ./tests/anlage:/anlage:ro
     networks:

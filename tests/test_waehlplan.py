@@ -1,7 +1,7 @@
 """Wählplan für Asterisk aus den Daten von cme-web (waehlplan.py)"""
 import os, re, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from waehlplan import Daten, aktion_anlage, confbridge, e164, extensions, mailboxes, pjsip
+from waehlplan import Daten, aktion_anlage, confbridge, e164, erzeugt, extensions, leitungen_ohne_anmeldung, mailboxes, pjsip, ueber_kamailio
 
 
 def check(cond, msg):
@@ -173,11 +173,54 @@ for i in range(1, 5):
           and e["allow_transfer"] == "no", f"Endpunkt {i}")
 check([x[(f"leitung-{i}", "endpoint")].get("media_encryption") for i in range(1, 5)] == [None, None, "sdes", None], "SRTP nur mit TLS")
 check([x[(f"leitung-{i}", "endpoint")]["transport"] for i in range(1, 5)]
-      == ["transport-udp", "transport-tcp", "transport-tls", "transport-udp"], "Transport")
-for t in ("transport-tcp", "transport-tls"):
-    check(x[(t, "transport")]["external_media_address"] == x[(t, "transport")]["external_signaling_address"] == "192.168.1.110", t)
+      == ["transport-leitung", "transport-leitung", "transport-tls", "transport-leitung"], "Transport")
+check(x[("transport-tls", "transport")]["external_media_address"] == x[("transport-tls", "transport")]["external_signaling_address"]
+      == "192.168.1.110", "transport-tls")
 check(x[("transport-tls", "transport")]["verify_server"] == "yes", "TLS prüft das Zertifikat")
-check(not any(t == "transport" for _, t in mit(leitung(1))), "ohne TCP und TLS kein weiterer Transport")
+check(("transport-tcp", "transport") not in x, "TCP geht über Kamailio: kein transport-tcp")
+# Leitungen über Kamailio (Task 6b): Asterisk nur im Docker-Netz, Contact/Via HOST_IP:5080 (Kamailio), SDP HOST_IP
+tl = x[("transport-leitung", "transport")]
+check(tl["protocol"] == "udp" and tl["bind"] == "0.0.0.0:5082" and "local_net" not in tl, "transport-leitung: UDP 5082, ohne local_net")
+check(tl["external_signaling_address"] == tl["external_media_address"] == "192.168.1.110" and tl["external_signaling_port"] == "5080",
+      "transport-leitung: Signalisierung HOST_IP:5080, Medien HOST_IP")
+tm = abschnitte(pjsip(Daten([], [], [], [], [leitung(1)]), "192.168.1.110", "172.30.88.10"))[("transport-leitung", "transport")]
+check(tm["external_media_address"] == "172.30.88.10" and tm["external_signaling_address"] == "192.168.1.110", "Medienadresse eigens (Testanlage)")
+check([t for n, t in mit(leitung(1)) if t == "transport"] == ["transport"] and ("transport-leitung", "transport") in mit(leitung(1)),
+      "nur UDP: genau transport-leitung")
+for i, tp in ((1, ""), (2, "\\;cme-tp=tcp"), (4, "")):
+    e, roh1 = x[(f"leitung-{i}", "endpoint")], pjsip(Daten([], [], [], [], [leitung(1), leitung(2, transport="tcp"),
+                                                                        leitung(4, art="trunk", anmelden=0, benutzer="", kennwort=None, host="10.0.0.5")]), "192.168.1.110")
+    check(e["outbound_proxy"] == f"sip:192.168.1.110:5064;lr;cme-ln={i}" + tp.replace("\\;", ";") and "cme-st" not in e["outbound_proxy"],
+          f"Leitung {i} über Kamailio (cme-ln, ohne cme-st)")
+    check(e["deny"] == "0.0.0.0/0.0.0.0" and e["permit"] == "192.168.1.110/255.255.255.255", f"Leitung {i}: nur Kamailio (HOST_IP)")
+    check(f"outbound_proxy = sip:192.168.1.110:5064\\;lr\\;cme-ln={i}{tp}\n" in roh1, f"Leitung {i}: Route mit \\; maskiert")
+for i in (1, 2):
+    check(x[(f"leitung-{i}", "registration")]["outbound_proxy"] == x[(f"leitung-{i}", "endpoint")]["outbound_proxy"]
+          and x[(f"leitung-{i}", "registration")]["transport"] == "transport-leitung", f"Anmeldung {i} über Kamailio")
+    check((f"leitung-{i}", "identify") not in x, f"Leitung {i} mit Anmeldung: Erkennung nur am line-Parameter")
+check(x[("leitung-2", "registration")]["server_uri"] == "sip:sip2.example.net:5060;transport=tcp"
+      and x[("leitung-2", "aor")]["contact"] == "sip:sip2.example.net:5060;transport=tcp", "TCP: server_uri und Contact mit transport=tcp")
+i4 = x[("leitung-4", "identify")]
+check(i4 == {"type": "identify", "endpoint": "leitung-4", "match_header": "X-CME-Amt-Leitung: 4"}, f"ohne Anmeldung an der Kopfzeile erkannt: {i4}")
+check("deny" not in x[("leitung-3", "endpoint")] and "outbound_proxy" not in x[("leitung-3", "endpoint")], "TLS direkt")
+vorher = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "daten/pjsip-tls-vorher.conf")).read()
+check(pjsip(Daten([], [], [], [], [leitung(3, art="sip", transport="tls", port=5061, absender="from")]), "192.168.1.110") == vorher,
+      "TLS-Leitung Zeichen für Zeichen wie vorher")
+tls_ohne = leitung(5, transport="tls", port=5061, anmelden=0, benutzer="", kennwort=None)
+check(not erzeugt(Daten([], [], [], [], [tls_ohne]), tls_ohne) and "leitung-5" not in pjsip(Daten([], [], [], [], [tls_ohne]), "192.168.1.110"),
+      "TLS ohne Anmeldung: nicht erzeugt")
+check([ueber_kamailio(Daten([], [], [], [], []), l) for l in (leitung(1), leitung(2, transport="tcp"), leitung(3, transport="tls"))]
+      == [True, True, False], "ueber_kamailio: UDP/TCP ja, TLS nein")
+# Adressen der Leitungen ohne Anmeldung (Datei leitungen für Kamailio)
+gefragt = []
+def aufloesen(host):
+    gefragt.append(host)
+    return {"tk.example.net": ["10.0.0.7", "10.0.0.8", "10.0.0.7"]}[host]
+lo = [leitung(1), leitung(4, anmelden=0, host="10.0.0.5"), leitung(6, anmelden=0, host="tk.example.net"),
+      leitung(7, anmelden=0, transport="tls", host="tls.example.net"), leitung(8, anmelden=0, transport="tcp", host="10.0.0.9")]
+check(leitungen_ohne_anmeldung(Daten([], [], [], [], lo), aufloesen) == [("10.0.0.5", 4), ("10.0.0.7", 6), ("10.0.0.8", 6), ("10.0.0.9", 8)],
+      "Leitungen ohne Anmeldung: IP direkt, Namen aufgelöst, ohne TLS")
+check(gefragt == ["tk.example.net"], f"IP-Literale nicht aufgelöst: {gefragt}")
 check(x[("leitung-3", "aor")]["contact"] == "sip:sip3.example.net:5061;transport=tls", "Contact mit Transport")
 check(x[("leitung-1", "registration")]["client_uri"] == "sip:konto1@sip1.example.net", "Anmeldename")
 e = [x[(f"leitung-{i}", "endpoint")] for i in range(1, 5)]
@@ -187,7 +230,6 @@ check("from_user" not in e[2] and "send_pai" not in e[2], "Absender from: Nummer
 check(("leitung-4", "auth") not in x and "outbound_auth" not in e[3], "feste IP ohne Kennwort")
 check("qualify_frequency" in x[("leitung-4", "aor")] and "qualify_frequency" not in x[("leitung-1", "aor")],
       "nur ohne Anmeldung fragt Asterisk nach, ob die Gegenstelle da ist")
-check(x[("leitung-4", "identify")]["match"] == "10.0.0.5" and x[("leitung-4", "identify")]["endpoint"] == "leitung-4", "an der Adresse erkannt")
 for pw in ("a;b", ";--x", ">abc", "a\\", "#x", "a=b", "${X}", "ab\\;c", "[x]", "Käse"):
     t = pjsip(Daten([], [], [], [], [leitung(1, kennwort=pw)]), "192.168.1.110")
     check(f"password = {pw.replace(';', chr(92) + ';')}\n" in t, f"Kennwort maskiert: {pw!r}")
@@ -216,10 +258,12 @@ check(("transport-tcp", "transport") not in x and ("transport-tls", "transport")
 check(("leitung-2", "identify") not in x, "am Proxy keine Erkennung an der Adresse")
 check(x[("leitung-2", "registration")]["line"] == "yes", "am Proxy Zuordnung über line")
 check(not any(n in ("leitung-3", "leitung-4") for n, _ in x), "TLS und ohne Anmeldung am Proxy: nicht erzeugt")
-check("outbound_proxy" not in x[("leitung-1", "endpoint")] and ("leitung-1", "identify") in x, "Standort ohne Proxy: unverändert")
+check(x[("leitung-1", "endpoint")]["outbound_proxy"] == f"sip:{HOST}:5064;lr;cme-ln=1" and ("leitung-1", "identify") not in x,
+      "Standort ohne Proxy: über Kamailio, ohne cme-st")
 check(x[("leitung-2", "endpoint")].get("deny") == "0.0.0.0/0.0.0.0" and x[("leitung-2", "endpoint")].get("permit") == f"{HOST}/255.255.255.255",
       "Leitung am Proxy: nur Kamailio (HOST_IP) darf zum Endpunkt")
-check(all("deny" not in v and "permit" not in v for (n, t), v in x.items() if n == "leitung-1"), "Leitung ohne Proxy: keine acl")
+check(x[("leitung-1", "endpoint")]["permit"] == f"{HOST}/255.255.255.255", "Leitung ohne Proxy: ebenfalls nur Kamailio")
+check(("transport-leitung", "transport") in x, "Leitung über Kamailio neben Leitungen am Proxy: transport-leitung")
 ohne = [{**o, "proxy": 0} for o in ORTE]
 nur_eine = [leitung(1), leitung(2, standort=2)]
 check(pjsip(Daten(ohne, [], [], [], nur_eine), HOST) == pjsip(Daten([], [], [], [], nur_eine), HOST),

@@ -46,7 +46,7 @@ GESUND_WARTEN=${CME_GESUND_WARTEN:-300}   # s bis cme-web /healthz beantwortet
 DOCKER_SCHLUESSEL=9DC858229FC7DD38854AE2D88D81803C0EBFCD88   # Fingerabdruck des Docker-Repository-Schlüssels
 UA=cme-anlage-install
 # Ports der Anlage (Entwurf §4.1 und installation/docker-compose.yml); dazu TCP WEB_PORT (8080)
-PORTS_TCP=(80 443 5060 5061 5062 8092)
+PORTS_TCP=(80 443 5060 5061 5062 5080 8092)   # 5080: Leitungen nach draußen (Kamailio)
 WEB_PORT_PRUEFEN=8080
 PORTS_UDP=(5060 5062 5064 5066 5067 5068 5074 5080)   # 5067: SIP über UDP von außen (Kamailio mit Zertifikat)
 PORTS_UDP_BEREICH=(40000 40399)
@@ -665,7 +665,7 @@ main() {
     else
         meldung "  Anmeldung mit dem eigenen Passwort (unverändert)."
     fi
-    meldung "  Ports für Telefone und Apps (Firewall des Anbieters): TCP/UDP 5062, UDP 5080, UDP 40000-40399;"
+    meldung "  Ports für Telefone und Apps (Firewall des Anbieters): TCP/UDP 5062, TCP/UDP 5080, UDP 40000-40399;"
     meldung "  für Zertifikat und Zugang von außen: TCP 80 und 443 (Traefik); sobald ein Zertifikat da ist"
     meldung "  TCP 5060 und 5061 (SIP über TCP und TLS) und UDP 5067 (SIP über UDP, am Router UDP 5060 → 5067)."
     meldung "  Protokoll dieser Installation: $CME_LOG (enthält das Einmal-Passwort)."

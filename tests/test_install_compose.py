@@ -131,6 +131,10 @@ check("${CME_ZIEL:-/opt/cme-anlage}:${CME_ZIEL:-/opt/cme-anlage}" in agent_s["vo
 for k in ("CME_QUELLE", "AGENT_REGISTRY_HTTP", "AGENT_GESUND_WARTEN"):   # nur Ende-zu-Ende-Test, im Betrieb leer
     check(agent_s["environment"].get(k) == "${" + k + ":-}", f"agent: {k} nur aus der Umgebung, sonst leer")
 check(neu["services"]["asterisk"]["networks"]["anlage"]["ipv4_address"] == "${NETZ}.10", "asterisk: .10")
+# Port 5080 nur im Docker-Netz: Leitungen laufen über Kamailio (Task 6b), Asterisk veröffentlicht nur die Medien
+for name, c_ in (("installation", neu["services"]["asterisk"]), ("anlage.yml", alt["services"]["anlage-asterisk"])):
+    check(not any("5080" in str(x) or "5082" in str(x) for x in c_.get("ports", [])), f"asterisk ({name}): 5080 nicht auf dem Host")
+    check(any("40200-40399" in str(x) for x in c_.get("ports", [])), f"asterisk ({name}): Medien weiter veröffentlicht")
 check(neu["services"]["web"]["networks"]["anlage"]["ipv4_address"] == "${NETZ}.11", "web: .11")
 check(neu["services"]["sprache"]["networks"]["anlage"]["ipv4_address"] == "${NETZ}.12", "sprache: .12")
 

@@ -63,6 +63,12 @@ listen=udp:${HOST_IP}:${CME_SIDE_PORT}
 listen=udp:${HOST_IP}:${CONF_PORT}
 # JSON-RPC für cme-web (Status der Anmeldungen), nur aus dem Docker-Netz / vom Host
 listen=tcp:${HOST_IP}:${RPC_PORT}
+#!ifdef WITH_ASTERISK
+# Leitungen nach draußen (UDP/TCP, nicht am Standort-Proxy): Anbieter <-> Kamailio (hier) <-> Asterisk (nur im
+# Docker-Netz, transport-leitung auf Port 5082). Route ZU_LEITUNG und VON_LEITUNG.
+listen=udp:${HOST_IP}:${LEITUNG_PORT}
+listen=tcp:${HOST_IP}:${LEITUNG_PORT}
+#!endif
 
 # Apps: Anmeldungen gelten bis zu 7 Tage, die TCP-Verbindung bleibt, solange iOS die App lässt
 tcp_connection_lifetime=86400
@@ -146,6 +152,11 @@ modparam("htable", "htable", "fertig=>size=8;autoexpire=120;")
 modparam("htable", "htable", "halt=>size=8;autoexpire=120;")
 # Hinweis-Anruf „Gehalten: …“ nur an Tischtelefone: Call-ID -> Adresse des haltenden Geräts oder "-"
 modparam("htable", "htable", "hinweis=>size=8;autoexpire=120;")
+# Leitungen mit Anmeldung (route ZU_LEITUNG, Anmeldung alle 120 s): k=<line-Kürzel> -> Leitung, q=<Leitung> -> Adresse,
+# die die Anmeldung bestätigt hat, a=<Adresse> -> Leitung; r=<Call-ID> -> "<Leitung> <Kürzel>" bis zur Antwort
+modparam("htable", "htable", "lr=>size=6;autoexpire=600;")
+# Leitungen ohne Anmeldung (cme-web: leitungen): ip=<Adresse> -> Leitung
+modparam("htable", "htable", "lip=>size=6;dbtable=leitung_ip;")
 #!ifdef WITH_STANDORTE
 # Standorte mit Proxy (cme-web: standorte): <id> -> Tunneladresse, ip=<Tunneladresse> -> id
 modparam("htable", "htable", "standort=>size=4;dbtable=standort_wg;")
@@ -223,6 +234,9 @@ request_route {
 		exit;
 	}
 #!ifdef WITH_ASTERISK
+	remove_hf("X-CME-Amt-Leitung");    # nennt Asterisk die Leitung ohne Anmeldung, setzt nur VON_LEITUNG
+	route(ZU_LEITUNG);
+	route(VON_LEITUNG);
 	route(GERAET_ADR);
 #!endif
 
@@ -1078,6 +1092,164 @@ route[GERAET_HDR] {
 	remove_hf("X-CME-Geraet");
 	remove_hf("X-CME-Ziel");
 	remove_hf("X-CME-Adresse");
+}
+
+# Asterisk -> Anbieter (Leitung über Kamailio, nicht am Standort-Proxy): Asterisk schickt von transport-leitung (Port
+# 5082, nur im Docker-Netz) über outbound_proxy mit Route-Parameter cme-ln (ohne cme-st). Hinaus über Kamailios
+# Socket für Leitungen (HOST_IP:5080, dort kommen auch die Anrufe des Anbieters an), Transport nach der R-URI
+# (transport=tcp) oder cme-tp=tcp: Asterisk lässt beim INVITE die Parameter des AOR-Contacts weg. Kein rtpengine, die
+# Medien gehen direkt zwischen Anbieter und den veröffentlichten RTP-Ports von Asterisk.
+route[ZU_LEITUNG] {
+	if ($si != "${CME_IP}" || $sp != 5082) return;
+	if (is_method("CANCEL") || is_method("ACK")) {
+		if (has_totag() && loose_route()) {
+			route(LEITUNG_SOCKET);
+			route(RELAY);
+		}
+		if (t_check_trans()) {
+			route(RELAY);
+		}
+		exit;
+	}
+	if (has_totag()) {
+		# Folgeanfrage: topos hat die Route wiederhergestellt, Ziel ist der Contact des Anbieters
+		if (!loose_route()) {
+			sl_send_reply("404", "Not here");
+			exit;
+		}
+		route(LEITUNG_SOCKET);
+		route(RELAY);
+	}
+	$var(ln) = $(hdr(Route){nameaddr.uri}{uri.param,cme-ln});
+	if ($(hdr(Route){nameaddr.uri}{uri.param,cme-st}) != "" || !($var(ln) =~ "^[0-9]{1,9}$")) {
+		xlog("L_WARN", "$rm von Asterisk (transport-leitung) ohne Leitung abgelehnt\n");
+		sl_send_reply("403", "Leitung unbekannt");
+		exit;
+	}
+	$var(tp) = $(hdr(Route){nameaddr.uri}{uri.param,cme-tp});
+	remove_hf("Route");
+	if (!is_method("REGISTER")) {
+		record_route();              # topos braucht es für jede neue Anfrage, sonst fehlt der Antwort der Via
+	}
+	if ($(ru{uri.param,transport}{s.tolower}) == "tcp" || $var(tp) == "tcp") {
+		$du = "sip:" + $rd + ":" + $rp + ";transport=tcp";
+		force_send_socket(tcp:${HOST_IP}:${LEITUNG_PORT});
+	} else {
+		force_send_socket(udp:${HOST_IP}:${LEITUNG_PORT});
+	}
+	if (is_method("REGISTER")) {
+		# Kürzel aus dem Contact (line=...) merken; erst die 200 des Anbieters macht es gültig (onreply LEITUNG_REG)
+		$var(lk) = $(ct{nameaddr.uri}{uri.param,line});
+		if ($var(lk) =~ "^[a-z0-9]{1,32}$") {
+			$sht(lr=>r=$ci) = $var(ln) + " " + $var(lk);
+			t_on_reply("LEITUNG_REG");
+		}
+	} else {
+		xlog("L_INFO", "$rm an Leitung $var(ln) ($rd) über $pr\n");
+	}
+	route(RELAY);
+}
+
+# Folgeanfrage Asterisk -> Anbieter: Socket für Leitungen passend zum Transport des nächsten Hops
+route[LEITUNG_SOCKET] {
+	if ($(nh(P){s.tolower}) == "tcp") {
+		force_send_socket(tcp:${HOST_IP}:${LEITUNG_PORT});
+	} else {
+		force_send_socket(udp:${HOST_IP}:${LEITUNG_PORT});
+	}
+}
+
+# Anmeldung einer Leitung bestätigt: Kürzel und Adresse des Anbieters gelten (route VON_LEITUNG)
+onreply_route[LEITUNG_REG] {
+	if ($rs != 200 || $sht(lr=>r=$ci) == $null) return;
+	$var(lv) = $sht(lr=>r=$ci);
+	$var(ln) = $(var(lv){s.select,0, });
+	$var(lk) = $(var(lv){s.select,1, });
+	$sht(lr=>k=$var(lk)) = $var(ln);
+	$sht(lr=>q=$var(ln)) = $si;
+	$sht(lr=>a=$si) = $var(ln);
+}
+
+# Anbieter -> Asterisk: alles, was auf HOST_IP:5080 ankommt. Neue Anfragen nur mit dem line-Kürzel einer
+# angemeldeten Leitung von der Adresse, die deren Anmeldung bestätigt hat, oder ohne Kürzel von der Adresse einer
+# Leitung ohne Anmeldung (htable lip, dann X-CME-Amt-Leitung für Asterisk). Das Kürzel nie ins Protokoll.
+route[VON_LEITUNG] {
+	if ($Ri != "${HOST_IP}" || $Rp != ${LEITUNG_PORT}) return;
+#!ifdef WITH_EXT
+	$var(pubsrc) = 0;
+	if (!($si =~ "^(10\.|127\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)")) {
+		$var(pubsrc) = 1;
+		if ($sht(ban=>$si) != $null) {
+			exit;
+		}
+	}
+#!endif
+	remove_hf("X-CME-Geraet");
+	remove_hf("X-CME-Ziel");
+	remove_hf("X-CME-Adresse");
+	if (is_method("CANCEL") || (is_method("ACK") && !is_present_hf("Route"))) {
+		if (t_check_trans()) {
+			route(RELAY);
+		}
+		exit;
+	}
+	if (has_totag()) {
+		# topos stellt die Route wieder her. Asterisks Contact ist HOST_IP:5080 (eigener Socket): loose_route hielte
+		# das für strict routing (wie beim Warteraum in WITHINDLG), deshalb direkt an Asterisk
+		if (!is_present_hf("Route") || $(hdr(Route){nameaddr.uri}{uri.host}) != "${HOST_IP}") {
+			sl_send_reply("404", "Not here");
+			exit;
+		}
+		remove_hf("Route");
+		$du = "sip:${CME_IP}:5082;transport=udp";
+		force_send_socket(udp:${HOST_IP}:${CME_SIDE_PORT});
+		route(RELAY);
+	}
+	# Prüfung des Anbieters (OPTIONS ohne Benutzer): nur von bekannten Adressen, Asterisk bleibt außen vor
+	if (is_method("OPTIONS") && ($rU == $null || $rU == "")) {
+		if ($sht(lip=>ip=$si) != $null || $sht(lr=>a=$si) != $null) {
+			sl_send_reply("200", "OK");
+		} else {
+			sl_send_reply("403", "Leitung unbekannt");
+		}
+		exit;
+	}
+	$var(lk) = $(ru{uri.param,line});
+	if ($var(lk) == "") {
+		$var(lk) = $(tu{uri.param,line});
+	}
+	if ($var(lk) != "") {
+		if ($sht(lr=>k=$var(lk)) == $null) {
+			xlog("L_WARN", "$rm von $si:$sp: Leitung unbekannt\n");
+			$var(f2b) = "Leitung unbekannt";
+			route(F2B);
+			sl_send_reply("403", "Leitung unbekannt");
+			exit;
+		}
+		$var(ln) = $sht(lr=>k=$var(lk));
+		if ($sht(lr=>q=$var(ln)) != $si) {
+			xlog("L_WARN", "$rm von $si:$sp: Leitung $var(ln) unbekannt (angemeldet über $sht(lr=>q=$var(ln)))\n");
+			$var(f2b) = "Leitung unbekannt";
+			route(F2B);
+			sl_send_reply("403", "Leitung unbekannt");
+			exit;
+		}
+	} else {
+		if ($sht(lip=>ip=$si) == $null) {
+			xlog("L_WARN", "$rm von $si:$sp ohne Leitung: Leitung unbekannt\n");
+			$var(f2b) = "Leitung unbekannt";
+			route(F2B);
+			sl_send_reply("403", "Leitung unbekannt");
+			exit;
+		}
+		$var(ln) = $sht(lip=>ip=$si);
+		append_hf("X-CME-Amt-Leitung: $sht(lip=>ip=$si)\r\n");
+	}
+	record_route();                  # topos braucht es für jede neue Anfrage
+	xlog("L_INFO", "$rm von Leitung $var(ln) ($si) an Asterisk\n");
+	$du = "sip:${CME_IP}:5082;transport=udp";
+	force_send_socket(udp:${HOST_IP}:${CME_SIDE_PORT});
+	route(RELAY);
 }
 
 # Geräteadresse, einmal am Anfang jeder Anfrage: $var(gadr) = ip:port, $var(gip) = ip des Geräts. Alles, was ein

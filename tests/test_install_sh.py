@@ -133,6 +133,17 @@ check(r.returncode != 0 and "UDP 5062 (kamailio)" in r.stderr, "pruefe_ports: oh
 r = lauf("pruefe_ports", SS_TCP=tcp_nginx, SS_UDP=udp_anlage, DOCKER_PS="0123456789ab")
 check(r.returncode != 0 and "TCP 443 (nginx)" in r.stderr, "pruefe_ports: fremder Prozess auch beim zweiten Lauf")
 
+# Port 5080 (Leitungen) gehört Kamailio, TCP und UDP (Task 6b)
+for proto in ("TCP", "UDP"):
+    belegt = ss(f"{proto}-5080", [f'LISTEN 0 4096 0.0.0.0:5080 0.0.0.0:* users:(("baresip",pid=700,fd=4))'])
+    r = lauf("pruefe_ports", **({"SS_TCP": belegt, "SS_UDP": udp_frei} if proto == "TCP" else {"SS_TCP": tcp_frei, "SS_UDP": belegt}))
+    check(r.returncode != 0 and f"{proto} 5080 (baresip)" in r.stderr, f"pruefe_ports: {proto} 5080 belegt → Abbruch")
+k5080 = ss("tcp-5080-kamailio", ['LISTEN 0 128 192.168.1.5:5080 0.0.0.0:* users:(("kamailio",pid=3100,fd=9))'])
+r = lauf("pruefe_ports", SS_TCP=k5080, SS_UDP=udp_frei, DOCKER_PS="0123456789ab")
+check(r.returncode == 0, f"pruefe_ports: zweiter Lauf, Kamailio auf TCP 5080 ok ({r.stderr.strip()})")
+sh_text = (ROOT / "installation/install.sh").read_text()
+check("TCP/UDP 5080" in sh_text and "UDP 5080," not in sh_text.replace("TCP/UDP 5080", ""), "Hinweis am Ende: TCP/UDP 5080")
+
 # WEB_PORT (Umgebung oder .env) statt 8080
 tcp_8080 = ss("tcp-8080", ['LISTEN 0 511 [::]:8080 [::]:* users:(("java",pid=77,fd=9))'])
 tcp_9000 = ss("tcp-9000", ['LISTEN 0 511 [::]:9000 [::]:* users:(("java",pid=77,fd=9))'])

@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import tempfile
 import threading
@@ -37,6 +38,8 @@ from phoneapp import AppError
 BASE = Path(__file__).resolve().parent
 TABS = ("anlage", "softphone", "users", "phonebook", "recording")
 NACHHOLEN = 10          # s, so oft wird ein gescheitertes Neuladen wiederholt
+AUFLOESEN = 600         # s, so oft werden die Adressen der Leitungen ohne Anmeldung neu aufgelöst (Datei leitungen)
+TLS_OHNE_ANMELDUNG = "Leitung über TLS nur mit Anmeldung: ohne Anmeldung erreicht der Anbieter die Anlage nicht."
 RE_NUMMER = re.compile(r"[1-9][0-9]{1,4}")
 RE_NOTRUF = re.compile(r"11[0-9]?")       # 110, 112 und die übrigen 11x müssen immer nach draußen gehen
 
@@ -140,8 +143,17 @@ def notruf_pruefung(d: waehlplan.Daten, zustand: dict) -> list[tuple[str, str]]:
     return out
 
 
-def hinweise(d: waehlplan.Daten, zustand: dict, verbraucht: dict) -> list[dict]:
-    """Was an Leitungen und Notruf nicht stimmt (bad, warn) oder zu wissen ist (info), Wichtiges zuerst"""
+def aufloesen(host: str) -> list[str]:
+    """IPv4-Adressen eines Namens (A-Einträge); OSError, wenn es keine gibt"""
+    adressen = sorted({a[4][0] for a in socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_DGRAM)})
+    if not adressen:
+        raise OSError(f"{host}: keine IPv4-Adresse")
+    return adressen
+
+
+def hinweise(d: waehlplan.Daten, zustand: dict, verbraucht: dict, unaufloesbar=frozenset()) -> list[dict]:
+    """Was an Leitungen und Notruf nicht stimmt (bad, warn) oder zu wissen ist (info), Wichtiges zuerst.
+    unaufloesbar: Namen von Leitungen ohne Anmeldung, die sich zuletzt nicht auflösen ließen."""
     out = []
     def melde(stufe, text):
         out.append({"stufe": stufe, "text": text})
@@ -156,8 +168,14 @@ def hinweise(d: waehlplan.Daten, zustand: dict, verbraucht: dict) -> list[dict]:
         if l["gerufen"] == "fest" and not any(r["leitung"] == i for r in d.rufnummern):
             melde("warn", f"Leitung {name}: noch keine Rufnummer angelegt, Anrufe von draußen kommen nicht an.")
         if not waehlplan.erzeugt(d, l):
-            melde("bad", f"Leitung {name}: am Standort mit Proxy nur mit Anmeldung über UDP/TCP.")
+            if waehlplan.am_proxy(d, l):
+                melde("bad", f"Leitung {name}: am Standort mit Proxy nur mit Anmeldung über UDP/TCP.")
+            else:
+                melde("bad", f"Leitung {name}: über TLS nur mit Anmeldung, ohne Anmeldung erreicht der Anbieter die Anlage nicht.")
             continue
+        if not l["anmelden"] and l.get("host") in unaufloesbar:
+            melde("warn", f"Leitung {name}: {l['host']} lässt sich nicht auflösen. Anrufe von draußen kommen nur von den "
+                          "zuletzt bekannten Adressen an.")
         if l["transport"] != "tls":
             melde("info", f"Leitung {name}: unverschlüsselt ({l['transport'].upper()}).")
         if l["ausland"]:
@@ -184,6 +202,13 @@ class AsteriskAnlage:
         self.geheim = Geheim(Path(os.environ.get("ANLAGE_KEY_FILE", "").strip() or self.dir / "anlage.key"))
         self.spool = Path(os.environ.get("VM_SPOOL_DIR", "").strip() or "/data/voicemail")
         self.host_ip = os.environ.get("VM_HOST_IP", "").strip()
+        # SDP der Leitungen über Kamailio: Adresse der veröffentlichten RTP-Ports (Testanlage: Asterisk selbst)
+        self.medien_ip = os.environ.get("LEITUNG_MEDIEN_IP", "").strip() or self.host_ip
+        self.datadir = Path(os.environ.get("PHONEAPP_DATA_DIR", "").strip() or "/data/push")
+        self.leitung_adressen: dict[str, list[str]] = {}   # Name -> zuletzt aufgelöste Adressen (Datei leitungen)
+        self.unaufloesbar: set[str] = set()                 # Namen, die sich zuletzt nicht auflösen ließen
+        self.aufgeloest = 0.0                               # time.monotonic() der letzten Auflösung
+        self.leitungen_lock = threading.Lock()
         self.sounds = self.dir / "sounds"   # Ansagen der Menüs, für Asterisk /etc/asterisk/cme/sounds
         self.sprache = menue.Sprache(self.dir / "tts-voices")
         self.ami = None if demo else ami_verbindung()
@@ -384,7 +409,7 @@ class AsteriskAnlage:
                 # ausgeschaltete Module: ihre Daten bleiben, gehen aber nicht in den Wählplan (Leitungen betrifft das nicht)
                 d = modul.fuer_waehlplan(self.daten(), modul.aus(self.db))
                 for name, text, rechte in (
-                        ("pjsip_anlage.conf", waehlplan.pjsip(self.daten(klartext=True), self.host_ip), 0o640),
+                        ("pjsip_anlage.conf", waehlplan.pjsip(self.daten(klartext=True), self.host_ip, self.medien_ip), 0o640),
                         ("mailboxes.conf", waehlplan.mailboxes(d), 0o640),
                         ("confbridge_anlage.conf", waehlplan.confbridge(d), 0o644),
                         ("extensions_anlage.conf", waehlplan.extensions(d), 0o644)):
@@ -407,6 +432,41 @@ class AsteriskAnlage:
                 self.offen = self.offen or {"extensions_anlage.conf"}      # damit nachholen() es wieder versucht
                 self.meldung = f"Asterisk hat die Änderung noch nicht übernommen ({e}). cme-web versucht es weiter."
                 print(f"Anlage: {self.meldung}", flush=True)
+        self.leitungen_schreiben()
+
+    def leitungen_schreiben(self) -> None:
+        """Datei leitungen für Kamailio (htable lip): "<ip> <leitung>" je Adresse einer Leitung ohne Anmeldung.
+        Kamailio nimmt Anrufe ohne line-Parameter nur von dort an. Lässt sich ein Name nicht auflösen, bleiben seine
+        zuletzt bekannten Adressen (Hinweis „warn“). Außerhalb von self.lock: das Auflösen kann dauern."""
+        if self.demo:
+            return
+        with self.leitungen_lock:
+            self.aufgeloest = time.monotonic()
+            fehlt, neu = set(), {}
+
+            def adressen(host: str) -> list[str]:
+                try:
+                    a = [x for x in aufloesen(host) if re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,3}){3}", x)]
+                    if not a:
+                        raise OSError("keine IPv4-Adresse")
+                except OSError as e:
+                    if host not in self.unaufloesbar:
+                        print(f"Anlage: Leitung {host} nicht auflösbar ({e}), alte Adressen bleiben", flush=True)
+                    fehlt.add(host)
+                    a = self.leitung_adressen.get(host, [])
+                neu[host] = a
+                return a
+            try:
+                zeilen = waehlplan.leitungen_ohne_anmeldung(self.daten(), adressen)
+            except sqlite3.Error as e:
+                print(f"Anlage: Leitungen nicht gelesen ({e})", flush=True)
+                return
+            self.leitung_adressen, self.unaufloesbar = neu, fehlt
+            import standort_proxy
+            try:
+                standort_proxy._schreiben(self.datadir / "leitungen", "".join(f"{ip} {i}\n" for ip, i in zeilen), 0o644)
+            except OSError as e:
+                print(f"Anlage: Datei leitungen nicht beschreibbar ({e})", flush=True)
 
     def anmelden(self, key: str) -> None:
         """Leitung nach geändertem Zugang gleich neu anmelden; sie ist dabei kurz nicht erreichbar. Ein neues Kennwort benutzt Asterisk sonst erst beim nächsten Auffrischen,
@@ -425,6 +485,8 @@ class AsteriskAnlage:
             try:
                 if self.offen and self.ami:
                     self.schreiben()
+                elif time.monotonic() - self.aufgeloest >= AUFLOESEN:
+                    self.leitungen_schreiben()
                 self.stand_melden()
             except Exception as e:  # noqa: BLE001
                 print(f"Anlage: {type(e).__name__}: {e}", flush=True)
@@ -489,6 +551,8 @@ class AsteriskAnlage:
             raise AnlageError("Benutzername fehlt.")
         if w["anmelden"] and not gesetzt:
             raise AnlageError("Kennwort fehlt.")
+        if w["transport"] == "tls" and not w["anmelden"]:
+            raise AnlageError(TLS_OHNE_ANMELDUNG)
         if w["gerufen"] == "fest" and len([r for r in d.rufnummern if r["leitung"] == alt.get("id")]) > 1:
             raise AnlageError("„fest“ geht nur, wenn die Leitung höchstens eine Rufnummer hat.")
         if pw != "":
@@ -1045,7 +1109,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         return jsonify(ok=True, standorte=d.standorte, gruppen=d.gruppen, rufnummern=d.rufnummern,
                        leitungen=[{**l, "zustand": zustand.get(l["id"], ""),
                                    "verbraucht": verbraucht.get(l["id"], 0)} for l in d.leitungen],
-                       hinweise=hinweise(d, zustand, verbraucht), vorgaben=LEITUNG_ARTEN, host_ip=an.host_ip,
+                       hinweise=hinweise(d, zustand, verbraucht, an.unaufloesbar), vorgaben=LEITUNG_ARTEN, host_ip=an.host_ip,
                        einstellungen=an.einstellungen(), module={k: k not in weg for k in modul.MODULE}, aufzeichnung={"immer": waehlplan.aufnahme_modus(d) == "always"}, meldung=" ".join([an.meldung, *db.problems()]).strip(),
                        postfaecher=an.postfaecher(d), konferenzen=an.konferenzen_aussen(d), menues=[menue_aussen(m, unbekannt.get(m["id"], [])) for m in d.menues],
                        sprache={**an.sprache.info(), "erkennung": erkennung}, mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),

@@ -288,6 +288,36 @@ for feld in ("host", "benutzer", "kennwort", "transport", "format", "port"):
 s, j = put("leitung", "neu", **{**basis, "kennwort": "Sehr\nGeheim"})
 check("Geheim" not in j["error"], "Fehlermeldung nennt das Kennwort nicht")
 nein("leitung", "9", "gibt es nicht", name="x")
+# Leitungen über Kamailio (Port 5080 nur im Docker-Netz): TLS ohne Anmeldung erreicht die Anlage nicht
+TLS_OHNE = "Leitung über TLS nur mit Anmeldung: ohne Anmeldung erreicht der Anbieter die Anlage nicht."
+nein("leitung", "neu", TLS_OHNE, **{**basis, "transport": "tls", "anmelden": 0})
+nein("leitung", "1", TLS_OHNE, transport="tls", anmelden=0)
+check(leitungen()[1]["transport"] == "udp", "abgelehnt: nichts geändert")
+# Datei leitungen für Kamailio (htable lip): Adressen der Leitungen ohne Anmeldung
+lt = Path(d + "/push/leitungen")
+check(lt.read_text() == "10.0.0.5 3\n" and lt.stat().st_mode & 0o777 == 0o644, f"Datei leitungen: {lt.read_text()!r}")
+dns = []
+def dns_probe(host):
+    dns.append(host)
+    if host == "tk.example.net":
+        return ["10.0.0.8", "10.0.0.7"]
+    raise OSError("nicht auflösbar")
+anlage_asterisk.aufloesen = dns_probe
+s, j = put("leitung", "neu", name="TK2", art="trunk", standort=1, host="tk.example.net")
+tk2 = j["id"]
+check(s == 200 and lt.read_text() == f"10.0.0.5 3\n10.0.0.7 {tk2}\n10.0.0.8 {tk2}\n" and dns == ["tk.example.net"],
+      f"Name aufgelöst, IP direkt: {lt.read_text()!r} {dns}")
+def dns_weg(host):
+    raise OSError("nicht auflösbar")
+anlage_asterisk.aufloesen = dns_weg
+an.leitungen_schreiben()
+check(lt.read_text() == f"10.0.0.5 3\n10.0.0.7 {tk2}\n10.0.0.8 {tk2}\n", "Auflösung scheitert: alte Adressen bleiben")
+hw = c.get("/api/anlage").get_json()["hinweise"]
+check(any(h["stufe"] == "warn" and "TK2" in h["text"] and "tk.example.net" in h["text"] for h in hw), f"Hinweis warn: {hw}")
+anlage_asterisk.aufloesen = dns_probe
+an.leitungen_schreiben()
+check(not any("tk.example.net" in h["text"] for h in c.get("/api/anlage").get_json()["hinweise"]), "wieder auflösbar: Hinweis weg")
+check(c.delete(f"/api/anlage/leitung/{tk2}").status_code == 200 and lt.read_text() == "10.0.0.5 3\n", "gelöscht: Adressen weg")
 
 # --- Rufnummern ---
 ok("rufnummer", "+4961871111", neu=True, leitung=1, ziel="21")
@@ -669,7 +699,7 @@ import waehlplan
 def hinweise(zustand="angemeldet", verbraucht=0, ort=None, leitung=None, anschluss=None, leer=False):
     """Eine vollständig eingerichtete Anlage, davon abweichend nur das Angegebene"""
     l = {"id": 1, "name": "Amt", "standort": 1, "transport": "tls", "ausland": 0, "minuten": 120, "gerufen": "to",
-         "kennwort_gesetzt": True, "kennwort_lesbar": True, **(leitung or {})}
+         "anmelden": 1, "host": "sip.example.net", "kennwort_gesetzt": True, "kennwort_lesbar": True, **(leitung or {})}
     d_ = waehlplan.Daten([{"id": 1, "name": "Zentrale", "vorwahl": "6187", "notruf_leitung": 1, **(ort or {})}],
                          [{"nummer": "21", "name": "Thomas", "standort": 1, "abgehend": "+4961871111", **(anschluss or {})}], [],
                          [] if leer else [{"e164": "+4961871111", "leitung": 1, "ziel": "21"}], [] if leer else [l])
@@ -692,13 +722,14 @@ check(not any("unbekannt" in t for _, t in hinweise("", leitung={"kennwort_lesba
 meldet(hinweise(ort={"proxy": 1}), "bad", "Amt: am Standort mit Proxy nur mit Anmeldung über UDP/TCP")      # transport tls
 check({st for st, _ in hinweise(ort={"proxy": 1}, leitung={"transport": "udp", "anmelden": 1})} == {"info"}, "Proxy-Standort, UDP mit Anmeldung: nur der Hinweis „unverschlüsselt“")
 meldet(hinweise(leitung={"ausland": 1}), "info", "Ausland")
+meldet(hinweise(leitung={"anmelden": 0}), "bad", "Amt: über TLS nur mit Anmeldung")
 meldet(hinweise(verbraucht=7200), "warn", "Minuten")
 check(hinweise(verbraucht=7199) == [], "Minuten noch nicht verbraucht")
 meldet(hinweise(anschluss={"abgehend": None}), "info", "21 Thomas")
 stufen = [s for s, _ in hinweise("abgelehnt", leitung={"transport": "udp"}, verbraucht=7200)]
 check(stufen == sorted(stufen, key=["bad", "warn", "info"].index), f"Wichtiges zuerst {stufen}")
 d_ = waehlplan.Daten([{"id": 1, "name": "Z", "vorwahl": "", "notruf_leitung": 1}], [], [], [],
-                     [{"id": 1, "name": "Box", "transport": "tls", "ausland": 0, "minuten": 1, "gerufen": "fest", "kennwort_lesbar": True}])
+                     [{"id": 1, "name": "Box", "transport": "tls", "anmelden": 1, "ausland": 0, "minuten": 1, "gerufen": "fest", "kennwort_lesbar": True}])
 meldet([(h["stufe"], h["text"]) for h in anlage_asterisk.hinweise(d_, {1: "angemeldet"}, {})], "warn", "noch keine Rufnummer")
 j = c.get("/api/anlage").get_json()
 check(j["hinweise"] and all(set(h) == {"stufe", "text"} for h in j["hinweise"]), "API liefert Hinweise")

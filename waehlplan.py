@@ -7,6 +7,7 @@ Die festen Kontexte (anrufer, zum-geraet, holen, raus, notruf, herein, aufsprech
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from dataclasses import dataclass, field
 from urllib.parse import quote
@@ -291,8 +292,33 @@ def am_proxy(d: Daten, l: dict) -> bool:
 
 def erzeugt(d: Daten, l: dict) -> bool:
     """Gibt es für die Leitung PJSIP-Abschnitte? Nicht am Standort mit Proxy, wenn sie TLS nutzt oder sich nicht anmeldet:
-    Ohne Anmeldung gibt es keinen line-Parameter, an dem Asterisk eingehende Anrufe zuordnet."""
+    Ohne Anmeldung gibt es keinen line-Parameter, an dem Asterisk eingehende Anrufe zuordnet. Nirgends über TLS ohne
+    Anmeldung: Der Anbieter erreicht die Anlage dann nicht (Port 5081 ist nicht veröffentlicht)."""
+    if l.get("transport") == "tls" and not l.get("anmelden", 1):
+        return False
     return not (am_proxy(d, l) and (l["transport"] == "tls" or not l["anmelden"]))
+
+
+def ueber_kamailio(d: Daten, l: dict) -> bool:
+    """Leitung nach draußen, deren Signalisierung über Kamailio (HOST_IP:5080) läuft: UDP und TCP, nicht am Standort
+    mit Proxy (der hat seinen eigenen Weg). TLS baut Asterisk selbst auf (transport-tls)."""
+    return not am_proxy(d, l) and l["transport"] != "tls"
+
+
+def leitungen_ohne_anmeldung(d: Daten, aufloesen) -> list[tuple[str, int]]:
+    """(IPv4-Adresse, Leitung) der Leitungen über Kamailio ohne Anmeldung, für die Datei leitungen (htable lip):
+    Kamailio nimmt neue Anfragen ohne line-Parameter nur von diesen Adressen an. IP-Literale direkt, sonst
+    aufloesen(host) -> Liste von IPv4-Adressen (darf OSError werfen, der Aufrufer entscheidet)."""
+    out = []
+    for l in d.leitungen:
+        if l["anmelden"] or not erzeugt(d, l) or not ueber_kamailio(d, l):
+            continue
+        try:
+            adressen = [str(ipaddress.IPv4Address(l["host"]))]
+        except ValueError:
+            adressen = aufloesen(l["host"])
+        out += [(a, l["id"]) for a in sorted(set(adressen), key=lambda a: tuple(int(x) for x in a.split(".")))]
+    return out
 
 
 def _abschnitt(name: str, **werte) -> str:
@@ -300,25 +326,37 @@ def _abschnitt(name: str, **werte) -> str:
     return f"[{name}]\n" + "".join(f"{k} = {str(v).replace(';', chr(92) + ';')}\n" for k, v in werte.items() if v is not None)
 
 
-def pjsip(d: Daten, host_ip: str) -> str:
-    """Leitungen nach draußen. kennwort ist hier Klartext oder None. UDP läuft über transport-udp aus
-    etc-anlage/pjsip.conf (Port 5080)."""
+def pjsip(d: Daten, host_ip: str, medien_ip: str | None = None) -> str:
+    """Leitungen nach draußen. kennwort ist hier Klartext oder None. UDP und TCP gehen über Kamailio (transport-leitung,
+    Port 5082 nur im Docker-Netz; Kamailio nimmt sie auf HOST_IP:5080 an), TLS baut Asterisk selbst auf
+    (transport-tls). Leitungen am Standort mit Proxy gehen über transport-udp aus etc-anlage/pjsip.conf zu Kamailio.
+    medien_ip: Adresse im SDP der Leitungen über Kamailio (Standard host_ip; die Testanlage hat keine veröffentlichten
+    Ports und nimmt die Adresse von Asterisk)."""
     out = [KOPF]
-    # Leitungen am Standort mit Proxy gehen immer über transport-udp (zu Kamailio), brauchen also keinen eigenen
-    for t in sorted({l["transport"] for l in d.leitungen if not am_proxy(d, l)} - {"udp"}):
-        # nur für Verbindungen, die Asterisk selbst aufbaut, die Ports sind nicht veröffentlicht
+    erz = [l for l in d.leitungen if erzeugt(d, l)]
+    if any(ueber_kamailio(d, l) for l in erz):
+        # Ohne local_net gilt jedes Ziel als draußen: Via und Contact nennen HOST_IP:5080 (Kamailios Socket für die
+        # Leitungen), das SDP die Adresse der veröffentlichten RTP-Ports
         out.append(_abschnitt(
-            f"transport-{t}", type="transport", protocol=t, bind="0.0.0.0:5080" if t == "tcp" else "0.0.0.0:5081",
+            "transport-leitung", type="transport", protocol="udp", bind="0.0.0.0:5082",
+            external_media_address=medien_ip or host_ip, external_signaling_address=host_ip, external_signaling_port=5080))
+    if any(l["transport"] == "tls" and not am_proxy(d, l) for l in erz):
+        # nur für Verbindungen, die Asterisk selbst aufbaut, der Port ist nicht veröffentlicht
+        out.append(_abschnitt(
+            "transport-tls", type="transport", protocol="tls", bind="0.0.0.0:5081",
             external_media_address=host_ip, external_signaling_address=host_ip,
-            **({"method": "tlsv1_2", "verify_server": "yes", "ca_list_path": "/etc/ssl/certs"} if t == "tls" else {})))
-    for l in d.leitungen:
-        if not erzeugt(d, l):
-            continue
+            method="tlsv1_2", verify_server="yes", ca_list_path="/etc/ssl/certs"))
+    for l in erz:
         n, transport = f"leitung-{l['id']}", f"transport-{l['transport']}"
         # Am Standort mit Proxy geht alles über Kamailio (Port 5064, wie die Geräte); cme-st/cme-ln sagen ihm, wohin
         proxy = f"sip:{host_ip}:5064;lr;cme-st={l['standort']};cme-ln={l['id']}" if am_proxy(d, l) else None
         if proxy:         # Asterisk -> Kamailio immer UDP (Port 5064); ins LAN geht der Proxy nach server_uri (transport=...)
             transport = "transport-udp"
+        elif ueber_kamailio(d, l):
+            # Kamailio schickt nach HOST_IP:5080 hinaus. cme-tp: Asterisk lässt beim INVITE die Parameter des
+            # AOR-Contacts weg (auch transport=tcp), Kamailio erführe den Transport sonst nur bei der Anmeldung
+            proxy = f"sip:{host_ip}:5064;lr;cme-ln={l['id']}" + (";cme-tp=tcp" if l["transport"] == "tcp" else "")
+            transport = "transport-leitung"
         auth = n if l["kennwort"] and l["benutzer"] else None
         konto = quote(l["benutzer"], safe="")
         param = "" if l["transport"] == "udp" else f";transport={l['transport']}"
@@ -331,13 +369,16 @@ def pjsip(d: Daten, host_ip: str) -> str:
             trust_id_inbound="yes", send_connected_line="no", allow_transfer="no", allow_overlap="no",
             media_encryption="sdes" if l["transport"] == "tls" else None,
             direct_media="no", rtp_symmetric="yes", force_rport="yes", rewrite_contact="yes", dtmf_mode="rfc4733", language="de",
-            # am Proxy darf nur Kamailio (sendet von HOST_IP, wie der Endpunkt kamailio) die Leitung ansprechen: Wer das
-            # line-Kürzel kennt und Port 5080 erreicht, kommt sonst als Leitung in deren Kontext
+            # über Kamailio darf nur Kamailio (sendet von HOST_IP, wie der Endpunkt kamailio) die Leitung ansprechen: Wer
+            # das line-Kürzel kennt und Asterisk erreicht, kommt sonst als Leitung in deren Kontext
             deny="0.0.0.0/0.0.0.0" if proxy else None, permit=f"{host_ip}/255.255.255.255" if proxy else None))
         # Nachfragen (OPTIONS) nur ohne Anmeldung: Manche Provider antworten nicht, die Leitung gälte dann als tot
         out.append(_abschnitt(n, type="aor", contact=server, qualify_frequency=None if l["anmelden"] else 60))
-        if not proxy:     # am Proxy kommt alles von Kamailio und wird am line-Parameter erkannt, nicht an der Adresse
+        if not proxy:     # TLS: an der Adresse erkannt
             out.append(_abschnitt(n, type="identify", endpoint=n, match=l["host"]))
+        elif not l["anmelden"] and not am_proxy(d, l):
+            # ohne Anmeldung kein line-Parameter: Kamailio nennt die Leitung (nur bei Anfragen von ihren Adressen)
+            out.append(_abschnitt(n, type="identify", endpoint=n, match_header=f"X-CME-Amt-Leitung: {l['id']}"))
         if auth:
             out.append(_abschnitt(n, type="auth", auth_type="userpass", username=l["benutzer"], password=l["kennwort"]))
         if l["anmelden"]:
