@@ -832,6 +832,16 @@ r = st_lauf("--standort", SS_TCP=tcp_st, SS_UDP=udp_st, DOCKER_PS="0123456789ab"
             KOPPELN_ANTWORTEN=antworten("st4", f"403 {falsch}"))
 check(r.returncode != 0 and "UDP 51820" in r.stdout + r.stderr, "--standort: kein Abruf → Abbruch")
 
+# Code mit „-“ bzw. „--“ vorn (token_urlsafe) gilt als Code, nicht als Option
+for minus_code in ("--abcdefghijklmnopqrst", "-abcdefghijklmnopqrstu"):
+    r = st_lauf("--standort", minus_code, "--zentrale", ZENTRALE, KOPPELN_ANTWORTEN=antworten("st-minus", f"403 {falsch}"),
+                CME_ZIEL=TMP / f"standort-minus{len(minus_code)}")
+    aus = r.stdout + r.stderr
+    koerper_m = (TMP / "st-koerper").read_text().strip()
+    check(r.returncode != 0 and "Code falsch" in aus and "Unbekanntes Argument" not in aus and "erst koppeln" not in aus
+          and json.loads(koerper_m.splitlines()[0])["code"] == minus_code and minus_code not in aus,
+          f"--standort {minus_code[:2]}…: als Code an die Zentrale geschickt ({aus[-200:]})")
+
 # Kopplung abgelehnt: nichts installiert
 r = st_lauf("--standort", CODE, "--zentrale", ZENTRALE, KOPPELN_ANTWORTEN=antworten("st5", f"403 {falsch}"),
             CME_ZIEL=TMP / "standort-403")

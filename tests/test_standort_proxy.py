@@ -200,6 +200,17 @@ check(len(code1) == 22 and bis == T0 + 1800 == T0 + standort_proxy.KOPPLUNG_GUEL
 alles = " ".join(str(v) for r in conn.execute("SELECT * FROM standort") for v in tuple(r))
 check(code1 not in alles, "Code nirgends im Klartext in der Tabelle")
 code2, _ = standort_proxy.kopplung_erzeugen(conn, 1, T0 + 10)
+_echt = standort_proxy.secrets.token_urlsafe
+_folge = iter(["--abcdefghijklmnopqrst", "-abcdefghijklmnopqrstu"])
+standort_proxy.secrets.token_urlsafe = lambda n: next(_folge, None) or _echt(n)
+try:
+    code_minus, _ = standort_proxy.kopplung_erzeugen(conn, 1, T0 + 10)
+finally:
+    standort_proxy.secrets.token_urlsafe = _echt
+check(not code_minus.startswith("-") and len(code_minus) == 22, f"Code nie mit „-“ vorn, neu gezogen ({code_minus!r})")
+check(all(not standort_proxy.kopplung_erzeugen(conn, 1, T0 + 10)[0].startswith("-") for _ in range(300)),
+      "300 Codes, keiner mit „-“ vorn")
+code2, _ = standort_proxy.kopplung_erzeugen(conn, 1, T0 + 10)
 check(code2 != code1, "zweiter Code ist ein anderer")
 try:
     standort_proxy.koppeln(conn, code1, schluessel(11), T0 + 20)

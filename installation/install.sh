@@ -881,7 +881,8 @@ standort_main() {
         case "$1" in
             --standort)
                 shift
-                if [ $# -gt 0 ] && [[ $1 != --* ]]; then code=$1; hat_code=1; shift; fi ;;
+                # Das nächste Wort ist der Code, auch mit „-“ vorn (token_urlsafe); fehlt er, folgt --zentrale
+                if [ $# -gt 0 ] && [ "$1" != --zentrale ]; then code=$1; hat_code=1; shift; fi ;;
             --zentrale)
                 [ $# -ge 2 ] || fehler "--zentrale braucht die Adresse der Zentrale (https://…)."
                 zentrale=$2; shift 2 ;;

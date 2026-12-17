@@ -133,7 +133,10 @@ class KopplungUngueltig(Exception):
 
 def kopplung_erzeugen(conn, standort_id: int, jetzt: float) -> tuple[str, float]:
     """Neuen Code für den Standort (ersetzt einen offenen); nur sein sha256 bleibt in der Datenbank"""
-    code, bis = secrets.token_urlsafe(16), jetzt + KOPPLUNG_GUELTIG
+    bis = jetzt + KOPPLUNG_GUELTIG
+    code = secrets.token_urlsafe(16)
+    while code.startswith("-"):              # kein Code mit „-“ vorn: install.sh hielte ihn sonst für eine Option
+        code = secrets.token_urlsafe(16)
     if conn.execute("UPDATE standort SET kopplung_hash = ?, kopplung_bis = ? WHERE id = ?",
                     (_hash(code), bis, standort_id)).rowcount == 0:
         raise KeyError(f"Den Standort {standort_id} gibt es nicht.")
