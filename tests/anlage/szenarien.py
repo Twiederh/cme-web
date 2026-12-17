@@ -3919,6 +3919,51 @@ def p17_leitung_vom_falschen_standort(lab):
     return f"ok, {antwort}"
 
 
+@scenario
+def a18_leitung_am_standort_nur_von_kamailio(lab):
+    """Fremdes Gerät (Weiterleitung `fremd`, eigene Adresse) schickt ein INVITE direkt an Asterisk (HOST_IP:5080) mit dem
+    line-Kürzel der Fritz!Box-Leitung am Standort: Asterisk erkennt die Leitung, lehnt aber nach der acl ab (403 oder
+    401), kein Kanal der Leitung, nichts bei der Attrappe, keine Antwort mit Ton. Gegenprobe: echter Anruf der Fritz!Box
+    über Kamailio klingelt weiter (P5, P7, P15 laufen danach grün)"""
+    leitungen_anlegen()
+    lid = fritz_leitung()
+    warten(lambda: zustand(lid) == "angemeldet", f"Fritz!Box-Leitung: {zustand(lid)}", 60)
+    aor = "Action: Command\r\nCommand: pjsip show aor fritz1"
+    warten(lambda: line_kuerzel(fritz(aor)), "Attrappe kennt kein line-Kürzel", 130)
+    k = line_kuerzel(fritz(aor))
+    s1 = lab.phone("LABs1")
+    vorher = len(fritz_gesehen())
+    nummer, kennwort = DEVICES["LABc"]
+    p = Phone("LABc", nummer, kennwort, (FREMD, 5099), DOMAIN, HOST_IP, 0, 0x55)     # fremde Adresse, an Kamailio vorbei
+    stati = []
+    try:
+        for ziel in (einr.FRITZ_NR, "0301234567"):
+            d = p.call(f"{ziel}@{HOST_IP}:5080;line={k}")
+            ende = time.time() + 8
+            while d.state not in ("ended", "up") and time.time() < ende:
+                check(not leitungskanal(lid), f"{ziel}: Kanal der Leitung {lid}")
+                time.sleep(0.2)
+            if d.state == "up":
+                d.hangup()
+            check(d.state == "ended" and d.status in (401, 403), f"{ziel}: Status {d.status} ({d.antwort}) statt 401/403")
+            stati.append(d.status)
+    finally:
+        p.running = False
+        p.sock.close()
+    check(not s1.wait_incoming(1), "LABs1 klingelt beim direkten Anruf")
+    check(len(fritz_gesehen()) == vorher, "direkter Anruf kam bei der Attrappe an")
+    # Gegenprobe: Anruf der Fritz!Box über Kamailio klingelt
+    fritz("Action: Originate\r\nChannel: PJSIP/fritz1@fritz1\r\nApplication: Echo\r\nAsync: true\r\n"
+          "Timeout: 20000\r\nCallerID: <01701234567>")
+    r = s1.wait_incoming(10)
+    check(r, "Anruf der Fritz!Box über Kamailio klingelt nicht an 41")
+    check(leitungskanal(lid), f"kein Kanal der Leitung {lid}")
+    r.answer()
+    echo(r, "Fritz!Box herein: ")
+    r.hangup()
+    return f"ok, direkt {stati}"
+
+
 def los_sh(befehl: str, datei: str, sekunden: float = 60) -> str:
     """Befehl an los.sh, das nach getaner Arbeit datei im Volume von standort-wg ablegt; Ergebnis: ihr Inhalt"""
     pfad = STANDORT_WG / datei

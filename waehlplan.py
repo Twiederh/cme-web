@@ -330,7 +330,10 @@ def pjsip(d: Daten, host_ip: str) -> str:
             send_pai="yes" if l["absender"] == "pai" else None,
             trust_id_inbound="yes", send_connected_line="no", allow_transfer="no", allow_overlap="no",
             media_encryption="sdes" if l["transport"] == "tls" else None,
-            direct_media="no", rtp_symmetric="yes", force_rport="yes", rewrite_contact="yes", dtmf_mode="rfc4733", language="de"))
+            direct_media="no", rtp_symmetric="yes", force_rport="yes", rewrite_contact="yes", dtmf_mode="rfc4733", language="de",
+            # am Proxy darf nur Kamailio (sendet von HOST_IP, wie der Endpunkt kamailio) die Leitung ansprechen: Wer das
+            # line-Kürzel kennt und Port 5080 erreicht, kommt sonst als Leitung in deren Kontext
+            deny="0.0.0.0/0.0.0.0" if proxy else None, permit=f"{host_ip}/255.255.255.255" if proxy else None))
         # Nachfragen (OPTIONS) nur ohne Anmeldung: Manche Provider antworten nicht, die Leitung gälte dann als tot
         out.append(_abschnitt(n, type="aor", contact=server, qualify_frequency=None if l["anmelden"] else 60))
         if not proxy:     # am Proxy kommt alles von Kamailio und wird am line-Parameter erkannt, nicht an der Adresse

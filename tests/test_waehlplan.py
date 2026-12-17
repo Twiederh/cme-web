@@ -217,6 +217,9 @@ check(("leitung-2", "identify") not in x, "am Proxy keine Erkennung an der Adres
 check(x[("leitung-2", "registration")]["line"] == "yes", "am Proxy Zuordnung über line")
 check(not any(n in ("leitung-3", "leitung-4") for n, _ in x), "TLS und ohne Anmeldung am Proxy: nicht erzeugt")
 check("outbound_proxy" not in x[("leitung-1", "endpoint")] and ("leitung-1", "identify") in x, "Standort ohne Proxy: unverändert")
+check(x[("leitung-2", "endpoint")].get("deny") == "0.0.0.0/0.0.0.0" and x[("leitung-2", "endpoint")].get("permit") == f"{HOST}/255.255.255.255",
+      "Leitung am Proxy: nur Kamailio (HOST_IP) darf zum Endpunkt")
+check(all("deny" not in v and "permit" not in v for (n, t), v in x.items() if n == "leitung-1"), "Leitung ohne Proxy: keine acl")
 ohne = [{**o, "proxy": 0} for o in ORTE]
 nur_eine = [leitung(1), leitung(2, standort=2)]
 check(pjsip(Daten(ohne, [], [], [], nur_eine), HOST) == pjsip(Daten([], [], [], [], nur_eine), HOST),
