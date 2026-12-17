@@ -17,7 +17,7 @@ RUN apt-get update \
 COPY requirements.txt .
 RUN pip install -r requirements.txt \
  && useradd --system --uid 10001 --create-home cme \
- && mkdir -p /data/push /data/traefik && chown cme /data/push /data/traefik
+ && mkdir -p /data/push /data/traefik /cisco/gesehen && chown -R cme /data/push /data/traefik /cisco
 
 # Spracherkennung (sprache_dienst.py, Ansagemenüs): kleines deutsches Vosk-Modell (Apache 2.0, 16 kHz, ~45 MB),
 # beim Bau geladen und gegen die SHA-256 geprüft. Zur Laufzeit braucht der Dienst kein Internet.

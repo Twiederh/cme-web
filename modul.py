@@ -41,6 +41,7 @@ MODULE: dict[str, dict] = {
     "sprache": _modul("Spracherkennung", True, 300, 150),
     "aufzeichnung": _modul("Aufzeichnung", True, 100, 0, "etwa 0,5 MB je Gesprächsminute"),
     "abschrift": _modul("Abschrift", True, 1500, 3000, "2 Prozessorkerne"),
+    "cisco": _modul("Cisco-Telefone", True, 50, 50, "TFTP/HTTP für Cisco-Telefone im LAN (Ports 69, 6970)"),
 }
 INTERN = tuple(k for k, m in MODULE.items() if not m["container"])
 CONTAINER = tuple(k for k, m in MODULE.items() if m["container"])

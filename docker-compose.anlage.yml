@@ -47,6 +47,7 @@ services:
       - spool:/data/voicemail
       - aufnahmen:/data/aufnahme
       - recordings:/data/recordings
+      - cisco:/cisco                        # Telefondateien (cme-web schreibt, Dienst cisco liefert)
     networks:
       - anlage
     depends_on:
@@ -191,6 +192,35 @@ services:
     depends_on:
       - anlage-web   # erst cme-web: es füllt das leere Volume softphone (Besitzer uid 10001)
 
+  # Modul „cisco“: TFTP (69) und HTTP (6970) für Cisco-Telefone im LAN (cisco_dienst.py), lauscht nur auf HOST_IP und
+  # antwortet nur Absendern aus privaten Netzen. Root nur für Port 69 (cap_drop ALL, nur NET_BIND_SERVICE), Dateien nur lesbar;
+  # beschreibbar ist allein der Unterordner gesehen (Meldungen über unbekannte Telefone, liest cme-web).
+  cisco:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-web:${IMAGE_TAG:-latest}
+    container_name: anlage-cisco
+    command: ["python3", "cisco_dienst.py"]
+    user: "0"
+    network_mode: host
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    healthcheck:
+      disable: true                        # der HEALTHCHECK des Images prüft cme-web (Port 8080)
+    cpu_shares: 512
+    restart: unless-stopped
+    environment:
+      HOST_IP: ${HOST_IP:-}
+      CISCO_DIR: /cisco
+      TZ: Europe/Berlin
+    volumes:
+      - cisco:/cisco:ro
+      - type: volume
+        source: cisco
+        target: /cisco/gesehen
+        volume:
+          subpath: gesehen
+    depends_on:
+      - anlage-web   # erst cme-web: es legt das Volume cisco samt gesehen/ an
+
 networks:
   anlage:
     ipam:
@@ -206,3 +236,4 @@ volumes:
   kamailio:
   aufnahmen:
   recordings:
+  cisco:

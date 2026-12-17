@@ -171,8 +171,8 @@ def compose(w, *args):
 
 # --- feste Listen ---
 check(agent.DIENSTE == ("web", "asterisk", "kamailio", "rtpengine", "relay", "wg", "sprache", "recorder", "whisper",
-                        "traefik", "agent"), "DIENSTE")
-check(agent.MODULE == {"sprache": "sprache", "aufzeichnung": "recorder", "abschrift": "whisper"}, "MODULE")
+                        "cisco", "traefik", "agent"), "DIENSTE")
+check(agent.MODULE == {"sprache": "sprache", "aufzeichnung": "recorder", "abschrift": "whisper", "cisco": "cisco"}, "MODULE")
 check(agent.UMGEBUNG_ERLAUBT == ("SIP_DOMAIN", "CME_PUBLIC_URL", "SMTP_HOST", "SMTP_PORT", "SMTP_USER",
                                  "SMTP_PASSWORD", "SMTP_FROM", "WHISPER_URL", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN",
                                  "VERWALTUNG_NETZE", "HOST_IP", "WEB_PORT", "SIP_PUBLIC_IP", "PUSH_ZENTRALE_URL",
