@@ -134,6 +134,17 @@ Diensten und Sprachen.
   Anmeldung (kein gemeinsamer Anmeldename wie bei den Leitungen des 8845). Holt per TFTP (nicht HTTP 6970),
   `CTLSEP…tlv` fehlt ohne Folgen, `SIP_Germany/g3-tones.xml` fehlt (Töne vermutlich Standard). Beide Ports angemeldet
   über UDP 5062 (`LABata1` 22, `LABata2` 23), Nachrichtenanzeige geschickt. Gespräche noch nicht geprüft.
+- ATA192, Gespräche (17.12.), nach Umstecken an 192.168.1.81:
+  - Ohne Wählplan schickt der ATA das INVITE nach der ersten Ziffer (`sip:2@…`) und will den Rest per KPML
+    nachliefern (CME kann das, die Anlage nicht: 404, Besetztton). Abhilfe: `dialplan.xml` (`2.`, `3.`, `110`, `112`
+    sofort, sonst 3 s) und `<kpml>0</kpml>`. Erst nach vollständigem Neustart (Leitungen wieder da) abheben.
+  - ATA → 21: Ton in beide Richtungen.
+  - 8845 → 22: Ton nur einseitig. Der ATA sagt PCMU zu (seine Liste `0 2 8 18`), sendet aber den ersten Codec aus
+    dem Angebot, den er kann (Angebot der Anlage `9 8 0` → PCMA). `preferredCodec` in der Datei und „Preferred Codec“
+    in seiner Weboberfläche ändern daran nichts. Abhilfe: Asterisk bietet den Geräten `g722,ulaw,alaw` an
+    (`asterisk/etc-anlage/pjsip.conf`); danach Ton in beide Richtungen.
+  - `*43` kommt als `INVITE sip:x-cisco-serviceuri-abbrdial-43@…` (Cisco-Kurzwahl) → 404. Offen: Kamailio übersetzt
+    `x-cisco-serviceuri-abbrdial-<Ziffern>` von Tischtelefonen zurück in `*<Ziffern>`.
 - 6901: Datei liegt bereit (`LAB6901`, 23, Shared Line mit ATA-Port 2). Ohne Display nur per DHCP-Option 150 umzustellen,
   noch nicht gemacht.
 - Testaufbau: Der Prüfstand läuft auf dem Rechner der Testanlage nur als TFTP/HTTP-Server (`~/cisco`, als root wegen
