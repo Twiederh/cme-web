@@ -68,7 +68,7 @@ async function api(path, opts = {}) {
 
 // ---------- Tab „Anlage“ ----------
 (() => {
-  let D = null, APPS = {}, offen = "";          // offen: welche Zeile ein Formular zeigt, z. B. "anschluss/21"
+  let D = null, APPS = {}, offen = "", kopie = null;   // offen: welche Zeile ein Formular zeigt, z. B. "anschluss/21"; kopie: Werte für „Leitung anlegen“ nach „Kopieren“
   const url = (art, key) => `/api/anlage/${art}/${encodeURIComponent(key)}`;
   const geraetUrl = (name, was = "") => `/api/phoneapp/mobiles/${encodeURIComponent(name)}${was}`;
   const zeit = (t) => new Date(t * 1000).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
@@ -197,6 +197,7 @@ async function api(path, opts = {}) {
 
   const knoepfe = (art, key) => `<div class="actions">
       <button class="small" data-act="auf" data-id="${art}/${esc(key)}">${offen === `${art}/${key}` ? "Schließen" : "Bearbeiten"}</button>
+      ${art === "leitung" ? `<button class="small" data-act="kopie" data-key="${esc(key)}" title="Neue Leitung mit denselben Einstellungen, ohne Benutzername und Kennwort">Kopieren</button>` : ""}
       <button class="small danger" data-act="weg" data-art="${art}" data-key="${esc(key)}">Löschen</button></div>`;
   const neu = (art, text, form) => `<div class="body" style="border-top:1px solid var(--line)">${offen === `${art}/neu`
       ? form() + `<button class="small" data-act="auf" data-id="${art}/neu" style="margin-top:8px">Abbrechen</button>`
@@ -240,7 +241,7 @@ async function api(path, opts = {}) {
         <td>${zustandLeitung(l)}</td><td>${Math.ceil(l.verbraucht / 60)} von ${esc(l.minuten)} min</td><td>${knoepfe("leitung", l.id)}</td></tr>
         ${offen === `leitung/${l.id}` ? `<tr><td colspan="6">${formLeitung(l)}</td></tr>` : ""}`).join("")
         || `<tr><td colspan="6" class="empty">Noch keine Leitung.</td></tr>`}</tbody></table>
-      ${neu("leitung", "Leitung anlegen", formLeitung)}`;
+      ${neu("leitung", "Leitung anlegen", () => kopie ? formLeitung(null, kopie) : formLeitung())}`;
     renderMenues();
     renderKonferenzen();
     $("#rufnummer-card").innerHTML = `<h2>Rufnummern <span class="count">(${D.rufnummern.length})</span></h2>
@@ -380,7 +381,17 @@ async function api(path, opts = {}) {
     const b = e.target.closest("button[data-act]");
     if (!b) return;
     const { act, name, art, key } = b.dataset;
-    if (act === "auf") { offen = offen === b.dataset.id ? "" : b.dataset.id; return render(); }
+    if (act === "auf") { offen = offen === b.dataset.id ? "" : b.dataset.id; kopie = null; return render(); }
+    if (act === "kopie") {       // neue Leitung mit den Einstellungen dieser, z. B. weiteres Konto beim selben Provider
+      const l = D.leitungen.find(x => String(x.id) === b.dataset.key);
+      kopie = { ...l, name: `${l.name} (Kopie)`, benutzer: "", offen: true };
+      offen = "leitung/neu";
+      render();
+      const f = $('#leitung-card form[data-key="neu"]');
+      f.scrollIntoView({ block: "center" });
+      f.elements.benutzer.focus();
+      return;
+    }
     if (act === "menue-hoeren") { MenueEditor.abspielen(`/api/anlage/menue/${b.dataset.id}/ansage?t=${Date.now()}`).catch(() => alert("Abspielen nicht möglich.")); return; }
     let r = { ok: true };
     b.disabled = true;
@@ -451,6 +462,7 @@ async function api(path, opts = {}) {
     btn.disabled = false;
     if (!r.ok) { showMsg(f.querySelector(".msg"), false, r.error || "Fehler"); return; }
     offen = "";
+    kopie = null;
     const gname = v("name"), gart = v("art");
     await load();
     if (art === "geraet") await (gart === "telefon" ? zugang(gname) : qr(gname));
