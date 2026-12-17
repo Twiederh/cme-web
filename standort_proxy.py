@@ -368,6 +368,14 @@ def register(app, an) -> None:
                     {"Retry-After": str(sperre.rest(ip, jetzt))})
         return None
 
+    def klartext(ip: str):
+        """Code und Token nie im Klartext über das Internet: öffentliche Anfragen nur über HTTPS (wie /auth/local);
+        im LAN (Testanlage, Zentrale ohne Traefik) auch über HTTP"""
+        import zugriff
+        if zugriff.oeffentlich(ip) and request.scheme != "https":
+            return jsonify(ok=False, error=zugriff.NUR_HTTPS), 403
+        return None
+
     @app.post("/api/anlage/standort/<int:sid>/kopplung")
     def kopplung_neu(sid):
         b = request.get_json(force=True, silent=True)
@@ -407,6 +415,8 @@ def register(app, an) -> None:
     def standort_koppeln():
         import auth
         ip = auth.client_ip(request)
+        if (antwort := klartext(ip)) is not None:
+            return antwort
         if (antwort := gesperrt(ip)) is not None:
             return antwort
         b = request.get_json(force=True, silent=True)
@@ -431,6 +441,8 @@ def register(app, an) -> None:
     def standort_daten():
         import auth
         ip = auth.client_ip(request)
+        if (antwort := klartext(ip)) is not None:
+            return antwort
         if (antwort := gesperrt(ip)) is not None:
             return antwort
         kopf = request.headers.get("Authorization", "")

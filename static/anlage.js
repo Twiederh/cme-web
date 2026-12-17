@@ -71,7 +71,7 @@ async function api(path, opts = {}) {
   let D = null, APPS = {}, offen = "", kopie = null;   // offen: welche Zeile ein Formular zeigt, z. B. "anschluss/21"; kopie: Werte für „Leitung anlegen“ nach „Kopieren“
   // Standort-Proxy: Zustand je Standort (alle 30 s), frisch erzeugte Kopplungen (der Befehl wird nur einmal herausgegeben) und Agent-Auftrag
   let AGENT = false, ZUSTAND = {}, ZUSTAND_UM = 0, AUFTRAG = null;
-  const KOPPLUNG = {}, PMELDUNG = {};       // Standort-ID → {befehl, bis} bzw. {ok, text}
+  const KOPPLUNG = {}, PMELDUNG = {};       // Standort-ID → {befehl, bis, seit} bzw. {ok, text}
   const uhrzeit = (t) => new Date(t * 1000).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
   const tunnelBadge = (z) => !z || z.tunnel === "unbekannt" ? badge("", "Tunnel unbekannt")
     : z.tunnel === "ok" ? badge("ok", "Tunnel steht")
@@ -92,7 +92,7 @@ async function api(path, opts = {}) {
     if (offenBis) {
       return `<div class="muted">Code gültig bis ${uhrzeit(offenBis)}</div>
         ${k ? `<div class="geraet"><input class="mono" readonly value="${esc(k.befehl)}" style="flex:1;min-width:260px" onclick="this.select()"><button class="small" data-proxy="kopieren" data-id="${sid}">Kopieren</button></div>
-          <div class="hint">Auf dem Rechner am Standort als root ausführen. An der Zentrale muss UDP 51820 von außen erreichbar sein (Portweiterleitung).</div>` : ""}
+          <div class="hint">Auf dem Rechner am Standort als root ausführen. Der Code gilt einmal; nach dem Koppeln ist er wertlos, auch wenn er im Verlauf der Shell steht. An der Zentrale muss UDP 51820 von außen erreichbar sein (Portweiterleitung).</div>` : ""}
         ${knopf("verwerfen", "Verwerfen")}${meld}${auf}`;
     }
     return (AGENT ? knopf("koppeln", "Proxy koppeln") : '<span class="muted">–</span>') + meld + auf;
@@ -140,7 +140,7 @@ async function api(path, opts = {}) {
       j = await api(basis + "/kopplung", { method: "POST", body: JSON.stringify({ bestaetigt: true }) });
     }
     if (!j.ok) { PMELDUNG[sid] = { ok: false, text: j.error || "Fehler" }; return render(); }
-    KOPPLUNG[sid] = { befehl: j.befehl, bis: j.gueltig_bis };
+    KOPPLUNG[sid] = { befehl: j.befehl, bis: j.gueltig_bis, seit: Date.now() };
     await load();           // holt kopplung_bis vom Server, erst dann zeigt die Karte den Befehl
     if (j.auftrag) return auftragVerfolgen(j.auftrag, sid);
   }
@@ -427,10 +427,12 @@ async function api(path, opts = {}) {
   }
 
   async function load() {
+    const beginn = Date.now();
     const [j, sl] = await Promise.all([api("/api/anlage"), api("/api/sharedline")]);
     if (!j.ok) { hinweis(j.error || "Fehler beim Laden"); return; }
     D = j;
     for (const sid of Object.keys(KOPPLUNG)) {      // gemerkte Befehle nur, solange der Server den Code noch als offen meldet (benutzt, verworfen, abgelaufen, entkoppelt, gelöscht)
+      if (KOPPLUNG[sid].seit >= beginn) continue;   // Stand von vor dem Erzeugen (Takt lief schon): kennt den Code noch nicht
       const st = D.standorte.find(x => String(x.id) === sid);
       if (!st || st.proxy || !(st.kopplung_bis && st.kopplung_bis * 1000 > Date.now())) delete KOPPLUNG[sid];
     }

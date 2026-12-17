@@ -351,13 +351,29 @@ check(c.delete(f"/api/anlage/standort/{s2}/kopplung").status_code == 200
       and conn.execute("SELECT kopplung_hash FROM standort WHERE id = ?", (s2,)).fetchone()[0] is None, "DELETE …/kopplung verwirft")
 
 # --- öffentlicher Endpunkt ---
-def koppeln(code, wg_pub, ip="203.0.113.5"):
-    k = app.test_client()
-    k.environ_base["REMOTE_ADDR"] = ip
-    return k.post("/client/v1/standort/koppeln", json={"code": code, "wg_pub": wg_pub})
+class aussen:
+    """Client von einer öffentlichen Adresse, über HTTPS (Traefik) oder nicht"""
+    def __init__(self, ip, https=True):
+        self.k = app.test_client()
+        self.k.environ_base["REMOTE_ADDR"] = ip
+        self.basis = "https://localhost" if https else "http://localhost"
+
+    def get(self, pfad, **w):
+        return self.k.get(pfad, base_url=self.basis, **w)
+
+    def post(self, pfad, **w):
+        return self.k.post(pfad, base_url=self.basis, **w)
+
+
+def koppeln(code, wg_pub, ip="203.0.113.5", https=True):
+    return aussen(ip, https).post("/client/v1/standort/koppeln", json={"code": code, "wg_pub": wg_pub})
 
 
 code_ui = kopplung(s2).get_json()["code"]
+r = koppeln(code_ui, schluessel(21), https=False)
+check(r.status_code == 403 and r.get_json()["error"] == "Von außen nur über HTTPS (Port 443).", "Kopplung von außen über HTTP: 403")
+r = aussen("203.0.113.5", https=False).get("/client/v1/standort/daten", headers={"Authorization": "Bearer x"})
+check(r.status_code == 403 and r.get_json()["error"] == "Von außen nur über HTTPS (Port 443).", "Abruf von außen über HTTP: 403")
 r = koppeln("falsch-falsch-falsch12", schluessel(21))
 check(r.status_code == 403 and r.get_json()["error"] == "Code falsch, abgelaufen oder schon benutzt.", "falscher Code: 403")
 check(koppeln(code_ui, "abc").status_code == 400, "schlechter Schlüssel: 400")
@@ -386,8 +402,7 @@ check(stati == [403] * 11, f"elf falsche Codes: 403 {stati}")
 uhr[0] = T0 + 12
 r = koppeln(code_ok, schluessel(30), ip="198.51.100.7")
 check(r.status_code == 429 and int(r.headers["Retry-After"]) > 0, f"zwölfte Anfrage: 429 auch mit gültigem Code {r.status_code}")
-k = app.test_client()
-k.environ_base["REMOTE_ADDR"] = "198.51.100.7"
+k = aussen("198.51.100.7")
 check(k.get("/client/v1/standort/daten", headers={"Authorization": f"Bearer {tok}"}).status_code == 429, "Abruf von gesperrter Adresse: 429")
 uhr[0] = T0 + 10 + 301
 check(koppeln("noch-falsch-0000000000", schluessel(30), ip="198.51.100.7").status_code == 403, "nach 301 s: wieder 403")
@@ -395,8 +410,7 @@ check(koppeln(code_ok, schluessel(30), ip="198.51.100.7").status_code == 200, "n
 standort_proxy.entkoppeln(conn, 1)
 # falsche Token beim Abruf zählen auch
 for i in range(11):
-    k2 = app.test_client()
-    k2.environ_base["REMOTE_ADDR"] = "198.51.100.9"
+    k2 = aussen("198.51.100.9")
     k2.get("/client/v1/standort/daten", headers={"Authorization": f"Bearer falsch{i}"})
 check(k2.get("/client/v1/standort/daten", headers={"Authorization": f"Bearer {tok}"}).status_code == 429, "elf falsche Token: Abruf 429")
 

@@ -146,7 +146,7 @@ unverändert), ebenso `/client/v1/info`.
     Speichern). Steht eine Adresse in `lip` und `lr`, gewinnt `lip`.
   - cme-web löst Hosts der Leitungen ohne Anmeldung bei jedem Speichern synchron auf; bei gestörtem DNS hängt die
     Antwort der API für die Dauer des Resolver-Zeitlimits.
-  - `LEITUNG_REG` liest die Dauer nur aus dem ersten Contact der 200 (letztes `expires=` darin).
+  - ~~`LEITUNG_REG` liest die Dauer nur aus dem ersten Contact der 200~~ – behoben nach der Schlussprüfung (I1, A22).
 
 ## Tests
 
@@ -203,13 +203,64 @@ Abschluss (17.12., Stand nach d0ca268):
   429 drosselt (Pause bis 300 s); ebenso gilt der Abruf dann in der Statusseite als ungesund.
 - WARN/BAD und die Mail hängen am Gedächtnis der Wache: Nach einem Neustart von cme-web während eines langen
   Ausfalls zeigt die Statusseite 10 min WARN statt BAD, und es geht eine zweite Mail für denselben Ausfall hinaus.
-- Karte: Ein laufendes Auffrischen kann den eben ausgegebenen Befehl verwerfen (schmales Fenster), dann hilft nur
-  Verwerfen und neu koppeln. Ohne Agent fragt die Karte bei jedem Auffrischen `/api/umgebung` (404).
-- `wg.sh` setzt den Filter vor der Eigentumsprüfung: Trifft es auf ein fremdes `cme-wg` (Exit 1), gilt der Filter
-  trotzdem schon für dieses Interface.
+- Karte: Ohne Agent fragt die Karte bei jedem Auffrischen `/api/umgebung` (404). (Das Verwerfen des eben
+  ausgegebenen Befehls durch ein laufendes Auffrischen ist nach der Schlussprüfung behoben, M2.)
 - `RTP_PORTS` muss bei `wg` und rtpengine derselben Rolle gleich sein; heute setzt keine Compose-Datei der
   Installation den Wert.
 - **T3:** echte Geräte (Gigaset, Cisco) über den Tunnel, echte Fritz!Box im Notbetrieb (auch mit abgelaufener
   Anmeldung von Asterisk), echter Server mit Portweiterleitung UDP 51820, TCP zur Notrufleitung, Name statt IP für
   die Notrufleitung.
 - Eigenes Image `cme-wg`: bewusst nicht (Workflow-Änderung).
+
+## Nachbesserung nach der Schlussprüfung (17.12.)
+
+Befunde: `.superpowers/sdd/2026-12-17-standort-proxy-t2/final-review.md`.
+
+**Behoben**
+- **I1 – Ablaufzeit der Leitungsanmeldung aus dem eigenen Contact.** `onreply_route[LEITUNG_REG]` las nur die erste
+  Contact-Kopfzeile und darin gierig das letzte `expires=`. Nennt ein Anbieter in der 200 alle Bindungen des Kontos,
+  bekam Kamailio die Dauer einer fremden; bei mehr als 3000 s Gewährung verfiel `lr` vor dem Auffrischen (403, ohne
+  `line` sogar F2B gegen den Anbieter). Jetzt: alle Contacts (`$(hdr(Contact)[*])`), Treffer nur im Contact mit
+  `line=<Kürzel>` (`[^a-z0-9,]` nach dem Kürzel, `[^,]*` bis `expires=` bleibt im selben Contact), sonst Kopfzeile
+  `Expires` (nur > 0); Antwort auf eine Abmeldung (`Expires: 0`, ohne Contact) ändert nichts mehr (vorher setzte sie
+  `lr` noch einmal auf 3600 s). Neue Protokollzeile „Leitung <n> bei <Adresse> angemeldet für <s> s, gilt in
+  Kamailio <s> s“. Nur in `WITH_ASTERISK`, CME-Ausgabe unverändert (`test_kamailio_cfg`).
+  Ablauf **A22**: Registrar-Attrappe in `tests/anlage/fremd.py` (UDP 5096) antwortet mit erster Kopfzeile fremd
+  (60 s) und zweiter Kopfzeile eigene Bindung (4000 s) plus fremde (70 s). RED mit der alten Auswertung: „Leitung 2
+  bei 172.30.88.31 angemeldet für 60 s“; GREEN: „4000 s, gilt in Kamailio 4600 s“.
+- **M1** – `/client/v1/standort/koppeln` und `/daten` lehnen öffentliche Anfragen ohne HTTPS mit 403 „Von außen nur
+  über HTTPS (Port 443).“ ab (vor der Sperre, zählt nicht als Fehlschlag); aus dem LAN (Testanlage) weiter auch HTTP.
+  Kriterium `request.scheme` (über Traefik von ProxyFix gesetzt). Ein im Klartext geschickter Code bleibt gültig
+  (wird nicht verbrannt); dann in der Karte verwerfen.
+- **M2** – Karte: Befehl merkt sich den Zeitpunkt des Erzeugens; ein `load()`, das davor begann, löscht ihn nicht.
+- **M8** – Hinweis in der Karte: Der Code gilt einmal und ist nach dem Koppeln wertlos, auch im Verlauf der Shell.
+- **M9** – `wg.sh` prüft das Eigentum an `cme-wg` vor dem Filter; ein fremdes `cme-wg` bleibt ganz unberührt (Exit 1).
+- CLAUDE.md: DB-Version 8 (T1 7), Satz zu Port 5080 (Asterisk nur im Docker-Netz, Leitungen über Kamailio
+  `HOST_IP:5080` → Asterisk `transport-leitung` 5082), Zahl der Abläufe 140 (A22).
+
+**Offen (bewusst nicht in dieser Nachbesserung)**
+- M3: Sperre je Adresse sperrt Proxys hinter derselben NAT-Adresse bis 300 s aus (länger als `ABRUF_GESUND`); braucht
+  eine Entscheidung über getrenntes Zählen oder kürzere Pause.
+- M4: Zwei Leitungen ohne Anmeldung an derselben Adresse: die zuletzt geschriebene gewinnt, cme-web warnt noch nicht.
+- M5: TCP-Leitung über Kamailio weiter ungetestet (Amt-Attrappe spricht nur UDP); vor der ersten echten TCP-Leitung.
+- M6: Port 5080 ohne `pike` (wie vorher bei Asterisk), nur fail2ban.
+- M7: `lr` übersteht einen harten Absturz von Kamailio nur bis zum letzten `htable.store`.
+- M10: `STANDORT_HTTP_ERLAUBT` gilt nur genau mit `1` (gewollt, nur Testanlage); redundante Compose-Tests,
+  `i15_entkoppelt` hängt am Protokolltext, Telefone im I15 nicht abgemeldet, A18 nur indirekt geprüft – alles nur
+  Testkosmetik, nicht angefasst (Installationstest nicht neu gefahren). Die 20 s 403 nach neuer Leitung stehen schon
+  in CLAUDE.md und oben.
+
+**Hinweis für den Merge mit `main`**
+- CLAUDE.md des Branches ist älter als `main` (Abschnitte Chat intern und Cisco-Telefone fehlen hier): beim Merge
+  entsteht ein Konflikt in CLAUDE.md; die Abschnitte stehen nebeneinander und sind von Hand zusammenzuführen.
+- Zahl der Abläufe in „Bauen und Testen“: `main` 145, hier 140 (mit A22) → nach dem Merge neu zählen (der Ablauf-
+  Satz wurde in beiden Zweigen erweitert: Z1–Z7, S28/S29, C1–C4 aus `main`; A18–A22, P17–P19 von hier).
+- DB-Version: hier 8; hat `main` inzwischen eine Version 8 (z. B. aus einem anderen Branch), muss eine davon
+  umnummeriert werden (Stand 17.12.: `main` auf 7).
+
+**Tests der Nachbesserung**
+- `tests/run.sh`: 57/57 ok, rc 0 (`test_kamailio_cfg`: CME-Ausgabe unverändert; `test_standort_proxy` mit den neuen
+  Prüfungen „Kopplung/Abruf von außen über HTTP: 403“, die übrigen Aufrufe von außen jetzt über HTTPS).
+- `PROJEKT=anlagetest-t2 NETZ=172.30.88 STANDORT_NETZ=172.30.89 tests/anlage/los.sh A1 A16 A17 A18 A19 A20 A21 A22
+  P0 P1 P5 P17 P18 P19`: 14/14 ok, rc 0 (`kamailio -c` aller fünf Varianten ok), danach `--weg`.
+- Nicht neu gefahren: voller Lauf der Testanlage, `OHNE_EXT=1`/`OHNE_STANDORTE=1`, `tests/installation/los.sh`.

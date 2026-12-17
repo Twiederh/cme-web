@@ -164,6 +164,11 @@ beenden() {
 trap beenden INT TERM
 
 schluessel
+# Gehört cme-wg einem anderen Dienst, nichts daran ändern, auch nicht die Filter (anlegen prüft es noch einmal)
+if ip link show "$WG_IF" >/dev/null 2>&1 && ! unser_if && ! rest_ohne_schluessel; then
+  log "Abbruch: $WG_IF ist schon belegt (gehört nicht zu diesem Dienst)"
+  exit 1
+fi
 filter
 
 if [ "$ROLLE" = zentrale ]; then
