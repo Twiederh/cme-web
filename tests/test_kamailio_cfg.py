@@ -615,6 +615,13 @@ for gesetzt in ({"WITH_ASTERISK", "WITH_STANDORTE", "WITH_RAND"}, {"WITH_ASTERIS
     zl = r["route[ZU_LEITUNG]"]
     i_l = zl.index('if ($sht(standort=>$var(lk)) == $sht(standort=>rid)) {')
     assert zl[i_l + 1] == "t_set_fr(125000, 5000);" and i_l < len(zl) - 1 - zl[::-1].index("route(RELAY);")
+    # Folgeanfragen zum Rand (Leitung, Gegenstelle am Rand): alias im Contact löst der Rand auf, die Zentrale nicht
+    # (sonst ginge das BYE von Asterisk direkt an den Anbieter statt durch den Tunnel)
+    if "WITH_EXT" in gesetzt:
+        wd = r["route[WITHINDLG]"]
+        hq = "\n".join(wd)
+        i_a = wd.index("if ($sht(standort=>rand) == $null || $nh(d) != $sht(standort=>rand)) {")
+        assert wd[i_a + 1] == "handle_ruri_alias();" and wd[i_a + 2] == "}" and hq.count("handle_ruri_alias();") == 1
     # Zweig an eine App über den Rand: RTP/AVP, SRTP macht der Rand
     ba = "\n".join(r["branch_route[TO_APP]"])
     assert "$var(tph) == $sht(standort=>rand)" in ba

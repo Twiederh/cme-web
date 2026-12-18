@@ -360,7 +360,15 @@ route[WITHINDLG] {
 		}
 #!ifdef WITH_EXT
 		# Richtung Internet: Ziel aus dem alias-Parameter des Contacts (NAT beim Anrufer)
+#!ifdef WITH_RAND
+		# Nächster Hop ist der Rand-Proxy (Leitung oder Gegenstelle am Rand): den alias setzt und löst der Rand selbst
+		# auf; hier überschriebe er das Ziel aus der Route des Rands (BYE ginge am Tunnel vorbei direkt hinaus)
+		if ($sht(standort=>rand) == $null || $nh(d) != $sht(standort=>rand)) {
+			handle_ruri_alias();
+		}
+#!else
 		handle_ruri_alias();
+#!endif
 		if ($var(extsock) && nat_uac_test("18")) {
 			set_contact_alias();
 		}
