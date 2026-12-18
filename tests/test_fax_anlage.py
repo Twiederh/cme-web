@@ -185,4 +185,16 @@ w = waehlplan.extensions(modul.fuer_waehlplan(an.daten(), modul.aus(an.db)))
 check("fax-empfang" not in w and "8100" not in w, "Modul aus: keine Faxzeilen im Wählplan")
 check(c.put("/api/module/fax", json={"an": True}).status_code == 200 and "8100" in waehlplan.extensions(modul.fuer_waehlplan(an.daten(), modul.aus(an.db))),
       "Modul wieder an")
+
+# T.38 je Leitung: Asterisk muss UDPTL aus einem veröffentlichten Bereich nehmen (Standard 4000-4999 kommt nie an)
+import re as _re
+from pathlib import Path as _P
+_u = (_P(ROOT) / "asterisk/etc-anlage/udptl.conf").read_text() if (_P(ROOT) / "asterisk/etc-anlage/udptl.conf").exists() else ""
+_us, _ue = (int(_re.search(r"^udptl%s=(\d+)" % k, _u, _re.M).group(1)) if _re.search(r"^udptl%s=" % k, _u, _re.M) else 0 for k in ("start", "end"))
+_ep = (_P(ROOT) / "asterisk/entrypoint.sh").read_text()
+_re_end = int(_re.search(r'RTP_END="\$\{RTP_END:-(\d+)\}"', _ep).group(1))
+for _f in ("docker-compose.anlage.yml", "installation/docker-compose.yml"):
+    _m = _re.search(r'(\d+)-(\d+):\d+-\d+/udp', (_P(ROOT) / _f).read_text())
+    check(_m and int(_m.group(1)) <= _us <= _ue <= int(_m.group(2)), f"{_f}: UDPTL {_us}-{_ue} veröffentlicht")
+check(_re_end < _us, f"RTP endet ({_re_end}) vor UDPTL ({_us})")
 print("ok")

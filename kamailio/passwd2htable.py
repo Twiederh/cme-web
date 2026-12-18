@@ -27,6 +27,7 @@ Mit --conf <datei> <db_text-verzeichnis>: Konferenzräume in Jitsi (cme-web, jit
     @port 5060
     8888 raum@conference.jitsi.example.de      Rufnummer an der CME -> Raum
     =team team@conference.jitsi.example.de     Name von draußen (<name>@SIP_PUBLIC_DOMAIN) -> Raum
+    ~team@conference.jitsi.example.de 1         nur ohne CME: eingerichteter Raum (Warteraum -> Jigasi)
 in die Tabelle conf_room (htable "conf").
 
 Mit --callbacks <datei> <db_text-verzeichnis>: Rückruf-Kürzel für Anrufer draußen (Kamailio schreibt je neue
@@ -104,7 +105,7 @@ def aliases(src: Path, dbdir: Path) -> int:
     return 0
 
 
-CONF = re.compile(r"^(@ip|@port|[0-9*#]{1,32}|=[a-z0-9._+-]{1,64}) ([A-Za-z0-9._@-]{1,200})$")
+CONF = re.compile(r"^(@ip|@port|[0-9*#]{1,32}|=[a-z0-9._+-]{1,64}|~[a-z0-9._-]{1,100}@[a-z0-9.-]{1,100}) ([A-Za-z0-9._@-]{1,200})$")
 
 
 def conf(src: Path, dbdir: Path) -> int:

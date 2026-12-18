@@ -200,7 +200,7 @@ def von_jitsi(d: Daten) -> list[str]:
     den Kanal ohne Rechte eines Anschlusses."""
     out = ["", "; Anrufe von Jigasi (Jitsi-Konferenz): nur Anschlüsse und Gruppen", "[von-jitsi]"]
     for x in [*d.anschluesse, *d.gruppen]:
-        out += [f"exten => {x['nummer']},1,Set(__JITSI=1)", " same => n,Set(CALLERID(name)=Jitsi)",
+        out += [f"exten => {x['nummer']},1,Set(__JITSI=1)", ' same => n,Set(CALLERID(all)="Jitsi" <jitsi>)',
                 f" same => n,Goto(von-geraet,{x['nummer']},klingeln)"]
     return out + ["exten => _X!,1,Hangup(1)", "exten => s,1,Hangup(1)", "exten => jitsi,1,Hangup(1)"]
 

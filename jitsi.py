@@ -409,7 +409,8 @@ def send_mail(to: list[str], subject: str, text: str) -> None:
         s.send_message(msg)
 
 
-def conf_file(jigasi_ip: str, sip_port: int, rooms: list[dict], muc: str) -> str:
+def conf_file(jigasi_ip: str, sip_port: int, rooms: list[dict], muc: str, rueck: bool = False) -> str:
+    """rueck (nur ohne CME): je Raum ~<jid> 1, Kamailio lässt den Warteraum nur in eingerichtete Räume"""
     lines = ["version:1"]
     if jigasi_ip:
         lines += [f"@ip {jigasi_ip}", f"@port {sip_port}"]
@@ -419,6 +420,8 @@ def conf_file(jigasi_ip: str, sip_port: int, rooms: list[dict], muc: str) -> str
             lines.append(f"{r['number']} {jid}")
         if r["name"]:
             lines.append(f"={r['name']} {jid}")
+    if rueck:
+        lines += [f"~{j} 1" for j in dict.fromkeys(room_jid(r["room"], muc) for r in rooms)]
     return "\n".join(lines) + "\n"
 
 
@@ -669,7 +672,8 @@ def register(app, router, apply, demo: bool, cfgdir: Path, ami=None, anlage=None
             "ls -1t \"$F\".cme-web-* | tail -n +6 | xargs -r rm -f && systemctl restart jigasi'", stdin=text)
 
     def write_conf(s: dict) -> None:
-        text = conf_file(s.get("jigasi_ip", ""), int(s.get("sip_port") or 5060), s["rooms"], s.get("muc", ""))
+        text = conf_file(s.get("jigasi_ip", ""), int(s.get("sip_port") or 5060), s["rooms"], s.get("muc", ""),
+                         rueck=anlage is not None)
         data.mkdir(parents=True, exist_ok=True)
         tmp = conf_path.with_suffix(".tmp")
         tmp.write_text(text)

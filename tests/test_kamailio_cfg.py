@@ -533,8 +533,14 @@ def test_asterisk_von_jigasi():
         assert 'sl_send_reply("403", "Verbinden nicht erlaubt");' in dlg[j:j + 4] and j < dlg.index("route(GERAET_HDR);")
         # Asterisk ohne X-CME-Room an den Konferenzport: nicht in den Warteraum (der wäre Kamailio selbst)
         assert "route(TO_CONFWAIT);" not in conf
+        # Warteraum -> Jigasi: nur Asterisk selbst (feste Adresse), nicht jeder Container oder Rechner in 172.16/12
+        assert 'if ($si == "${CME_IP}" && is_present_hf("X-CME-Room")) {' in conf, conf[:20]
+        assert not any("172\\.(1[6-9]" in z for z in conf), "Docker-Netz darf in der Anlage nicht Jigasi anwählen"
+        k = conf.index('if ($sht(conf=>~$var(room)) == $null) {')
+        assert conf[k + 1] == 'sl_send_reply("403", "Unbekannter Raum");' and k < conf.index("route(TO_JIGASI);")
     for gesetzt in (set(), {"WITH_EXT"}):
         text = "\n".join(auswerten(NEU, gesetzt))
         assert "VON_JIGASI" not in text and "sip:jitsi@" not in text
+        assert "conf=>~" not in text
 test_asterisk_von_jigasi()
 print("ok")

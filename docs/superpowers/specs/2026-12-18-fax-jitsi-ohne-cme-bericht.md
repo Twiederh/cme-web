@@ -21,6 +21,13 @@ Alle Rulings stehen mit Begründung im Ledger der Umsetzung; die wichtigsten:
 - Tabs Fax/Jitsi verschwinden bei Modul aus (wie Aufzeichnung). Im Tab Jitsi ohne CME fehlen „Telefon einladen erlauben“, Codec-Klasse, Dial-Peers und „Name von draußen“.
 - Adressen auf Faxnummern gibt es nicht: `phoneapp.write_sip_aliases` lässt Faxnummern aus (schon vorher so), ein Anruf an `faxnr@…` endet bei Kamailio (J7: 407).
 
+## Schlussprüfung
+Gesamtprüfung durch einen frischen Reviewer: „mit Korrekturen“. Behoben, jeweils mit vorher rotem Test:
+- Kamailio `route[CONF]`: Der Warteraum durfte Jigasi von jeder Adresse in 172.16/12 und von `HOST_IP` aus anwählen, in jeden Raum. Seit dieser Zweig in der Anlage aktiv ist, hätte jeder andere Container auf dem Host Jigasi in fremde Jitsi-Konferenzen schicken können. Jetzt nur `CME_IP` (Asterisk) und nur eingerichtete Räume (`~<jid>` in der htable `conf`, nur ohne CME); `test_kamailio_cfg`, `test_jitsi`; J1, J2, J6 grün.
+- T.38: Es gab keinen UDPTL-Bereich, Asterisk hätte 4000–4999 genommen (nicht veröffentlicht), jede T.38-Übertragung wäre gescheitert. Jetzt `udptl.conf` 40380–40399, RTP 40200–40379; `test_fax_anlage` prüft Bereich und Veröffentlichung. T.38 selbst bleibt ungetestet.
+- `[von-jitsi]` übernahm die Nummer aus dem From von Jigasi; jetzt immer `"Jitsi" <jitsi>`; `test_waehlplan`, J3.
+Bewusst nicht geändert: `dialout` gilt ohne CME nicht (bekannte Grenze). Zurückgestellt: kleinere Punkte (Modul jitsi aus lässt `/api/jitsi` erreichbar, FILTER mit Bindestrich am Ende von cme-fax geerbt, Warteraum mit CME per Timer, Meldung bei gelöschtem Absender, `wahlplan_neu`).
+
 ## Getestet
 - `tests/run.sh`: 66/66 (ein früherer Lauf parallel zur Testanlage: `test_sharedline` rot, allein dreimal grün)
 - Testanlage einzeln: F1 (Amt faxt über eine aufgezeichnete Leitung mit Ansage an 8100: 1 Seite, PDF, keine Ansage, keine Aufnahme), F2 (8100 faxt ans Amt über [raus] mit NR1: SUCCESS, Seite beim Amt, Minuten der Leitung gezählt, keine Aufnahme), F3 (Ausland ohne Freigabe und 110: FAILED, nichts beim Amt; 8101 ohne abgehende Rufnummer: 400), J1 (Raum vom Amt, Raum im Kopf `Jitsi-Conference-Room`, keine `X-CME-*` bei Jigasi, Ton beidseitig), J2 (Jigasi lehnt ab, Warteraum mit `conf-waitforleader`, Hook im Protokoll, zweiter Versuch verbunden), J3 (Jigasi ruft 21: „Jitsi“, Ton beidseitig), J4 (110, 112, `*98`, 0049…, Ortsnummer, Menü 200, Raum 300, Fax 8100, Jitsi 8888: alles 404, niemand klingelt, nichts beim Amt; REFER im Gespräch 403), J5 (gefälschtes `X-CME-Room`/`X-CME-Ziel` wirkungslos, `jitsi` direkt: 404), J6 (Ansage, Aufnahme der Leitung endet vor dem Warteraum), J7 (Adresse → Raum; Adresse auf Faxnummer abgewiesen).

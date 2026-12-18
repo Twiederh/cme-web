@@ -651,7 +651,8 @@ def test_von_jitsi_nur_anschluesse():
     ziele = [m.group(1) for z in vj if (m := re.match(r"exten => ([^,]+),1,", z))]
     check(sorted(ziele) == sorted(["21", "22", "30", "_X!", "s", "jitsi"]), f"von-jitsi: nur Anschlüsse, Gruppen und Auffänger: {ziele}")
     check(vj[-3:] == ["exten => _X!,1,Hangup(1)", "exten => s,1,Hangup(1)", "exten => jitsi,1,Hangup(1)"], f"Auffänger am Ende: {vj[-3:]}")
-    check(taste(vj, "21") == ["Set(__JITSI=1)", "Set(CALLERID(name)=Jitsi)", "Goto(von-geraet,21,klingeln)"], f"21: {taste(vj, '21')}")
+    check(taste(vj, "21") == ["Set(__JITSI=1)", "Set(CALLERID(all)=\"Jitsi\" <jitsi>)", "Goto(von-geraet,21,klingeln)"],
+          f"21: {taste(vj, '21')}")  # Nummer aus dem From von Jigasi nie übernehmen (Besetztanzeige ordnet nach CallerIDNum)
     check(taste(vj, "30")[-1] == "Goto(von-geraet,30,klingeln)", "Gruppe klingelt")
     zeile = "exten => jitsi,1,Goto(von-jitsi,${FILTER(0-9,${PJSIP_HEADER(read,X-CME-Ziel)})},1)"
     check(sum(z == zeile for z in k["von-geraet"]) == 1, "jitsi in von-geraet springt nach von-jitsi")

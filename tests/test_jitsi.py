@@ -88,6 +88,12 @@ tab = (d / "db" / "conf_room").read_text()
 check(out.returncode == 0 and out.stdout.strip() == "changed", "passwd2htable --conf")
 check("8888:0:0:siptest@conference.jitsi.example.de:0" in tab and "=team:0:0:team@" in tab and "@port:0:0:5060:0" in tab
       and "kaputt" not in tab, "Tabelle conf_room")
+check("~" not in conf, "mit CME keine Rückwärtseinträge (Datei unverändert)")
+conf_a = J.conf_file("192.168.2.111", 5060, rooms, "conference.jitsi.example.de", rueck=True)
+check("~team@conference.jitsi.example.de 1" in conf_a and conf_a.count("~siptest@conference.jitsi.example.de 1") == 1, "Anlage: Raum -> 1")
+(d / "conferences").write_text(conf_a)
+subprocess.run([sys.executable, f"{ROOT}/kamailio/passwd2htable.py", "--conf", str(d / "conferences"), str(d / "db")], check=True)
+check("~team@conference.jitsi.example.de:0:0:1:0" in (d / "db" / "conf_room").read_text(), "Tabelle conf_room mit Rückwärtseintrag")
 
 CFG = """dial-peer voice 1 voip
  description sipgate

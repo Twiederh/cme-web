@@ -20,7 +20,7 @@ fi
 ulimit -n "${ASTERISK_NOFILE:-65536}" 2>/dev/null || true
 if [ "$ANLAGE" = asterisk ]; then
   RTP_START="${RTP_START:-40200}"
-  RTP_END="${RTP_END:-40399}"
+  RTP_END="${RTP_END:-40379}"   # 40380-40399: UDPTL (T.38, etc-anlage/udptl.conf)
 else
   RTP_START="${RTP_START:-10000}"
   RTP_END="${RTP_END:-10049}"
