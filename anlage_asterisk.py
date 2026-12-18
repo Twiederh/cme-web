@@ -250,7 +250,9 @@ class AsteriskAnlage:
             leitungen=leitungen,
             postfaecher=alle("SELECT * FROM postfach ORDER BY nummer"),
             faxe=alle("SELECT * FROM fax ORDER BY nummer"),
-            ki=self.db.get("ki-empfang", {}).get("an") is True)
+            ki=(ki := self.db.get("ki-empfang", {})).get("an") is True,
+            ki_rueckfall=next((str(p.get("anschluss")) for p in ki.get("personen") or []
+                               if isinstance(p, dict) and p.get("name") == ki.get("rueckfall_person")), ""))
         namen = waehlplan.namen(d)
         raeume = [{**json.loads(z["inhalt"]), "id": z["id"], "name": z["name"], "number": z["nummer"]}
                   for z in alle("SELECT * FROM konferenz ORDER BY id")]

@@ -164,6 +164,8 @@ modparam("htable", "htable", "fertig=>size=8;autoexpire=120;")
 modparam("htable", "htable", "halt=>size=8;autoexpire=120;")
 # Hinweis-Anruf „Gehalten: …“ nur an Tischtelefone: Call-ID -> Adresse des haltenden Geräts oder "-"
 modparam("htable", "htable", "hinweis=>size=8;autoexpire=120;")
+# KI-Empfang stellt durch: X-CME-Nur von Asterisk, Call-ID -> "telefone" (nur Tischtelefone) oder "apps" (nur Apps)
+modparam("htable", "htable", "kinur=>size=6;autoexpire=300;")
 # Leitungen mit Anmeldung (route ZU_LEITUNG): k=<line-Kürzel> -> Leitung, q=<Leitung> -> Adresse, die die Anmeldung
 # bestätigt hat, a=<Adresse> -> Leitung, m=<Adresse>: dort sind mehrere Leitungen angemeldet. Gültig für die gewährte Anmeldedauer plus Reserve
 # ($shtex in LEITUNG_REG), auf der Platte (übersteht Neustarts, wie leitung_st am Proxy)
@@ -788,6 +790,9 @@ route[FROM_CME] {
 		$sht(von=>$ci) = $(hdr(X-CME-Geraet){s.trim}{s.tolower});
 		remove_hf("X-CME-Geraet");
 	}
+	if (is_present_hf("X-CME-Nur")) {
+		route(KI_NUR);
+	}
 	route(ANDERE);
 	if ($var(andere) == 0) {
 		t_reply("480", "Temporarily Unavailable");
@@ -795,8 +800,17 @@ route[FROM_CME] {
 	}
 #!endif
 	# Push an alle Geräte der Nummer, Anruf für deren Neuanmeldung vormerken
+#!ifdef WITH_ASTERISK
+	if ($sht(kinur=>$ci) == "telefone") {
+		$var(pushed) = 0;
+	} else {
+		route(PUSH);
+		ts_store("sip:$rU@${SIP_DOMAIN}");
+	}
+#!else
 	route(PUSH);
 	ts_store("sip:$rU@${SIP_DOMAIN}");
+#!endif
 #!ifndef WITH_ASTERISK
 	# mehrere Apps: Klingeln nicht an die CME weitergeben (onreply_route[TO_APP])
 	if (reg_fetch_contacts("location", "sip:$rU@${SIP_DOMAIN}", "c") && $(ulc(c=>count)) > 1) {
@@ -860,6 +874,13 @@ branch_route[TO_APP] {
 				drop;
 			}
 		}
+	}
+	# KI-Empfang: nur Tischtelefone bzw. nur Apps (route KI_NUR); bleibt kein Zweig, bekommt Asterisk 480
+	if ($sht(kinur=>$ci) == "telefone" && $ru =~ "pn-provider=|cme-srtp=1") {
+		drop;
+	}
+	if ($sht(kinur=>$ci) == "apps" && !($ru =~ "pn-provider=|cme-srtp=1")) {
+		drop;
 	}
 #!endif
 	xlog("L_INFO", "Zweig $T_branch_idx an $ru über $du\n");
@@ -1175,6 +1196,17 @@ route[GERAET_HDR] {
 	remove_hf("X-CME-Adresse");
 	remove_hf("X-CME-Ohne");
 	remove_hf("X-CME-Room");
+	remove_hf("X-CME-Nur");
+}
+
+# KI-Empfang (Asterisk, [ki-geraet]): X-CME-Nur wählt die Geräte, an die durchgestellt wird. Andere Werte gelten nicht.
+route[KI_NUR] {
+	$var(kn) = $(hdr(X-CME-Nur){s.trim}{s.tolower});
+	if ($var(kn) == "telefone" || $var(kn) == "apps") {
+		$sht(kinur=>$ci) = $var(kn);
+		xlog("L_INFO", "KI-Empfang: nur $var(kn)\n");
+	}
+	remove_hf("X-CME-Nur");
 }
 
 # Asterisk -> Anbieter (Leitung über Kamailio, nicht am Standort-Proxy): Asterisk schickt von transport-leitung (Port

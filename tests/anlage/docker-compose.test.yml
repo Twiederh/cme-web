@@ -35,6 +35,7 @@ services:
                                   # während der Ansage bricht sie hörbar früher ab (Ablauf M10)
       NOTRUF_TEST: "9110"         # Notrufziel für den Notbetrieb am Standort (Abläufe P7): nie echte 110/112 wählen
       LEITUNG_MEDIEN_IP: ${NETZ:-172.30.77}.10   # keine veröffentlichten Ports: Medien der Leitungen direkt an Asterisk
+      KI_RTP_HOST: ${NETZ:-172.30.77}.20  # web läuft im Netzwerkraum von netz: Ton des KI-Empfangs dorthin
       CONFWAIT_HOOK_URL: http://${HOST_IP}:8080/hooks/jitsi/confwait   # Warteraum (Ablauf J2): Asterisk erreicht cme-web unter HOST_IP
   anlage-asterisk:
     build: ./asterisk
@@ -175,6 +176,10 @@ services:
       standort:
         ipv4_address: ${STANDORT_NETZ:-172.30.81}.30
   sprache:                      # Spracherkennung (Vosk), aus dem cme-web-Image, Adresse wie im Stack (.12)
+    image: ${PROJEKT:-anlagetest}-web
+    container_name: !reset null
+    depends_on: [anlage-web]
+  ki-agent:                     # KI-Empfang (Abläufe KE): Agent aus dem cme-web-Image, Adresse wie im Stack (.15)
     image: ${PROJEKT:-anlagetest}-web
     container_name: !reset null
     depends_on: [anlage-web]

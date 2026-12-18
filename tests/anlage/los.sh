@@ -42,6 +42,7 @@ export PROJEKT NETZ STANDORT_NETZ HOST_IP="$NETZ.20" SIP_DOMAIN=anlage.test
 LOGS=/tmp/$PROJEKT${OHNE_EXT:+-ohne-ext}${OHNE_STANDORTE:+-ohne-standorte}
 export CME_WEB_USER=- CME_WEB_PASS=-      # verlangt die Compose-Datei, im Test ohne Anmeldung
 AMI_SECRET=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); export AMI_SECRET
+ARI_PASS=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); export ARI_PASS
 OHNE_KURZ="S1 S4 S12 A1 E1"
 # ohne Standorte: Klingeln, Halten, Übernehmen, *8, wie die Apps, Hinweis-Ruf, Leitung, Echotest, Adressen
 OHNE_ST_KURZ="S1 S3 S4 S8 S12 S27 A1 A16 A17 E1 D1"

@@ -702,7 +702,38 @@ def test_ki_aus_rueckfall():
         check(k["kiziel"] == ["exten => +4961874191280,1,Return()"], "aus: trotzdem keine Aufnahme")
 
 
+def test_ki_rueckfall_person():
+    import dataclasses
+    d = dataclasses.replace(ki_daten("ki:22"), ki_rueckfall="21")
+    e = kontexte(extensions(d))["eigene"]
+    i = e.index("exten => +4961874191280,1,Set(KI_RUECKFALL=21)")
+    check(e[i + 1:i + 3] == [" same => n,Set(__KI_PERSON=22)", " same => n,Goto(ki-empfang,s,1)"], f"Rückfall-Person: {e[i:i + 3]}")
+    d = dataclasses.replace(d, ki=False)
+    e = kontexte(extensions(d))["eigene"]
+    i = e.index("exten => +4961874191280,1,Set(KI_RUECKFALL=21)")
+    check(e[i + 1] == " same => n,Goto(ki-empfang,s,rueckfall)", f"aus: Postfach der Rückfall-Person {e[i:i + 2]}")
+
+
+def test_ki_feste_kontexte():
+    ke = festz("ki-empfang")
+    check(ke[2] == " same => n,Stasis(ki-empfang)", f"Stasis {ke[:3]}")
+    for marke in ("rueckfall", "postfach", "weiter", "ende"):
+        check(any(f"(n({marke})" in z or f",n({marke})," in z or f" n({marke})," in z for z in ke), f"Marke {marke}")
+    dial = next(z for z in ke if "Dial(" in z)
+    # nur Anschlüsse einer Person, nie nach draußen: genau ein Gerätekanal über Kamailio
+    check("Dial(PJSIP/${KI_NR}@kamailio,30," in dial and "b(ki-geraet^s^1(${KI_NUR}))" in dial, dial)
+    check(any("VoiceMail(${POSTFACH}@default,u)" in z for z in ke), "Postfach")
+    check(not any("raus" in z or "Goto(von-geraet" in z for z in ke), "kein Weg nach draußen")
+    kg = festz("ki-geraet")
+    check(kg[0] == "exten => s,1,Set(PJSIP_HEADER(add,X-CME-Nur)=${ARG1})" and "Gosub(zum-geraet,s,1())" in kg[1], f"ki-geraet {kg}")
+    ka = festz("ki-ansage")
+    check(any("SpeechCreate(sprache)" in z for z in ka) and any("Read(TASTE,${KI_ANSAGE},1,,1,10)" in z for z in ka), f"ki-ansage {ka}")
+    check(any('Set(GOSUB_RESULT=BUSY)' in z and '"${TASTE}" != "1"' in z for z in ka), "abgelehnt → BUSY")
+
+
+test_ki_feste_kontexte()
 test_ohne_ki_gleich()
+test_ki_rueckfall_person()
 test_ki_ziel()
 test_ki_vorauswahl()
 test_ki_aus_rueckfall()

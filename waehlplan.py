@@ -44,6 +44,7 @@ class Daten:
     faxe: list | tuple = ()         # Faxnummern (Tabelle fax): nummer, name, mail, abgehend
     jitsi: list | tuple = ()        # Jitsi-Räume (Dokument cme-jitsi): number, jid (Raum@MUC), name, room
     ki: bool = False                # KI-Empfang an (Dokument ki-empfang „an“ und Modul ki); aus: Ziel ki → Rückfall
+    ki_rueckfall: str = ""          # Anschluss der Rückfall-Person (Postfach, auch wenn cme-web nicht antwortet)
 
 
 def ki_ziel(ziel: str) -> tuple[bool, str]:
@@ -314,12 +315,12 @@ def extensions(d: Daten) -> str:
     direkt = fax | {j["number"] for j in d.jitsi}     # Ziele mit eigener Zeile in [von-geraet] ohne Marke klingeln
     for r in d.rufnummern:
         ki, person = ki_ziel(r["ziel"])
-        if ki and not d.ki:         # KI-Empfang oder Modul aus: Rückfall (Klingeln, sonst Postfach)
-            out.append(f"exten => {r['e164']},1,Goto(ki-empfang,s,rueckfall)")
-        elif ki and person:
-            out += [f"exten => {r['e164']},1,Set(__KI_PERSON={person})", " same => n,Goto(ki-empfang,s,1)"]
-        elif ki:
-            out.append(f"exten => {r['e164']},1,Goto(ki-empfang,s,1)")
+        if ki:
+            # KI-Empfang oder Modul aus: Rückfall (Ansage, Postfach der Rückfall-Person)
+            zeilen = ([f"Set(KI_RUECKFALL={d.ki_rueckfall})"] if d.ki_rueckfall else []) + (
+                ["Goto(ki-empfang,s,rueckfall)"] if not d.ki
+                else ([f"Set(__KI_PERSON={person})"] if person else []) + ["Goto(ki-empfang,s,1)"])
+            out += [f"exten => {r['e164']},1,{zeilen[0]}", *(f" same => n,{z}" for z in zeilen[1:])]
         else:
             out.append(f"exten => {r['e164']},1," + (f"Goto(ivr-{menue_id[r['ziel']]},s,1)" if r["ziel"] in menue_id
                                                      else f"Goto(conf-{raum_id[r['ziel']]},s,1)" if r["ziel"] in raum_id

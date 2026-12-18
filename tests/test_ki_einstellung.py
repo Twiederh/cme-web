@@ -214,6 +214,7 @@ def test_wählplan_daten_ki():
     check(an.daten().ki is False, "Daten.ki: aus")
     put(an=True)
     check(modul.fuer_waehlplan(an.daten(), {"ki"}).ki is False, "Modul aus: Daten.ki falsch (Rückfall)")
+    check(an.daten().ki_rueckfall == "21", f"Daten.ki_rueckfall: Anschluss der Rückfall-Person {an.daten().ki_rueckfall!r}")
     check(modul.nutzer("ki", an.daten()) == ["Rufnummer +4961874191280", "Rufnummer +4961874191281"],
           f"nutzer: {modul.nutzer('ki', an.daten())}")
 
