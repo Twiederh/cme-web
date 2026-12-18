@@ -193,6 +193,21 @@ modparam("rtpengine", "rtpengine_sock", "udp:127.0.0.1:${RTPENGINE_NG_PORT}")
 modparam("topos", "db_url", "text://${DBDIR}")
 modparam("topos", "storage", "db")
 
+#!ifdef WITH_TRUNK
+# Leitungen vor der CME (cme-web, Tab Leitungen): Anmeldung beim Anbieter (uac_reg, Tabelle uacreg 0600), Contact
+# mit der öffentlichen Adresse. Digest abgehend (failure_route TRUNK_AUTH) aus den AVPs, Kennwort aus htable tka.
+modparam("uac", "reg_db_url", "text://${DBDIR}")
+modparam("uac", "reg_contact_addr", "${TRUNK_PUB}:${LEITUNG_PORT}")
+modparam("uac", "reg_timer_interval", 60)
+modparam("uac", "reg_retry_interval", 120)
+modparam("uac", "auth_username_avp", "$avp(tku)")
+modparam("uac", "auth_password_avp", "$avp(tkp)")
+modparam("uac", "auth_realm_avp", "$avp(tkr)")
+# Leitungen, Nummern, Adressen der Anbieter (passwd2htable.py --trunk); Kennwörter (--uacreg, nie ins Protokoll)
+modparam("htable", "htable", "tk=>size=8;dbtable=trunk;")
+modparam("htable", "htable", "tka=>size=4;dbtable=trunk_auth;")
+#!endif
+
 modparam("http_client", "connection_timeout", 2)
 
 #!ifdef WITH_EXT
@@ -246,6 +261,10 @@ request_route {
 
 #!ifdef WITH_EXT
 	route(EXT_CHECK);
+#!endif
+#!ifdef WITH_TRUNK
+	route(TRUNK_VON_ANBIETER);
+	route(TRUNK_VON_CME);
 #!endif
 	route(AST_CONTACT);
 	route(WITHINDLG);
@@ -400,6 +419,9 @@ route[WITHINDLG] {
 			force_send_socket(tcp:${WG_IP}:5060);
 		}
 #!endif
+#!ifdef WITH_TRUNK
+		route(TRUNK_SOCKET);
+#!endif
 #!ifndef WITH_ASTERISK
 		# Halten/Fortsetzen einer App: Bei angenommenen Anrufen steht im From unsere IP statt der der CME. Die CME
 		# bestätigt das Halten dann nur, meldet es aber nicht an die Shared Line. Das 8845 schickt dazu diese
@@ -480,6 +502,17 @@ route[WITHINDLG] {
 
 # SDP in einer Anfrage: Richtung CME RTP/AVP, Richtung App ${APP_MEDIA}
 route[MEDIA_OFFER] {
+#!ifdef WITH_TRUNK
+	# Leitung vor der CME: Anbieter (Port der Leitungen) = ext, CME (Trunk-Port) = int; Codecs unverändert
+	if ($Ri == "${HOST_IP}" && $Rp == ${LEITUNG_PORT}) {
+		rtpengine_manage("rtcp-mux-demux replace-origin replace-session-connection ICE=remove direction=ext direction=int");
+		return;
+	}
+	if ($Ri == "${HOST_IP}" && $Rp == ${TRUNK_PORT}) {
+		rtpengine_manage("replace-origin replace-session-connection ICE=remove direction=int direction=ext");
+		return;
+	}
+#!endif
 #!ifdef WITH_EXT
 	if (!$var(extsock) && $sht(ext=>$ci) == 2) {
 		rtpengine_manage("RTP/SAVP replace-origin replace-session-connection ICE=remove");
@@ -1831,6 +1864,347 @@ route[AST_CONTACT] {
 	if (!is_present_hf("Contact") || $ct =~ "transport=") return;
 	subst_hf("Contact", "/(sip:[^>;]*:5060)>/\1;transport=udp>/", "f");
 }
+
+#!ifdef WITH_TRUNK
+# ---- Leitungen vor der CME (Anbieter <-> Kamailio ${HOST_IP}:${LEITUNG_PORT} <-> CME über ${HOST_IP}:${TRUNK_PORT}) ----
+# htable tk (cme-web, trunk.kamailio_trunk): L<id> = "server port udp|tcp format vorwahl ruri|to|fest absender feste|-
+# haupt", N<+49…> / B<Präfix> = Leitung der Nummer bzw. des Blocks, A<ip> = Leitung des Anbieters an dieser Adresse,
+# K<benutzer> = Leitung (R-URI-Benutzer bei Anmeldung: tk<id> oder Kontoname), U<id> = "authname realm|-",
+# S = Standardleitung, R = Ablehnen ohne passende Absendernummer.
+
+# Anfrage vom Anbieter (nur bekannte Adressen). Leitung $var(tl), Daten $var(ld).
+route[TRUNK_VON_ANBIETER] {
+	if ($Ri != "${HOST_IP}" || $Rp != ${LEITUNG_PORT}) return;
+#!ifdef WITH_EXT
+	$var(pubsrc) = 0;
+	if (!($si =~ "^(10\.|127\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)")) {
+		$var(pubsrc) = 1;
+		if ($sht(ban=>$si) != $null) {
+			exit;
+		}
+	}
+#!endif
+	remove_hf_re("^X-CME-");
+	remove_hf("P-Asserted-Identity");
+	remove_hf("P-Preferred-Identity");
+	remove_hf("Remote-Party-ID");
+	if ($sht(tk=>A$si) == $null) {
+		xlog("L_WARN", "$rm von $si:$sp an Port ${LEITUNG_PORT}: kein Anbieter, abgelehnt\n");
+		$var(f2b) = "Leitung unbekannt";
+		route(F2B);
+		sl_send_reply("403", "Leitung unbekannt");
+		exit;
+	}
+	if (is_method("CANCEL")) {
+		if (t_check_trans()) {
+			route(RELAY);
+		}
+		exit;
+	}
+	if (has_totag()) return;          # Folgeanfrage: WITHINDLG (topos, loose_route, TRUNK_SOCKET)
+	if (is_method("ACK")) {
+		if (t_check_trans()) {
+			route(RELAY);
+		}
+		exit;
+	}
+	if (is_method("OPTIONS") && ($rU == $null || $rU == "")) {
+		sl_send_reply("200", "OK");
+		exit;
+	}
+	if (!is_method("INVITE")) {
+		sl_send_reply("403", "Nur Anrufe");
+		exit;
+	}
+	$var(tl) = $sht(tk=>A$si);
+	$var(kk) = "K" + $rU;
+	$var(kl) = 0;
+	if ($rU != $null && $sht(tk=>$var(kk)) != $null) {
+		$var(tl) = $sht(tk=>$var(kk));
+		$var(kl) = 1;
+	}
+	$var(ld) = $sht(tk=>L$var(tl));
+	if ($var(ld) == $null) {
+		sl_send_reply("404", "Not Found");
+		exit;
+	}
+	$var(vw) = $(var(ld){s.select,4, });
+	$var(ger) = $(var(ld){s.select,5, });
+	# gerufene Nummer: R-URI, To oder die feste Nummer der Leitung (Anbieter, die nur den Kontonamen nennen). Steht
+	# in der R-URI nur der Contact-Benutzer der Anmeldung (tk<id>) oder der Kontoname, gilt der To.
+	if ($var(ger) == "fest") {
+		$var(nin) = $(var(ld){s.select,7, });
+	} else if ($var(ger) == "to" || $var(kl) == 1) {
+		$var(nin) = $tU;
+	} else {
+		$var(nin) = $rU;
+	}
+	route(TRUNK_NORMAL);
+	$var(ziel) = $var(nout);
+	route(TRUNK_LEITUNG);
+	if ($var(nl) != $var(tl)) {
+		xlog("L_WARN", "Leitung $var(tl): Anruf an $var(ziel) - keine Nummer dieser Leitung\n");
+		sl_send_reply("404", "Not Found");
+		exit;
+	}
+	$var(nin) = $fU;
+	route(TRUNK_NORMAL);
+	$var(anr) = $var(nout);
+	if ($var(anr) != $fU) {
+		uac_replace_from("sip:" + $var(anr) + "@" + $fd);
+	}
+	xlog("L_INFO", "Leitung $var(tl): Anruf von $var(anr) an $var(ziel)\n");
+	$ru = "sip:" + $var(ziel) + "@${CME_IP}:${CME_PORT}";
+	$du = $null;
+	record_route();
+	force_send_socket(udp:${HOST_IP}:${TRUNK_PORT});
+	if (has_body("application/sdp")) {
+		route(FIX_PT);
+		rtpengine_manage("rtcp-mux-demux replace-origin replace-session-connection ICE=remove direction=ext direction=int");
+	}
+	t_set_fr(180000, 5000);
+	t_on_reply("MANAGE");
+	t_on_failure("TRUNK_FEHLER");
+	route(RELAY);
+}
+
+# Anfrage der CME auf dem Trunk-Port: nur von der CME selbst, sonst still verwerfen (kein Weg nach draußen für Fremde)
+route[TRUNK_VON_CME] {
+	if ($Rp != ${TRUNK_PORT}) return;
+	if ($si != "${CME_IP}") {
+		exit;
+	}
+	if (is_method("CANCEL")) {
+		if (t_check_trans()) {
+			route(RELAY);
+		}
+		exit;
+	}
+	if (has_totag()) return;          # Folgeanfrage: WITHINDLG
+	if (is_method("ACK")) {
+		if (t_check_trans()) {
+			route(RELAY);
+		}
+		exit;
+	}
+	if (is_method("OPTIONS") && ($rU == $null || $rU == "")) {
+		sl_send_reply("200", "OK");     # options-keepalive des Dial-Peers
+		exit;
+	}
+	if (!is_method("INVITE")) {
+		sl_send_reply("403", "Nur Anrufe");
+		exit;
+	}
+	if (!($rU =~ "^\+?[0-9]{1,20}$")) {
+		sl_send_reply("404", "Not Found");
+		exit;
+	}
+	# Absender: P-Preferred-Identity, sonst P-Asserted-Identity, sonst From
+	$var(an) = $fU;
+	if (is_present_hf("P-Asserted-Identity")) {
+		$var(an) = $(hdr(P-Asserted-Identity){nameaddr.uri}{uri.user});
+	}
+	if (is_present_hf("P-Preferred-Identity")) {
+		$var(an) = $(hdr(P-Preferred-Identity){nameaddr.uri}{uri.user});
+	}
+	# Leitung des Absenders (Nummer, sonst längster Block). Die Ortsvorwahl kennt erst die Leitung: Nummern mit + oder
+	# 0 vorn gehen ohne; ohne Treffer und bei Nummern ohne beides gilt die Standardleitung.
+	$var(vw) = "";
+	$var(sl) = $sht(tk=>S);
+	if ($var(sl) != $null && $sht(tk=>L$var(sl)) != $null) {
+		$var(vw) = $(sht(tk=>L$var(sl)){s.select,4, });
+	}
+	$var(nin) = $var(an);
+	route(TRUNK_NORMAL);
+	$var(an) = $var(nout);
+	route(TRUNK_LEITUNG);
+	$var(tl) = $var(nl);
+	$var(eigen) = 1;
+	$var(notruf) = 0;
+	if ($rU == "110" || $rU == "112") {
+		$var(notruf) = 1;
+	}
+	if ($var(tl) == "") {
+		$var(eigen) = 0;
+		if ($sht(tk=>R) != $null && $var(notruf) == 0) {
+			xlog("L_WARN", "Leitungen: Absender $var(an) gehört zu keiner Leitung, abgelehnt\n");
+			sl_send_reply("403", "Absender ohne Leitung");
+			exit;
+		}
+		$var(tl) = $var(sl);
+	}
+	if ($var(tl) == $null || $var(tl) == "" || $sht(tk=>L$var(tl)) == $null) {
+		xlog("L_WARN", "Leitungen: keine Leitung für Absender $var(an)\n");
+		sl_send_reply("403", "Keine Leitung");
+		exit;
+	}
+	$var(ld) = $sht(tk=>L$var(tl));
+	$var(srv) = $(var(ld){s.select,0, });
+	$var(prt) = $(var(ld){s.select,1, });
+	$var(tp) = $(var(ld){s.select,2, });
+	$var(fmt) = $(var(ld){s.select,3, });
+	$var(vw) = $(var(ld){s.select,4, });
+	$var(abs) = $(var(ld){s.select,6, });
+	# Ziel: Nummern mit 0 oder + vorn als E.164, Kurzwahlen (110, 112, 115, 116…) unverändert
+	$var(nin) = $rU;
+	if ($rU =~ "^(\+|0)") {
+		route(TRUNK_NORMAL);
+	} else {
+		$var(nout) = $rU;
+	}
+	$var(nin) = $var(nout);
+	route(TRUNK_FORMAT);
+	$var(zf) = $var(nout);
+	# Absender: eigene Nummer, sonst die Hauptnummer der Standardleitung (Anrufer nur im Anzeigenamen)
+	if ($var(eigen) == 1) {
+		$var(nin) = $var(an);
+	} else {
+		$var(nin) = $(sht(tk=>L$var(sl)){s.select,8, });
+	}
+	route(TRUNK_FORMAT);
+	$var(af) = $var(nout);
+	remove_hf("P-Asserted-Identity");
+	remove_hf("P-Preferred-Identity");
+	remove_hf("Remote-Party-ID");
+	remove_hf_re("^X-CME-");
+	if ($var(eigen) == 1) {
+		uac_replace_from("sip:" + $var(af) + "@" + $var(srv));
+	} else {
+		uac_replace_from("\"" + $var(an) + "\"", "sip:" + $var(af) + "@" + $var(srv));
+	}
+	if ($var(abs) =~ "pai") {
+		append_hf("P-Asserted-Identity: <sip:$var(af)@$var(srv)>\r\n");
+	}
+	if ($var(abs) =~ "ppi") {
+		append_hf("P-Preferred-Identity: <sip:$var(af)@$var(srv)>\r\n");
+	}
+	$ru = "sip:" + $var(zf) + "@" + $var(srv) + ":" + $var(prt);
+	$du = $null;
+	if ($var(tp) == "tcp") {
+		$ru = $ru + ";transport=tcp";
+		force_send_socket(tcp:${HOST_IP}:${LEITUNG_PORT});
+	} else {
+		force_send_socket(udp:${HOST_IP}:${LEITUNG_PORT});
+	}
+	xlog("L_INFO", "Leitung $var(tl): hinaus an $var(zf) als $var(af)\n");
+	record_route();
+	if (has_body("application/sdp")) {
+		route(FIX_PT);
+		rtpengine_manage("replace-origin replace-session-connection ICE=remove direction=int direction=ext");
+	}
+	$avp(tkl) = $var(tl);
+	t_set_fr(180000, 5000);
+	t_on_reply("MANAGE");
+	t_on_failure("TRUNK_AUTH");
+	route(RELAY);
+}
+
+# $var(nin) -> $var(nout) als E.164 mit Ortsvorwahl $var(vw) (wie trunk.normal): +… bleibt, 00… -> +…, 0… -> +49…,
+# sonst +49<vorwahl>…; was keine gültige Nummer ergibt (anonymous, zu kurz), bleibt unverändert.
+route[TRUNK_NORMAL] {
+	$var(nout) = $var(nin);
+	if ($var(nin) =~ "^\+[0-9]+$") {
+		$var(ne) = $var(nin);
+	} else if ($var(nin) =~ "^00[0-9]+$") {
+		$var(ne) = "+" + $(var(nin){s.substr,2,0});
+	} else if ($var(nin) =~ "^0[0-9]+$") {
+		$var(ne) = "+49" + $(var(nin){s.substr,1,0});
+	} else if ($var(nin) =~ "^[0-9]+$" && $var(vw) != "") {
+		$var(ne) = "+49" + $var(vw) + $var(nin);
+	} else {
+		return;
+	}
+	if ($var(ne) =~ "^\+[1-9][0-9]{4,16}$" && !($var(ne) =~ "^\+490")) {
+		$var(nout) = $var(ne);
+	}
+}
+
+# $var(nin) (E.164) -> $var(nout) im Format $var(fmt) der Leitung; ohne + (110, 112) unverändert
+route[TRUNK_FORMAT] {
+	$var(nout) = $var(nin);
+	if (!($var(nin) =~ "^\+[0-9]+$")) return;
+	if ($var(fmt) == "ohneplus") {
+		$var(nout) = $(var(nin){s.substr,1,0});
+	} else if ($var(fmt) == "nullnull") {
+		$var(nout) = "00" + $(var(nin){s.substr,1,0});
+	} else if ($var(fmt) == "national") {
+		if ($var(nin) =~ "^\+49") {
+			$var(nout) = "0" + $(var(nin){s.substr,3,0});
+		} else {
+			$var(nout) = "00" + $(var(nin){s.substr,1,0});
+		}
+	}
+}
+
+# Leitung der Nummer $var(nout) -> $var(nl) ("" ohne Treffer): Einzelnummer, sonst längster Block
+route[TRUNK_LEITUNG] {
+	$var(nl) = "";
+	if (!($var(nout) =~ "^\+[0-9]+$")) return;
+	if ($sht(tk=>N$var(nout)) != $null) {
+		$var(nl) = $sht(tk=>N$var(nout));
+		return;
+	}
+	$var(i) = $(var(nout){s.len});
+	while ($var(i) > 3) {
+		$var(p) = $(var(nout){s.substr,0,$var(i)});
+		if ($sht(tk=>B$var(p)) != $null) {
+			$var(nl) = $sht(tk=>B$var(p));
+			return;
+		}
+		$var(i) = $var(i) - 1;
+	}
+}
+
+# Folgeanfragen: vom Anbieter zur CME über den Trunk-Port, von der CME zum Anbieter über den Port der Leitungen
+route[TRUNK_SOCKET] {
+	if ($Ri != "${HOST_IP}") return;
+	if ($Rp == ${LEITUNG_PORT}) {
+		force_send_socket(udp:${HOST_IP}:${TRUNK_PORT});
+	} else if ($Rp == ${TRUNK_PORT}) {
+		if ($(nh(P){s.tolower}) == "tcp") {
+			force_send_socket(tcp:${HOST_IP}:${LEITUNG_PORT});
+		} else {
+			force_send_socket(udp:${HOST_IP}:${LEITUNG_PORT});
+		}
+	}
+}
+
+# Anbieter verlangt Digest: einmal je Transaktion mit den Zugangsdaten der Leitung (Kennwort nie ins Protokoll)
+failure_route[TRUNK_AUTH] {
+	if (t_is_canceled()) {
+		exit;
+	}
+	if (!t_check_status("401|407") || $avp(tkv) != $null) {
+		exit;
+	}
+	$avp(tkv) = 1;
+	$var(tl) = $avp(tkl);
+	$var(ud) = $sht(tk=>U$var(tl));
+	if ($var(ud) == $null || $sht(tka=>P$var(tl)) == $null) {
+		xlog("L_WARN", "Leitung $var(tl): Anbieter verlangt Anmeldung, kein Kennwort eingetragen\n");
+		exit;
+	}
+	$avp(tku) = $(var(ud){s.select,0, });
+	$avp(tkp) = $sht(tka=>P$var(tl));
+	if ($(var(ud){s.select,1, }) != "-") {
+		$avp(tkr) = $(var(ud){s.select,1, });
+	}
+	uac_auth();
+	if ($rc < 0) {
+		xlog("L_WARN", "Leitung $var(tl): Digest nicht möglich (Realm?)\n");
+		exit;
+	}
+	t_on_reply("MANAGE");
+	t_relay();
+}
+
+# Eingehend nicht angenommen: nichts weiter (die CME entscheidet), nur rtpengine freigeben
+failure_route[TRUNK_FEHLER] {
+	if (t_is_canceled()) {
+		exit;
+	}
+}
+#!endif
 
 #!ifdef WITH_EXT
 # Besetztanzeige: cme-web erfährt Beginn und Ende eines Gesprächs einer App an eine Adresse (läuft an Asterisk
