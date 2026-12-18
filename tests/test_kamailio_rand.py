@@ -255,7 +255,7 @@ for gesetzt in ({"WITH_TLS"}, set()):
     for name in ("route[VON_APP]", "route[VON_LEITUNG]", "route[ZUR_APP]", "route[ZU_LEITUNG]"):
         z = r[name]
         i = next(i for i, x in enumerate(z) if 'is_method("INVITE|SUBSCRIBE|REFER")' in x)
-        blk = "\n".join(z[i + 1:i + 8]); blk = blk[:blk.index("}")]
+        blk = "\n".join(z[i + 1:i + 12]); blk = blk[:blk.index("$sht(art=>$ci) = ") + 30]
         check("record_route();" in blk and "$sht(art=>$ci) = " in blk, f"{name}: art auch für SUBSCRIBE/REFER")
     check(any("$sht(art=>$ci) = " in x for x in r["route[VON_ADRESSE]"]), "route[VON_ADRESSE]: art gesetzt")
     check(any("$sht(art=>$var(k)) = " in x for x in r["route[ZU_ADRESSE]"]), "route[ZU_ADRESSE]: art gesetzt")
@@ -281,6 +281,20 @@ for gesetzt in ({"WITH_TLS"}, set()):
           "VON_APP: Record-Route mit Prüfwert cme-a")
     ap = "\n".join(r["route[A_PRUEFWERT]"])
     check('$sht(geheim=>ra) + ":" + $ci' in ap and "{s.md5}" in ap, "A_PRUEFWERT: md5 aus Geheimnis und Call-ID")
+    # fail-closed: ohne gültiges Geheimnis $var(aw) = "", kein leeres cme-a, Teil der App abgelehnt
+    check(ap.index('$var(aw) = "";') < ap.index('$sht(geheim=>ra) == $null') < ap.index('"^[0-9a-f]{32}$"') < ap.index("{s.md5}"),
+          "A_PRUEFWERT: leer, wenn das Geheimnis fehlt oder kaputt ist")
+    i_rr = va.index('add_rr_param(";cme-a=$var(aw)");')
+    check('if ($var(aw) != "") {' in va[i_rr - 40:i_rr], "VON_APP: nie ein leeres cme-a in der Record-Route")
+    i_l = vor.index('if ($var(aw) == "") {')
+    i_a = vor.index("if (!isflagset(4) && $sht(art=>z:$ci) != $null) {")
+    i_c = vor.index("if ($(route_uri{uri.param,cme-a}) != $var(aw)) {")
+    check(i_a < i_l < vor.index("route(DIALOG_FREMD);", i_l) < i_c and "xlog(" in vor[i_l:i_c],
+          "WITHINDLG: leerer Prüfwert -> DIALOG_FREMD mit Protokoll")
+    i_h = za.index('if ($sht(art=>$ci) == "app") {')
+    i_rrh = za.index('if (is_present_hf("Record-Route")) {', i_h)
+    check(i_rrh < za.index("route(BEIN);") and 'sl_send_reply("400", "Record-Route nicht erlaubt");' in za[i_rrh:za.index("route(BEIN);")],
+          "ZU_ADRESSE: Haarnadel mit Record-Route -> 400 (cme-a nie nach draußen)")
     check('"geheim=>size=1;dbtable=geheim_r;"' in VORLAGE and "ra_geheim" not in VORLAGE,
           "Geheimnis nur über die Tabelle geheim_r, nie in der Konfiguration")
     i_fr = vor.index("$sht(art=>$var(k)) == $null")
@@ -316,6 +330,8 @@ for gesetzt in ({"WITH_TLS"}, set()):
         check(not any("tls:" in z for z in auswerten(VORLAGE, gesetzt) if z.startswith("listen=")), "ohne Zertifikat kein TLS")
 check(not re.search(r"^listen=udp:.*:5061", VORLAGE, re.M), "kein UDP für Apps")
 ep = (ROOT / "kamailio" / "entrypoint.sh").read_text()
+check("ra_ok ||" in ep and "exit 1" in ep[ep.index("ra_ok ||"):ep.index("ra_ok ||") + 200]
+      and "grep -c ''" in ep and "grep -qxE '[0-9a-f]{32}'" in ep, "entrypoint: ohne gültiges Geheimnis für cme-a kein Start")
 check("ra_geheim" in ep and "/run/kamailio/geheim_r" in ep and "umask 077" in ep[ep.index("ra_geheim") - 200:ep.index("geheim_r\"")],
       "entrypoint: Geheimnis für cme-a einmal erzeugt, nur unter /run (0600)")
 for v in ("OEFF", "LOKAL", "TLS_NAME"):

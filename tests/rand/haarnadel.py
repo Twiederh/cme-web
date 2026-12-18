@@ -1,5 +1,7 @@
 # Haarnadel am Rand: App (TLS) -> Rand -> Zentrale (Attrappe) -> derselbe Anruf zurück an den Rand -> Gegenstelle X (TLS)
-import socket, ssl, threading, time, re, hashlib, uuid
+import os, socket, ssl, threading, time, re, hashlib, uuid
+# HN_MODUS: leer = Geheimnis für cme-a fehlt; rr = Zentrale schickt die Haarnadel mit Record-Route
+MODUS = os.environ.get("HN_MODUS", "")
 OEFF, WG, Z, APP, DRITT, X = "203.0.113.5", "10.99.0.3", "10.99.0.1", "198.51.100.50", "198.51.100.51", "203.0.113.9"
 NEU = "198.51.100.52"     # neue Adresse der App im Gespräch
 CI = "hn-" + uuid.uuid4().hex[:10] + "@app"
@@ -66,6 +68,7 @@ def zentrale(sock, msg):
         inv = (f"INVITE sip:x@{X} SIP/2.0\r\nVia: SIP/2.0/TCP {Z}:5060;branch=z9hG4bKzh{uuid.uuid4().hex[:8]}\r\nMax-Forwards: 69\r\n"
                f"From: {hdr(msg,'From')[0]}\r\nTo: {hdr(msg,'To')[0]}\r\nCall-ID: {CI}\r\nCSeq: 1 INVITE\r\n"
                f"Contact: <sip:atpsh-1@{Z}:5060;transport=tcp>\r\nX-CME-Ziel-Uri: sip:x@{X}\r\n"
+               + (f"Record-Route: <sip:{WG};transport=tcp;lr;cme-a=0123456789abcdef>\r\n" if MODUS == "rr" else "") +
                f"Content-Type: application/sdp\r\nContent-Length: {len(SDP(Z))}\r\n\r\n{SDP(Z)}")
         z["hn"] = hn; hn.sendall(inv.encode())
         return
@@ -110,6 +113,17 @@ resp = md5(f"{md5('mobanna:'+realm+':probe-kw')}:{nonce}:{md5('INVITE:'+uri)}")
 app.sendall(f"ACK sip:x@{X} SIP/2.0\r\n{VIA(APP,'ai1')}Max-Forwards: 70\r\nFrom: <sip:21@example.test>;tag=apptag\r\n{'To: '+hdr(r407,'To')[0]}\r\nCall-ID: {CI}\r\nCSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n".encode())
 rx.clear()
 app.sendall(inv(2, f'Proxy-Authorization: Digest username="mobanna", realm="{realm}", nonce="{nonce}", uri="{uri}", response="{resp}"\r\n').encode())
+if MODUS == "rr":
+    e = time.time() + 6; a400 = None
+    while time.time() < e and not a400:
+        a400 = next((m for w, m in log if w == "Zentrale<-Rand(hn)" and m.startswith("SIP/2.0 400")), None)
+        time.sleep(0.05)
+    time.sleep(0.5)
+    gut = bool(a400) and "inv" not in xs
+    print(("OK  " if a400 else "FEHL"), "Haarnadel mit Record-Route: 400 an die Zentrale", (a400 or "").split("\r\n")[0])
+    print(("OK  " if "inv" not in xs else "FEHL"), "Gegenstelle bekam kein INVITE")
+    print("ALLE OK" if gut else "FEHLER")
+    raise SystemExit(0 if gut else 1)
 ok = warte(lambda m: m.startswith("SIP/2.0 200") and "INVITE" in hdr(m, "CSeq")[0], 6)
 print("1 App-INVITE angenommen:", bool(ok))
 if not ok:
@@ -145,6 +159,16 @@ def zentrale_bekam(m, art, ab):
 ergebnis = True
 def pruefe(name, cond, info=""):
     global ergebnis; ergebnis &= bool(cond); print(("OK  " if cond else "FEHL"), name, info)
+if MODUS == "leer":
+    pruefe("ohne Geheimnis: Route der App ohne cme-a", ";cme-a=" not in app_route, app_route.replace("\r\n", " | "))
+    n = len(log)
+    a, _ = senden_und_antwort(APP, app_req(None, APP, "INVITE", 3, "lr3", SDP_S), "INVITE")
+    pruefe("ohne Geheimnis: re-INVITE der App abgelehnt", "404" in a and not zentrale_bekam("INVITE", "app", n), a)
+    a, _ = senden_und_antwort(APP, app_req(None, APP, "INVITE", 4, "lr4", SDP_S,
+                                           route=app_route.replace(">", ";cme-a=>", 1)), "INVITE")
+    pruefe("ohne Geheimnis: leeres cme-a abgelehnt", "404" in a and not zentrale_bekam("INVITE", "app", n), a)
+    print("ALLE OK" if ergebnis else "FEHLER")
+    raise SystemExit(0 if ergebnis else 1)
 # 2 re-INVITE (Halten) der App
 n = len(log); rx.clear()
 app.sendall(app_req(app, APP, "INVITE", 3, "ar3", SDP_S.replace("m=audio", "a=sendonly\r\nm=audio")).encode())

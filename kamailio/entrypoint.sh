@@ -72,9 +72,13 @@ PY
   for t in ha1 num ln lauth dom; do ln -sf "/run/kamailio/${t}_r" "$DBDIR/${t}_r"; done
   # Geheimnis für den Prüfwert cme-a (Teil der App bei einer Haarnadel): einmal erzeugt, bleibt über Neustarts. Kamailio
   # liest es aus geheim_r (nur unter /run, 0600; im Datenordner nur der Verweis), nie aus einer Befehlszeile
-  if ! grep -qE '^[0-9a-f]{32}$' "$DBDIR/ra_geheim" 2>/dev/null; then
+  # gültig: genau eine Zeile aus 32 Hexziffern (grep liest die Datei, das Geheimnis steht nie in einer Befehlszeile)
+  ra_ok() { [ "$(grep -c '' "$DBDIR/ra_geheim" 2>/dev/null)" = 1 ] && grep -qxE '[0-9a-f]{32}' "$DBDIR/ra_geheim"; }
+  if ! ra_ok; then
     (umask 077; od -An -N16 -tx1 /dev/urandom | tr -d ' \n' > "$DBDIR/ra_geheim")
   fi
+  # Ohne gültiges Geheimnis nicht starten (sonst trügen Apps kein cme-a und jede Haarnadel scheiterte still)
+  ra_ok || { echo "kamailio: Geheimnis für cme-a ($DBDIR/ra_geheim) nicht erzeugt" >&2; exit 1; }
   (umask 077; { printf 'key_name(str) key_type(int) value_type(int) key_value(str) expires(int,null)\nra:0:0:'
                 tr -dc 0-9a-f < "$DBDIR/ra_geheim"; printf ':\n'; } > /run/kamailio/geheim_r)
   ln -sf /run/kamailio/geheim_r "$DBDIR/geheim_r"

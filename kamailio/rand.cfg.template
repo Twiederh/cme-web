@@ -284,7 +284,12 @@ route[MEDIEN] {
 
 # Prüfwert cme-a ($var(aw)) für den Teil einer App: aus Call-ID und Geheimnis des Rands (entrypoint.sh, im Datenordner,
 # bleibt über Neustarts; htable geheim aus /run, 0600; nie in einer Befehlszeile oder in dieser Datei)
+# Fehlt das Geheimnis oder ist es kaputt: $var(aw) = "" (fail-closed: kein cme-a in der Record-Route, Teil der App bei
+# einer Haarnadel abgelehnt)
 route[A_PRUEFWERT] {
+	$var(aw) = "";
+	if ($sht(geheim=>ra) == $null) return;
+	if (!($sht(geheim=>ra) =~ "^[0-9a-f]{32}$")) return;
 	$var(ax) = $sht(geheim=>ra) + ":" + $ci;
 	$var(aw) = $(var(ax){s.md5}{s.substr,0,16});
 }
@@ -319,6 +324,11 @@ route[WITHINDLG] {
 		# Haarnadel: Teil der App (ohne cme-z) nur mit ihrem Prüfwert cme-a, nicht mit der Route der Gegenstelle
 		if (!isflagset(4) && $sht(art=>z:$ci) != $null) {
 			route(A_PRUEFWERT);
+			if ($var(aw) == "") {
+				xlog("L_ERR", "Haarnadel: Geheimnis für cme-a fehlt, Teil der App abgelehnt\n");
+				$var(dgrund) = "Geheimnis fehlt";
+				route(DIALOG_FREMD);
+			}
 			if ($(route_uri{uri.param,cme-a}) != $var(aw)) {
 				$var(dgrund) = "Teil der App ohne Prüfwert";
 				route(DIALOG_FREMD);
@@ -575,7 +585,11 @@ route[VON_APP] {
 		# Prüfwert cme-a: Kommt der Anruf als Haarnadel zurück (ZU_ADRESSE), gilt der Teil der App nur mit ihm (die
 		# Gegenstelle kennt ihn nicht). Kein Binden an die Adresse: Apps wechseln sie im Gespräch (Mobilnetz, WLAN).
 		route(A_PRUEFWERT);
-		add_rr_param(";cme-a=$var(aw)");
+		if ($var(aw) != "") {
+			add_rr_param(";cme-a=$var(aw)");
+		} else {
+			xlog("L_ERR", "Geheimnis für cme-a fehlt: Record-Route ohne Prüfwert\n");
+		}
 		record_route();
 		$sht(art=>$ci) = "app";
 	}
@@ -880,6 +894,13 @@ route[ZU_ADRESSE] {
 	# cme-z=1 als App aus.
 	if ($sht(art=>$ci) == "app") {
 		setflag(4);
+		# Die Zentrale (topos) schickt keine Record-Route mit. Käme doch eine, enthielte sie die Route der App samt
+		# cme-a und ginge mit dem INVITE an die Gegenstelle: ablehnen
+		if (is_present_hf("Record-Route")) {
+			xlog("L_WARN", "Haarnadel von der Zentrale mit Record-Route abgelehnt\n");
+			sl_send_reply("400", "Record-Route nicht erlaubt");
+			exit;
+		}
 	}
 	route(BEIN);
 	# bis zur 2xx kurz; die Gegenstelle, die annimmt, wird die Quelle des Dialogs (onreply ANTWORT)

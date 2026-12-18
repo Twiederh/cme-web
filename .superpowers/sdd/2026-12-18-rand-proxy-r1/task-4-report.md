@@ -137,3 +137,26 @@ Prüfungen:
 Grenzen:
 - Nach einem Neustart des Rands mit neuem Datenordner (Geheimnis neu erzeugt) bekommt der Teil der App in einer laufenden Haarnadel 404. Neustarts mit demselben Volume behalten das Geheimnis.
 - Wer die Route der App mitliest, also ein Mitleser auf dem Weg der App, kennt `cme-a`. TLS schützt das wie bei `cme-nb`.
+
+## Nachbesserung nach Review von 48f6375
+
+1. **Fail-closed beim Geheimnis für cme-a:**
+   - `route[A_PRUEFWERT]` setzt `$var(aw) = ""`, wenn `$sht(geheim=>ra)` fehlt oder nicht `^[0-9a-f]{32}$` ist.
+   - VON_APP schreibt dann kein cme-a in die Record-Route und protokolliert einen Fehler.
+   - WITHINDLG lehnt den Teil der App bei einer Haarnadel mit leerem Prüfwert ab: 404 über DIALOG_FREMD, Protokoll „Geheimnis für cme-a fehlt“.
+   - entrypoint.sh startet nicht (Exit 1), wenn `db/ra_geheim` nach dem Erzeugen nicht aus genau einer Zeile mit 32 Hexziffern besteht (`grep -c ''` = 1 und `grep -qxE`). Das Geheimnis steht weiter in keiner Befehlszeile.
+2. **Keine Record-Route in der Haarnadel:**
+   - Bringt das INVITE aus dem Tunnel bei einer Haarnadel (`art=app`, Flag 4) eine Record-Route mit, lehnt ZU_ADRESSE es mit 400 „Record-Route nicht erlaubt“ ab und protokolliert das, bevor BEIN und die eigene Record-Route laufen. So kann cme-a nie über den Teil nach draußen gehen.
+   - Abgleich mit der Zentrale (Konfiguration gelesen): `topos` ist ohne `event_route[topos:…]` und ohne Ausnahme-Flags geladen und gilt für jede weitergeleitete Anfrage. Es ersetzt Via, Record-Route und Contact, auch beim INVITE über TO_EXT_OUT an den Rand (`force_send_socket(tcp:WG_IP:5060)`, `route(RELAY)`). Die Zentrale schickt also keine Record-Route mit; die Sonde hatte das schon früher gezeigt (der Rand sah nur seine eigenen Einträge). Die neue Prüfung greift nur, wenn sich das ändert.
+
+Prüfungen:
+- `test_kamailio_rand`: ok, mit neuen Prüfungen für A_PRUEFWERT leer, kein leeres cme-a, DIALOG_FREMD bei leerem Prüfwert, Abbruch des Entrypoints, 400 bei Record-Route. `test_kamailio_cfg`: ok.
+- `kamailio -c`: ok für alle 6 Kombinationen der Zentrale und für den Rand mit und ohne TLS.
+- Abfrage der Datei mit dem Geheimnis per Shell: eine Zeile → gültig; zwei Zeilen, leer, kein Hex oder fehlend → ungültig.
+- haarnadel.sh:
+  - normal: „ALLE OK“ (2 von 2).
+  - `HN_MODUS=leer` (Geheimnis per `htable.delete` entfernt): Die Route der App hat kein cme-a; re-INVITE ohne bzw. mit leerem cme-a → 404, nichts erreicht den Tunnel; im Protokoll steht die Fehlerzeile.
+  - `HN_MODUS=rr` (die Attrappe der Zentrale schickt eine Record-Route mit): 400 an die Zentrale, die Gegenstelle bekommt kein INVITE.
+- `tests/run.sh`: 69/69 ok, rc 0.
+
+Grenze: Fehlt das Geheimnis zur Laufzeit, scheitert der Teil der App bei einer Haarnadel ganz (auch das ACK auf die 200). Das ist so gewollt: fail-closed.
