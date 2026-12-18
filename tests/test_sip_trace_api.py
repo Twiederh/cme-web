@@ -164,6 +164,82 @@ def test_adresse_bleibt_nach_neustart():
     check(tr.speicher.aktiv()["anzahl"] == 2, f"neue Adresse: {tr.speicher.aktiv()}")
 
 
+def test_nachschlagen_ohne_sperre():
+    """Das Nachschlagen alle 30 s (RPC htable.dump, DNS) darf den Empfänger nicht anhalten: sonst gehen Pakete
+    verloren, während Kamailio oder DNS langsam antworten"""
+    import threading
+    tr, rpc, uhr, c = neu()
+    tr.starten("geraet", "laba", 10)
+    drin, weiter = threading.Event(), threading.Event()
+    alt = rpc.__call__
+
+    def langsam(methode, *params):
+        if methode == "htable.dump":
+            drin.set()
+            weiter.wait(5)
+        return alt(methode, *params)
+    tr.rpc = langsam
+    uhr.t += 40
+    t = threading.Thread(target=tr.takt)
+    t.start()
+    check(drin.wait(2), "Nachschlagen begonnen")
+    e = threading.Thread(target=lambda: tr.empfangen(
+        hep(src="192.168.1.50", sport=5062, dst=HOST, dport=5062, payload=INVITE_A), HOST))
+    e.start()
+    e.join(1)
+    frei = not e.is_alive()
+    weiter.set()
+    t.join(5)
+    e.join(5)
+    check(frei, "Empfänger wartet nicht auf das Nachschlagen")
+    check(tr.speicher.aktiv()["anzahl"] == 1, f"Paket angekommen: {tr.speicher.aktiv()}")
+
+
+def test_lesen_ohne_sperre():
+    """Die Ansicht liest bis zu 20 MB alle 2 s: JSON auswerten ohne die Sperre des Speichers, sonst wartet anhaengen"""
+    import threading
+    tr, rpc, uhr, c = neu()
+    id = tr.starten("geraet", "laba", 10)["id"]
+    tr.empfangen(hep(src="192.168.1.50", sport=5062, dst=HOST, dport=5062, payload=INVITE_A), HOST)
+    gesperrt = []
+    alt = T.json.loads
+
+    def pruefen(*a, **k):
+        r = []
+
+        def versuch():
+            ok = tr.speicher.lock.acquire(timeout=0.2)
+            if ok:
+                tr.speicher.lock.release()
+            r.append(ok)
+        t = threading.Thread(target=versuch)
+        t.start()
+        t.join()
+        gesperrt.append(not r[0])
+        return alt(*a, **k)
+    T.json.loads = pruefen
+    try:
+        e = tr.speicher.lesen(id)
+    finally:
+        T.json.loads = alt
+    check(len(e) == 1 and gesperrt and not any(gesperrt), f"Sperre beim Auswerten: {gesperrt}")
+
+
+def test_luecke_ab_letztem_lebenszeichen():
+    """Die Lücke beginnt beim letzten Lebenszeichen (Prüfung „an“ oder Paket), nicht erst beim Bemerken"""
+    tr, rpc, uhr, c = neu()
+    id = tr.starten("geraet", "laba", 10)["id"]
+    uhr.t += 10
+    tr.takt()                           # T0+10: an
+    uhr.t += 5
+    tr.empfangen(hep(src="192.168.1.50", sport=5062, dst=HOST, dport=5062, payload=INVITE_A), HOST)   # T0+15
+    rpc.an = False                      # Neustart irgendwann danach
+    uhr.t += 10
+    tr.takt()                           # T0+25: bemerkt
+    l = tr.speicher.meta(id)["luecken"]
+    check(len(l) == 1 and l[0][0] == T0 + 15, f"Lücke ab letztem Paket: {l}")
+
+
 def test_aus_ohne_trace():
     tr, rpc, uhr, c = neu()
     rpc.an = True

@@ -452,18 +452,18 @@ class Speicher:
                 raise KeyError(id) from None
 
     def lesen(self, id: str) -> list[dict]:
-        with self.lock:
+        with self.lock:                 # nur lesen unter der Sperre, auswerten danach (anhaengen wartet sonst)
             p = self._pfad(id, ".jsonl")
             if not p.exists():
                 raise KeyError(id)
-            out = []
-            with open(p, encoding="utf-8") as f:
-                for z in f:
-                    try:
-                        out.append(json.loads(z))
-                    except ValueError:
-                        continue
-            return out
+            zeilen = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        out = []
+        for z in zeilen:
+            try:
+                out.append(json.loads(z))
+            except ValueError:
+                continue
+        return out
 
     def loeschen(self, id: str) -> None:
         with self.lock:

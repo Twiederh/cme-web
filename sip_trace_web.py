@@ -80,6 +80,7 @@ class SipTrace:
         self.lock = threading.RLock()
         self.zuordnung: T.Zuordnung | None = None
         self.aufgeloest = 0.0
+        self.lebenszeichen = 0.0       # letzte Bestätigung, dass Kamailio spiegelt (Prüfung „an“ oder Paket): Beginn einer Lücke
 
     @staticmethod
     def _gateway(ip: str) -> str:
@@ -156,7 +157,7 @@ class SipTrace:
             jetzt = self.uhr()
             m = self.speicher.starten({"art": ziel.art, "id": ziel.id, "name": ziel.name}, minuten, jetzt)
             self.zuordnung = T.Zuordnung(ziel, self._eigene())
-            self.aufgeloest = jetzt
+            self.aufgeloest = self.lebenszeichen = jetzt
         print(f"SIP-Trace: gestartet für {ziel.art} {ziel.name}, {minuten} min", flush=True)
         return m
 
@@ -179,33 +180,40 @@ class SipTrace:
             an = _ist_an(self.rpc("siptrace.status", "check"))
         except OSError:
             if m:                       # Kamailio gerade weg (Neustart): Lücke offen, weiter versuchen
-                self.speicher.luecke(jetzt, None)
+                self.speicher.luecke(self._lueckenbeginn(jetzt), None)
             return
         if not m:
             if an:
                 self._schalten(False)
             return
         if not an:                      # Kamailio neu gestartet: trace_on 0 aus der Vorlage
-            self.speicher.luecke(jetzt, None)
+            self.speicher.luecke(self._lueckenbeginn(jetzt), None)
             try:
                 self._schalten(True)
             except OSError:
                 return
             print("SIP-Trace: Kamailio war aus, wieder eingeschaltet (Lücke)", flush=True)
-        elif m["luecken"] and m["luecken"][-1][1] is None:
-            self.speicher.luecke(None, jetzt)
+        else:
+            self.lebenszeichen = max(self.lebenszeichen, jetzt)
+            if m["luecken"] and m["luecken"][-1][1] is None:
+                self.speicher.luecke(None, jetzt)
         if jetzt - self.aufgeloest >= ADRESSEN_S:
-            with self.lock:
-                z = self.zuordnung
-                if z is not None:
-                    try:
-                        neu = self.ziel_aufloesen(z.ziel.art, z.ziel.id)
-                    except Fehler:          # Ziel gelöscht: mit den bekannten Adressen weiter
-                        neu = None
+            z = self.zuordnung
+            if z is not None:
+                # RPC und DNS ohne Sperre: der Empfänger soll währenddessen weiterlesen
+                try:
+                    neu = self.ziel_aufloesen(z.ziel.art, z.ziel.id)
+                except Fehler:              # Ziel gelöscht: mit den bekannten Adressen weiter
+                    neu = None
+                with self.lock:
                     # adr ist nach einem Neustart von Kamailio leer, bis sich das Gerät meldet: bekannte Adresse behalten
-                    if neu is not None and not (neu.art == "geraet" and not neu.adressen and not neu.quellen):
+                    if (self.zuordnung is z and neu is not None
+                            and not (neu.art == "geraet" and not neu.adressen and not neu.quellen)):
                         z.ziel_setzen(neu)
                     self.aufgeloest = jetzt
+
+    def _lueckenbeginn(self, jetzt: float) -> float:
+        return self.lebenszeichen or jetzt
 
     def empfangen(self, daten: bytes, absender: str) -> None:
         if absender not in self.absender:
@@ -217,6 +225,7 @@ class SipTrace:
             n = T.hep_lesen(daten)
             if n is None:
                 return
+            self.lebenszeichen = max(self.lebenszeichen, self.uhr())
             eintraege = z.pruefen(n)
             if not eintraege or self.speicher.anhaengen(eintraege):
                 return
