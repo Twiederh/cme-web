@@ -247,6 +247,7 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 - **CME (vcube):** 192.168.11.4
 - **Cisco 8845:** MAC 009E.1EAC.45AF (`SEP009E1EAC45AF`), Pool 4, seit 17.12. (das alte 8845 `SEP5006AB818C20`, 192.168.11.46, hängt jetzt am Prüfstand der Anlage ohne CME; nur das ATA192 dort gehört noch zur CME)
 - **Gigaset N610 IP Pro:** 192.168.11.6, Pool 1
+- **Grandstream GDS3727 (Haustür):** MAC EC74.D7D7.AE33, 192.168.1.60, Pool 14, DN 16 `+4961874191278` (18.12.). Im GDS muss die SIP User ID mit „+“ stehen wie die DN, die Authenticate ID ist der `username` des Pools ohne „+“. Ohne „+“ findet die CME den Pool nicht und beantwortet jede Anmeldung mit 401 (Pool-Statistik zählt dann 0 Anfragen). Fastbusy beim Klingeln ohne INVITE an die CME lag an der Einstellung des Klingelknopfs im GDS.
 - **Mac mini:** 192.168.7.116, Pool 6 (SIPMacMini)
 - **iPhone (MOBIphone):** über Kamailio, MOB-Pool `MOB4961874191283`
 - **Testnummer:** +4961874191283 („-283“), alle Geräte als Shared Line
