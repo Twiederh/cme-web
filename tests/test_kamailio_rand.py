@@ -230,6 +230,17 @@ for gesetzt in ({"WITH_TLS"}, set()):
     na = "\n".join(r["route[NB_APP]"])
     check(na.index("nz:$rU") < na.index("route(NB_NOTRUF);") < na.index("a:$rU") < na.index("route(NB_INTERN);")
           < na.index("route(NB_RAUS);"), "NB_APP: Notruf vor intern vor hinaus")
+    check(na.index("route(NB_NOTRUF);") < na.index('has_body("application/sdp")'), "NB_APP: Notruf auch ohne SDP (vor der 488)")
+    va_ = "\n".join(r["route[VON_APP]"])
+    check(va_.index("route(NB_APP);") < va_.index("set_contact_alias();"), "VON_APP: Notbetrieb vor set_contact_alias")
+    check("set_contact_alias();" in "\n".join(r["route[NB_INTERN]"]), "NB_INTERN: alias selbst")
+    nr_ = "\n".join(r["route[NB_REGISTER]"])
+    check(nr_.index('save("location", "0x02");') < nr_.index('"Retry-After: 30\\r\\n"') < nr_.index('sl_send_reply("503"')
+          < nr_.index('if (!save("location"))'), "NB_REGISTER: Abmelden im Notbetrieb 503 mit Retry-After")
+    for name in ("route[ZUR_ZENTRALE]", "route[NACH_DRAUSSEN]"):
+        check("t_set_fr(0, 10000);" in "\n".join(r[name]), f"{name}: weitergeleitet 10 s (global 3 s)")
+    t = "\n".join(r["route[NACH_DRAUSSEN]"])
+    check(t.index("t_set_fr(0, 10000);") < t.index("$var(draussen) = 1;"), "NACH_DRAUSSEN: Zeitlimit nur für erlaubte Ziele")
     check('"503", "Zentrale nicht erreichbar"' in na and 'is_present_hf("Replaces")' in na, "NB_APP: nur neue Anrufe")
     ra = "\n".join(r["route[NB_RAUS]"])
     check('$var(w) =~ "^11(5|6[0-9]{3}|8[0-9]{2,3})$"' in ra and 'if ($var(w) =~ "^118") $var(teuer) = 1;' in ra,
@@ -249,6 +260,26 @@ for gesetzt in ({"WITH_TLS"}, set()):
     check("route(NACH_DRAUSSEN);" in nh and 't_on_failure("LEITUNG_AUTH");' in nh and "uac_replace_from(" in nh
           and 'add_rr_param(";cme-nb=$var(nbw)");' in nh, "NB_HINAUS: Digest der Leitung, Absender, Prüfwert")
     check("direction=ext direction=ext" in nh and "X-CME" not in nh, "NB_HINAUS: Medien draußen, keine X-CME-*")
+    check('append_hf("P-Asserted-Identity: <sip:$var(abs)@$var(lh)>\\r\\n");' in nh
+          and nh.index('remove_hf("P-Asserted-Identity");') < nh.index('append_hf("P-Asserted-Identity'), "NB_HINAUS: PAI im Format der Leitung")
+    check("re.subst,/;(pn-[a-z-]+|cme-[a-z-]+)=[^;>]*//gi" in nh and 'remove_hf("Contact");' in nh
+          and 'append_hf("Contact: <$var(cu)>\\r\\n");' in nh, "NB_HINAUS: Contact ohne pn-*, cme-*, +sip.instance")
+    m_ = re.search(r"re\.subst,(/[^/]+/)/gi", nh)
+    if m_:
+        rx_ = re.compile(m_.group(1)[1:-1], re.I)
+        ct_ = "sip:21@198.51.100.50:5555;transport=tls;pn-provider=apns;pn-prid=abc;pn-param=T.x.voip;cme-srtp=1;cme-enc=1;ob"
+        check(rx_.sub("", ct_) == "sip:21@198.51.100.50:5555;transport=tls;ob", f"Contact-Filter ({rx_.sub('', ct_)})")
+    check(nh.index('if (has_body("application/sdp")) {') < nh.index("rtpengine_offer("), "NB_HINAUS: rtpengine nur mit SDP")
+    # Gespräche des Notbetriebs: Dialog bekannt, eigene Route, Quelle der Leitung, Ziel geprüft vor dem Digest
+    nd_ = "\n".join(r["route[NB_DIALOG]"])
+    i_lr = nd_.index("loose_route()")
+    check(nd_.index("$sht(nbd=>t:$ci) == $null") < nd_.index('"fremde Route"') < nd_.index("$sht(ln=>q:$si:$var(lid)) == $null") < i_lr,
+          "NB_DIALOG: Dialog, Route, Quelle der Leitung vor loose_route")
+    i_ziel = nd_.index("$sht(ln=>q:$var(nd):$var(lid)) == $null && $var(nd) != $var(zh)")
+    check(i_lr < i_ziel < nd_.index("$avp(ln) = $var(lid);") < nd_.index('t_on_failure("LEITUNG_AUTH");'),
+          "NB_DIALOG: Digest der Leitung nur an den Anbieter")
+    check('$var(fremd) > 0 || $var(np) == "udp"' in nd_ and nd_.index('$var(fremd) > 0') < nd_.index("set_forward_no_connect();"),
+          "NB_DIALOG: Ziel App nur ohne fremde Routen über die bestehende Verbindung")
     ni = "\n".join(r["route[NB_REIN]"])
     check(ni.index("rf:$var(id)") < ni.index("rz:$rU") < ni.index("rz:$tU") and '"480"' in ni,
           "NB_REIN: Kontoname, R-URI, To; sonst 480")
@@ -267,10 +298,22 @@ for gesetzt in ({"WITH_TLS"}, set()):
     check('"403", "Verbinden nicht erlaubt"' in nd and "route(NACH_DRAUSSEN);" in nd and 'rtpengine_delete();' in nd,
           "NB_DIALOG: kein REFER, nur nach draußen, BYE gibt frei")
     npw = "\n".join(r["route[NB_PRUEFWERT]"])
-    check(npw.index('$var(nbw) = "";') < npw.index("{s.md5}") and '":nb:"' in npw, "NB_PRUEFWERT: fail-closed, eigener Prüfwert")
+    def _ableitung(text, var):
+        m = re.search(r'\$var\(' + var + r'\) = "([^"]*)" \+ \$sht\(geheim=>ra\) \+ "([^"]*)" \+ \$ci;', text)
+        return (lambda g, ci: m.group(1) + g + m.group(2) + ci) if m else None
+    fa, fn = _ableitung(ap_ := "\n".join(r["route[A_PRUEFWERT]"]), "ax"), _ableitung("\n".join(r["route[NB_PRUEFWERT]"]), "nbx")
+    check(fa and fn, "cme-a und cme-nb: Ableitungen gefunden")
+    if fa and fn:
+        g = "0123456789abcdef" * 2
+        for x in ("X", "abc@host", "", "nb|x"):
+            for pre in ("nb:", ":nb:", "nb|", "|nb|", "a|", ""):
+                check(fa(g, pre + x) != fn(g, x) and fn(g, pre + x) != fa(g, x), f"keine Kollision cme-a/cme-nb ({pre!r}+{x!r})")
+        check(not fa(g, "").startswith(fn(g, "")[:2]) and fa(g, "")[0] != fn(g, "")[0], "Präfixe verschieden ab dem ersten Zeichen")
+    check(npw.index('$var(nbw) = "";') < npw.index("{s.md5}") and '$var(nbx) = "nb|" + $sht(geheim=>ra) + "|" + $ci;' in npw,
+          "NB_PRUEFWERT: fail-closed, eigener Prüfwert")
     wdn = "\n".join(r["route[WITHINDLG]"])
     i_nb = wdn.index(";cme-nb=[0-9a-f]+")
-    check('$var(vonz) != 1 && is_present_hf("Route")' in wdn[max(0, i_nb - 120):i_nb]
+    check('$var(vonz) != 1 && $route_uri != $null && $(route_uri{s.tolower}) =~ ' in wdn[max(0, i_nb - 120):i_nb]
           and wdn.index("route(NB_PRUEFWERT);", i_nb) < wdn.index('$var(nbw) != "" && $var(nbr) == $var(nbw)', i_nb)
           < wdn.index("route(NB_DIALOG);", i_nb) < wdn.index("loose_route()"),
           "WITHINDLG: Notbetrieb-Dialog nur mit passendem Prüfwert, vor loose_route")
@@ -352,7 +395,7 @@ for gesetzt in ({"WITH_TLS"}, set()):
     check(va.index("route(A_PRUEFWERT);") < va.index('add_rr_param(";cme-a=$var(aw)");') < va.index("record_route();"),
           "VON_APP: Record-Route mit Prüfwert cme-a")
     ap = "\n".join(r["route[A_PRUEFWERT]"])
-    check('$sht(geheim=>ra) + ":" + $ci' in ap and "{s.md5}" in ap, "A_PRUEFWERT: md5 aus Geheimnis und Call-ID")
+    check('$var(ax) = "a|" + $sht(geheim=>ra) + "|" + $ci;' in ap and "{s.md5}" in ap, "A_PRUEFWERT: md5 aus Geheimnis und Call-ID")
     # fail-closed: ohne gültiges Geheimnis $var(aw) = "", kein leeres cme-a, Teil der App abgelehnt
     check(ap.index('$var(aw) = "";') < ap.index('$sht(geheim=>ra) == $null') < ap.index('"^[0-9a-f]{32}$"') < ap.index("{s.md5}"),
           "A_PRUEFWERT: leer, wenn das Geheimnis fehlt oder kaputt ist")

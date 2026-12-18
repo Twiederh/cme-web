@@ -292,6 +292,8 @@ route[AUTH_FAILED] {
 route[ZUR_ZENTRALE] {
 	$du = "sip:${ZENTRALE}:5060;transport=tcp";
 	force_send_socket(tcp:${WG_IP}:5060);
+	# fr_timer global 3 s (OPTIONS des dispatcher, REGISTER der Leitungen); Weitergeleitetes wie früher 10 s
+	t_set_fr(0, 10000);
 }
 
 # Nach draußen: Socket passend zum Transport des nächsten Hops. Nie in den Tunnel, an private oder eigene Adressen
@@ -316,6 +318,7 @@ route[NACH_DRAUSSEN] {
 	} else {
 		force_send_socket(udp:${LOKAL}:5060);
 	}
+	t_set_fr(0, 10000);
 	$var(draussen) = 1;
 }
 
@@ -354,7 +357,8 @@ route[A_PRUEFWERT] {
 	$var(aw) = "";
 	if ($sht(geheim=>ra) == $null) return;
 	if (!($sht(geheim=>ra) =~ "^[0-9a-f]{32}$")) return;
-	$var(ax) = $sht(geheim=>ra) + ":" + $ci;
+	# Präfix "a|" vorn: cme-nb nimmt "nb|", keine Call-ID ergibt dieselbe Eingabe (sonst wäre cme-a für "nb:X" = cme-nb für "X")
+	$var(ax) = "a|" + $sht(geheim=>ra) + "|" + $ci;
 	$var(aw) = $(var(ax){s.md5}{s.substr,0,16});
 }
 
@@ -375,8 +379,8 @@ route[WITHINDLG] {
 	if (!has_totag()) return;
 	# Gespräch des Notbetriebs (Record-Route mit cme-nb): läuft am Rand zu Ende, auch wenn die Zentrale zurück ist. Nur
 	# mit dem Prüfwert dieser Call-ID; eine gefälschte Route geht den normalen Weg (und scheitert dort).
-	if ($var(vonz) != 1 && is_present_hf("Route") && $(hdr(Route)[*]{s.tolower}) =~ ";cme-nb=[0-9a-f]+") {
-		$var(nbr) = $(hdr(Route)[*]{s.tolower}{re.subst,/^.*;cme-nb=([0-9a-f]+).*$/\1/});
+	if ($var(vonz) != 1 && $route_uri != $null && $(route_uri{s.tolower}) =~ ";cme-nb=[0-9a-f]+") {
+		$var(nbr) = $(route_uri{s.tolower}{re.subst,/^.*;cme-nb=([0-9a-f]+).*$/\1/});
 		route(NB_PRUEFWERT);
 		if ($var(nbw) != "" && $var(nbr) == $var(nbw)) {
 			route(NB_DIALOG);
@@ -658,11 +662,11 @@ route[VON_APP] {
 	remove_hf("Remote-Party-ID");
 	remove_hf("Diversion");
 	remove_hf("Route");
-	if (nat_uac_test("18")) {
-		set_contact_alias();
-	}
 	if ($var(nb) == 1) {
 		route(NB_APP);
+	}
+	if (nat_uac_test("18")) {
+		set_contact_alias();
 	}
 	append_hf("X-CME-Rand: app\r\nX-CME-Rand-Geraet: $var(g)\r\nX-CME-Quelle: $si:$sp\r\n");
 	if (is_method("INVITE|SUBSCRIBE|REFER")) {
@@ -1225,7 +1229,7 @@ route[NB_PRUEFWERT] {
 	$var(nbw) = "";
 	if ($sht(geheim=>ra) == $null) return;
 	if (!($sht(geheim=>ra) =~ "^[0-9a-f]{32}$")) return;
-	$var(nbx) = $sht(geheim=>ra) + ":nb:" + $ci;
+	$var(nbx) = "nb|" + $sht(geheim=>ra) + "|" + $ci;
 	$var(nbw) = $(var(nbx){s.md5}{s.substr,0,16});
 }
 
@@ -1246,15 +1250,19 @@ route[NB_REGISTER] {
 		append_to_reply("Require: outbound\r\nFlow-Timer: 30\r\n");
 	}
 	fix_nated_register();
+	if ($ct == "*" || $var(ex) == 0) {
+		# Abmelden („Nicht stören“): am Rand vergessen, aber 503, damit die App es bei der Zentrale wiederholt
+		save("location", "0x02");
+		$sht(lokal=>$avp(lk)) = $null;
+		$sht(nbr=>$avp(lk)) = $null;
+		xlog("L_INFO", "Notbetrieb: $avp(lk) ($tU) abgemeldet, 503 an die App\n");
+		append_to_reply("Retry-After: 30\r\n");
+		sl_send_reply("503", "Zentrale nicht erreichbar");
+		exit;
+	}
 	if (!save("location")) {
 		xlog("L_WARN", "Notbetrieb: Anmeldung von $avp(lk) nicht gespeichert\n");
 		sl_reply_error();
-		exit;
-	}
-	if ($ct == "*" || $var(ex) == 0) {
-		$sht(lokal=>$avp(lk)) = $null;
-		$sht(nbr=>$avp(lk)) = $null;
-		xlog("L_INFO", "Notbetrieb: $avp(lk) ($tU) abgemeldet\n");
 		exit;
 	}
 	if ($ct == $null) exit;
@@ -1280,10 +1288,6 @@ route[NB_APP] {
 		sl_send_reply("503", "Zentrale nicht erreichbar");
 		exit;
 	}
-	if (!has_body("application/sdp")) {
-		sl_send_reply("488", "Not Acceptable Here");
-		exit;
-	}
 	route(NB_PRUEFWERT);
 	if ($var(nbw) == "") {
 		xlog("L_ERR", "Notbetrieb: Geheimnis fehlt, Anruf abgelehnt\n");
@@ -1299,8 +1303,13 @@ route[NB_APP] {
 	if (search_body("m=audio [0-9]+ RTP/SAVP")) {
 		$sht(nbd=>a:$ci) = 1;
 	}
+	# Notruf auch ohne SDP (Late Offer); alles andere nur mit Angebot
 	if ($sht(nb=>nz:$rU) != $null) {
 		route(NB_NOTRUF);
+	}
+	if (!has_body("application/sdp")) {
+		sl_send_reply("488", "Not Acceptable Here");
+		exit;
 	}
 	# andere Domain als die eigenen: Adressen kennt nur die Zentrale
 	$var(rdk) = "@d=" + $(rd{s.tolower}{re.subst,/\.$//});
@@ -1320,6 +1329,9 @@ route[NB_INTERN] {
 	$var(ziel) = $rU;
 	$sht(nbvon=>$ci) = $si + ":" + $sp;
 	$var(ohne) = $var(g);
+	if (nat_uac_test("18")) {
+		set_contact_alias();
+	}
 	add_rr_param(";cme-nb=$var(nbw)");
 	record_route();
 	xlog("L_INFO", "Notbetrieb: Anruf von $fU an $var(ziel)\n");
@@ -1416,11 +1428,27 @@ route[NB_HINAUS] {
 	add_rr_param(";cme-nb=$var(nbw)");
 	record_route();
 	uac_replace_from("sip:$var(abs)@$var(lh)");
+	remove_hf("P-Asserted-Identity");
+	remove_hf("P-Preferred-Identity");
+	remove_hf("Remote-Party-ID");
+	append_hf("P-Asserted-Identity: <sip:$var(abs)@$var(lh)>\r\n");
+	# Contact der App ohne Push-Angaben (pn-*, cme-*, +sip.instance) zum Anbieter; alias wie set_contact_alias
+	if ($ct != $null) {
+		$var(cu) = $(ct{nameaddr.uri});
+		$var(cu) = $(var(cu){re.subst,/;(pn-[a-z-]+|cme-[a-z-]+)=[^;>]*//gi});
+		if (nat_uac_test("18")) {
+			$var(cu) = $var(cu) + ";alias=" + $si + "~" + $sp + "~" + $prid;
+		}
+		remove_hf("Contact");
+		append_hf("Contact: <$var(cu)>\r\n");
+	}
 	$sht(nbd=>l:$ci) = $var(lid);
 	$sht(nbd=>ls:$ci) = "b";
 	$avp(ln) = $var(lid);
-	route(FIX_PT);
-	rtpengine_offer("RTP/AVP replace-origin replace-session-connection ICE=remove direction=ext direction=ext");
+	if (has_body("application/sdp")) {
+		route(FIX_PT);
+		rtpengine_offer("RTP/AVP replace-origin replace-session-connection ICE=remove direction=ext direction=ext");
+	}
 	$sht(ruf=>m:$ci) = 1;
 	route(RUF_OFFEN);
 	t_on_failure("LEITUNG_AUTH");
@@ -1682,6 +1710,36 @@ onreply_route[NB_ANTWORT] {
 
 # Folgeanfrage in einem Gespräch des Notbetriebs (Prüfwert stimmt): am Rand zu Ende führen
 route[NB_DIALOG] {
+	if ($sht(nbd=>t:$ci) == $null) {
+		$var(dgrund) = "Gespräch des Notbetriebs unbekannt";
+		route(DIALOG_FREMD);
+	}
+	$var(rh) = $(route_uri{uri.host}{s.tolower});
+	if (!($route_uri =~ ";lr") || ($var(rh) != "${OEFF}" && $var(rh) != "${LOKAL}" && $var(rh) != "${TLS_NAME}")) {
+		$var(dgrund) = "fremde Route";
+		route(DIALOG_FREMD);
+	}
+	# eigene Record-Route: ein oder zwei Einträge (zwei Schnittstellen); fremde Routen danach zählen
+	$var(rs) = $(hdr(Route)[*]);
+	$var(rn) = $(var(rs){s.count,,}) + 1;
+	$var(eigen) = 1;
+	if ($var(rn) > 1) {
+		$var(rh) = $(var(rs){s.select,1,,}{s.trim}{nameaddr.uri}{uri.host}{s.tolower});
+		if ($var(rh) == "${OEFF}" || $var(rh) == "${LOKAL}" || $var(rh) == "${TLS_NAME}") $var(eigen) = 2;
+	}
+	$var(fremd) = $var(rn) - $var(eigen);
+	# Seite des Ziels: Anfrage vom Anrufer -> Gerufener (b), sonst Anrufer (a); die Quelle ist die andere Seite
+	$var(seite) = "a";
+	if ($ft == $sht(nbd=>t:$ci)) $var(seite) = "b";
+	$var(quelle) = "a";
+	if ($var(seite) == "a") $var(quelle) = "b";
+	$var(lid) = "";
+	if ($sht(nbd=>l:$ci) != $null) $var(lid) = $sht(nbd=>l:$ci);
+	# Seite der Leitung nur von Adressen des Anbieters; Seite einer App weist der Prüfwert aus (Apps wechseln die Adresse)
+	if ($var(lid) != "" && $sht(nbd=>ls:$ci) == $var(quelle) && $sht(ln=>q:$si:$var(lid)) == $null) {
+		$var(dgrund) = "fremde Quelle";
+		route(DIALOG_FREMD);
+	}
 	if (!loose_route()) {
 		if (is_method("ACK")) {
 			if (t_check_trans()) {
@@ -1702,14 +1760,25 @@ route[NB_DIALOG] {
 		sl_send_reply("403", "Ziel nicht erlaubt");
 		exit;
 	}
-	# Seite des Ziels: Anfrage vom Anrufer -> Gerufener (b), sonst Anrufer (a)
-	$var(seite) = "a";
-	if ($ft == $sht(nbd=>t:$ci)) $var(seite) = "b";
 	$var(proto) = "RTP/AVP";
-	if ($sht(nbd=>ls:$ci) == $var(seite)) {
-		$avp(ln) = $sht(nbd=>l:$ci);
+	if ($var(lid) != "" && $sht(nbd=>ls:$ci) == $var(seite)) {
+		# Ziel Leitung: nur an eine Adresse des Anbieters oder den Server der Leitung, erst dann ihr Digest
+		$var(nd) = $(nh(d){s.tolower});
+		$var(zh) = $(sht(lauth=>z:$var(lid)){s.select,0,:}{s.tolower});
+		if ($sht(ln=>q:$var(nd):$var(lid)) == $null && $var(nd) != $var(zh)) {
+			xlog("L_WARN", "Notbetrieb: $rm im Gespräch an $var(nd) statt an Leitung $var(lid) abgelehnt\n");
+			sl_send_reply("403", "Ziel nicht erlaubt");
+			exit;
+		}
+		$avp(ln) = $var(lid);
 		t_on_failure("LEITUNG_AUTH");
 	} else {
+		# Ziel App: nur über ihre bestehende Verbindung, ohne fremde Routen dahinter
+		if ($var(fremd) > 0 || $var(np) == "udp") {
+			xlog("L_WARN", "Notbetrieb: $rm im Gespräch an $nh(d) abgelehnt (keine App)\n");
+			sl_send_reply("403", "Ziel nicht erlaubt");
+			exit;
+		}
 		set_forward_no_connect();
 		if ($sht(nbd=>$var(seite):$ci) == 1) $var(proto) = "RTP/SAVP";
 	}

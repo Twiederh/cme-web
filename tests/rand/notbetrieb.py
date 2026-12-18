@@ -1,7 +1,7 @@
 # Notbetrieb am Rand: Zentrale (Attrappe) verstummt -> Rand übernimmt Anmeldung, Anrufe hinaus/herein, Notruf, Ersatz-
 # Abmeldung der Leitung; Zentrale zurück -> wieder über die Zentrale, Leitung nach frischem Abruf wieder angemeldet.
 import os, socket, ssl, threading, time, re, hashlib, uuid, subprocess, http.server, urllib.parse
-OEFF, Z, APP, AMT = "203.0.113.5", "10.99.0.1", "198.51.100.50", "198.51.100.60"
+OEFF, Z, APP, AMT, DRITT = "203.0.113.5", "10.99.0.1", "198.51.100.50", "198.51.100.60", "198.51.100.70"
 K = "0123456789abcdef"
 INST = "urn:uuid:" + str(uuid.uuid4())
 SDP_S = "v=0\r\no=- 1 1 IN IP4 198.51.100.50\r\ns=-\r\nc=IN IP4 198.51.100.50\r\nt=0 0\r\nm=audio 4000 RTP/SAVP 0\r\na=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:WVNfX19zZW1jdGwgKCkgewkyMjA7fQp9CnVubGVzcyAoc2VuZG1zZyhzb2Nr\r\n"
@@ -110,6 +110,16 @@ def amt_lesen():
                 continue
             amt.sendto(antwort(msg, 200, "OK").encode(), a)
 threading.Thread(target=amt_lesen, daemon=True).start()
+# --- Dritter (UDP): darf aus einem Gespräch des Notbetriebs nie etwas bekommen ---
+dritt = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); dritt.bind((DRITT, 5060))
+def dritt_lesen():
+    while True:
+        d, a = dritt.recvfrom(65535)
+        for msg in zerlegen(d)[0]:
+            log.append(("Dritter", time.time(), msg))
+            if not erste(msg).startswith("SIP/2.0") and not msg.startswith("ACK"):
+                dritt.sendto(antwort(msg, 401, "Unauthorized", "dr", 'WWW-Authenticate: Digest realm="x", nonce="abc"\r\n').encode(), a)
+threading.Thread(target=dritt_lesen, daemon=True).start()
 # --- App (TLS) ---
 tls_cli = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); tls_cli.check_hostname = False; tls_cli.verify_mode = ssl.CERT_NONE
 rx = []
@@ -142,11 +152,11 @@ def warte(pred, t=5):
 VIA = lambda br: f"Via: SIP/2.0/TLS {APP}:{app_port};rport;branch=z9hG4bK{br}\r\n"
 CONTACT = (f"Contact: <sip:21@{APP}:{app_port};transport=tls;pn-provider=apns;pn-prid=prid1;pn-param=TEAM.de.test.voip;"
            f"cme-srtp=1;cme-enc=1>;+sip.instance=\"<{INST}>\"\r\n")
-def registrieren(tag):
+def registrieren(tag, expires=3600):
     ci = f"reg-{tag}-{uuid.uuid4().hex[:6]}"
     def req(cseq, auth=""):
         return (f"REGISTER sip:example.test SIP/2.0\r\n{VIA('r'+tag+str(cseq))}Max-Forwards: 70\r\nFrom: <sip:21@example.test>;tag=rt{tag}\r\n"
-                f"To: <sip:21@example.test>\r\nCall-ID: {ci}\r\nCSeq: {cseq} REGISTER\r\n{CONTACT}Expires: 3600\r\n{auth}Content-Length: 0\r\n\r\n")
+                f"To: <sip:21@example.test>\r\nCall-ID: {ci}\r\nCSeq: {cseq} REGISTER\r\n{CONTACT}Expires: {expires}\r\n{auth}Content-Length: 0\r\n\r\n")
     rx.clear(); senden(req(1))
     r = warte(lambda m: m.startswith("SIP/2.0 401") and ci in m)
     if not r:
@@ -156,13 +166,13 @@ def registrieren(tag):
     resp = md5(f"{md5('mobanna:'+realm+':probe-kw')}:{nonce}:{md5('REGISTER:sip:example.test')}")
     rx.clear(); senden(req(2, f'Authorization: Digest username="mobanna", realm="{realm}", nonce="{nonce}", uri="sip:example.test", response="{resp}"\r\n'))
     return warte(lambda m: m.startswith("SIP/2.0") and not m.startswith("SIP/2.0 100") and ci in m and "2 REGISTER" in m, 6)
-def anrufen(ziel, tag):
+def anrufen(ziel, tag, sdp=True):
     """INVITE mit Digest; gibt (Endantwort, Call-ID) zurück"""
     ci = f"nb-{tag}-{uuid.uuid4().hex[:6]}@app"; uri = f"sip:{ziel}@example.test"
     def req(cseq, auth=""):
         return (f"INVITE {uri} SIP/2.0\r\n{VIA('i'+tag+str(cseq))}Max-Forwards: 70\r\nFrom: <sip:21@example.test>;tag=it{tag}\r\n"
-                f"To: <{uri}>\r\nCall-ID: {ci}\r\nCSeq: {cseq} INVITE\r\nContact: <sip:21@{APP}:{app_port};transport=tls>\r\n{auth}"
-                f"Content-Type: application/sdp\r\nContent-Length: {len(SDP_S)}\r\n\r\n{SDP_S}")
+                f"To: <{uri}>\r\nCall-ID: {ci}\r\nCSeq: {cseq} INVITE\r\n{CONTACT}{auth}"
+                + (f"Content-Type: application/sdp\r\nContent-Length: {len(SDP_S)}\r\n\r\n{SDP_S}" if sdp else "Content-Length: 0\r\n\r\n"))
     rx.clear(); senden(req(1))
     r = warte(lambda m: m.startswith("SIP/2.0 407") and ci in m)
     if not r: return None, ci
@@ -240,7 +250,27 @@ pruefe("Anbieter: R-URI 0711999", erste(inv).startswith(f"INVITE sip:0711999@{AM
 pruefe("Anbieter: Absender 06187990", "sip:06187990@" in (hdr(inv, "From") or [""])[0], (hdr(inv, "From") or [""])[0])
 pruefe("Anbieter: keine X-CME-Kopfzeilen", "x-cme" not in inv.lower())
 pruefe("nicht zur Zentrale", not any(w == "Zentrale" for w, _, m in log[n:]))
+ct_amt = (hdr(inv, "Contact") or [""])[0]
+pruefe("Anbieter: Contact ohne Push-Angaben", ct_amt and not re.search(r"(?i)pn-|cme-|sip\.instance", ct_amt), ct_amt)
+pruefe("Anbieter: P-Asserted-Identity im Format der Leitung", "sip:06187990@" in (hdr(inv, "P-Asserted-Identity") or [""])[0],
+       (hdr(inv, "P-Asserted-Identity") or [""])[0])
 if e and e.startswith("SIP/2.0 200"):
+    # Angriffe der App mit gültigem cme-nb: Ziel ein Dritter (Digest der Leitung?), Absender als Seite der Leitung
+    rr = hdr(e, "Record-Route"); route = "".join(f"Route: {x}\r\n" for x in reversed(", ".join(rr).split(", ")))
+    to = hdr(e, "To")[0]; n2 = len(log)
+    def info(ruri, ftag, cs, extra=""):
+        rx.clear()
+        senden(f"INFO {ruri} SIP/2.0\r\n{VIA('f'+str(cs))}Max-Forwards: 70\r\nFrom: <sip:21@example.test>;tag={ftag}\r\nTo: {to}\r\n"
+               f"Call-ID: {ci}\r\nCSeq: {cs} INFO\r\n{route}{extra}Content-Length: 0\r\n\r\n")
+        return warte(lambda m: m.startswith("SIP/2.0") and not m.startswith("SIP/2.0 100") and f"{cs} INFO" in m, 4)
+    a = info(f"sip:x@{DRITT}:5060", "itr", 10)
+    pruefe("Gespräch des Notbetriebs: App an einen Dritten abgelehnt", a and a.startswith("SIP/2.0 403"), erste(a or "(keine)"))
+    a = info(f"sip:amt@{AMT}:5060", "itr", 11, f"Route: <sip:{DRITT}:5060;lr>\r\n")
+    pruefe("Gespräch des Notbetriebs: Route zu einem Dritten abgelehnt", a and a.startswith("SIP/2.0 403"), erste(a or "(keine)"))
+    a = info(f"sip:21@{APP}:{app_port};transport=tls", "falsch", 12)
+    pruefe("Gespräch des Notbetriebs: App als Seite der Leitung abgelehnt", a and a.startswith("SIP/2.0 404"), erste(a or "(keine)"))
+    time.sleep(0.5)
+    pruefe("Dritter bekam nichts", not any(w == "Dritter" for w, _, m in log[n2:]))
     b, _ = dialog_ende(e, ci, "r")
     pruefe("BYE der App erreicht den Anbieter", b and b.startswith("SIP/2.0 200") and warte_log(lambda w, m: w == "Amt" and m.startswith("BYE ") and ci in m, 3, n),
            erste(b or "(keine)"))
@@ -254,6 +284,13 @@ e, ci = anrufen("110", "n")
 inv = warte_log(lambda w, m: w == "Amt" and m.startswith("INVITE sip:110@"), 3, n) or ""
 pruefe("Notruf erreicht nur die Attrappe des Anbieters", inv and not any(w == "Zentrale" for w, _, m in log[n:]), erste(inv))
 pruefe("Notruf: Absender standard", "sip:06187990@" in (hdr(inv, "From") or [""])[0], (hdr(inv, "From") or [""])[0])
+n = len(log)
+e, ci = anrufen("112", "o", sdp=False)
+inv = warte_log(lambda w, m: w == "Amt" and m.startswith("INVITE sip:112@"), 3, n) or ""
+pruefe("Notruf ohne SDP (Late Offer) erreicht den Anbieter", inv != "", erste(e or "(keine)"))
+# „Nicht stören“ im Notbetrieb: 503 mit Retry-After, die App wiederholt bei der Zentrale
+r = registrieren("c", 0)
+pruefe("Abmelden im Notbetrieb: 503 mit Retry-After", r and r.startswith("SIP/2.0 503") and hdr(r, "Retry-After"), erste(r or "(keine)"))
 # 7 Leitung „Ersatz Zentrale“: Abmeldung nach RAND_ERSATZ_NACH (20 s) ohne Zentrale
 ab = warte_log(lambda w, m: w == "Amt" and m.startswith("REGISTER ") and (re.search(r"(?i)expires[=:]\s*0\b", m) is not None), 45)
 pruefe("Leitung nach 20 s ohne Zentrale abgemeldet", ab is not None, f"({time.time() - t_aus:.0f} s nach dem Ausfall)")
