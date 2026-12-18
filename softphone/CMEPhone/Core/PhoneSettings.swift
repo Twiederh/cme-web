@@ -53,18 +53,10 @@ final class PhoneSettings: ObservableObject {
     #if os(iOS)
     private let defaults = UserDefaults.standard
     #else
-    // macOS: eigene UserDefaults der App (Sandbox-Container). Die App-Group brauchte der Mac nie (keine
-    // Extension), und je nach Signierprofil gingen Schreibzugriffe dort verloren.
-    private let defaults: UserDefaults = {
-        let std = UserDefaults.standard
-        if std.object(forKey: "settingsMigrated") == nil {
-            if let old = UserDefaults(suiteName: SharedConfig.appGroup)?.dictionaryRepresentation() {
-                for (k, v) in old where std.object(forKey: k) == nil { std.set(v, forKey: k) }
-            }
-            std.set(true, forKey: "settingsMigrated")
-        }
-        return std
-    }()
+    // macOS: eigene UserDefaults der App (Sandbox-Container). Keine App-Group: Der Mac hat keine Extension,
+    // und ohne Freigabe im Developer-ID-Profil fragt macOS auf fremden Macs beim Zugriff nach „Daten anderer
+    // Apps“. Die einmalige Übernahme aus der App-Group (bis 13.12.) ist entfallen.
+    private let defaults = UserDefaults.standard
     #endif
 
     // MARK: cme-web (liefert den Rest der Einstellungen)

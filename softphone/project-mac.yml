@@ -86,7 +86,6 @@ targets:
         com.apple.security.network.server: true     # eingehende SIP/RTP-Pakete
         com.apple.security.device.audio-input: true
         com.apple.security.device.camera: true
-        com.apple.security.application-groups: [group.de.wiederhol.cmephone]
         com.apple.security.personal-information.addressbook: true   # Anrufer aus Kontakte
         com.apple.security.assets.music.read-write: true            # lokale Aufnahmen in ~/Musik/CME Phone
     settings:
