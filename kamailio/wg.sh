@@ -8,7 +8,13 @@
 # und schreibt in jedem Takt status.json (letzter Handshake je Peer) für cme-web.
 # cme-wg und die nft-Tabelle bleiben beim Anhalten stehen: Wird der Dienst neu erzeugt (Update, Einstellung), läuft der
 # Tunnel im Kernel weiter, und der nächste Start übernimmt das eigene cme-wg. Entfernt werden beide nur an der Zentrale
-# ohne Standorte. Im Tunnel kommt nur SIP (TCP 5060) und RTP (UDP RTP_PORTS) an, weitergeleitet wird nichts.
+# ohne Standorte. Im Tunnel kommt nur SIP (TCP 5060) und RTP (UDP RTP_PORTS) an, weitergeleitet wird nichts außer
+# (nur Zentrale) TCP ${WG_NETZ}.1:8091 per DNAT an cme-web (WG_WEB_ZIEL = <IPv4>:<Port>, dort nur koppeln und daten der
+# Standort-Proxys, standort_proxy.TunnelWeg).
+# „Zentrale verbindet“ (Standort): standort.json ohne endpunkt = Peer der Zentrale ohne Endpoint, fester ListenPort 51820
+# (die Zentrale verbindet sich dorthin). Liegt vorlaeufig.key im Ordner (install.sh, aus dem Kopplungscode abgeleitet),
+# trägt cme-wg diesen Schlüssel statt private.key, bis install.sh die Datei nach der Kopplung löscht (Wechsel im
+# nächsten Takt per syncconf, ohne Neustart).
 set -eu
 
 ROLLE="${1:-zentrale}"
@@ -17,8 +23,12 @@ WG_NETZ="${WG_NETZ:-10.99.0}"
 WG_IF=cme-wg
 WG_PORT=51820
 TAKT="${WG_TAKT:-10}"
-CONF=/run/cme-wg.conf
+CONF="${WG_CONF:-/run/cme-wg.conf}"     # überschreibbar nur für tests/test_wg_sh.py
 RTP_PORTS="${RTP_PORTS:-40000-40199}"   # Bereich der rtpengine dieser Rolle (wie rtpengine/entrypoint.sh)
+TUNNEL_WEB_PORT=8091                     # cme-web durch den Tunnel (standort_proxy.TUNNEL_WEB_PORT)
+WG_WEB_ZIEL="${WG_WEB_ZIEL:-}"           # Zentrale: Ziel des DNAT (cme-web im Docker-Netz bzw. HOST_IP), leer = kein Weg
+HILFE="${WG_HILFE:-/usr/local/bin/wg_hilfe.py}"
+ABRUF_SKRIPT="${WG_ABRUF:-/usr/local/bin/standort_abruf.py}"
 
 log() { echo "wg: $*"; }
 
@@ -29,11 +39,26 @@ netz_ok() {
 }
 netz_ok "$WG_NETZ" || { log "WG_NETZ=$WG_NETZ ungültig: genau drei Stellen 0–255, z. B. 10.99.0"; exit 2; }
 printf '%s\n' "$RTP_PORTS" | grep -Eq '^[0-9]{1,5}-[0-9]{1,5}$' || { log "RTP_PORTS=$RTP_PORTS ungültig, z. B. 40000-40199"; exit 2; }
+if [ -n "$WG_WEB_ZIEL" ]; then
+  printf '%s\n' "$WG_WEB_ZIEL" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$' \
+    || { log "WG_WEB_ZIEL=$WG_WEB_ZIEL ungültig, z. B. 172.31.0.11:8091"; exit 2; }
+fi
 
 # Gehört cme-wg uns? Nur dann wird es gelöscht oder neu angelegt: Im Host-Netz könnte ein fremdes liegen.
 # (Nicht wg0: so heißt oft ein eigenes VPN des Betreibers.)
+# Eigen: der Schlüssel aus private.key oder vorlaeufig.key, oder der zuletzt von uns gesetzte (if.pub; Neustart
+# zwischen dem Löschen von vorlaeufig.key und dem nächsten Abgleich).
 unser_if() {
-  [ -s "$WG_DATA/private.key" ] && [ "$(wg show "$WG_IF" private-key 2>/dev/null)" = "$(cat "$WG_DATA/private.key")" ]
+  ist=$(wg show "$WG_IF" private-key 2>/dev/null) || return 1
+  for k in private.key vorlaeufig.key; do
+    [ -s "$WG_DATA/$k" ] && [ "$ist" = "$(cat "$WG_DATA/$k")" ] && return 0
+  done
+  [ -s "$WG_DATA/if.pub" ] && [ "$(wg show "$WG_IF" public-key 2>/dev/null)" = "$(cat "$WG_DATA/if.pub")" ]
+}
+# Schlüssel für cme-wg: am Standort der vorläufige, solange vorlaeufig.key da ist
+aktiver_schluessel() {
+  if [ "$ROLLE" = standort ] && [ -s "$WG_DATA/vorlaeufig.key" ]; then echo "$WG_DATA/vorlaeufig.key"
+  else echo "$WG_DATA/private.key"; fi
 }
 # cme-wg ohne privaten Schlüssel: Rest eines abgebrochenen Starts (zwischen "ip link add" und syncconf), gilt als eigen
 rest_ohne_schluessel() {
@@ -104,12 +129,25 @@ anlegen() {   # $1 = eigene Adresse mit /24
 # Standort zu Standort, keiner in Docker-Netze; Kamailio und rtpengine laufen im Host-Netz). Aus cme-wg nur Antworten,
 # Ping, SIP (TCP 5060) und RTP (UDP RTP_PORTS) annehmen.
 filter() {
+  web_vor=""; web_fw=""; web_ein=""
+  if [ "$ROLLE" = zentrale ] && [ -n "$WG_WEB_ZIEL" ]; then
+    # nur die per DNAT umgeleitete Verbindung an <WG_NETZ>.1:8091 (beide Richtungen), sonst nichts aus dem Tunnel
+    web_ct="ct status dnat ct original ip daddr $WG_NETZ.1 meta l4proto tcp ct original proto-dst $TUNNEL_WEB_PORT accept"
+    web_vor="chain vorher {
+    type nat hook prerouting priority dstnat; policy accept;
+    iifname \"$WG_IF\" ip daddr $WG_NETZ.1 tcp dport $TUNNEL_WEB_PORT dnat ip to $WG_WEB_ZIEL
+  }"
+    web_fw=$web_ct
+    web_ein=$web_ct
+  fi
   nft -f - <<EOF
 table inet cme-wg
 delete table inet cme-wg
 table inet cme-wg {
+  $web_vor
   chain forward {
     type filter hook forward priority 0; policy accept;
+    $web_fw
     iifname "$WG_IF" drop
     oifname "$WG_IF" drop
   }
@@ -119,6 +157,7 @@ table inet cme-wg {
   }
   chain tunnel {
     ct state established,related accept
+    $web_ein
     icmp type echo-request accept
     tcp dport 5060 accept
     udp dport $RTP_PORTS accept
@@ -139,10 +178,10 @@ status_schreiben() {
 }
 
 # syncconf übernimmt nur geänderte Peers, bestehende Verbindungen bleiben
-abgleichen() {   # $1 = Text der Peers
+abgleichen() {   # $1 = Text der Peers, $2 = fest: ListenPort 51820 (Standort, die Zentrale verbindet)
   (umask 077 && {
-    printf '[Interface]\nPrivateKey = %s\n' "$(cat "$WG_DATA/private.key")"
-    if [ "$ROLLE" = zentrale ]; then printf 'ListenPort = %s\n' "$WG_PORT"
+    printf '[Interface]\nPrivateKey = %s\n' "$(cat "$(aktiver_schluessel)")"
+    if [ "$ROLLE" = zentrale ] || [ "${2:-}" = fest ]; then printf 'ListenPort = %s\n' "$WG_PORT"
     else
       # Standort: den einmal zufällig gewählten Port behalten. Ohne ListenPort bindet syncconf bei jedem Takt
       # einen neuen; die Zentrale schickte dann bis zum nächsten Paket des Standorts an den alten Port, Anfragen
@@ -152,7 +191,13 @@ abgleichen() {   # $1 = Text der Peers
     fi
     printf '\n%s\n' "$1"
   } >"$CONF.tmp") && mv "$CONF.tmp" "$CONF"
-  wg syncconf "$WG_IF" "$CONF"
+  wg syncconf "$WG_IF" "$CONF" || return 1
+  # zuletzt gesetzter Schlüssel (unser_if nach einem Neustart)
+  pub=$(wg show "$WG_IF" public-key 2>/dev/null) || return 0
+  if [ "$pub" != "$(cat "$WG_DATA/if.pub" 2>/dev/null)" ]; then
+    printf '%s\n' "$pub" >"$WG_DATA/.if.pub.tmp" && mv "$WG_DATA/.if.pub.tmp" "$WG_DATA/if.pub"
+    [ "$(aktiver_schluessel)" = "$WG_DATA/vorlaeufig.key" ] && log "vorläufiger Schlüssel aktiv ($pub)" || log "Schlüssel $pub aktiv"
+  fi
 }
 
 # Beim Anhalten bleiben cme-wg und die Tabelle stehen (siehe oben): Der Tunnel überbrückt das Neuerzeugen
@@ -175,10 +220,18 @@ if [ "$ROLLE" = zentrale ]; then
   anlegen "$WG_NETZ.1/24"
   # erst mit cme-wg: cme-web koppelt Standorte nur, wenn der Tunnel der Zentrale steht
   cp "$WG_DATA/public.key" "$WG_DATA/.zentrale.pub.tmp" && mv "$WG_DATA/.zentrale.pub.tmp" "$WG_DATA/zentrale.pub"
-  alt=""
+  [ -n "$WG_WEB_ZIEL" ] && log "cme-web durch den Tunnel: $WG_NETZ.1:$TUNNEL_WEB_PORT -> $WG_WEB_ZIEL" \
+    || log "kein Weg zu cme-web durch den Tunnel (WG_WEB_ZIEL leer)"
+  alt=""; warn_alt=""
   while :; do
     peers=$(cat "$WG_DATA/peers.conf" 2>/dev/null || true)       # fehlt = keine Peers
-    if abgleichen "$peers"; then
+    # DNS-Namen der Endpoints auflösen; ein nicht auflösbarer verliert nur seinen Endpoint (syncconf scheiterte sonst ganz)
+    if ! printf '%s\n' "$peers" | python3 "$HILFE" aufloesen >"$CONF.peers" 2>"$CONF.warn"; then
+      printf '%s\n' "$peers" >"$CONF.peers"; echo "Endpoints nicht aufgelöst" >>"$CONF.warn"
+    fi
+    warn=$(cat "$CONF.warn")
+    if [ "$warn" != "$warn_alt" ]; then [ -n "$warn" ] && log "$warn"; warn_alt=$warn; fi
+    if abgleichen "$(cat "$CONF.peers")"; then
       if [ "$peers" != "$alt" ]; then log "Peers übernommen ($(printf '%s\n' "$peers" | grep -c '^\[Peer\]' || true))"; alt=$peers; fi
     else
       log "Peers nicht übernommen (peers.conf fehlerhaft?)"
@@ -192,20 +245,8 @@ fi
 # --- Standort ---
 standort_lesen() {
   # Prüft die Werte, bevor sie in Befehle und die Konfiguration gehen; Ausgabe: wg_ip zentrale_pub zentrale_wg_ip endpunkt
-  python3 - "$WG_DATA/standort.json" <<'PY'
-import json, re, sys
-try:
-    d = json.load(open(sys.argv[1], encoding="utf-8"))
-    assert isinstance(d, dict)
-except (OSError, ValueError, AssertionError):
-    sys.exit("standort.json: kein gültiges JSON")
-ip = r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}"
-werte = [d.get("wg_ip"), d.get("zentrale_pub"), d.get("zentrale_wg_ip"), d.get("endpunkt")]
-muster = [ip, r"[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=", ip, r"[A-Za-z0-9.-]+:[0-9]{1,5}"]
-if not all(isinstance(w, str) and re.fullmatch(m, w) for w, m in zip(werte, muster)):
-    sys.exit("standort.json: Werte ungültig")
-print(*werte)
-PY
+  # (endpunkt „-“: keiner, die Zentrale verbindet)
+  python3 "$HILFE" standort "$WG_DATA/standort.json"
 }
 
 log "öffentlicher Schlüssel liegt in $WG_DATA/public.key; warte auf $WG_DATA/standort.json (Kopplung)"
@@ -228,8 +269,19 @@ while :; do
       adresse_setzen "$1/24" && WG_IP=$1
       log "Tunneladresse jetzt $WG_IP"
     fi
-    if abgleichen "$(printf '[Peer]\n# Zentrale\nPublicKey = %s\nEndpoint = %s\nAllowedIPs = %s/32\nPersistentKeepalive = 25\n' "$2" "$4" "$3")"; then
-      if [ "$werte" != "$alt" ]; then log "Zentrale $4 ($3), eigene Adresse $WG_IP"; alt=$werte; fi
+    if [ "$4" = - ]; then       # Zentrale verbindet: kein Endpoint, fester Port
+      peer=$(printf '[Peer]\n# Zentrale\nPublicKey = %s\nAllowedIPs = %s/32\nPersistentKeepalive = 25\n' "$2" "$3")
+      lp=fest
+    else
+      peer=$(printf '[Peer]\n# Zentrale\nPublicKey = %s\nEndpoint = %s\nAllowedIPs = %s/32\nPersistentKeepalive = 25\n' "$2" "$4" "$3")
+      lp=""
+    fi
+    if abgleichen "$peer" "$lp"; then
+      if [ "$werte" != "$alt" ]; then
+        if [ "$4" = - ]; then log "Zentrale ($3) verbindet sich an UDP $WG_PORT, eigene Adresse $WG_IP"
+        else log "Zentrale $4 ($3), eigene Adresse $WG_IP"; fi
+        alt=$werte
+      fi
     else
       log "Peer Zentrale nicht übernommen (Endpunkt $4 nicht auflösbar?)"
     fi
@@ -238,7 +290,7 @@ while :; do
   fi
   # Abruf der Notruf-Daten läuft daneben; stirbt er, startet er beim nächsten Takt neu
   if [ -z "${ABRUF:-}" ] || ! kill -0 "$ABRUF" 2>/dev/null; then
-    WG_DATA="$WG_DATA" python3 -u /usr/local/bin/standort_abruf.py &
+    WG_DATA="$WG_DATA" python3 -u "$ABRUF_SKRIPT" &
     ABRUF=$!
   fi
   sleep "$TAKT" &

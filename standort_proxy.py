@@ -9,6 +9,12 @@ Kopplung (T2): Die Karte „Standorte“ erzeugt einen Einmalcode (nur sha256 in
 für install.sh --standort; das Skript vor Ort tauscht ihn über POST /client/v1/standort/koppeln gegen Tunneladresse und
 Token. Beim ersten Proxy schaltet cme-web STANDORTE=1 über den Dienste-Agenten ein (Auftrag umgebung).
 
+„Zentrale verbindet“ (18.12.): Hat der Standort eine Adresse des Proxys (proxy_adresse, host[:port]), baut die Zentrale den
+Tunnel auf. Schon beim Erzeugen des Codes reserviert sie die Tunneladresse und trägt einen vorläufigen Peer ein, dessen
+Schlüssel beide Seiten aus dem Code ableiten (vorlaeufig_pub). Der Proxy koppelt dann durch den Tunnel
+(http://<WG_NETZ>.1:TUNNEL_WEB_PORT) und tauscht dabei den vorläufigen gegen seinen eigenen Schlüssel. Der vorläufige Peer
+steht nur, solange der Code gilt. Ohne Adresse bleibt alles wie in T2.
+
 Nummernregeln gibt es nur in waehlplan.py (format_nummer, e164) und im Kontext format der extensions.conf; hier
 wird nichts neu erfunden. 110 und 112 wählt der Wählplan so, wie sie ankommen (kein Format), nur der Absender wird
 im Format der Notrufleitung geschrieben.
@@ -19,6 +25,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import ipaddress
 import math
 import os
 import re
@@ -35,11 +42,18 @@ ZENTRALE_ADRESSE = 1                       # Zentrale = <WG_NETZ>.1, Standorte a
 NOTRUFE = ("110", "112")
 KOPPLUNG_GUELTIG = 1800                    # Sekunden, die ein Kopplungscode gilt
 WG_PORT = 51820
+TUNNEL_WEB_PORT = 8091                     # cme-web für Proxys durch den Tunnel (nur koppeln und daten), an <WG_NETZ>.1
+KEEPALIVE = 25                             # PersistentKeepalive der Peers, zu denen die Zentrale verbindet
+ABGLEICH = 60                              # s: so spät verschwindet ein vorläufiger Peer nach Ablauf seines Codes
+VORLAEUFIG_PRAEFIX = b"cme-standort-vorlaeufig\0"
 INSTALL_URL = "https://raw.githubusercontent.com/Twiederh/cme-web/{tag}/installation/install.sh"
 STANDORTE_EIN = ("Der Tunnel zu Standort-Proxys wird eingeschaltet: Kamailio und rtpengine starten neu, "
                  "laufende Gespräche brechen ab.")
 CODE_UNGUELTIG = "Code falsch, abgelaufen oder schon benutzt."
 TUNNEL_STARTET = "Tunnel der Zentrale startet noch, bitte gleich erneut versuchen."
+TUNNEL_STARTET_KOPPLUNG = ("Tunnel der Zentrale startet noch. Sobald er läuft, „Proxy koppeln“ erneut wählen "
+                           "(der Befehl braucht den Schlüssel der Zentrale).")
+ADRESSE_UNGUELTIG = "Adresse des Proxys: IPv4-Adresse oder DNS-Name, optional mit :Port (1 bis 65535), zum Beispiel proxy.example.de:51820."
 _uhr = time.time                           # Tests stellen die Uhr
 
 
@@ -65,6 +79,54 @@ def _schluessel_ok(wg_pub: object) -> bool:
         return False
 
 
+def vorlaeufig_priv(code: str) -> bytes:
+    """Vorläufiger privater Schlüssel des Proxys aus dem Kopplungscode (32 Byte; WireGuard und X25519 klemmen selbst)"""
+    return hashlib.sha256(VORLAEUFIG_PRAEFIX + code.encode()).digest()
+
+
+def vorlaeufig_pub(code: str) -> str:
+    """Öffentlicher Schlüssel dazu, Base64 wie wg pubkey (der Proxy rechnet dasselbe mit openssl)"""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+    roh = X25519PrivateKey.from_private_bytes(vorlaeufig_priv(code)).public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return base64.b64encode(roh).decode()
+
+
+_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def adresse_pruefen(text: object) -> str | None:
+    """Adresse des Proxys normalisieren: IPv4 oder DNS-Name (klein), optional :Port 1–65535; leer = None.
+    Kein Schema, kein IPv6, keine Leerzeichen oder Zeilenumbrüche (der Wert landet in peers.conf)."""
+    if text is None:
+        return None
+    if not isinstance(text, str):
+        raise ValueError(ADRESSE_UNGUELTIG)
+    text = text.strip(" ")
+    if not text:
+        return None
+    if len(text) > 259 or not re.fullmatch(r"[A-Za-z0-9.-]+(?::[0-9]{1,5})?", text):
+        raise ValueError(ADRESSE_UNGUELTIG)
+    host, _, port = text.partition(":")
+    host = host.lower()
+    if port and not 1 <= int(port) <= 65535:
+        raise ValueError(ADRESSE_UNGUELTIG)
+    labels = host.split(".")
+    if len(host) > 253 or not all(_LABEL.fullmatch(l) for l in labels):
+        raise ValueError(ADRESSE_UNGUELTIG)
+    if labels[-1].isdigit():                 # Ziffern am Ende: nur als vollständige IPv4-Adresse
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            raise ValueError(ADRESSE_UNGUELTIG) from None
+    return f"{host}:{int(port)}" if port else host
+
+
+def _endpoint(adresse: str) -> str:
+    return adresse if ":" in adresse else f"{adresse}:{WG_PORT}"
+
+
 class TunnelNichtBereit(RuntimeError):
     """Der Dienst wg der Zentrale hat seinen Schlüssel noch nicht geschrieben"""
 
@@ -81,20 +143,28 @@ def zentrale_pub() -> str:
 
 def _einrichten(conn, standort_id: int, wg_pub: str, pub: str) -> dict:
     """Innerhalb einer offenen Transaktion: Adresse vergeben, neuen Token setzen"""
-    zeile = conn.execute("SELECT id, proxy, wg_ip FROM standort WHERE id = ?", (standort_id,)).fetchone()
-    if zeile is None:
-        raise KeyError(f"Den Standort {standort_id} gibt es nicht.")
-    wg_ip = zeile["wg_ip"] if zeile["proxy"] and zeile["wg_ip"] else None
-    if wg_ip is None:
-        belegt = {r["wg_ip"] for r in conn.execute("SELECT wg_ip FROM standort WHERE proxy = 1 AND id != ?", (standort_id,))}
-        wg_ip = next((a for n in range(ZENTRALE_ADRESSE + 1, 255) if (a := f"{_netz()}.{n}") not in belegt), None)
-        if wg_ip is None:
-            raise ValueError("Keine Tunneladresse mehr frei.")
+    wg_ip = _tunneladresse(conn, standort_id)
     token = secrets.token_hex(32)
     conn.execute("UPDATE standort SET proxy = 1, wg_ip = ?, wg_pub = ?, token_hash = ?, gekoppelt = ?, zuletzt = NULL WHERE id = ?",
                  (wg_ip, wg_pub, _hash(token), _jetzt(), standort_id))
     return {"wg_ip": wg_ip, "token": token, "zentrale_pub": pub,
             "zentrale_wg_ip": f"{_netz()}.{ZENTRALE_ADRESSE}", "sip_domain": os.environ.get("SIP_DOMAIN", "").strip()}
+
+
+def _tunneladresse(conn, standort_id: int) -> str:
+    """Tunneladresse des Standorts: die vorhandene (gekoppelt oder für einen Code mit Adresse reserviert) oder die
+    erste freie; belegt sind auch die Reservierungen anderer Standorte"""
+    zeile = conn.execute("SELECT id, proxy, wg_ip FROM standort WHERE id = ?", (standort_id,)).fetchone()
+    if zeile is None:
+        raise KeyError(f"Den Standort {standort_id} gibt es nicht.")
+    # eine bloße Reservierung aus einem anderen WG_NETZ gilt nicht mehr (gekoppelte Proxys verhindern den Wechsel)
+    if zeile["wg_ip"] and (zeile["proxy"] or zeile["wg_ip"].rsplit(".", 1)[0] == _netz()):
+        return zeile["wg_ip"]
+    belegt = {r["wg_ip"] for r in conn.execute("SELECT wg_ip FROM standort WHERE wg_ip IS NOT NULL AND id != ?", (standort_id,))}
+    wg_ip = next((a for n in range(ZENTRALE_ADRESSE + 1, 255) if (a := f"{_netz()}.{n}") not in belegt), None)
+    if wg_ip is None:
+        raise ValueError("Keine Tunneladresse mehr frei.")
+    return wg_ip
 
 
 def _bereit(wg_pub: object) -> str:
@@ -132,19 +202,30 @@ class KopplungUngueltig(Exception):
 
 
 def kopplung_erzeugen(conn, standort_id: int, jetzt: float) -> tuple[str, float]:
-    """Neuen Code für den Standort (ersetzt einen offenen); nur sein sha256 bleibt in der Datenbank"""
+    """Neuen Code für den Standort (ersetzt einen offenen); nur sein sha256 bleibt in der Datenbank. Mit Adresse des
+    Proxys außerdem: Tunneladresse reservieren und den öffentlichen vorläufigen Schlüssel merken (vorläufiger Peer)."""
     bis = jetzt + KOPPLUNG_GUELTIG
     code = secrets.token_urlsafe(16)
     while code.startswith("-"):              # kein Code mit „-“ vorn: install.sh hielte ihn sonst für eine Option
         code = secrets.token_urlsafe(16)
-    if conn.execute("UPDATE standort SET kopplung_hash = ?, kopplung_bis = ? WHERE id = ?",
-                    (_hash(code), bis, standort_id)).rowcount == 0:
-        raise KeyError(f"Den Standort {standort_id} gibt es nicht.")
+
+    def arbeit():
+        zeile = conn.execute("SELECT proxy_adresse FROM standort WHERE id = ?", (standort_id,)).fetchone()
+        if zeile is None:
+            raise KeyError(f"Den Standort {standort_id} gibt es nicht.")
+        if zeile["proxy_adresse"]:
+            conn.execute("UPDATE standort SET kopplung_hash = ?, kopplung_bis = ?, kopplung_pub = ?, wg_ip = ? WHERE id = ?",
+                         (_hash(code), bis, vorlaeufig_pub(code), _tunneladresse(conn, standort_id), standort_id))
+        else:
+            conn.execute("UPDATE standort SET kopplung_hash = ?, kopplung_bis = ?, kopplung_pub = NULL WHERE id = ?",
+                         (_hash(code), bis, standort_id))
+    _transaktion(conn, arbeit)
     return code, bis
 
 
 def kopplung_verwerfen(conn, standort_id: int) -> None:
-    conn.execute("UPDATE standort SET kopplung_hash = NULL, kopplung_bis = NULL WHERE id = ?", (standort_id,))
+    """Code ungültig, vorläufiger Peer weg (eine reservierte Tunneladresse bleibt dem Standort, bis er entkoppelt wird)"""
+    conn.execute("UPDATE standort SET kopplung_hash = NULL, kopplung_bis = NULL, kopplung_pub = NULL WHERE id = ?", (standort_id,))
 
 
 def _zu_code(conn, code: object, jetzt: float) -> int:
@@ -168,12 +249,20 @@ def koppeln(conn, code: str, wg_pub: str, jetzt: float) -> dict:
 
     def arbeit():
         sid = _zu_code(conn, code, jetzt)        # erneut in der Transaktion: ein zweiter Aufruf kann schneller gewesen sein
+        adresse = conn.execute("SELECT proxy_adresse FROM standort WHERE id = ?", (sid,)).fetchone()["proxy_adresse"]
         kopplung_verwerfen(conn, sid)
-        return {**_einrichten(conn, sid, wg_pub, pub), "standort": sid}
-    aus = _transaktion(conn, arbeit)
+        return {**_einrichten(conn, sid, wg_pub, pub), "standort": sid}, adresse
+    aus, adresse = _transaktion(conn, arbeit)
+    if adresse:                                  # Zentrale verbindet: alles weitere durch den Tunnel
+        return {**aus, "endpunkt": "", "zentrale_url": tunnel_url(), "image_tag": os.environ.get("IMAGE_TAG", "").strip()}
     gw = os.environ.get("SIP_GW_NAME", "").strip()
     return {**aus, "endpunkt": f"{gw}:{WG_PORT}" if gw else "", "zentrale_url": zentrale_url(),
             "image_tag": os.environ.get("IMAGE_TAG", "").strip()}
+
+
+def tunnel_url() -> str:
+    """cme-web der Zentrale durch den Tunnel (HTTP, der Tunnel verschlüsselt)"""
+    return f"http://{_netz()}.{ZENTRALE_ADRESSE}:{TUNNEL_WEB_PORT}"
 
 
 def zentrale_url() -> str:
@@ -182,17 +271,20 @@ def zentrale_url() -> str:
     return f"https://{gw}" if gw else ""
 
 
-def befehl(code: str, zentrale_url: str, image_tag: str) -> str:
-    """Befehl für den Rechner am Standort"""
+def befehl(code: str, zentrale_url: str, image_tag: str, zentrale_verbindet: str = "") -> str:
+    """Befehl für den Rechner am Standort. zentrale_verbindet = "<Schlüssel der Zentrale>@<Tunneladresse des Proxys>"
+    (Standort mit Adresse des Proxys), sonst verbindet sich der Proxy mit zentrale_url wie in T2."""
+    ziel = f"--zentrale-verbindet {zentrale_verbindet}" if zentrale_verbindet else f"--zentrale {zentrale_url}"
     return (f"curl -fsSL {INSTALL_URL.format(tag=image_tag or 'main')} | "
-            f"sudo bash -s -- --standort {code} --zentrale {zentrale_url}")
+            f"sudo bash -s -- --standort {code} {ziel}")
 
 
-def voraussetzung() -> str:
-    """Warum die Kopplung über die Oberfläche nicht geht (leer = geht)"""
+def voraussetzung(mit_adresse: bool = False) -> str:
+    """Warum die Kopplung über die Oberfläche nicht geht (leer = geht). Mit Adresse des Proxys verbindet die Zentrale,
+    ihr öffentlicher Name wird dann nicht gebraucht."""
     if not os.environ.get("AGENT_URL", "").strip():
         return "Kopplung braucht die Installation mit Dienste-Agent."
-    if not os.environ.get("SIP_GW_NAME", "").strip():
+    if not mit_adresse and not os.environ.get("SIP_GW_NAME", "").strip():
         return "Erst ein Zertifikat ausstellen: Proxys erreichen die Zentrale über ihren öffentlichen Namen."
     return ""
 
@@ -238,7 +330,7 @@ def _agent():
 def entkoppeln(conn, standort_id: int) -> None:
     """Proxy weg: Token, Schlüssel und Adresse leer, ein offener Kopplungscode verfällt"""
     conn.execute("UPDATE standort SET proxy = 0, wg_ip = NULL, wg_pub = NULL, token_hash = NULL, gekoppelt = NULL, zuletzt = NULL, "
-                 "kopplung_hash = NULL, kopplung_bis = NULL WHERE id = ?", (standort_id,))
+                 "kopplung_hash = NULL, kopplung_bis = NULL, kopplung_pub = NULL WHERE id = ?", (standort_id,))
 
 
 def zu_token(conn, token: str) -> int | None:
@@ -280,13 +372,35 @@ def daten(standort_id: int, d) -> dict:
             "image_tag": os.environ.get("IMAGE_TAG", "").strip()}
 
 
-def peers_conf(conn, wg_netz: str) -> str:
-    """[Peer]-Abschnitte für WireGuard: nur die Tunneladresse des Standorts, kein anderes Netz"""
+def peers_conf(conn, wg_netz: str, jetzt: float | None = None) -> str:
+    """[Peer]-Abschnitte für WireGuard: nur die Tunneladresse des Standorts, kein anderes Netz. Mit Adresse des Proxys
+    dazu Endpoint und Keepalive (die Zentrale verbindet). Ein offener, gültiger Code mit Adresse ergibt einen vorläufigen
+    Peer; er ersetzt solange den Peer eines schon gekoppelten Proxys derselben Adresse (ein Peer je Tunneladresse)."""
+    jetzt = _uhr() if jetzt is None else jetzt
     out = []
-    for r in conn.execute("SELECT id, wg_ip, wg_pub FROM standort WHERE proxy = 1 AND wg_ip IS NOT NULL AND wg_pub IS NOT NULL ORDER BY id"):
+    for r in conn.execute("SELECT id, proxy, wg_ip, wg_pub, proxy_adresse, kopplung_bis, kopplung_pub FROM standort "
+                          "WHERE wg_ip IS NOT NULL ORDER BY id"):
         if not re.fullmatch(re.escape(wg_netz) + r"\.[0-9]{1,3}", r["wg_ip"]):
             continue
-        out.append(f"[Peer]\n# Standort {r['id']}\nPublicKey = {r['wg_pub']}\nAllowedIPs = {r['wg_ip']}/32\n")
+        adresse = None
+        if r["proxy_adresse"]:
+            try:
+                adresse = adresse_pruefen(r["proxy_adresse"])    # nie ungeprüft in die Datei
+            except ValueError:
+                adresse = None
+        vorlaeufig = adresse and r["kopplung_pub"] and r["kopplung_bis"] is not None and jetzt < r["kopplung_bis"]
+        if vorlaeufig:
+            name, pub = f"Standort {r['id']} (vorläufig)", r["kopplung_pub"]
+        elif r["proxy"] and r["wg_pub"]:
+            name, pub = f"Standort {r['id']}", r["wg_pub"]
+        else:
+            continue
+        if not _schluessel_ok(pub):
+            continue
+        peer = f"[Peer]\n# {name}\nPublicKey = {pub}\nAllowedIPs = {r['wg_ip']}/32\n"
+        if adresse:
+            peer += f"Endpoint = {_endpoint(adresse)}\nPersistentKeepalive = {KEEPALIVE}\n"
+        out.append(peer)
     return "\n".join(out)
 
 
@@ -319,12 +433,43 @@ def _schreiben(pfad: Path, text: str, rechte: int) -> bool:
 def dateien_schreiben(conn, datadir: Path) -> None:
     """standorte (für Kamailio) und wg/peers.conf (für den Dienst wg, 0600)"""
     _schreiben(datadir / "standorte", kamailio_standorte(conn), 0o644)
-    _schreiben(datadir / "wg" / "peers.conf", peers_conf(conn, _netz()), 0o600)
+    _schreiben(datadir / "wg" / "peers.conf", peers_conf(conn, _netz(), _uhr()), 0o600)
+
+
+TUNNEL_PFADE = ("/client/v1/standort/koppeln", "/client/v1/standort/daten")
+# environ-Merkmal: Anfrage kam am Tunnelport an (nur die Hülle setzt es; Kopfzeilen landen als HTTP_* im environ)
+TUNNEL_MERKMAL = "cme.tunnel"
+
+
+class TunnelWeg:
+    """WSGI-Hülle ganz außen: Anfragen an den Tunnelport (SERVER_PORT des Sockets, von waitress; davor DNAT im Dienst wg
+    von <WG_NETZ>.1:TUNNEL_WEB_PORT) dürfen nur koppeln und daten, alles andere 404. X-Forwarded-* und Forwarded fallen
+    dort weg, damit ProxyFix (ohne Traefik) keine andere Adresse oder ein anderes Schema einsetzt. Host-Kopf und
+    X-Forwarded-Port ändern SERVER_PORT hier nicht (die Hülle sieht die rohe Umgebung vor ProxyFix)."""
+
+    def __init__(self, wsgi_app, port: int = TUNNEL_WEB_PORT):
+        self.app = wsgi_app
+        self.port = str(port)
+
+    def __call__(self, environ, start_response):
+        environ.pop(TUNNEL_MERKMAL, None)
+        if str(environ.get("SERVER_PORT", "")) != self.port:
+            return self.app(environ, start_response)
+        for k in [k for k in environ if k.startswith("HTTP_X_FORWARDED_") or k == "HTTP_FORWARDED"]:
+            del environ[k]
+        if environ.get("SCRIPT_NAME") or environ.get("PATH_INFO") not in TUNNEL_PFADE:
+            koerper = b'{"ok": false, "error": "Nicht gefunden"}'
+            start_response("404 NOT FOUND", [("Content-Type", "application/json"), ("Content-Length", str(len(koerper)))])
+            return [koerper]
+        environ[TUNNEL_MERKMAL] = True
+        return self.app(environ, start_response)
 
 
 def register(app, an) -> None:
     """Routen; nur im Betrieb ohne CME (anlage_asterisk.register)"""
     datadir = Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push"))
+    # ganz außen (nach setup_auth): der Tunnelport sieht nur die zwei Standort-Pfade
+    app.wsgi_app = TunnelWeg(app.wsgi_app)
 
     def schreiben() -> None:
         try:
@@ -334,6 +479,18 @@ def register(app, an) -> None:
 
     schreiben()
     an.standort_proxy_schreiben = schreiben
+
+    def abgleich() -> None:
+        """Vorläufige Peers abgelaufener Codes entfernen (schreibt nur, wenn sich etwas ändert)"""
+        while True:
+            time.sleep(ABGLEICH)
+            try:
+                schreiben()
+            except Exception as e:       # Datenbank kurz gesperrt o. Ä.: im nächsten Takt erneut
+                print(f"Standort-Proxy: Abgleich gescheitert ({e})", flush=True)
+
+    if not getattr(an, "demo", False):
+        threading.Thread(target=abgleich, name="standort-peers", daemon=True).start()
 
     @app.post("/api/anlage/standort/<int:sid>/proxy")
     def proxy_einrichten(sid):
@@ -370,8 +527,11 @@ def register(app, an) -> None:
 
     def klartext(ip: str):
         """Code und Token nie im Klartext über das Internet: öffentliche Anfragen nur über HTTPS (wie /auth/local);
-        im LAN (Testanlage, Zentrale ohne Traefik) auch über HTTP"""
+        im LAN (Testanlage, Zentrale ohne Traefik) auch über HTTP, ebenso durch den Tunnel (verschlüsselt per WireGuard;
+        Merkmal der Hülle TunnelWeg, unabhängig von VERWALTUNG_NETZE)"""
         import zugriff
+        if request.environ.get(TUNNEL_MERKMAL) is True:
+            return None
         if zugriff.oeffentlich(ip) and request.scheme != "https":
             return jsonify(ok=False, error=zugriff.NUR_HTTPS), 403
         return None
@@ -380,9 +540,11 @@ def register(app, an) -> None:
     def kopplung_neu(sid):
         b = request.get_json(force=True, silent=True)
         b = b if isinstance(b, dict) else {}
-        if grund := voraussetzung():
+        zeile = an.db.anlage().execute("SELECT proxy_adresse FROM standort WHERE id = ?", (sid,)).fetchone()
+        mit_adresse = bool(zeile and zeile["proxy_adresse"])
+        if grund := voraussetzung(mit_adresse):
             return jsonify(ok=False, error=grund), 409
-        if an.db.anlage().execute("SELECT 1 FROM standort WHERE id = ?", (sid,)).fetchone() is None:
+        if zeile is None:
             return jsonify(ok=False, error=f"Den Standort {sid} gibt es nicht."), 404
         from dienste import AgentFehler
         auftrag = None
@@ -394,13 +556,31 @@ def register(app, an) -> None:
                 auftrag = ag.aufruf("PUT", "/umgebung", {"STANDORTE": "1"}).get("auftrag")
         except AgentFehler as e:
             return jsonify(ok=False, error=e.text), e.status
+        pub = zentrale_pub()
+        if mit_adresse and not pub:          # der Befehl braucht den Schlüssel der Zentrale; ihn schreibt erst der Dienst wg
+            aus = {"ok": False, "error": TUNNEL_STARTET_KOPPLUNG}
+            if auftrag:
+                aus["auftrag"] = auftrag
+            return jsonify(aus), 503
         try:
             with an.lock:
-                code, bis = kopplung_erzeugen(an.db.anlage(), sid, _uhr())
+                c = an.db.anlage()
+                code, bis = kopplung_erzeugen(c, sid, _uhr())
+                # maßgeblich ist, was kopplung_erzeugen vorfand (die Adresse kann sich seit der Prüfung oben geändert haben)
+                z = c.execute("SELECT wg_ip, kopplung_pub FROM standort WHERE id = ?", (sid,)).fetchone()
+                verbindet = f"{pub}@{z['wg_ip']}" if z and z["kopplung_pub"] else ""
+                if z and z["kopplung_pub"] and not pub:
+                    kopplung_verwerfen(c, sid)
         except KeyError as e:
             return jsonify(ok=False, error=str(e.args[0])), 404
-        aus = {"ok": True, "code": code, "befehl": befehl(code, zentrale_url(), os.environ.get("IMAGE_TAG", "").strip()),
-               "gueltig_bis": bis}
+        except ValueError as e:              # keine Tunneladresse mehr frei
+            return jsonify(ok=False, error=str(e)), 409
+        if z and z["kopplung_pub"]:
+            schreiben()                      # vorläufiger Peer
+            if not pub:
+                return jsonify(ok=False, error=TUNNEL_STARTET_KOPPLUNG), 503
+        aus = {"ok": True, "code": code, "gueltig_bis": bis,
+               "befehl": befehl(code, zentrale_url(), os.environ.get("IMAGE_TAG", "").strip(), zentrale_verbindet=verbindet)}
         if auftrag:
             aus["auftrag"] = auftrag
         return jsonify(aus), 200, {"Cache-Control": "no-store"}
@@ -409,6 +589,7 @@ def register(app, an) -> None:
     def kopplung_weg(sid):
         with an.lock:
             kopplung_verwerfen(an.db.anlage(), sid)
+        schreiben()                          # vorläufiger Peer weg
         return jsonify(ok=True)
 
     @app.post("/client/v1/standort/koppeln")

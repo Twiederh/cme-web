@@ -1,7 +1,7 @@
 """Installationsskript installation/install.sh: einzelne Schritte über `bash install.sh --nur <funktion>`.
 Start: tests/run.sh test_install_sh
 Ohne Netz und ohne Docker: ip, ss, df, uname, curl und docker sind Attrappen im PATH."""
-import json, os, re, stat, subprocess, sys, tempfile
+import json, os, re, shutil, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -163,11 +163,21 @@ check(r.returncode != 0 and "TCP 9000" in r.stderr, "pruefe_ports: .env geht vor
 r = lauf("pruefe_ports", SS_TCP=tcp_frei, SS_UDP=udp_frei, WEB_PORT="80x")
 check(r.returncode != 0 and "WEB_PORT" in r.stderr, "pruefe_ports: ungültiger WEB_PORT abgelehnt")
 
+# 127.0.0.1:8091 (cme-web für Standort-Proxys durch den Tunnel) veröffentlicht web immer, auch ohne Standorte
+tcp_8091 = ss("tcp-8091", ['LISTEN 0 511 127.0.0.1:8091 0.0.0.0:* users:(("node",pid=88,fd=9))'])
+r = lauf("pruefe_ports", SS_TCP=tcp_8091, SS_UDP=udp_frei)
+check(r.returncode != 0 and "TCP 8091 (node)" in r.stderr and "127.0.0.1:8091" in r.stderr and "Standort" in r.stderr,
+      f"pruefe_ports: 127.0.0.1:8091 belegt → Abbruch mit Erklärung ({r.stderr.strip()})")
+r = lauf("pruefe_ports", SS_TCP=ss("tcp-8091-dp", ['LISTEN 0 4096 127.0.0.1:8091 0.0.0.0:* users:(("docker-proxy",pid=3001,fd=4))']),
+         SS_UDP=udp_frei, DOCKER_PS="0123456789ab")
+check(r.returncode == 0, f"pruefe_ports: zweiter Lauf, docker-proxy auf 8091 ok ({r.stderr.strip()})")
+
 # --- host_ip, freies_netz ------------------------------------------------------------------------------------
 attrappe("ip", 'case "$*" in\n'
                '  "-4 route get 1.1.1.1") [ -n "$IP_GET" ] && echo "$IP_GET" ;;\n'
                '  "-4 route show") [ -n "$IP_ROUTEN" ] && cat "$IP_ROUTEN" ;;\n'
                '  "-4 -o addr show") [ -n "$IP_ADR" ] && cat "$IP_ADR" ;;\n'
+               '  "link show dev cme-wg") [ -n "$CME_WG_DA" ] || exit 1 ;;\n'
                'esac\nexit 0\n')
 r = lauf("host_ip", IP_GET="1.1.1.1 via 192.168.1.1 dev eth0 src 192.168.1.5 uid 0")
 check(r.returncode == 0 and r.stdout.strip() == "192.168.1.5", f"host_ip: Quelladresse der Standardroute ({r.stdout!r})")
@@ -622,6 +632,15 @@ if url.endswith("/client/v1/standort/koppeln"):
     koerper = sys.stdin.read() if "@-" in a else ""
     with open(os.environ["KOPPELN_KOERPER"], "a") as f:
         f.write(koerper + "\n")
+    if os.environ.get("KOPPELN_ZUSTAND"):
+        import json, stat as st_
+        wg = os.path.join(os.environ["CME_ZIEL"], "wg")
+        vk, sj = os.path.join(wg, "vorlaeufig.key"), os.path.join(wg, "standort.json")
+        z = {"url": url, "vorlaeufig": open(vk).read() if os.path.exists(vk) else None,
+             "vorlaeufig_modus": oct(st_.S_IMODE(os.stat(vk).st_mode)) if os.path.exists(vk) else None,
+             "standort": json.load(open(sj)) if os.path.exists(sj) else None}
+        with open(os.environ["KOPPELN_ZUSTAND"], "a") as f:
+            f.write(json.dumps(z) + "\n")
     zaehler = os.environ["KOPPELN_ANTWORTEN"] + ".n"
     n = int(open(zaehler).read()) if os.path.exists(zaehler) else 0
     open(zaehler, "w").write(str(n + 1))
@@ -718,8 +737,9 @@ attrappe("docker", 'echo "$*" >>"$DOCKER_LOG"\n'
                    'case "$1" in\n'
                    '  ps) echo "${DOCKER_PS:-}" ;;\n'
                    '  compose) case " $* " in\n'
+                   '      *" latest-handshakes "*) [ -n "$KEIN_HANDSHAKE" ] || printf "%s\\t%s\\n" "$HANDSHAKE_PUB" "$(( $(date +%s) - ${HANDSHAKE_ALTER:-0} ))" ;;\n'
                    '      *" exec "*) [ -n "$PING_KAPUTT" ] && exit 1 ;;\n'
-                   '      *" up "*) [ -n "$KEIN_ABRUF" ] || date >"$CME_ZIEL/wg/abruf.ok" ;;\n'
+                   '      *" up -d --remove-orphans "*) [ -n "$KEIN_ABRUF" ] || date >"$CME_ZIEL/wg/abruf.ok" ;;\n'
                    '    esac ;;\n'
                    'esac\nexit 0\n')
 st_quelle = TMP / "st-quelle"
@@ -849,5 +869,222 @@ aus = r.stdout + r.stderr
 check(r.returncode != 0 and "Code falsch" in aus and not (TMP / "standort-403" / ".env").exists()
       and "pull" not in (TMP / "st-docker.log").read_text() and not (TMP / "standort-403" / "wg" / "standort.json").exists(),
       "--standort: Code abgelehnt → nichts installiert")
+
+# =============================================================================================================
+# Standort-Proxy „Zentrale verbindet“: install.sh --standort <Code> --zentrale-verbindet <ZentralePub>@<WG_IP>
+VCODE, VPUB = "AbCdEfGhIjKlMnOpQrStUv", "aAcqLRCL2iU2o2EVATaiu4/2HfFUoFlH6ZiNJsHUIHY="   # Testvektor aus Aufgabe 1
+import hashlib
+v_ordner = TMP / "st-vorlaeufig" / "wg"
+r = subprocess.run(["bash", str(SKRIPT), "--nur", "vorlaeufiger_schluessel", str(v_ordner)], input=VCODE + "\n",
+                   capture_output=True, text=True, timeout=60,
+                   env={"PATH": f"{ATTRAPPEN}:/usr/local/bin:/usr/bin:/bin", "HOME": str(TMP), "CME_ZIEL": str(TMP / "ziel")})
+vk = v_ordner / "vorlaeufig.key"
+check(r.returncode == 0 and r.stdout.strip() == VPUB, f"vorlaeufiger_schluessel: Testvektor ({r.stdout!r}, {r.stderr.strip()})")
+erwartet_vk = base64.b64encode(hashlib.sha256(b"cme-standort-vorlaeufig\0" + VCODE.encode()).digest()).decode()
+check(vk.read_text().strip() == erwartet_vk and stat.S_IMODE(vk.stat().st_mode) == 0o600
+      and stat.S_IMODE(v_ordner.stat().st_mode) == 0o700, "vorlaeufiger_schluessel: vorlaeufig.key = sha256, 0600, Ordner 0700")
+check(VCODE not in r.stdout + r.stderr and erwartet_vk not in r.stdout + r.stderr, "vorlaeufiger_schluessel: Code und Schlüssel nicht in der Ausgabe")
+check(not [p for p in v_ordner.iterdir() if p.name != "vorlaeufig.key"], "vorlaeufiger_schluessel: keine Zwischendatei")
+
+BOOT = "b" * 40                     # neuester Stand auf main: nur für den Start von wg vor der Kopplung
+(st_quelle / BOOT).mkdir(parents=True)
+(st_quelle / BOOT / "docker-compose.standort.yml").write_text("name: cme-standort\nservices:\n  wg: {} # bbbb\n")
+(reg / "twiederh" / "cme-kamailio" / BOOT).touch()
+(st_quelle / "versionen.json").write_text(json.dumps([{"sha": "9" * 40}, {"sha": BOOT}]))   # 9999: Images fehlen noch
+VERBINDET = f"{ZPUB}@10.99.0.2"
+TUNNEL = "http://10.99.0.1:8091"
+v_erfolg = json.dumps({"ok": True, "wg_ip": "10.99.0.2", "token": TOKEN, "zentrale_pub": ZPUB, "zentrale_wg_ip": "10.99.0.1",
+                       "sip_domain": "anlage.test", "standort": 1, "endpunkt": "", "zentrale_url": TUNNEL,
+                       "image_tag": ST_TAG})
+vst = dict(HANDSHAKE_PUB=ZPUB, CME_HANDSHAKE_PAUSE=0, KOPPELN_ZUSTAND=TMP / "st-zustand")
+
+
+def v_lauf(*args, **mehr):
+    Path(str(vst["KOPPELN_ZUSTAND"])).write_text("")
+    return st_lauf(*args, **{**vst, **mehr})
+
+
+def zustaende():
+    return [json.loads(z) for z in Path(str(vst["KOPPELN_ZUSTAND"])).read_text().splitlines() if z]
+
+
+# Aufruf prüfen: nichts gekoppelt, nichts gestartet
+for wert, grund in (("", "fehlt"), (f"{ZPUB}10.99.0.2", "ohne @"), (f"abc@10.99.0.2", "Schlüssel kaputt"),
+                    (f"{ZPUB}@10.99.0.1", ".1 ist die Zentrale"), (f"{ZPUB}@8.8.8.8", "kein privates Netz"),
+                    (f"{ZPUB}@10.99.0.256", "Oktett > 255"), (f"{ZPUB}@10.99.0.02", "führende Null"),
+                    (f"{ZPUB}@10.99.0.255", "Broadcast"), (f"{ZPUB}@10.99.0.2\n", "Zeilenumbruch"),
+                    (f"{ZPUB}@10.99.0.2:51820", "Port"), (f"{ZPUB}@fd00::2", "IPv6")):
+    args = ["--standort", VCODE, "--zentrale-verbindet"] + ([wert] if wert else [])
+    r = v_lauf(*args, KOPPELN_ANTWORTEN=antworten("v0", f"200 {v_erfolg}"), CME_ZIEL=TMP / "standort-v-falsch")
+    aus = r.stdout + r.stderr
+    check(r.returncode != 0 and "--zentrale-verbindet" in aus and "koppeln" not in (TMP / "st-curl.log").read_text()
+          and "compose -p" not in (TMP / "st-docker.log").read_text() and VCODE not in aus,
+          f"--zentrale-verbindet {grund}: abgelehnt ({aus.strip()[-200:]})")
+r = v_lauf("--standort", VCODE, "--zentrale", ZENTRALE, "--zentrale-verbindet", VERBINDET,
+           KOPPELN_ANTWORTEN=antworten("v0", f"200 {v_erfolg}"), CME_ZIEL=TMP / "standort-v-beide")
+check(r.returncode != 0 and "schließen sich aus" in r.stdout + r.stderr and "koppeln" not in (TMP / "st-curl.log").read_text(),
+      "--zentrale und --zentrale-verbindet zusammen abgelehnt")
+r = v_lauf("--standort", VCODE, "--zentrale-verbindet", VERBINDET, "--zentrale", ZENTRALE,
+           KOPPELN_ANTWORTEN=antworten("v0", f"200 {v_erfolg}"), CME_ZIEL=TMP / "standort-v-beide")
+check(r.returncode != 0 and "schließen sich aus" in r.stdout + r.stderr, "--zentrale-verbindet und --zentrale (andere Reihenfolge) abgelehnt")
+# UDP 51820 belegt (kein eigener Tunnel): Abbruch vor allem anderen
+udp_51820 = ss("udp-51820", ['UNCONN 0 0 0.0.0.0:51820 0.0.0.0:*'])
+r = v_lauf("--standort", VCODE, "--zentrale-verbindet", VERBINDET, KOPPELN_ANTWORTEN=antworten("v0", f"200 {v_erfolg}"),
+           CME_ZIEL=TMP / "standort-v-51820", SS_UDP=udp_51820)
+check(r.returncode != 0 and "UDP 51820" in r.stdout + r.stderr and "compose -p" not in (TMP / "st-docker.log").read_text(),
+      f"--zentrale-verbindet: UDP 51820 belegt → Abbruch ({(r.stdout + r.stderr)[-500:]}, {(TMP / 'st-docker.log').read_text()})")
+r = v_lauf("--standort", VCODE, "--zentrale-verbindet", VERBINDET, KOPPELN_ANTWORTEN=antworten("v0", f"403 {falsch}"),
+           CME_ZIEL=TMP / "standort-v-51820b", SS_UDP=udp_51820, CME_WG_DA=1)
+check("UDP 51820 (" not in r.stdout + r.stderr and "Ports frei" in r.stdout + r.stderr, "--zentrale-verbindet: 51820 vom eigenen cme-wg belegt ist in Ordnung")
+
+# Erster Lauf; ein liegengebliebener vorläufiger Schlüssel (anderer Code) wird ersetzt
+v_ziel = TMP / "standort-v"
+(v_ziel / "wg").mkdir(parents=True)
+(v_ziel / "wg" / "vorlaeufig.key").write_text(base64.b64encode(b"x" * 32).decode() + "\n")
+r = v_lauf("--standort", VCODE, "--zentrale-verbindet", VERBINDET, CME_ZIEL=v_ziel,
+           KOPPELN_ANTWORTEN=antworten("v1", f"503 {belegt}", f"200 {v_erfolg}"))
+aus = r.stdout + r.stderr
+check(r.returncode == 0, f"--zentrale-verbindet: erster Lauf ({aus[-800:]})")
+z = zustaende()
+check(len(z) == 2 and all(x["url"] == f"{TUNNEL}/client/v1/standort/koppeln" for x in z),
+      f"--zentrale-verbindet: Kopplung durch den Tunnel an {TUNNEL}, 503 wiederholt ({[x['url'] for x in z]})")
+check(z[0]["vorlaeufig"].strip() == erwartet_vk and z[0]["vorlaeufig_modus"] == "0o600",
+      "--zentrale-verbindet: beim Koppeln liegt der vorläufige Schlüssel aus dem Code (0600), der alte ist ersetzt")
+check(z[0]["standort"] == {"wg_ip": "10.99.0.2", "zentrale_pub": ZPUB, "zentrale_wg_ip": "10.99.0.1"},
+      f"--zentrale-verbindet: vorläufige standort.json ohne Token und Endpunkt ({z[0]['standort']})")
+eigen_priv = (v_ziel / "wg" / "private.key").read_text().strip()
+eigen_pub = base64.b64encode(X25519PrivateKey.from_private_bytes(base64.b64decode(eigen_priv)).public_key().public_bytes(
+    serialization.Encoding.Raw, serialization.PublicFormat.Raw)).decode()
+koerper_v = [json.loads(k) for k in (TMP / "st-koerper").read_text().splitlines() if k.strip()]
+check(koerper_v and koerper_v[-1] == {"code": VCODE, "wg_pub": eigen_pub} and eigen_pub != VPUB,
+      "--zentrale-verbindet: koppeln mit dem neuen eigenen Schlüssel, nicht dem vorläufigen")
+sj_v = json.loads((v_ziel / "wg" / "standort.json").read_text())
+check(sj_v == {"zentrale_url": TUNNEL, "token": TOKEN, "wg_ip": "10.99.0.2", "zentrale_pub": ZPUB, "zentrale_wg_ip": "10.99.0.1",
+               "endpunkt": "", "sip_domain": "anlage.test"} and stat.S_IMODE((v_ziel / "wg" / "standort.json").stat().st_mode) == 0o600,
+      f"--zentrale-verbindet: endgültige standort.json, zentrale_url durch den Tunnel, ohne Endpunkt ({sj_v})")
+check(not (v_ziel / "wg" / "vorlaeufig.key").exists(), "--zentrale-verbindet: vorlaeufig.key nach der Kopplung entfernt")
+check(not [p for p in (v_ziel / "wg").iterdir() if p.name.startswith(".")], "--zentrale-verbindet: keine Zwischendatei")
+werte = agent.env_lesen(v_ziel / ".env")
+check(werte.get("IMAGE_TAG") == ST_TAG and "# dddd" in (v_ziel / "docker-compose.yml").read_text(),
+      f"--zentrale-verbindet: danach Version der Zentrale ({werte})")
+dlog = (TMP / "st-docker.log").read_text().splitlines()
+vkopf = f"compose -p cme-standort --project-directory {v_ziel} -f {v_ziel}/docker-compose.yml"
+hs = f"{vkopf} exec -T wg wg show cme-wg latest-handshakes"
+wg_neu = f"{vkopf} up -d --no-deps --force-recreate wg"
+check(wg_neu in dlog and hs in dlog and f"{vkopf} up -d --remove-orphans" in dlog
+      and dlog.index(wg_neu) < dlog.index(hs) < dlog.index(f"{vkopf} up -d --remove-orphans")
+      and f"{vkopf} exec -T wg ping -c 1 -W 2 10.99.0.1" in dlog,
+      f"--zentrale-verbindet: erst nur wg, Handshake, dann der ganze Stack und Ping ({dlog})")
+clog = (TMP / "st-curl.log").read_text()
+check(f"/cme-kamailio/manifests/{BOOT}" in clog and f"/cme-kamailio/manifests/{ST_TAG}" in clog,
+      "--zentrale-verbindet: Start mit dem neuesten Stand von main, dann Version der Zentrale geprüft")
+log_text = st_log.read_text()
+for geheim, name in ((TOKEN, "Token"), (VCODE, "Code"), (eigen_priv, "eigener Schlüssel"), (erwartet_vk, "vorläufiger Schlüssel")):
+    check(geheim not in log_text and geheim not in aus and geheim not in "\n".join(dlog) and geheim not in clog,
+          f"--zentrale-verbindet: {name} nicht im Protokoll, in der Ausgabe oder in Befehlszeilen")
+
+# Zweiter Lauf ohne Code repariert, ein liegengebliebener vorläufiger Schlüssel verschwindet
+(v_ziel / "wg" / "vorlaeufig.key").write_text(erwartet_vk + "\n")
+r = v_lauf("--standort", CME_ZIEL=v_ziel, KOPPELN_ANTWORTEN=antworten("v2", f"403 {falsch}"), SS_TCP=tcp_st, SS_UDP=udp_st,
+           DOCKER_PS="0123456789ab")
+check(r.returncode == 0 and not zustaende() and json.loads((v_ziel / "wg" / "standort.json").read_text()) == sj_v
+      and not (v_ziel / "wg" / "vorlaeufig.key").exists(),
+      f"--zentrale-verbindet: zweiter Lauf ohne Code, keine Kopplung, vorlaeufig.key weg ({(r.stdout + r.stderr)[-300:]})")
+r = v_lauf("--standort", CME_ZIEL=v_ziel, KOPPELN_ANTWORTEN=antworten("v3", f"403 {falsch}"), SS_TCP=tcp_st, SS_UDP=udp_st,
+           DOCKER_PS="0123456789ab", PING_KAPUTT=1, CME_STANDORT_WARTEN=0)
+aus = r.stdout + r.stderr
+check(r.returncode != 0 and "Die Zentrale baut den Tunnel auf" in aus and "von außen erreichbar" not in aus,
+      f"--zentrale-verbindet: kein Ping → Hinweis passend zur Richtung ({aus[-300:]})")
+
+# Kein Handshake: klare Meldung, keine Kopplung
+r = v_lauf("--standort", VCODE, "--zentrale-verbindet", VERBINDET, CME_ZIEL=TMP / "standort-v-hs",
+           KOPPELN_ANTWORTEN=antworten("v4", f"200 {v_erfolg}"), KEIN_HANDSHAKE=1, CME_HANDSHAKE_WARTEN=0)
+aus = r.stdout + r.stderr
+check(r.returncode != 0 and "Die Zentrale hat den Tunnel nicht aufgebaut: Adresse in der Karte Standorte und UDP 51820 zum Proxy prüfen." in aus
+      and not zustaende() and not (TMP / "standort-v-hs" / "wg" / "standort.json").read_text().count("token"),
+      f"--zentrale-verbindet: kein Handshake → Abbruch ohne Kopplung ({aus[-300:]})")
+# Handshake eines anderen Peers zählt nicht
+r = v_lauf("--standort", VCODE, "--zentrale-verbindet", VERBINDET, CME_ZIEL=TMP / "standort-v-hs2",
+           KOPPELN_ANTWORTEN=antworten("v4", f"200 {v_erfolg}"), HANDSHAKE_PUB=VPUB, CME_HANDSHAKE_WARTEN=0)
+check(r.returncode != 0 and "nicht aufgebaut" in r.stdout + r.stderr and not zustaende(),
+      "--zentrale-verbindet: Handshake nur mit dem Schlüssel der Zentrale")
+# Vorläufige standort.json ohne Code: noch nicht gekoppelt
+r = v_lauf("--standort", CME_ZIEL=TMP / "standort-v-hs", KOPPELN_ANTWORTEN=antworten("v5", f"403 {falsch}"))
+check(r.returncode != 0 and "erst koppeln" in r.stdout + r.stderr, "--zentrale-verbindet: abgebrochene Kopplung ohne Code → „erst koppeln“")
+# Code abgelehnt (durch den Tunnel): Meldung der Zentrale, Stack nicht gestartet
+r = v_lauf("--standort", VCODE, "--zentrale-verbindet", VERBINDET, CME_ZIEL=TMP / "standort-v-403",
+           KOPPELN_ANTWORTEN=antworten("v6", f"403 {falsch}"))
+check(r.returncode != 0 and "Code falsch" in r.stdout + r.stderr
+      and "up -d --remove-orphans" not in (TMP / "st-docker.log").read_text(), "--zentrale-verbindet: Code abgelehnt → kein Stack")
+# Antwort passt nicht zum Tunnel (andere Adresse der Zentrale): abgelehnt
+schief = json.loads(v_erfolg)
+schief["zentrale_wg_ip"] = "10.98.0.1"
+r = v_lauf("--standort", VCODE, "--zentrale-verbindet", VERBINDET, CME_ZIEL=TMP / "standort-v-schief",
+           KOPPELN_ANTWORTEN=antworten("v7", f"200 {json.dumps(schief)}"))
+check(r.returncode != 0 and "Unerwartete Antwort" in r.stdout + r.stderr, "--zentrale-verbindet: Antwort mit fremder Tunneladresse abgelehnt")
+
+check("neuen Code" in r.stdout + r.stderr and "Karte Standorte" in r.stdout + r.stderr,
+      "--zentrale-verbindet: unerwartete Antwort nach verbrauchtem Code nennt den neuen Code aus der Karte Standorte")
+
+# Erneuter Lauf mit demselben Code, wg lief schon mit dem vorläufigen Schlüssel: der Handshake vor dem Start zählt,
+# solange er nach dem Setzen des vorläufigen Schlüssels (wg/if.pub) kam und jünger als 180 s ist
+def wiederholung(name, if_pub, if_alter, hs_alter):
+    ziel_w = TMP / f"standort-v-wdh-{name}"
+    (ziel_w / "wg").mkdir(parents=True, exist_ok=True)
+    ifp = ziel_w / "wg" / "if.pub"
+    ifp.write_text(if_pub + "\n")
+    t = time.time() - if_alter
+    os.utime(ifp, (t, t))
+    return v_lauf("--standort", VCODE, "--zentrale-verbindet", VERBINDET, CME_ZIEL=ziel_w,
+                  KOPPELN_ANTWORTEN=antworten(f"w-{name}", f"200 {v_erfolg}"), HANDSHAKE_ALTER=hs_alter,
+                  CME_HANDSHAKE_WARTEN=0)
+
+
+r = wiederholung("ok", VPUB, 100, 60)
+check(r.returncode == 0 and len(zustaende()) == 1,
+      f"--zentrale-verbindet: Wiederholung, Sitzung mit vorläufigem Schlüssel noch gültig → gekoppelt ({(r.stdout + r.stderr)[-300:]})")
+r = wiederholung("alt", VPUB, 300, 200)
+check(r.returncode != 0 and "nicht aufgebaut" in r.stdout + r.stderr and not zustaende(),
+      "--zentrale-verbindet: Handshake älter als 180 s zählt nicht")
+r = wiederholung("vorher", VPUB, 30, 60)
+check(r.returncode != 0 and "nicht aufgebaut" in r.stdout + r.stderr and not zustaende(),
+      "--zentrale-verbindet: Handshake vor dem Setzen des vorläufigen Schlüssels zählt nicht")
+r = wiederholung("fremd", ZPUB, 100, 60)
+check(r.returncode != 0 and "nicht aufgebaut" in r.stdout + r.stderr and not zustaende(),
+      "--zentrale-verbindet: alter Handshake mit einem anderen eigenen Schlüssel zählt nicht")
+
+# Neukopplung eines gekoppelten Standorts: scheitert der Handshake, bleibt der alte Stand (Token, Version, Compose)
+n_ziel = TMP / "standort-v-neu"
+shutil.copytree(v_ziel, n_ziel)
+alt_sj = (n_ziel / "wg" / "standort.json").read_text()
+alt_env = (n_ziel / ".env").read_text()
+alt_compose = (n_ziel / "docker-compose.yml").read_text()
+r = v_lauf("--standort", VCODE, "--zentrale-verbindet", VERBINDET, CME_ZIEL=n_ziel, SS_TCP=tcp_st, SS_UDP=udp_st,
+           DOCKER_PS="0123456789ab", CME_WG_DA=1, KOPPELN_ANTWORTEN=antworten("n1", f"200 {v_erfolg}"), KEIN_HANDSHAKE=1,
+           CME_HANDSHAKE_WARTEN=0)
+aus = r.stdout + r.stderr
+check(r.returncode != 0 and "nicht aufgebaut" in aus and "bisherige Kopplung ist wiederhergestellt" in aus
+      and (n_ziel / "wg" / "standort.json").read_text() == alt_sj and (n_ziel / ".env").read_text() == alt_env
+      and (n_ziel / "docker-compose.yml").read_text() == alt_compose and not (n_ziel / "wg" / "vorlaeufig.key").exists()
+      and not list(n_ziel.rglob("*.vorher")),
+      f"--zentrale-verbindet: Neukopplung ohne Handshake → alter Stand zurück ({aus[-400:]})")
+r = v_lauf("--standort", CME_ZIEL=n_ziel, KOPPELN_ANTWORTEN=antworten("n2", f"403 {falsch}"), SS_TCP=tcp_st, SS_UDP=udp_st,
+           DOCKER_PS="0123456789ab")
+check(r.returncode == 0 and not zustaende(), "--zentrale-verbindet: danach repariert ein Lauf ohne Code den alten Stand")
+# Unerwartete Antwort bei der Neukopplung: Code verbraucht, nichts zurücklegen (der alte Token gilt nicht mehr)
+r = v_lauf("--standort", VCODE, "--zentrale-verbindet", VERBINDET, CME_ZIEL=n_ziel, SS_TCP=tcp_st, SS_UDP=udp_st,
+           DOCKER_PS="0123456789ab", CME_WG_DA=1, KOPPELN_ANTWORTEN=antworten("n3", f"200 {json.dumps(schief)}"))
+aus = r.stdout + r.stderr
+check(r.returncode != 0 and "neuen Code" in aus and "wiederhergestellt" not in aus
+      and "token" not in (n_ziel / "wg" / "standort.json").read_text() and not list(n_ziel.rglob("*.vorher")),
+      f"--zentrale-verbindet: Neukopplung mit unerwarteter Antwort → kein Zurücklegen ({aus[-300:]})")
+# Neukopplung mit Erfolg: neue standort.json, keine Sicherung bleibt liegen
+neu_erfolg = json.loads(v_erfolg)
+neu_erfolg["token"] = "a" * 40
+r = v_lauf("--standort", VCODE, "--zentrale-verbindet", VERBINDET, CME_ZIEL=n_ziel, SS_TCP=tcp_st, SS_UDP=udp_st,
+           DOCKER_PS="0123456789ab", CME_WG_DA=1, KOPPELN_ANTWORTEN=antworten("n4", f"200 {json.dumps(neu_erfolg)}"))
+check(r.returncode == 0 and json.loads((n_ziel / "wg" / "standort.json").read_text())["token"] == "a" * 40
+      and not list(n_ziel.rglob("*.vorher")) and not (n_ziel / "wg" / ".code-verbraucht").exists(),
+      f"--zentrale-verbindet: Neukopplung mit Erfolg ({(r.stdout + r.stderr)[-300:]})")
 
 print("alle Prüfungen bestanden")

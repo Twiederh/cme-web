@@ -3269,7 +3269,16 @@ def p0_tunnel(lab):
     finally:
         print("TUNNELAN", flush=True)
     tunnel_wird("ok", 20)
-    return f"ok, Handshake {time.time() - int(t['handshake']):.0f} s alt"
+    # cme-web durch den Tunnel (wg leitet 10.99.0.1:8091 an cme-web): koppeln und daten erreichbar, sonst 404;
+    # die Verwaltung (8080) bleibt aus dem Tunnel gesperrt
+    w = schluessel_werte(los_sh("TUNNELWEB", "tunnelweb", 60))
+    # koppeln mit falschem Code: genau 403 „Code falsch …“ (Route erreicht, über HTTP angenommen, nicht 404/NUR_HTTPS)
+    soll = {"client_v1_standort_daten": "401", "client_v1_standort_koppeln": "403",
+            "client_v1_standort_koppeln_fehler": "Code_falsch,_abgelaufen_oder_schon_benutzt.", "api_anlage": "404",
+            "wurzel": "404", "client_v1_info": "404", "st_tcp8091": "offen", "st_tcp8080": "zeit"}
+    falsch = {k: w.get(k) for k, v in soll.items() if w.get(k) not in v.split("|")}
+    check(not falsch, f"cme-web durch den Tunnel: {falsch} (soll {soll}, alles {w})")
+    return f"ok, Handshake {time.time() - int(t['handshake']):.0f} s alt, cme-web durch den Tunnel nur koppeln/daten"
 
 
 def zentrale_log(muster: str) -> list[str]:

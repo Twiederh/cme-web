@@ -16,6 +16,10 @@ I15 Standort-Proxy: `ablaeufe.py i15` (Standort, Anschlüsse, Telefone, Kopplung
 koppelt los.sh den zweiten Server (tests/installation/standort.py), `ablaeufe.py i15_status` (Tunnel, Abruf,
 Statusseite), Telefone (tests/installation/telefone.py), `ablaeufe.py i15_nach` (Geräte über den Proxy), zweiter Lauf
 von install.sh am Standort, `ablaeufe.py i15_entkoppeln` (Peer weg, neuer Code) und erneutes Koppeln.
+I16 Standort-Proxy „Zentrale verbindet“: `ablaeufe.py i16` (Standort mit falscher Adresse des Proxys, Code verwerfen,
+neuer Code), install.sh am dritten Server scheitert am Handshake (tests/installation/standort_verbindet.py),
+`ablaeufe.py i16_adresse` (Adresse korrigieren), derselbe Befehl gelingt, `ablaeufe.py i16_status` (Peer, Tunnel,
+Abruf, DNAT), Telefone, `ablaeufe.py i16_nach`.
 Zwischen den Aufrufen liegt der Stand in ZUSTAND (eigenes Passwort, Geheimnis des zweiten Faktors; nur im Test).
 """
 import base64
@@ -1084,11 +1088,172 @@ def i15_entkoppeln(web, eigen):
     zustand_i15(code2=d["code"])
 
 
+# -- Standort-Proxy „Zentrale verbindet“ (I16) ------------------------------------------------------------------
+
+STANDORT2_NAME = "Filiale"
+STANDORT2_TELEFONE = {"ZT33": "33", "ST51": "51", "ST52": "52"}
+STANDORT2_ADRESSE = "172.28.250.12"     # cmeinst-standort2 im äußeren Netz: hier erreicht die Zentrale den Proxy
+STANDORT2_FALSCH = "172.28.250.99"      # dort antwortet niemand
+STANDORT2_LAN = "172.28.252.2"
+
+
+def zustand_i16(**neu):
+    z = json.loads(ZUSTAND.read_text())
+    z["i16"] = {**z.get("i16", {}), **neu}
+    ZUSTAND.write_text(json.dumps(z))
+    return z["i16"]
+
+
+def vorlaeufig_pub(code):
+    """Öffentlicher vorläufiger Schlüssel zum Code, so wie ihn install.sh am Proxy ableitet (unabhängig von cme-web)"""
+    ordner = Path("/tmp/i16-vorlaeufig")
+    shutil.rmtree(ordner, ignore_errors=True)
+    r = subprocess.run(["bash", "/installation/install.sh", "--nur", "vorlaeufiger_schluessel", str(ordner)],
+                       input=code + "\n", capture_output=True, text=True, timeout=30)
+    shutil.rmtree(ordner, ignore_errors=True)
+    pruefe(r.returncode == 0 and len(r.stdout.strip()) == 44, "I16", f"vorläufiger Schlüssel: {r.stderr[-300:]}")
+    return r.stdout.strip()
+
+
+def peer_block(sid):
+    """(Kopfzeile, Zeilen) des Peers von Standort <sid> in peers.conf, sonst (None, {})"""
+    for block in peers_conf().split("[Peer]"):
+        m = re.search(rf"^# Standort {sid}( \(vorläufig\))?$", block, re.M)
+        if m:
+            werte = dict(re.findall(r"^(\w+) = (.+)$", block, re.M))
+            return m.group(0), werte
+    return None, {}
+
+
+def wg_peers_zentrale():
+    return befehl(["docker", "exec", "cme-anlage-wg", "wg", "show", "cme-wg", "dump"])[1]
+
+
+def i16(web, eigen):
+    """Zentrale: zweiter Standort mit Adresse des Proxys (erst falsch), Telefone; Code verwerfen → vorläufiger Peer
+    weg; neuer Code mit Befehl --zentrale-verbindet"""
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I16", f"Anmeldung: {s} {d}")
+    s, d = web.ruf("PUT", "/api/anlage/standort/neu", {"name": STANDORT2_NAME, "vorwahl": "6182", "notruf_leitung": None,
+                                                        "proxy_adresse": "proxy .test"})
+    pruefe(s == 400, "I16", f"ungültige Adresse des Proxys: {s} {d} statt 400")
+    s, d = web.ruf("PUT", "/api/anlage/standort/neu", {"name": STANDORT2_NAME, "vorwahl": "6182", "notruf_leitung": None,
+                                                        "proxy_adresse": STANDORT2_FALSCH})
+    pruefe(s == 200 and d.get("id"), "I16", f"Standort mit Adresse anlegen: {s} {d}")
+    sid = d["id"]
+    web.anschluss_anlegen("33", "Zentrale 33")
+    for nr in ("51", "52"):
+        s, d = web.ruf("PUT", f"/api/anlage/anschluss/{nr}", {"neu": True, "name": f"Filiale {nr}", "standort": sid})
+        pruefe(s == 200, "I16", f"Anschluss {nr} anlegen: {s} {d}")
+    geraete = {}
+    domain = ""
+    for name, nr in STANDORT2_TELEFONE.items():
+        s, d = web.ruf("POST", "/api/phoneapp/mobiles", {"name": name, "dn": nr, "art": "telefon"})
+        pruefe(s == 200, "I16", f"Telefon {name} anlegen: {s} {d}")
+        s, z = web.ruf("GET", f"/api/phoneapp/mobiles/{name}/zugang")
+        pruefe(s == 200 and z.get("password") and z.get("number") == nr, "I16", f"Zugang {name}: {s}")
+        geraete[name] = [nr, z["password"]]
+        domain = z.get("domain") or env().get("SIP_DOMAIN", "")
+    schritt("I16", f"Standort {STANDORT2_NAME} ({sid}) mit Adresse des Proxys {STANDORT2_FALSCH} (ungültige Adresse "
+            f"400), Anschlüsse 33 (Zentrale), 51 und 52, Telefone {', '.join(STANDORT2_TELEFONE)}")
+
+    # Code A: vorläufiger Peer mit Endpoint und Keepalive; verwerfen → weg aus peers.conf und aus wg der Zentrale
+    s, d = web.ruf("POST", f"/api/anlage/standort/{sid}/kopplung", {})
+    pruefe(s == 200 and d.get("code"), "I16", f"Code A: {s} {d}")
+    vpub_a = vorlaeufig_pub(d["code"])
+    kopf, w = peer_block(sid)
+    pruefe(kopf and kopf.endswith("(vorläufig)") and w.get("PublicKey") == vpub_a
+           and w.get("Endpoint") == f"{STANDORT2_FALSCH}:51820" and w.get("PersistentKeepalive") == "25", "I16",
+           f"vorläufiger Peer für Code A: {kopf} {w}")
+    pruefe(warten(lambda: vpub_a in wg_peers_zentrale(), 40, takt=2), "I16", "wg der Zentrale ohne vorläufigen Peer A")
+    s, d = web.ruf("DELETE", f"/api/anlage/standort/{sid}/kopplung")
+    pruefe(s == 200, "I16", f"Code A verwerfen: {s} {d}")
+    pruefe(vpub_a not in peers_conf(), "I16", "peers.conf enthält den vorläufigen Peer nach dem Verwerfen noch")
+    pruefe(warten(lambda: vpub_a not in wg_peers_zentrale(), 40, takt=2), "I16",
+           "wg der Zentrale kennt den vorläufigen Peer nach dem Verwerfen noch")
+    schritt("I16", "Code A: vorläufiger Peer (Schlüssel aus dem Code, Endpoint, Keepalive 25) in peers.conf und wg; "
+            "verworfen → aus beiden verschwunden")
+
+    # Code B für die Installation
+    s, d = web.ruf("POST", f"/api/anlage/standort/{sid}/kopplung", {})
+    pruefe(s == 200 and d.get("code"), "I16", f"Code B: {s} {d}")
+    code, befehl_ = d["code"], d["befehl"]
+    m = re.search(rf"--standort {re.escape(code)} --zentrale-verbindet ([A-Za-z0-9+/]{{43}}=)@(10\.99\.0\.\d+)$",
+                  befehl_)
+    pruefe(m is not None and "--zentrale " not in befehl_ and befehl_.startswith("curl -fsSL https://"), "I16",
+           f"Befehl: {befehl_}")
+    zpub = befehl(["docker", "exec", "cme-anlage-wg", "wg", "show", "cme-wg", "public-key"])[1].strip()
+    pruefe(m.group(1) == zpub, "I16", f"Schlüssel im Befehl {m.group(1)} ≠ Schlüssel der Zentrale {zpub}")
+    zustand_i16(sid=sid, code=code, verbindet=f"{m.group(1)}@{m.group(2)}", wg_ip=m.group(2),
+                vpub=vorlaeufig_pub(code), image_tag=env().get("IMAGE_TAG", ""),
+                telefone={"ablauf": "I16", "domain": domain, "zentrale": env()["HOST_IP"], "proxy": STANDORT2_LAN,
+                          "lan_ip": "172.28.252.20", "namen": list(STANDORT2_TELEFONE), "geraete": geraete})
+    schritt("I16", f"Code B: Befehl mit --zentrale-verbindet <Schlüssel der Zentrale>@{m.group(2)}, ohne --zentrale")
+
+
+def i16_adresse(web, eigen):
+    """Nach dem gescheiterten Lauf (falsche Adresse): Adresse korrigieren, Peer bekommt den neuen Endpoint (kein neuer
+    Code)"""
+    z = json.loads(ZUSTAND.read_text())["i16"]
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I16", f"Anmeldung: {s} {d}")
+    s, d = web.ruf("PUT", f"/api/anlage/standort/{z['sid']}", {"name": STANDORT2_NAME, "vorwahl": "6182",
+                                                               "proxy_adresse": STANDORT2_ADRESSE})
+    pruefe(s == 200, "I16", f"Adresse ändern: {s} {d}")
+    kopf, w = peer_block(z["sid"])
+    pruefe(kopf and kopf.endswith("(vorläufig)") and w.get("PublicKey") == z["vpub"]
+           and w.get("Endpoint") == f"{STANDORT2_ADRESSE}:51820", "I16", f"Peer nach der Korrektur: {kopf} {w}")
+    schritt("I16", f"Adresse korrigiert auf {STANDORT2_ADRESSE}: vorläufiger Peer mit neuem Endpoint, Code B gilt weiter")
+
+
+def i16_status(web, eigen):
+    """Nach der Kopplung: echter Peer (eigener Schlüssel des Proxys, Endpoint, Keepalive), kein vorläufiger mehr;
+    Tunnel und Abruf gesund. stdin: öffentlicher Schlüssel des Proxys (wg/public.key am Standort)"""
+    z = json.loads(ZUSTAND.read_text())["i16"]
+    sid = z["sid"]
+    proxy_pub = sys.stdin.readline().strip()
+    pruefe(len(proxy_pub) == 44 and proxy_pub != z["vpub"], "I16", f"Schlüssel des Proxys auf stdin: {proxy_pub!r}")
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I16", f"Anmeldung: {s} {d}")
+    stand = {}
+
+    def gesund():
+        stand.update(standort_zeile(web, sid) or {})
+        return stand.get("tunnel") == "ok" and stand.get("abruf") == "ok"
+    pruefe(warten(gesund, 180, takt=5), "I16", f"Standort nicht gesund binnen 180 s: {stand}")
+    kopf, w = peer_block(sid)
+    pruefe(kopf == f"# Standort {sid}" and w.get("PublicKey") == proxy_pub
+           and w.get("Endpoint") == f"{STANDORT2_ADRESSE}:51820" and w.get("PersistentKeepalive") == "25"
+           and w.get("AllowedIPs") == f"{z['wg_ip']}/32", "I16", f"Peer nach der Kopplung: {kopf} {w}")
+    pruefe(z["vpub"] not in peers_conf(), "I16", "vorläufiger Schlüssel nach der Kopplung noch in peers.conf")
+    pruefe(warten(lambda: z["vpub"] not in wg_peers_zentrale(), 30, takt=2), "I16",
+           "vorläufiger Schlüssel nach der Kopplung noch in wg der Zentrale")
+    # der echte Weiterleitungsweg in Docker: DNAT <WG_NETZ>.1:8091 → web (.11:8091), veröffentlicht an 127.0.0.1
+    rc, regeln = befehl(["docker", "exec", "cme-anlage-wg", "nft", "list", "table", "inet", "cme-wg"])
+    pruefe(rc == 0 and f"dnat ip to {env()['NETZ']}.11:8091" in regeln, "I16", f"DNAT zu web fehlt: {regeln[-800:]}")
+    rc, ver = befehl(["docker", "version", "-f", "{{.Server.Version}}"])
+    schritt("I16", f"Zentrale: Tunnel ok (Handshake vor {stand['handshake']:.0f} s), Abruf ok; Peer mit dem eigenen "
+            f"Schlüssel des Proxys, Endpoint {STANDORT2_ADRESSE}:51820, Keepalive 25; vorläufiger Schlüssel weder in "
+            f"peers.conf noch in wg; DNAT {z['wg_ip'].rsplit('.', 1)[0]}.1:8091 → {env()['NETZ']}.11:8091 "
+            f"(Docker {ver.strip()})")
+
+
+def i16_nach(web, eigen):
+    sid = json.loads(ZUSTAND.read_text())["i16"]["sid"]
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I16", f"Anmeldung: {s} {d}")
+    stand = {}
+    pruefe(warten(lambda: stand.update(standort_zeile(web, sid) or {}) or stand.get("geraete") == 2, 30), "I16",
+           f"Geräte über den Proxy: {stand}")
+    schritt("I16", f"Zentrale zählt {stand['geraete']} Geräte über den Proxy (ST51, ST52)")
+
+
 def main():
     beginn = time.monotonic()
     teil = sys.argv[1] if len(sys.argv) > 1 else ""
     try:
-        i15_teile = {"i15": i15, "i15_status": i15_status, "i15_nach": i15_nach, "i15_entkoppeln": i15_entkoppeln}
+        i15_teile = {"i15": i15, "i15_status": i15_status, "i15_nach": i15_nach, "i15_entkoppeln": i15_entkoppeln,
+                     "i16": i16, "i16_adresse": i16_adresse, "i16_status": i16_status, "i16_nach": i16_nach}
         if teil in i15_teile:
             i15_teile[teil](Web(), json.loads(ZUSTAND.read_text())["passwort"])
             print(f"Ablauf {teil.upper()} grün nach {time.monotonic() - beginn:.0f} s", flush=True)

@@ -179,8 +179,13 @@ for datei, dienste_ in (("neu", neu), ("alt", alt)):
     check(g["entrypoint"] == ["/usr/local/bin/wg.sh", "zentrale"] and "/cme-kamailio:" in g["image"], f"wg ({datei}): wg.sh zentrale aus cme-kamailio")
     check(g["network_mode"] == "host" and g["cap_add"] == ["NET_ADMIN"] and g["restart"] == "on-failure",
           f"wg ({datei}): Host-Netz, NET_ADMIN, restart on-failure")
-    check(g["environment"] == {"STANDORTE": "${STANDORTE:-}", "WG_NETZ": "${WG_NETZ:-10.99.0}", "TZ": "Europe/Berlin"},
-          f"wg ({datei}): STANDORTE leer, WG_NETZ mit Standard")
+    netz = "${NETZ}" if datei == "neu" else "${NETZ:-172.30.77}"
+    check(g["environment"] == {"STANDORTE": "${STANDORTE:-}", "WG_NETZ": "${WG_NETZ:-10.99.0}",
+                               "WG_WEB_ZIEL": f"{netz}.11:8091", "TZ": "Europe/Berlin"},
+          f"wg ({datei}): STANDORTE leer, WG_NETZ mit Standard, DNAT an cme-web (.11:8091)")
+    w_ = dienste_["services"][ALT["web"] if datei == "alt" else "web"]
+    check(w_["networks"]["anlage"]["ipv4_address"] == f"{netz}.11" and "127.0.0.1:8091:8091" in w_["ports"],
+          f"web ({datei}): feste Adresse .11, Tunnelport 8091 nur auf 127.0.0.1 veröffentlicht")
     check(g["volumes"] == ["softphone:/data/push"] and "ports" not in g and "profiles" not in g, f"wg ({datei}): Volume softphone, keine Ports, kein Profil")
     check(dienste_["services"][ALT["web"] if datei == "alt" else "web"]["environment"]["WG_NETZ"] == "${WG_NETZ:-10.99.0}",
           f"web ({datei}): WG_NETZ wie wg")

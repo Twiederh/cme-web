@@ -82,7 +82,7 @@ async function api(path, opts = {}) {
     const auf = AUFTRAG && AUFTRAG.sid === sid ? `<div class="msg ok">${esc(AUFTRAG.text)}<ul style="margin:4px 0 0">${AUFTRAG.schritte.map(t => `<li>${esc(t)}</li>`).join("")}</ul></div>` : "";
     if (s.proxy) {
       const z = ZUSTAND[sid];
-      return `<div>${tunnelBadge(z)} <span class="mono">${esc(s.wg_ip || "")}</span></div>
+      return `<div>${tunnelBadge(z)} <span class="mono">${esc(s.wg_ip || "")}</span>${s.proxy_adresse ? ` <span class="muted">· Zentrale verbindet zu <span class="mono">${esc(s.proxy_adresse)}</span></span>` : ""}</div>
         <div class="muted">${z ? `Abruf ${z.abruf === "nie" ? "noch nie" : esc(z.zuletzt || "")}${z.abruf === "alt" ? " (zu alt)" : ""} · ${z.geraete === null ? "Geräte unbekannt" : `${z.geraete} Gerät${z.geraete === 1 ? "" : "e"} angemeldet`}`
           : s.zuletzt ? `Abruf ${esc(s.zuletzt)}` : "noch kein Abruf"}</div>
         ${z && !z.notruf ? '<div class="msg bad">Keine Notrufleitung vor Ort: Im Notbetrieb gibt es keinen Notruf.</div>' : ""}
@@ -92,7 +92,9 @@ async function api(path, opts = {}) {
     if (offenBis) {
       return `<div class="muted">Code gültig bis ${uhrzeit(offenBis)}</div>
         ${k ? `<div class="geraet"><input class="mono" readonly value="${esc(k.befehl)}" style="flex:1;min-width:260px" onclick="this.select()"><button class="small" data-proxy="kopieren" data-id="${sid}">Kopieren</button></div>
-          <div class="hint">Auf dem Rechner am Standort als root ausführen. Der Code gilt einmal; nach dem Koppeln ist er wertlos, auch wenn er im Verlauf der Shell steht. An der Zentrale muss UDP 51820 von außen erreichbar sein (Portweiterleitung).</div>` : ""}
+          <div class="hint">Auf dem Rechner am Standort als root ausführen. Der Code gilt einmal; nach dem Koppeln ist er wertlos, auch wenn er im Verlauf der Shell steht. ${s.proxy_adresse
+            ? `Die Zentrale verbindet sich mit ${esc(s.proxy_adresse)}: Dort muss UDP ${esc(s.proxy_adresse.includes(":") ? s.proxy_adresse.split(":")[1] : "51820")} von der Zentrale aus erreichbar sein.`
+            : "An der Zentrale muss UDP 51820 von außen erreichbar sein (Portweiterleitung)."}</div>` : ""}
         ${knopf("verwerfen", "Verwerfen")}${meld}${auf}`;
     }
     return (AGENT ? knopf("koppeln", "Proxy koppeln") : '<span class="muted">–</span>') + meld + auf;
@@ -139,7 +141,11 @@ async function api(path, opts = {}) {
       if (!confirm([].concat(j.bestaetigen).join("\n\n") + "\n\nTrotzdem fortfahren?")) return;
       j = await api(basis + "/kopplung", { method: "POST", body: JSON.stringify({ bestaetigt: true }) });
     }
-    if (!j.ok) { PMELDUNG[sid] = { ok: false, text: j.error || "Fehler" }; return render(); }
+    if (!j.ok) {
+      PMELDUNG[sid] = { ok: false, text: j.error || "Fehler" };
+      if (j.auftrag) return auftragVerfolgen(j.auftrag, sid);     // Tunnel wird gerade eingeschaltet, danach erneut koppeln
+      return render();
+    }
     KOPPLUNG[sid] = { befehl: j.befehl, bis: j.gueltig_bis, seit: Date.now() };
     await load();           // holt kopplung_bis vom Server, erst dann zeigt die Karte den Befehl
     if (j.auftrag) return auftragVerfolgen(j.auftrag, sid);
@@ -227,6 +233,10 @@ async function api(path, opts = {}) {
       ${D.leitungen.length ? `<div class="row"><div><label>Notrufleitung (110 und 112)</label><select name="notruf_leitung">${wahl([["", "nicht gewählt"],
           ...D.leitungen.map(l => [l.id, l.name])], s && s.notruf_leitung)}</select></div>
         <div class="hint">Die Leitstelle richtet sich nach dem Anschluss der Leitung. Hier gehört die Leitung hin, die an diesem Standort gemeldet ist.</div></div>` : ""}
+      ${AGENT || (s && (s.proxy || s.proxy_adresse)) ? `<div class="row"><div><label>Adresse des Proxys (die Zentrale verbindet sich)</label>
+          <input name="proxy_adresse" class="mono" maxlength="259" placeholder="leer = der Proxy verbindet sich" value="${esc(s && s.proxy_adresse ? s.proxy_adresse : "")}"></div>
+        <div class="hint">Nur nötig, wenn der Proxy die Zentrale nicht erreicht, die Zentrale aber ihn (z. B. Standortnetz ohne Weg nach draußen).
+          IPv4-Adresse oder DNS-Name, optional mit :Port (Standard 51820, UDP am Proxy). Leer lassen, wenn der Proxy die Zentrale über ihren öffentlichen Namen erreicht.</div></div>` : ""}
       <div class="actions"><button class="primary" type="submit">${s ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
 
   const ARTEN = [["provider", "Provider (SIP-Anschluss)"], ["fritzbox", "Fritz!Box"], ["sip", "Anderes SIP-Konto"], ["trunk", "TK-Anlage (feste Adresse)"]];
@@ -694,7 +704,8 @@ async function api(path, opts = {}) {
       if (art === "anschluss") Object.assign(b, { standort: v("standort"), abgehend: v("abgehend") });
       if (art === "gruppe") Object.assign(b, { sekunden: v("sekunden"),
         mitglieder: [...f.querySelectorAll("input[name=m]:checked")].map(i => i.value) });
-      if (art === "standort") Object.assign(b, { vorwahl: v("vorwahl"), notruf_leitung: v("notruf_leitung") || null });
+      if (art === "standort") Object.assign(b, { vorwahl: v("vorwahl"), notruf_leitung: v("notruf_leitung") || null,
+        ...(f.elements.proxy_adresse ? { proxy_adresse: v("proxy_adresse") } : {}) });
       if (art === "postfach") Object.assign(b, { eingeschaltet: f.elements.eingeschaltet.checked, pin: v("pin"), email: v("email"),
         ...(f.elements.sekunden ? { sekunden: v("sekunden") } : {}) });
       if (art === "konferenz") Object.assign(b, { number: v("nummer"), pin: v("pin"), mpin: v("mpin"), max: v("max"),

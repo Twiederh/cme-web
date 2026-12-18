@@ -242,8 +242,8 @@ class AsteriskAnlage:
                 leitungen.append({**l, "kennwort": pw})
         d = waehlplan.Daten(
             # token_hash und kopplung_hash bleiben in der Datenbank (standort_proxy.py)
-            standorte=alle("SELECT id, name, vorwahl, notruf_leitung, proxy, wg_ip, wg_pub, gekoppelt, zuletzt, kopplung_bis "
-                           "FROM standort ORDER BY id"),
+            standorte=alle("SELECT id, name, vorwahl, notruf_leitung, proxy, wg_ip, wg_pub, gekoppelt, zuletzt, kopplung_bis, "
+                           "proxy_adresse FROM standort ORDER BY id"),
             anschluesse=alle("SELECT * FROM anschluss ORDER BY nummer"),
             gruppen=[{**g, "mitglieder": json.loads(g["mitglieder"])} for g in alle("SELECT * FROM gruppe ORDER BY nummer")],
             rufnummern=alle("SELECT * FROM rufnummer ORDER BY e164"),
@@ -813,11 +813,17 @@ class AsteriskAnlage:
                 notruf = b.get("notruf_leitung", alt.get("notruf_leitung"))
                 if notruf is not None:
                     notruf = self._vorhanden(d.leitungen, "id", self._id(notruf), "Die Leitung")["id"]
+                # Adresse des Proxys (die Zentrale verbindet sich); fehlt das Feld, bleibt sie
+                import standort_proxy
+                try:
+                    werte["adresse"] = standort_proxy.adresse_pruefen(b.get("proxy_adresse", alt.get("proxy_adresse")))
+                except ValueError as e:
+                    raise AnlageError(str(e)) from None
                 if not alt:
-                    return {"id": c.execute("INSERT INTO standort (name, vorwahl, notruf_leitung) VALUES (:name, :vorwahl, :notruf)",
-                                            {**werte, "notruf": notruf}).lastrowid}
-                c.execute("UPDATE standort SET name = :name, vorwahl = :vorwahl, notruf_leitung = :notruf WHERE id = :id",
-                          {**werte, "notruf": notruf, "id": alt["id"]})
+                    return {"id": c.execute("INSERT INTO standort (name, vorwahl, notruf_leitung, proxy_adresse) "
+                                            "VALUES (:name, :vorwahl, :notruf, :adresse)", {**werte, "notruf": notruf}).lastrowid}
+                c.execute("UPDATE standort SET name = :name, vorwahl = :vorwahl, notruf_leitung = :notruf, proxy_adresse = :adresse "
+                          "WHERE id = :id", {**werte, "notruf": notruf, "id": alt["id"]})
             elif art == "fax":
                 if neu:
                     self._frei(d, key)

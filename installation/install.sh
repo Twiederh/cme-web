@@ -23,6 +23,18 @@
 #   Code, Token und Kennwörter erscheinen nie in der Ausgabe, im Protokoll oder in einer Befehlszeile (curl liest
 #   den Körper von stdin).
 #
+# Standort-Proxy, die Zentrale verbindet sich (Entwurf …/2026-12-18-standort-zentrale-verbindet-design.md):
+#
+#   curl -fsSL …/installation/install.sh | sudo bash -s -- --standort <Code> --zentrale-verbindet <ZentralePub>@<WG_IP>
+#
+#   Für Netze, in denen der Standort die Zentrale nicht erreicht, die Zentrale aber den Standort (UDP 51820). Aus dem
+#   Code entsteht ein vorläufiger WireGuard-Schlüssel (wg/vorlaeufig.key, sha256("cme-standort-vorlaeufig\0" + Code),
+#   den die Zentrale ebenso ableitet); nur der Dienst wg startet (Version: neuester Stand auf main mit cme-kamailio,
+#   denn die Version der Zentrale kommt erst mit der Kopplung), Peer der Zentrale ohne Endpoint, ListenPort 51820.
+#   Nach dem Handshake koppelt das Skript durch den Tunnel (http://<WG_NETZ>.1:8091) mit einem eigenen Schlüssel,
+#   löscht vorlaeufig.key (wg wechselt binnen 10 s auf private.key) und startet den Stack in der Version der Zentrale.
+#   Die Zentrale außerhalb des Tunnels wird nie angesprochen; GitHub und die Registry schon.
+#
 # Umgebung (vor allem für Tests):
 #   CME_ZIEL            Installationsordner (/opt/cme-anlage)
 #   CME_QUELLE          Verzeichnis oder URL statt GitHub: <CME_QUELLE>/versionen.json (Antwort der GitHub-API
@@ -40,6 +52,8 @@
 #   CME_KOPPELN_WARTEN  Sekunden, die die Kopplung bei 503 (Tunnel der Zentrale startet) wiederholt (300)
 #   CME_KOPPELN_PAUSE   Pause zwischen den Versuchen (10)
 #   CME_STANDORT_WARTEN Sekunden bis Ping durch den Tunnel und erster Abruf gehen (120); CME_STANDORT_PAUSE (5)
+#   CME_HANDSHAKE_WARTEN Sekunden bis zum Handshake der Zentrale mit dem vorläufigen Schlüssel (120);
+#                       CME_HANDSHAKE_PAUSE (2)
 #
 # Einzelne Schritte für Tests: bash install.sh --nur <funktion> [argumente]
 set -euo pipefail
@@ -72,7 +86,8 @@ GESUND_WARTEN=${CME_GESUND_WARTEN:-300}   # s bis cme-web /healthz beantwortet
 DOCKER_SCHLUESSEL=9DC858229FC7DD38854AE2D88D81803C0EBFCD88   # Fingerabdruck des Docker-Repository-Schlüssels
 UA=cme-anlage-install
 # Ports der Anlage (Entwurf §4.1 und installation/docker-compose.yml); dazu TCP WEB_PORT (8080)
-PORTS_TCP=(80 443 5060 5061 5062 5080 8092)   # 5080: Leitungen nach draußen (Kamailio)
+# 8091: 127.0.0.1:8091 von web (cme-web für Standort-Proxys durch den Tunnel), auch ohne Standorte veröffentlicht
+PORTS_TCP=(80 443 5060 5061 5062 5080 8091 8092)   # 5080: Leitungen nach draußen (Kamailio)
 WEB_PORT_PRUEFEN=8080
 PORTS_UDP=(5060 5062 5064 5066 5067 5068 5074 5080)   # 5067: SIP über UDP von außen (Kamailio mit Zertifikat)
 PORTS_UDP_BEREICH=(40000 40399)
@@ -87,6 +102,10 @@ KOPPELN_WARTEN=${CME_KOPPELN_WARTEN:-300}
 KOPPELN_PAUSE=${CME_KOPPELN_PAUSE:-10}
 STANDORT_WARTEN=${CME_STANDORT_WARTEN:-120}
 STANDORT_PAUSE=${CME_STANDORT_PAUSE:-5}
+HANDSHAKE_WARTEN=${CME_HANDSHAKE_WARTEN:-120}
+HANDSHAKE_PAUSE=${CME_HANDSHAKE_PAUSE:-2}
+TUNNEL_WEB_PORT=8091          # cme-web der Zentrale durch den Tunnel (standort_proxy.TUNNEL_WEB_PORT)
+VORLAEUFIG_PRAEFIX='cme-standort-vorlaeufig'   # + NUL + Code (standort_proxy.VORLAEUFIG_PRAEFIX)
 
 meldung() { printf '%s\n' "$*" >&2; }
 fehler() { printf 'FEHLER: %s\n' "$*" >&2; exit 1; }
@@ -172,7 +191,11 @@ pruefe_ports() {
                     [ "$prozess" = "$p" ] && continue 2
                 done
             fi
-            belegt+=("${proto^^} $port (${prozess:-unbekannter Prozess})")
+            if [ "$proto" = tcp ] && [ "$port" = 8091 ] && [ "$STANDORT_MODUS" != 1 ]; then
+                belegt+=("TCP 8091 (${prozess:-unbekannter Prozess}) – die Anlage braucht 127.0.0.1:8091 für Standort-Proxys (cme-web durch den Tunnel), auch ohne Standorte")
+            else
+                belegt+=("${proto^^} $port (${prozess:-unbekannter Prozess})")
+            fi
         done <<<"$liste"
     done
     if [ "${#belegt[@]}" -gt 0 ]; then
@@ -617,6 +640,9 @@ TEE_PID=""
 # (Einmal-Passwort) hinter dem Prompt oder fehlen im Protokoll.
 protokoll_schliessen() {
     local rc=$?
+    if [ -n "${STANDORT_SICHERUNG:-}" ]; then
+        standort_zuruecklegen || true
+    fi
     if [ -n "$TEE_PID" ]; then
         exec 1>&3 2>&4 3>&- 4>&-
         wait "$TEE_PID" 2>/dev/null || true
@@ -741,10 +767,140 @@ wg_schluessel() {
         mv "$tmp" "$ordner/private.key"
     fi
     chmod 0600 "$ordner/private.key"
-    pub=$({ printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x6e\x04\x22\x04\x20'; base64 -d <"$ordner/private.key"; } \
+    wg_pub "$ordner/private.key"
+}
+
+# wg_pub <datei>: öffentlicher Schlüssel (Base64 wie „wg pubkey“) zum privaten in <datei>; openssl klemmt wie WireGuard
+wg_pub() {
+    local pub
+    pub=$({ printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x6e\x04\x22\x04\x20'; base64 -d <"$1"; } \
         | openssl pkey -inform DER -pubout -outform DER 2>/dev/null | tail -c 32 | base64 -w 0) || true
-    [ "${#pub}" = 44 ] || fehler "Der öffentliche WireGuard-Schlüssel lässt sich nicht berechnen ($ordner/private.key unbrauchbar?)."
+    [ "${#pub}" = 44 ] || fehler "Der öffentliche WireGuard-Schlüssel lässt sich nicht berechnen ($1 unbrauchbar?)."
     printf '%s\n' "$pub"
+}
+
+# vorlaeufiger_schluessel <ordner>: liest den Code von stdin und schreibt <ordner>/vorlaeufig.key (0600) =
+# Base64(sha256("cme-standort-vorlaeufig\0" + Code)), wie standort_proxy.vorlaeufig_priv an der Zentrale. Gibt den
+# öffentlichen Schlüssel aus. Code und Schlüssel stehen nie in argv (printf ist eingebaut, openssl liest stdin).
+vorlaeufiger_schluessel() {
+    local ordner=$1 code="" tmp
+    IFS= read -r code || [ -n "$code" ] || fehler "vorlaeufiger_schluessel: kein Code."
+    install -d -m 0700 "$ordner"
+    chmod 0700 "$ordner"
+    tmp=$(umask 077; mktemp "$ordner/.vorlaeufig.key.XXXXXX")
+    if ! { printf '%s\0' "$VORLAEUFIG_PRAEFIX"; printf '%s' "$code"; } | openssl dgst -sha256 -binary 2>/dev/null \
+            | base64 -w 0 >"$tmp" || [ "$(wc -c <"$tmp")" != 44 ]; then
+        rm -f "$tmp"
+        fehler "Der vorläufige WireGuard-Schlüssel lässt sich nicht ableiten (openssl)."
+    fi
+    code=""
+    printf '\n' >>"$tmp"
+    chmod 0600 "$tmp"
+    mv "$tmp" "$ordner/vorlaeufig.key"
+    wg_pub "$ordner/vorlaeufig.key"
+}
+
+# zentrale_verbindet_pruefen <ZentralePub>@<WG_IP>: gibt „<pub> <wg_ip> <zentrale_wg_ip>“ aus. WG_IP ist die eigene
+# Tunneladresse des Proxys (privates IPv4-Netz, .2–.254), die Zentrale ist .1 desselben /24 (wie WG_NETZ).
+zentrale_verbindet_pruefen() {
+    local wert=$1 muster='^([A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=)@([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$'
+    local hilfe="--zentrale-verbindet erwartet <Schlüssel der Zentrale>@<Tunneladresse>; bitte den Befehl aus der Karte „Standorte“ der Zentrale vollständig kopieren."
+    local o pub a b c d
+    [[ $wert =~ $muster ]] || fehler "$hilfe"
+    pub=${BASH_REMATCH[1]} a=${BASH_REMATCH[2]} b=${BASH_REMATCH[3]} c=${BASH_REMATCH[4]} d=${BASH_REMATCH[5]}
+    for o in "$a" "$b" "$c" "$d"; do
+        [[ $o =~ ^(0|[1-9][0-9]{0,2})$ ]] && [ "$o" -le 255 ] || fehler "$hilfe"
+    done
+    if ! { [ "$a" = 10 ] || { [ "$a" = 172 ] && [ "$b" -ge 16 ] && [ "$b" -le 31 ]; } || { [ "$a" = 192 ] && [ "$b" = 168 ]; }; }; then
+        fehler "$hilfe (Die Tunneladresse liegt nicht in einem privaten Netz.)"
+    fi
+    [ "$d" -ge 2 ] && [ "$d" -le 254 ] || fehler "$hilfe (Die Tunneladresse muss zwischen .2 und .254 liegen.)"
+    printf '%s %s %s\n' "$pub" "$a.$b.$c.$d" "$a.$b.$c.1"
+}
+
+# standort_vorlaeufig_json <wg_ip> <zentrale_pub> <zentrale_wg_ip>: vorläufige wg/standort.json (0600, ohne Token und
+# Endpunkt) – genug für wg.sh standort (Peer der Zentrale ohne Endpoint, ListenPort 51820)
+standort_vorlaeufig_json() {
+    python3 - "$CME_ZIEL/wg" "$1" "$2" "$3" <<'PY' || fehler "Die vorläufige standort.json lässt sich nicht schreiben."
+import json, os, sys
+ordner, wg_ip, pub, zwip = sys.argv[1:5]
+tmp = os.path.join(ordner, ".standort.json.tmp")
+if os.path.exists(tmp):
+    os.unlink(tmp)
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump({"wg_ip": wg_ip, "zentrale_pub": pub, "zentrale_wg_ip": zwip}, f, indent=1)
+    f.write("\n")
+os.replace(tmp, os.path.join(ordner, "standort.json"))
+PY
+}
+
+# Ist der Standort gekoppelt (wg/standort.json mit Token)? Eine vorläufige standort.json zählt nicht.
+standort_gekoppelt() {
+    python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(1)
+sys.exit(0 if isinstance(d, dict) and isinstance(d.get("token"), str) and d["token"] else 1)' "$CME_ZIEL/wg/standort.json"
+}
+
+# handshake_da <zentrale_pub> <seit> <vorläufiger pub>: steht der Tunnel mit dem vorläufigen Schlüssel? Zählt ein
+# Handshake mit der Zentrale seit <seit> (Epoche), oder – bei einem erneuten Lauf mit demselben Code, wenn wg schon
+# mit dem vorläufigen Schlüssel lief und die Sitzung noch gilt – ein Handshake nach dem Setzen des vorläufigen
+# Schlüssels (wg/if.pub, geschrieben von wg.sh bei jedem Schlüsselwechsel; ein Wechsel verwirft die Sitzungen) und
+# jünger als 180 s (REJECT_AFTER_TIME). Sonst käme der nächste Handshake erst mit dem Rekey der Zentrale (bis ~145 s).
+handshake_da() {
+    local liste ifpub="$CME_ZIEL/wg/if.pub" gesetzt=""
+    liste=$(compose exec -T wg wg show cme-wg latest-handshakes 2>/dev/null) || return 1
+    if [ -s "$ifpub" ] && [ "$(tr -d '[:space:]' <"$ifpub")" = "$3" ]; then
+        gesetzt=$(stat -c %Y "$ifpub")
+    fi
+    awk -v p="$1" -v s="$2" -v g="$gesetzt" -v jetzt="$(date +%s)" '
+        $1 == p && $2 + 0 > 0 && ($2 + 0 >= s + 0 || (g != "" && $2 + 1 >= g + 0 && jetzt - $2 < 180)) { f = 1 }
+        END { exit !f }' <<<"$liste"
+}
+
+# Neukopplung eines schon gekoppelten Standorts mit --zentrale-verbindet: standort.json (Token), .env (Version) und
+# die Compose-Datei bleiben bis zur erfolgreichen Kopplung als *.vorher liegen; bricht der Lauf vorher ab (kein
+# Handshake, Zentrale nicht erreichbar), legt protokoll_schliessen sie zurück, und „install.sh --standort“ ohne Code
+# repariert den alten Stand.
+STANDORT_SICHERUNG=""
+standort_sichern() {
+    local d
+    for d in wg/standort.json .env docker-compose.yml; do
+        rm -f "$CME_ZIEL/$d.vorher"
+        [ ! -f "$CME_ZIEL/$d" ] || cp -p "$CME_ZIEL/$d" "$CME_ZIEL/$d.vorher"
+    done
+    STANDORT_SICHERUNG=1
+}
+standort_sicherung_weg() {
+    rm -f "$CME_ZIEL/wg/standort.json.vorher" "$CME_ZIEL/.env.vorher" "$CME_ZIEL/docker-compose.yml.vorher"
+    STANDORT_SICHERUNG=""
+}
+standort_zuruecklegen() {
+    local d
+    STANDORT_SICHERUNG=""
+    if [ -e "$CME_ZIEL/wg/.code-verbraucht" ]; then
+        # Die Zentrale hat den Code angenommen, der alte Token gilt dort nicht mehr: nichts zurücklegen
+        rm -f "$CME_ZIEL/wg/.code-verbraucht"
+        standort_sicherung_weg
+        return 0
+    fi
+    rm -f "$CME_ZIEL/wg/vorlaeufig.key"     # wg kehrt im nächsten Takt zum eigenen Schlüssel zurück
+    for d in wg/standort.json .env docker-compose.yml; do
+        [ ! -f "$CME_ZIEL/$d.vorher" ] || mv -f "$CME_ZIEL/$d.vorher" "$CME_ZIEL/$d"
+    done
+    meldung "Die bisherige Kopplung ist wiederhergestellt. 'install.sh --standort' ohne Code startet den Proxy wieder in der bisherigen Version; zum Neukoppeln denselben Befehl erneut starten, solange die Karte Standorte den Code zeigt."
+}
+
+# Neuester Stand auf main mit cme-kamailio: nur für den Start von wg vor der Kopplung („Zentrale verbindet“). Die
+# Version der Zentrale kennt der Proxy erst nach der Kopplung, und install.sh kennt den eigenen Commit nicht (es kommt
+# per curl | bash). wg.sh dieses Stands kann den vorläufigen Schlüssel; danach gilt die Version der Zentrale.
+standort_startversion() {
+    local BILDER=(cme-kamailio)
+    waehle_version
 }
 
 standort_compose_adresse() {
@@ -755,12 +911,13 @@ standort_compose_adresse() {
     fi
 }
 
-# standort_koppeln <zentrale> <code> <pub>: Einmalcode bei der Zentrale gegen Tunneladresse und Token tauschen.
+# standort_koppeln <zentrale> <code> <pub> [verbindet]: Einmalcode bei der Zentrale gegen Tunneladresse und Token
+# tauschen. Mit „verbindet“ ist <zentrale> http://<zentrale_wg_ip>:8091 (durch den Tunnel), der Endpunkt bleibt leer.
 # Schreibt <CME_ZIEL>/wg/standort.json (0600) und gibt image_tag der Zentrale aus. 503 (Tunnel der Zentrale startet):
 # alle KOPPELN_PAUSE s erneut bis KOPPELN_WARTEN s; jede andere Ablehnung bricht mit der Meldung der Zentrale ab.
 # Code und Token gehen nur über stdin bzw. eine Datei (0600), nie in eine Befehlszeile oder die Ausgabe.
 standort_koppeln() {
-    local zentrale=${1%/} code=$2 pub=$3 ordner="$CME_ZIEL/wg" antwort http ende text ca=()
+    local zentrale=${1%/} code=$2 pub=$3 modus=${4:-} ordner="$CME_ZIEL/wg" antwort http ende text ca=()
     [ -z "${CME_CA_DATEI:-}" ] || ca=(--cacert "$CME_CA_DATEI")
     install -d -m 0700 "$ordner"
     antwort=$(umask 077; mktemp "$ordner/.koppeln.XXXXXX")
@@ -794,22 +951,32 @@ print(str(e)[:200] if e else "")' "$antwort" 2>/dev/null) || text=""
             *) fehler "Kopplung abgelehnt (HTTP $http): ${text:-keine Begründung}" ;;
         esac
     fi
-    python3 - "$antwort" "$ordner" "$zentrale" "$WG_PORT" <<'PY' || { rm -f "$antwort" "$ordner/.standort.json.tmp"; fehler "Unerwartete Antwort der Zentrale bei der Kopplung."; }
+    python3 - "$antwort" "$ordner" "$zentrale" "$WG_PORT" "$modus" "$TUNNEL_WEB_PORT" <<'PY' || { rm -f "$antwort" "$ordner/.standort.json.tmp"; : >"$ordner/.code-verbraucht"; fehler "Unerwartete Antwort der Zentrale bei der Kopplung. Der Code ist damit verbraucht: bitte in der Karte Standorte der Zentrale einen neuen Code erzeugen (Proxy koppeln) und den neuen Befehl ausführen."; }
 import json, os, re, sys
-quelle, ordner, zentrale, wg_port = sys.argv[1:5]
+quelle, ordner, zentrale, wg_port, modus, web_port = sys.argv[1:7]
 try:
     d = json.load(open(quelle, encoding="utf-8"))
     assert isinstance(d, dict)
 except Exception:
     sys.exit(1)
 ip = r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}"
-endpunkt = d.get("endpunkt") or f"{zentrale.split('://', 1)[1].split(':')[0]}:{wg_port}"
+if modus == "verbindet":
+    endpunkt = ""       # die Zentrale verbindet sich: Peer der Zentrale ohne Endpoint
+else:
+    endpunkt = d.get("endpunkt") or f"{zentrale.split('://', 1)[1].split(':')[0]}:{wg_port}"
 aus = {"zentrale_url": zentrale, "token": d.get("token"), "wg_ip": d.get("wg_ip"), "zentrale_pub": d.get("zentrale_pub"),
        "zentrale_wg_ip": d.get("zentrale_wg_ip"), "endpunkt": endpunkt, "sip_domain": d.get("sip_domain") or ""}
 # wie standort_lesen in wg.sh: die Werte gehen dort in Befehle und die WireGuard-Konfiguration
 muster = {"token": r"[A-Za-z0-9_-]{32,128}", "wg_ip": ip, "zentrale_pub": r"[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=",
           "zentrale_wg_ip": ip, "endpunkt": r"[A-Za-z0-9.-]+:[0-9]{1,5}", "sip_domain": r"[A-Za-z0-9.:\[\]-]{0,253}"}
+if modus == "verbindet":
+    muster["endpunkt"] = r""
 if not all(isinstance(aus[k], str) and re.fullmatch(m, aus[k]) for k, m in muster.items()):
+    sys.exit(1)
+# durch den Tunnel: die Zentrale muss die sein, die wir angesprochen haben, im /24 der eigenen Tunneladresse
+if modus == "verbindet" and (zentrale != f"http://{aus['zentrale_wg_ip']}:{web_port}"
+                             or aus["wg_ip"].rsplit(".", 1)[0] != aus["zentrale_wg_ip"].rsplit(".", 1)[0]
+                             or aus["wg_ip"] == aus["zentrale_wg_ip"]):
     sys.exit(1)
 tag = d.get("image_tag") or ""
 if not (isinstance(tag, str) and re.fullmatch(r"[A-Za-z0-9._-]{0,128}", tag)):
@@ -877,18 +1044,29 @@ standort_main() {
     protokoll_starten
     meldung "== Installation des Standort-Proxys, $(date -Iseconds) =="
     local code="" zentrale="" hat_code=0 tag="" name rc pub start ende lan domain zentrale_ip
+    local verbindet="" v_pub="" v_ip="" v_zentrale="" v_eigen="" boot hinweis
     while [ $# -gt 0 ]; do
         case "$1" in
             --standort)
                 shift
-                # Das nächste Wort ist der Code, auch mit „-“ vorn (token_urlsafe); fehlt er, folgt --zentrale
-                if [ $# -gt 0 ] && [ "$1" != --zentrale ]; then code=$1; hat_code=1; shift; fi ;;
+                # Das nächste Wort ist der Code, auch mit „-“ vorn (token_urlsafe); fehlt er, folgt --zentrale(-verbindet)
+                if [ $# -gt 0 ] && [ "$1" != --zentrale ] && [ "$1" != --zentrale-verbindet ]; then code=$1; hat_code=1; shift; fi ;;
             --zentrale)
                 [ $# -ge 2 ] || fehler "--zentrale braucht die Adresse der Zentrale (https://…)."
                 zentrale=$2; shift 2 ;;
-            *) fehler "Unbekanntes Argument. Aufruf: install.sh --standort <Code> --zentrale https://<Name der Zentrale>" ;;
+            --zentrale-verbindet)
+                [ $# -ge 2 ] && [ -n "$2" ] || fehler "--zentrale-verbindet braucht <Schlüssel der Zentrale>@<Tunneladresse> (Befehl aus der Karte „Standorte“)."
+                verbindet=$2; shift 2 ;;
+            *) fehler "Unbekanntes Argument. Aufruf: install.sh --standort <Code> --zentrale https://<Name der Zentrale> (oder --zentrale-verbindet <Schlüssel>@<Tunneladresse>)" ;;
         esac
     done
+    if [ -n "$zentrale" ] && [ -n "$verbindet" ]; then
+        fehler "--zentrale und --zentrale-verbindet schließen sich aus: bitte den Befehl aus der Karte „Standorte“ unverändert nehmen."
+    fi
+    if [ -n "$verbindet" ]; then
+        read -r v_pub v_ip v_zentrale <<<"$(zentrale_verbindet_pruefen "$verbindet")"
+        [ -n "$v_zentrale" ] || exit 1
+    fi
     if [ -n "$zentrale" ]; then
         [[ $zentrale =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/?$ ]] \
             || fehler "--zentrale muss die Adresse der Zentrale mit https:// sein (z. B. https://sip.example.de)."
@@ -897,7 +1075,7 @@ standort_main() {
     if [ "$hat_code" = 1 ]; then
         [[ $code =~ ^[A-Za-z0-9_-]{16,64}$ ]] \
             || fehler "Ungültiger Code. Bitte den Befehl aus der Karte „Standorte“ der Zentrale vollständig kopieren."
-        [ -n "$zentrale" ] || fehler "--zentrale fehlt (https://<Name der Zentrale>)."
+        [ -n "$zentrale" ] || [ -n "$verbindet" ] || fehler "--zentrale fehlt (https://<Name der Zentrale>)."
     fi
 
     pruefe_system
@@ -905,10 +1083,12 @@ standort_main() {
     chmod 0755 "$CME_ZIEL"
     exec 9>"$CME_ZIEL/.install.lock"
     flock -n 9 || fehler "install.sh läuft bereits (Sperre $CME_ZIEL/.install.lock). Bitte das Ende abwarten."
-    if [ "$hat_code" = 0 ] && [ ! -s "$CME_ZIEL/wg/standort.json" ]; then
+    if [ "$hat_code" = 0 ] && ! standort_gekoppelt; then
         fehler "Dieser Standort ist noch nicht gekoppelt: erst koppeln mit install.sh --standort <Code> --zentrale https://<Name der Zentrale> (Code aus der Karte „Standorte“ der Zentrale)."
     fi
-    if [ -s "$CME_ZIEL/wg/standort.json" ]; then
+    # Ein liegengebliebener vorläufiger Schlüssel (Abbruch nach der Kopplung) hielte wg auf ihm fest
+    rm -f "$CME_ZIEL/wg/vorlaeufig.key" "$CME_ZIEL/wg/.code-verbraucht"
+    if standort_gekoppelt; then
         pruefe_ressourcen warnen
     else
         pruefe_ressourcen
@@ -917,6 +1097,11 @@ standort_main() {
     hilfsprogramme
     PORTS_TCP=("${STANDORT_PORTS_TCP[@]}")
     PORTS_UDP=("${STANDORT_PORTS_UDP[@]}")
+    # Zentrale verbindet: wg lauscht fest auf UDP 51820 (ein eigenes cme-wg darf dort schon sitzen, ss zeigt für
+    # WireGuard im Kernel keinen Prozess)
+    if [ "$hat_code" = 1 ] && [ -n "$verbindet" ] && ! ip link show dev cme-wg >/dev/null 2>&1; then
+        PORTS_UDP+=("$WG_PORT")
+    fi
     PORTS_UDP_BEREICH=("${STANDORT_PORTS_UDP_BEREICH[@]}")
     pruefe_ports                # vor der Kopplung: scheitert die Installation hier, bleibt der Code gültig
     docker_installieren
@@ -927,7 +1112,37 @@ standort_main() {
     if [ -n "${CME_CA_DATEI:-}" ]; then
         install -m 0644 "$CME_CA_DATEI" "$CME_ZIEL/wg/ca.pem"
     fi
-    if [ "$hat_code" = 1 ]; then
+    if [ "$hat_code" = 1 ] && [ -n "$verbindet" ]; then
+        # Zentrale verbindet: vorläufiger Schlüssel aus dem Code, nur wg starten, auf die Zentrale warten
+        v_eigen=$(printf '%s\n' "$code" | vorlaeufiger_schluessel "$CME_ZIEL/wg")
+        # schon gekoppelt: alten Stand erst nach erfolgreicher Kopplung ersetzen (sonst zurücklegen)
+        if standort_gekoppelt; then standort_sichern; fi
+        standort_vorlaeufig_json "$v_ip" "$v_pub" "$v_zentrale"
+        boot=$(standort_startversion)
+        standort_env "$boot"
+        compose_holen "$boot" "$(standort_compose_adresse "$boot")"
+        meldung "Starte den Tunnel (Version ${boot:0:7}), Tunneladresse $v_ip, UDP $WG_PORT …"
+        compose pull wg || fehler "Das Image für den Tunnel lässt sich nicht laden."
+        start=$(date +%s)
+        # immer frisch erzeugen: neue Version, neue standort.json, vorläufiger Schlüssel sofort aktiv
+        compose up -d --no-deps --force-recreate wg || fehler "Der Tunnel lässt sich nicht starten ('docker compose -p $PROJEKT logs wg' zeigt den Grund)."
+        meldung "Warte, bis die Zentrale den Tunnel aufbaut (höchstens $HANDSHAKE_WARTEN s) …"
+        ende=$((SECONDS + HANDSHAKE_WARTEN))
+        until handshake_da "$v_pub" "$start" "$v_eigen"; do
+            if [ "$SECONDS" -ge "$ende" ]; then
+                fehler "Die Zentrale hat den Tunnel nicht aufgebaut: Adresse in der Karte Standorte und UDP 51820 zum Proxy prüfen. Der Code gilt weiter, solange die Karte ihn anzeigt; dann install.sh mit demselben Befehl erneut starten. Protokoll: docker compose -p $PROJEKT logs wg"
+            fi
+            sleep "$HANDSHAKE_PAUSE"
+        done
+        zentrale="http://$v_zentrale:$TUNNEL_WEB_PORT"
+        meldung "Tunnel steht. Kopple durch den Tunnel ($zentrale) …"
+        tag=$(standort_koppeln "$zentrale" "$code" "$pub" verbindet)
+        code=""
+        standort_sicherung_weg          # neue Kopplung gilt, der alte Token nicht mehr
+        rm -f "$CME_ZIEL/wg/vorlaeufig.key"    # wg wechselt im nächsten Takt (≤ 10 s) auf private.key
+        meldung "Gekoppelt: Tunneladresse $(standort_wert wg_ip), Zentrale $(standort_wert zentrale_wg_ip)."
+        [ -n "$tag" ] || fehler "Die Zentrale nennt keine Version (IMAGE_TAG). Bitte an der Zentrale prüfen."
+    elif [ "$hat_code" = 1 ]; then
         meldung "Kopple mit der Zentrale $zentrale …"
         tag=$(standort_koppeln "$zentrale" "$code" "$pub")
         code=""
@@ -956,11 +1171,16 @@ standort_main() {
     meldung "Starte den Standort-Proxy …"
     compose up -d --remove-orphans || fehler "Der Standort-Proxy lässt sich nicht starten ('docker compose -p $PROJEKT ps' zeigt den Stand)."
     zentrale_ip=$(standort_wert zentrale_wg_ip)
+    if [ -z "$(standort_wert endpunkt)" ]; then
+        hinweis="Die Zentrale baut den Tunnel auf: Adresse in der Karte Standorte und UDP 51820 zum Proxy prüfen."
+    else
+        hinweis="An der Zentrale muss UDP 51820 von außen erreichbar sein."
+    fi
     meldung "Warte auf den Tunnel zur Zentrale ($zentrale_ip) und den ersten Abruf (höchstens $STANDORT_WARTEN s) …"
     ende=$((SECONDS + STANDORT_WARTEN))
     until standort_bereit "$zentrale_ip" "$start"; do
         if [ "$SECONDS" -ge "$ende" ]; then
-            fehler "Der Tunnel zur Zentrale steht nicht (kein Ping an $zentrale_ip oder kein Abruf der Standortdaten). An der Zentrale muss UDP 51820 von außen erreichbar sein. Protokoll: docker compose -p $PROJEKT logs wg. Ein erneuter Aufruf von install.sh --standort repariert."
+            fehler "Der Tunnel zur Zentrale steht nicht (kein Ping an $zentrale_ip oder kein Abruf der Standortdaten). $hinweis Protokoll: docker compose -p $PROJEKT logs wg. Ein erneuter Aufruf von install.sh --standort repariert."
         fi
         sleep "$STANDORT_PAUSE"
     done
@@ -976,7 +1196,7 @@ standort_main() {
 
 NUR_ERLAUBT=(pruefe_system pruefe_ressourcen pruefe_ports waehle_version schreibe_env einmal_passwort freies_netz
              host_ip env_wert version_schreiben compose_holen traefik_holen einmal_passwort_ablegen docker_installieren hilfsprogramme
-             wg_schluessel standort_compose_adresse standort_koppeln)
+             wg_schluessel standort_compose_adresse standort_koppeln vorlaeufiger_schluessel)
 
 if [ "${1:-}" = --nur ]; then
     f=${2:-}

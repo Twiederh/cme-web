@@ -21,7 +21,7 @@
 #   Standard https://push.wiederhol.de; nur von Hand in .env, nicht über den Agent).
 #   STANDORTE (1 = Dienst wg läuft, Tunnel zu Standort-Proxys), WG_NETZ (Tunnelnetz, Standard 10.99.0); beide im Tab
 #   Einstellungen, Karte Standorte (über den Agent).
-# Ports auf dem Host: TCP 80 und 443 (Traefik), TCP WEB_PORT, UDP 51820 (wg, nur mit Standorten), UDP 5074 (Anmeldungen der Apps), TCP/UDP 5062 (Geräte), UDP 5064, 5066, 5068,
+# Ports auf dem Host: TCP 80 und 443 (Traefik), TCP WEB_PORT, TCP 127.0.0.1:8091 (Standort-Proxys über wg), UDP 51820 (wg, nur mit Standorten), UDP 5074 (Anmeldungen der Apps), TCP/UDP 5062 (Geräte), UDP 5064, 5066, 5068,
 # TCP/UDP 5080 (Kamailio, Leitungen nach draußen), UDP 40000-40399. Asterisk ist nur im Docker-Netz erreichbar. Der
 # Agent hat keinen Port auf dem Host (nur ${NETZ}.13:9095 im internen Netz).
 name: cme
@@ -34,6 +34,11 @@ services:
     ports:
       - "${HOST_IP:?HOST_IP = LAN-Adresse des Docker-Hosts}:${WEB_PORT:-8080}:8080"
       - "${HOST_IP}:5074:5074/udp"      # Kamailio meldet hier die Anmeldungen der Apps
+      # Standort-Proxys durch den Tunnel (nur koppeln und daten): wg leitet ${WG_NETZ}.1:8091 per DNAT an ${NETZ}.11:8091.
+      # Nur auf 127.0.0.1 veröffentlicht; ohne Veröffentlichung verwürfe Dockers FORWARD-Regel die umgeleiteten Pakete.
+      # Bewusst auch ohne STANDORTE (Compose kennt keine bedingten Ports); install.sh prüft, ob 127.0.0.1:8091 frei ist.
+      # Docker < 28 erlaubt aus dem LAN zusätzlich <NETZ>.11:8091 (Route ins Docker-Netz nötig); auch dort nur koppeln/daten.
+      - "127.0.0.1:8091:8091"
     environment:
       ANLAGE: asterisk
       # kein CME_WEB_PASS: ohne Passwort gilt im Betrieb ohne CME die Anmeldung mit Einmal-Passwort
@@ -280,6 +285,7 @@ services:
     environment:
       STANDORTE: ${STANDORTE:-}
       WG_NETZ: ${WG_NETZ:-10.99.0}
+      WG_WEB_ZIEL: ${NETZ}.11:8091          # cme-web für Standort-Proxys durch den Tunnel (DNAT von ${WG_NETZ}.1:8091)
       TZ: Europe/Berlin
     volumes:
       - softphone:/data/push

@@ -879,6 +879,17 @@ def _einmal_dir(web_pass: str, demo: bool = False) -> Path | None:
     return Path(os.environ.get("VM_CONFIG_DIR", "/data/asterisk"))
 
 
+def listen_adressen(host: str, port: int, tunnel: bool) -> str:
+    """listen für waitress: WEB_PORT, ohne CME dazu der Tunnelport für Standort-Proxys (standort_proxy.TunnelWeg)"""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    ports = [port]
+    if tunnel:
+        from standort_proxy import TUNNEL_WEB_PORT
+        ports.append(TUNNEL_WEB_PORT)
+    return " ".join(f"{host}:{p}" for p in ports)
+
+
 def create_app(router, web_user: str = "", web_pass: str = "") -> Flask:
     app = Flask(__name__, static_folder=None)
     state = {"cache": None, "cache_ts": 0.0, "dirty": False}
@@ -1760,7 +1771,9 @@ def main():
     try:
         from waitress import serve
         from auth import waitress_optionen
-        serve(app, host=args.listen, port=args.web_port, threads=16,   # + Long-Polls der Mac-Apps
+        # ohne CME zusätzlich der Tunnelport (nur koppeln und daten der Standort-Proxys)
+        tunnel = not args.demo and anlage.betrieb() == "asterisk"
+        serve(app, listen=listen_adressen(args.listen, args.web_port, tunnel), threads=16,   # + Long-Polls der Mac-Apps
               **waitress_optionen(auth))
     except ImportError:
         app.run(host=args.listen, port=args.web_port, threaded=True, debug=False)

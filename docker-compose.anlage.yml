@@ -17,6 +17,11 @@ services:
     ports:
       - "${HOST_IP:?HOST_IP = LAN-Adresse des Docker-Hosts}:${WEB_PORT:-8080}:8080"
       - "${HOST_IP}:5074:5074/udp"      # Kamailio meldet hier die Anmeldungen der Apps
+      # Standort-Proxys durch den Tunnel (nur koppeln und daten): wg leitet ${WG_NETZ}.1:8091 per DNAT an .11:8091.
+      # Nur auf 127.0.0.1 veröffentlicht; ohne Veröffentlichung verwürfe Dockers FORWARD-Regel die umgeleiteten Pakete.
+      # Bewusst auch ohne STANDORTE (Compose kennt keine bedingten Ports); install.sh prüft, ob 127.0.0.1:8091 frei ist.
+      # Docker < 28 erlaubt aus dem LAN zusätzlich <NETZ>.11:8091 (Route ins Docker-Netz nötig); auch dort nur koppeln/daten.
+      - "127.0.0.1:8091:8091"
     environment:
       ANLAGE: asterisk
       CME_WEB_USER: ${CME_WEB_USER:?CME_WEB_USER setzen (Anmeldung an der Oberfläche)}
@@ -51,7 +56,8 @@ services:
       - recordings:/data/recordings
       - cisco:/cisco                        # Telefondateien (cme-web schreibt, Dienst cisco liefert)
     networks:
-      - anlage
+      anlage:
+        ipv4_address: ${NETZ:-172.30.77}.11   # Ziel des DNAT im Dienst wg (Standort-Proxys durch den Tunnel)
     depends_on:
       - anlage-asterisk
 
@@ -187,6 +193,7 @@ services:
     environment:
       STANDORTE: ${STANDORTE:-}
       WG_NETZ: ${WG_NETZ:-10.99.0}
+      WG_WEB_ZIEL: ${NETZ:-172.30.77}.11:8091   # cme-web für Standort-Proxys durch den Tunnel (DNAT von ${WG_NETZ}.1:8091)
       TZ: Europe/Berlin
     volumes:
       - softphone:/data/push
@@ -227,7 +234,7 @@ networks:
     ipam:
       config:
         - subnet: ${NETZ:-172.30.77}.0/24
-          ip_range: ${NETZ:-172.30.77}.128/25   # freie Adressen nur oben, die festen (.10, .12, Tests .20–.32) bleiben frei
+          ip_range: ${NETZ:-172.30.77}.128/25   # freie Adressen nur oben, die festen (.10–.12, Tests .20–.40) bleiben frei
 
 volumes:
   config:
