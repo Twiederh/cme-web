@@ -645,8 +645,9 @@ Einrichtung:
 3. Tab **Einrichtung**, Zeile „Trunk zu cme-web“: zeigt die Befehle für die CME (URI-Klasse, eingehender Dial-Peer,
    abgehender Dial-Peer zu Kamailio) und führt sie erst auf Knopfdruck aus. Vorlage sind die Dial-Peers des
    Anbieters, dessen Server eine aktive Leitung im Tab Leitungen hat (sonst der erste Anbieter-Dial-Peer):
-   abgehend Ziel (`destination-pattern` oder `destination e164-pattern-map`), corlist, max-conn, Codec-Klasse,
-   DTMF, media-class und dessen preference + 1; eingehend Codec-Klasse, DTMF, `voice-class sip profiles`
+   abgehend Ziel (`destination-pattern` oder `destination e164-pattern-map`), corlist, Codec-Klasse,
+   DTMF, media-class und dessen preference + 1 (kein `max-conn`: über den Trunk laufen am Ende alle Anrufe
+   nach draußen); eingehend Codec-Klasse, DTMF, `voice-class sip profiles`
    (Namen der Anrufer) und media-class. Nicht übernommen werden Tenant, sip-profiles und bind des abgehenden
    Dial-Peers und die Übersetzung des Absenders (Kennung und Format setzt Kamailio), nur die der gerufenen Nummer
    (Amtsholung). Beide bekommen `asserted-id ppi` (abgehend) bzw. keine Übersetzung (eingehend, Kamailio liefert

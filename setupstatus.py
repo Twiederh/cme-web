@@ -39,8 +39,9 @@ TRUNK_URI = "CMEWEB-TRUNK"
 TRUNK_DESC_EIN = "cme-web Leitungen eingehend"
 TRUNK_DESC_AUS = "cme-web Leitungen abgehend"
 # vom Dial-Peer des Anbieters übernommen (Codec immer Klasse 3, Übersetzung nur called)
-TRUNK_UEBERNEHMEN = ("corlist outgoing", "destination-pattern", "destination e164-pattern-map", "max-conn",
-                     "media-class", "voice-class sip options-keepalive")
+# max-conn nicht: über den Trunk laufen am Ende alle Anrufe nach draußen, die Grenze eines Anbieters gälte für alle
+TRUNK_UEBERNEHMEN = ("corlist outgoing", "destination-pattern", "destination e164-pattern-map", "media-class",
+                     "voice-class sip options-keepalive")
 # vom eingehenden Dial-Peer des Anbieters übernommen (Namen der Anrufer, Aufzeichnung)
 TRUNK_EIN_UEBERNEHMEN = ("voice-class sip profiles", "media-class")
 # REFER und 302 erledigt die CME selbst, nicht über Kamailio beim Anbieter
@@ -408,7 +409,7 @@ def trunk_lines(cfg: str, host: str, port: int, peers: dict, uris: dict, need_co
                 server: list[str] | None = None) -> list[str]:
     """URI-Klasse, eingehender und abgehender Dial-Peer zu Kamailio :port (nur was fehlt).
     Vorlage sind die Dial-Peers des Anbieters, dessen Server eine Leitung in cme-web hat (sonst der erste Anbieter):
-    abgehend Ziel (destination-pattern bzw. e164-pattern-map), corlist, max-conn, Codec-Klasse, DTMF, media-class,
+    abgehend Ziel (destination-pattern bzw. e164-pattern-map), corlist, Codec-Klasse, DTMF, media-class,
     preference + 1; eingehend Codec-Klasse, DTMF, sip-profiles (Namen der Anrufer), media-class. Nicht übernommen:
     Ziel, Tenant, Profile und bind abgehend und die Übersetzung des Absenders (Kamailio normalisiert, setzt die
     Kennung und wählt die Leitung), nur die der gerufenen Nummer (Amtsholung). PPI immer: Kamailio liest den

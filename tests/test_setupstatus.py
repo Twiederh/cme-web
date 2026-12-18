@@ -281,7 +281,7 @@ aus = tl[i_aus:]
 # Aufzeichnung (SIPREC) auch für Anrufe von draußen: media-class wie am Dial-Peer zum Anbieter
 check(" media-class 8999" in tl[i_ein:i_aus], "eingehend mit media-class 8999")
 for z in (" description cme-web Leitungen abgehend", " corlist outgoing intern", " destination-pattern 0T",
-          " max-conn 4", " media-class 8999", " voice-class sip asserted-id ppi", " voice-class sip options-keepalive",
+          " media-class 8999", " voice-class sip asserted-id ppi", " voice-class sip options-keepalive",
           " preference 2", " session protocol sipv2", " session target ipv4:10.0.0.5:5065", " session transport udp",
           " voice-class codec 2", " translation-profile outgoing CMEWEB-TRUNK"):
     check(z in aus, f"abgehend: {z.strip()}")
@@ -424,7 +424,7 @@ for z in (" voice-class codec 2", " voice-class sip profiles 95 inbound", " medi
     check(z in ein, f"echt eingehend: {z.strip()}")
 check(not any("translation-profile" in z or "e164-pattern-map" in z or "tenant" in z for z in ein),
       f"echt eingehend: keine Übersetzung, kein Tenant ({ein})")
-for z in (" destination e164-pattern-map 1", " max-conn 2", " preference 3", " voice-class codec 1",
+for z in (" destination e164-pattern-map 1", " preference 3", " voice-class codec 1",
           " voice-class sip asserted-id ppi", " voice-class sip options-keepalive", " media-class 8999",
           " dtmf-relay rtp-nte sip-notify", " no supplementary-service sip refer",
           " no supplementary-service sip moved-temporarily", " session target ipv4:10.0.0.5:5065"):
@@ -435,7 +435,9 @@ check(not any(z.startswith((" corlist", " no voice-class sip asserted-id", " voi
 check(" translate called 1" in tl and not any("translate calling" in z for z in tl), "echt: nur translate called 1")
 # ohne Leitungsserver: wie bisher der erste Dial-Peer zum Anbieter (sipgate), dessen corlist bleibt
 tl = S.fix_lines("cme-trunk", ECHT, ENV)
-check(" corlist outgoing CME-OUT-VIA-SIPGATE" in tl and " max-conn 4" in tl, "ohne Server: erster Anbieter")
+check(" corlist outgoing CME-OUT-VIA-SIPGATE" in tl, "ohne Server: erster Anbieter")
+# alle Anrufe nach draußen laufen über den Trunk: keine Grenze eines einzelnen Anbieters
+check(not any(z.startswith(" max-conn") for z in tl), "kein max-conn am Trunk")
 
 # Web-Teil (nur mit Flask, z. B. im Container cme-web)
 try:
