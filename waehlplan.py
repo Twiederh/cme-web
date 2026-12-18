@@ -57,6 +57,11 @@ ECHOTEST = "*43"    # Testanruf: eigener Ton kommt zurück (fester Kontext echot
 RAUM_EVENT = "UserEvent(AufnahmeRaum,Kanal: ${CHANNEL(name)})"     # aufnahme.py schließt die Datei der Leitung ab
 
 
+def _mail(mail: str) -> str:
+    """E-Mail-Adresse für den Wählplan: nur Zeichen, die in einer Adresse vorkommen und dort nichts bedeuten"""
+    return re.sub(r"[^A-Za-z0-9._%+@-]", "", str(mail or ""))[:254]
+
+
 def text(name: str) -> str:
     """Anzeigename für den Wählplan: alles, was dort eine Bedeutung hat, wird ein Leerzeichen"""
     return re.sub(r"\s+", " ", re.sub(r"[^\w .'&+/@-]", " ", str(name or ""))).strip()[:60]
@@ -215,6 +220,10 @@ def extensions(d: Daten) -> str:
         out += [f"exten => {g['nummer']},1,Gosub(anrufer,s,1)", _klingeln(g["mitglieder"], g["sekunden"]), *danach(g["nummer"])]
     out += [f"exten => {m['number']},1,Goto(ivr-{m['id']},s,1)" for m in d.menues]
     out += [f"exten => {r['number']},1,Goto(conf-{r['id']},s,1)" for r in d.konferenzen]
+    for f in d.faxe:            # Fax empfangen (fester Kontext fax-empfang): nie aufgezeichnet, PDF per Mail
+        out += [f"exten => {f['nummer']},1,Set(FAXNUM={f['nummer']})", f" same => n,Set(FAXMAIL={_mail(f['mail'])})",
+                f" same => n,Set(FAXNAME={text(f['name']).replace('(', ' ').replace(')', ' ').strip() or f['nummer']})",
+                " same => n,Goto(fax-empfang,s,1)"]
     # **<Nummer>: klingelndes Gespräch eines Anschlusses heranholen (Besetztanzeige). Nur für Anschlüsse und nur für Geräte:
     # Anrufer von draußen (Leitung, Adresse, REFER) haben nach Gosub(anrufer) keine ANLAGE_NR und legen auf.
     for a in d.anschluesse:
@@ -247,6 +256,15 @@ def extensions(d: Daten) -> str:
         if eigene is not None:
             out += [f" same => n,Set(ABGEHEND={a['abgehend']})", f" same => n,Set(_LEITUNG={eigene})"]
         out += [" same => n,Return()"]
+    # Faxnummern senden über die Leitung ihrer Rufnummer, mit der Vorwahl von deren Standort; ohne Rufnummer gar nicht.
+    # Notruf gibt es für Fax nicht (fax-raus springt hinter die Prüfung auf 110/112, sonder lehnt sie ab).
+    for f in d.faxe:
+        r = nummern.get(f["abgehend"]) if f["abgehend"] else None
+        l = next((l for l in d.leitungen if r and l["id"] == r["leitung"] and l["id"] in da), None)
+        out += [f"exten => {f['nummer']},1,Set(VORWAHL={orte[l['standort']]['vorwahl'] if l and l['standort'] in orte else ''})"]
+        if l:
+            out += [f" same => n,Set(ABGEHEND={f['abgehend']})", f" same => n,Set(_LEITUNG={l['id']})"]
+        out += [" same => n,Return()"]
     out += ["exten => _X!,1,Return()", "", "[leitung]"]
     for l in d.leitungen:
         erste = next((r["e164"] for r in d.rufnummern if r["leitung"] == l["id"]), "")
@@ -256,9 +274,14 @@ def extensions(d: Daten) -> str:
     out += ["", "; eigene Rufnummern, von innen und von außen gewählt", "[eigene]"]
     menue_id = {m["number"]: m["id"] for m in d.menues}
     raum_id = {r["number"]: r["id"] for r in d.konferenzen}
+    fax = {f["nummer"] for f in d.faxe}
     out += [f"exten => {r['e164']},1," + (f"Goto(ivr-{menue_id[r['ziel']]},s,1)" if r["ziel"] in menue_id
                                           else f"Goto(conf-{raum_id[r['ziel']]},s,1)" if r["ziel"] in raum_id
+                                          else f"Goto(von-geraet,{r['ziel']},1)" if r["ziel"] in fax
                                           else f"Goto(von-geraet,{r['ziel']},klingeln)") for r in d.rufnummern]
+    if fax:     # herein: an diese Nummern weder Ansage noch Aufzeichnung, das zerstörte den Faxton
+        out += ["", "; Rufnummern mit einer Faxnummer als Ziel", "[faxziel]",
+                *(f"exten => {r['e164']},1,Return()" for r in d.rufnummern if r["ziel"] in fax)]
     def satz(m: dict, art: str, ext: str) -> str | None:
         datei = menue.satz_datei("menue", m["id"], art, ext)
         return f"/etc/asterisk/cme/sounds/{datei}" if datei in m.get("satz_dateien", ()) else None
@@ -375,6 +398,9 @@ def pjsip(d: Daten, host_ip: str, medien_ip: str | None = None) -> str:
             trust_id_inbound="yes", send_connected_line="no", allow_transfer="no", allow_overlap="no",
             media_encryption="sdes" if l["transport"] == "tls" else None,
             direct_media="no", rtp_symmetric="yes", force_rport="yes", rewrite_contact="yes", dtmf_mode="rfc4733", language="de",
+            # Fax mit T.38 (je Leitung, ab Werk aus: dann G.711 alaw wie ein Gespräch)
+            t38_udptl="yes" if l.get("t38") else None, t38_udptl_ec="redundancy" if l.get("t38") else None,
+            t38_udptl_maxdatagram=400 if l.get("t38") else None,
             # über Kamailio darf nur Kamailio (sendet von HOST_IP, wie der Endpunkt kamailio) die Leitung ansprechen: Wer
             # das line-Kürzel kennt und Asterisk erreicht, kommt sonst als Leitung in deren Kontext
             deny="0.0.0.0/0.0.0.0" if proxy else None, permit=f"{host_ip}/255.255.255.255" if proxy else None))

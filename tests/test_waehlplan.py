@@ -478,7 +478,7 @@ check(aufnahme.EINGANG_ASTERISK == "/var/spool/asterisk/aufnahme", "Eingang wie 
 check("UserEvent(AufnahmeBeginn,ID: ${AUFNAHME_ID},Kanal: ${CHANNEL(name)},Richtung: ${AUFNAHME_RICHTUNG},Leitung: ${LEITUNG},"
       "Intern: ${AUFNAHME_INTERN},Extern: ${AUFNAHME_EXTERN},Modus: ${MODUS})" in az, "UserEvent mit den Feldern, die aufnahme.py liest")
 check("DIALPLAN_EXISTS(aufnahme,${LEITUNG},1)" in az and "FILTER(0-9a-f-," in az and az.count("FILTER(0-9+,") == 2, "Prüfung und Filter")
-check(az.splitlines()[0] == "exten => s,1,Set(LEITUNG=${FILTER(0-9,${LEITUNG})})", "LEITUNG wird als Erstes gefiltert")
+check(az.splitlines()[1] == " same => n,Set(LEITUNG=${FILTER(0-9,${LEITUNG})})", "LEITUNG wird gleich nach der Fax-Prüfung gefiltert")
 check('"${MODUS}" != "always"]?aufnehmen' not in az and '"${AUFNAHME_RICHTUNG}" != "in"]?aufnehmen' in az
       and az.index("Playback(/etc/asterisk/cme/sounds/rec-notice") < az.index("MixMonitor("), "Ansage unabhängig vom Modus, vor MixMonitor")
 check(az.index('"${MODUS}" != "always"]?melden') < az.index("MixMonitor(") < az.index("(melden)"), "demand springt vor MixMonitor zur Meldung")
@@ -555,4 +555,62 @@ check(an_[1] == ' same => n,GotoIf($["${ADRESSE}" != ""]?extern)' and "Gosub(ans
       f"anrufer: über eine Adresse nie als Anschluss erkannt (auch nach REFER oder Menü): {an_}")
 zg = fester("zum-geraet")
 check('ExecIf($["${ADRESSE}" != ""]?Set(PJSIP_HEADER(add,X-CME-Adresse)=${ADRESSE}))' in zg, "zum-geraet: X-CME-Adresse für Kamailio")
+# --- Fax (Faxnummern der Anlage) ---
+def mit_fax(t38=0):
+    d = daten()
+    l = dict(format="e164", gerufen="to", ausland=0, minuten=120, gleichzeitig=2)
+    d.standorte.append({"id": 2, "name": "Lager", "vorwahl": "6188", "notruf_leitung": None})
+    d.leitungen.extend([{**leitung(1), "standort": 2, "t38": t38}])
+    d.rufnummern.extend([{"e164": "+4961874191296", "leitung": 1, "ziel": "8100"}])
+    return Daten(d.standorte, d.anschluesse, d.gruppen, d.rufnummern, d.leitungen,
+                 faxe=[{"nummer": "8100", "name": 'Fax, (Büro) "x"', "mail": "fax@example.invalid", "abgehend": "+4961874191296"},
+                       {"nummer": "8101", "name": "Ohne", "mail": "", "abgehend": None}])
+
+ohne = extensions(daten())
+check(extensions(Daten(daten().standorte, daten().anschluesse, daten().gruppen, [], [], faxe=())) == ohne, "ohne Faxnummern unverändert")
+check("[faxziel]" not in ohne, "ohne Faxnummern kein Kontext faxziel")
+kf = kontexte(extensions(mit_fax()))
+vg = kf["von-geraet"]
+i = vg.index("exten => 8100,1,Set(FAXNUM=8100)")
+f8100 = vg[i:i + 4]
+check(f8100[-1] == " same => n,Goto(fax-empfang,s,1)" and any("FAXMAIL=fax@example.invalid" in z for z in f8100), f"Fax intern erreichbar: {f8100}")
+name = next(z for z in f8100 if "FAXNAME=" in z).split("FAXNAME=", 1)[1]
+check(name.endswith(")") and not re.search(r"[,()\"]", name[:-1]), f"Faxname gefiltert: {name}")
+check("exten => +4961874191296,1,Goto(von-geraet,8100,1)" in kf["eigene"], "Rufnummer mit Ziel Fax")
+check(kf["faxziel"] == ["exten => +4961874191296,1,Return()"], f"faxziel: {kf['faxziel']}")
+fa = abgehend(kf, "8100")
+check(any("ABGEHEND=+4961874191296" in z for z in fa) and any("LEITUNG=1" in z for z in fa) and any("VORWAHL=6188" in z for z in fa),
+      f"Fax sendet über die Leitung seiner Rufnummer, Vorwahl ihres Standorts: {fa}")
+check(not any("ABGEHEND" in z for z in abgehend(kf, "8101")[:3]), "Fax ohne abgehend: keine Rechte nach draußen")
+check("8100" not in "\n".join(kf["von-adresse"]), "Fax nicht über eine Adresse erreichbar")
+bose = extensions(Daten(*[getattr(mit_fax(), f) for f in ("standorte", "anschluesse", "gruppen", "rufnummern", "leitungen")],
+                        faxe=[{"nummer": "8100", "name": "A\nexten => 9,1,System(x)", "mail": "a,b)@x.de\n[neu]", "abgehend": None}]))
+check(len(bose.splitlines()) == len(extensions(Daten(*[getattr(mit_fax(), f) for f in ("standorte", "anschluesse", "gruppen", "rufnummern", "leitungen")],
+      faxe=[{"nummer": "8100", "name": "A", "mail": "", "abgehend": None}])).splitlines()), "Name und Mail schleusen keine Zeile ein")
+z = next(z for z in bose.splitlines() if "FAXMAIL=" in z)
+check(not re.search(r"[,()\[\]$]", z.split("FAXMAIL=", 1)[1][:-1]), f"Mail gefiltert: {z}")
+
+def endpunkt(t38):
+    return abschnitte(pjsip(mit_fax(t38), "192.168.1.110"))[("leitung-1", "endpoint")]
+check("t38_udptl" not in str(endpunkt(0)), "ohne T.38 keine T.38-Zeilen")
+e = endpunkt(1)
+check(e.get("t38_udptl") == "yes" and e.get("t38_udptl_ec") == "redundancy" and e.get("t38_udptl_maxdatagram") == "400", f"T.38 an: {e}")
+
+# feste Kontexte für Fax
+def festz(name):
+    return [z for z in fester(name).splitlines() if z and not z.startswith(";")]
+fe = festz("fax-empfang")
+check(fe[0].endswith("Set(KEINE_AUFNAHME=1)") and any("ReceiveFax" in z for z in fe) and any("fax-mail.py" in z for z in fe), f"fax-empfang: {fe}")
+fr = festz("fax-raus")
+check(any("Goto(raus,s,recht)" in z for z in fr) and any("__KEINE_AUFNAHME=1" in z for z in fr) and any("FAXNR" in z for z in fr), f"fax-raus: {fr}")
+ra = festz("raus")
+check(any(z.startswith(" same => n(recht),Gosub(abgehend,${ANLAGE_NR},1)") for z in ra), "raus: Marke recht vor den Rechten")
+check(festz("aufzeichnen")[0] == 'exten => s,1,GotoIf($["${KEINE_AUFNAHME}" = "1"]?nein)', "aufzeichnen: Fax nie")
+he = festz("herein")
+i = next(i for i, z in enumerate(he) if "Gosub(aufzeichnen" in z)
+check("faxziel" in he[i - 1] and "__KEINE_AUFNAHME=1" in he[i - 1], "herein: an eine Faxnummer keine Ansage und keine Aufnahme")
+fs = festz("fax-senden")
+check(any("SendFAX" in z for z in fs) and any(z.startswith("exten => failed,") for z in fs), "fax-senden wie cme-faxout")
+mods = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../asterisk/etc-anlage/modules.conf")).read()
+check("load => app_system.so" in mods and "load => res_pjsip_t38.so" in mods and "load => res_fax.so" in mods and "load => res_fax_spandsp.so" in mods, "Fax-Module geladen")
 print("ok")
