@@ -68,6 +68,7 @@ services:
     restart: "no"
     environment:
       STANDORTE: "1"
+      WG_WEB_ZIEL: ${HOST_IP}:8091     # cme-web im selben Netzwerkraum (Standort-Proxys durch den Tunnel)
     depends_on: [anlage-kamailio]
   anlage-relay:
     build: ./push-relay

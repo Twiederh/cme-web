@@ -16,7 +16,7 @@
 #   gesehene MAC, Z2 Alarm-REFER, Z3 Leitungsanzeige, Z4 fremdes Abo/ohne Anmeldung, Z5 „Forts.“ ohne neuen Anruf beim Amt,
 #   Z6 Hinweis-Anruf lässt das Telefon mit Abo aus, Z7 Neustart nur am Gerät
 # Abläufe P (Standort-Proxy, zweiter Standort im Netz STANDORT_NETZ mit Proxy, Tunnel und Fritz!Box-Attrappe):
-#   P0 Tunnel und Abruf, P1 Anmeldung über den Proxy, P2 Gespräch, P3 Halten/*8/Übernehmen, P4 zwei Telefone einer
+#   P0 Tunnel, Abruf und cme-web durch den Tunnel (nur koppeln/daten), P1 Anmeldung über den Proxy, P2 Gespräch, P3 Halten/*8/Übernehmen, P4 zwei Telefone einer
 #   Nummer, P5 Fritz!Box-Leitung, P6 Notbetrieb intern, P7 Notruf vor Ort (NOTRUF_TEST, nie 110/112), P8 Grenzen im
 #   Notbetrieb, P9 zurück an die Zentrale, P10 Fälschungen, P11 Neustart der Zentrale, P12 gleiche LAN-Adresse an zwei
 #   Standorten, P13 Tunnel ohne Quelle, P14 rtpengine des Proxys gibt nicht angenommene Anrufe frei, P15 Kürzel der
@@ -271,6 +271,25 @@ tunnel_probe() {
     trennung
   } 2>&1 | ablegen probe
 }
+# Ablauf P0: cme-web durch den Tunnel (DNAT in wg an Port 8091): nur koppeln und daten, alles andere 404
+TUNNELWEB='
+import urllib.request, urllib.error
+for pfad, methode in (("/client/v1/standort/daten", "GET"), ("/client/v1/standort/koppeln", "POST"),
+                      ("/api/anlage", "GET"), ("/", "GET"), ("/client/v1/info", "GET")):
+    r = urllib.request.Request("http://10.99.0.1:8091" + pfad, method=methode,
+                               data=b"{}" if methode == "POST" else None, headers={"Content-Type": "application/json"})
+    try:
+        e = urllib.request.urlopen(r, timeout=5).status
+    except urllib.error.HTTPError as f:
+        e = f.code
+    except Exception as f:
+        e = "fehler(%s)" % type(f).__name__
+    print("%s=%s" % (pfad.strip("/").replace("/", "_") or "wurzel", e))
+'
+tunnel_web() {
+  { dc exec -T standort-wg python3 -c "$TUNNELWEB"
+    dc exec -T standort-wg python3 -c "$PRUEFER" st 10.99.0.1 tcp:8091 tcp:8080; } 2>&1 | ablegen tunnelweb
+}
 rcdatei=$(mktemp)
 # ohne Standorte: nichts koppeln (die Zentrale hat keinen Tunnel), Abläufe P fallen weg
 if [ "${OHNE_STANDORTE:-}" ]; then STANDORT_PUB=""; fi
@@ -301,6 +320,7 @@ if [ "${OHNE_STANDORTE:-}" ]; then STANDORT_PUB=""; fi
     WGREST) wg_rest ;;
     WGZUSTAND) wg_zustand ;;
     TUNNELPROBE) tunnel_probe ;;
+    TUNNELWEB) tunnel_web ;;
     *) echo "$zeile" >&3 ;;
   esac >/dev/null 2>&1 </dev/null
 done 3>&1

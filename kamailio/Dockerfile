@@ -18,6 +18,7 @@ COPY entrypoint.sh /usr/local/bin/kamailio-entrypoint
 # Dienst wg (Tunnel Zentrale <-> Standort-Proxy) läuft aus diesem Image: wg.sh zentrale | wg.sh standort
 COPY wg.sh /usr/local/bin/wg.sh
 COPY standort_abruf.py /usr/local/bin/standort_abruf.py
+COPY wg_hilfe.py /usr/local/bin/wg_hilfe.py
 RUN chmod +x /usr/local/bin/kamailio-entrypoint /usr/local/bin/wg.sh
 
 ENTRYPOINT ["/usr/local/bin/kamailio-entrypoint"]

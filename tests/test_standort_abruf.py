@@ -65,6 +65,37 @@ kopplung(basis)
 e = fehler()
 check("nur HTTPS" in e and TOKEN not in e and not gesehen, f"http ohne Ausnahme abgelehnt, kein Netzzugriff ({e})")
 check(not (d / "notruf.json").exists(), "http abgelehnt: keine notruf.json")
+
+# „Zentrale verbindet“: http nur an die Tunneladresse der Zentrale (zentrale_wg_ip) auf Port 8091, der Tunnel verschlüsselt
+srv_t = ThreadingHTTPServer(("127.0.0.1", 8091), H)
+threading.Thread(target=srv_t.serve_forever, daemon=True).start()
+
+
+def kopplung_t(url, zwip):
+    k = {"zentrale_url": url, "token": TOKEN}
+    if zwip is not None:
+        k["zentrale_wg_ip"] = zwip
+    (d / "standort.json").write_text(json.dumps(k))
+
+
+for url, zwip in (("http://127.0.0.1:8091", "127.0.0.2"), ("http://127.0.0.1:8091", None), ("http://127.0.0.1:8091", ""),
+                  ("http://127.0.0.1:8092", "127.0.0.1"), ("http://127.0.0.1", "127.0.0.1"),
+                  ("http://tok@127.0.0.1:8091", "127.0.0.1"), ("http://127.0.0.1:8091/weiter", "127.0.0.1"),
+                  ("http://127.0.0.1:8091?x=1", "127.0.0.1"), ("http://localhost:8091", "127.0.0.1"),
+                  ("http://127.0.0.1:8091", "127.0.0.1/24"), ("http://127.0.0.1:8091", 5),
+                  ("ftp://127.0.0.1:8091", "127.0.0.1"), ("http://127.0.0.1:08091", "127.0.0.1")):
+    kopplung_t(url, zwip)
+    anzahl = len(gesehen)
+    e = fehler()
+    check("nur HTTPS" in e and len(gesehen) == anzahl, f"http {url} (Tunnel {zwip!r}) abgelehnt, kein Netzzugriff ({e})")
+check(not (d / "notruf.json").exists(), "Tunnel-Fehlversuche: keine notruf.json")
+for url in ("http://127.0.0.1:8091", "http://127.0.0.1:8091/"):
+    kopplung_t(url, "127.0.0.1")
+    abruf.abrufen()
+    check(gesehen[-1] == ("/client/v1/standort/daten", f"Bearer {TOKEN}"), f"http an die Tunneladresse der Zentrale ({url})")
+check((d / "notruf.json").exists(), "Tunnel: notruf.json geschrieben")
+(d / "notruf.json").unlink()
+srv_t.shutdown()
 os.environ["STANDORT_HTTP_ERLAUBT"] = "1"
 
 kopplung(basis + "/")

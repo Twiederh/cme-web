@@ -436,9 +436,36 @@ def dateien_schreiben(conn, datadir: Path) -> None:
     _schreiben(datadir / "wg" / "peers.conf", peers_conf(conn, _netz(), _uhr()), 0o600)
 
 
+TUNNEL_PFADE = ("/client/v1/standort/koppeln", "/client/v1/standort/daten")
+
+
+class TunnelWeg:
+    """WSGI-Hülle ganz außen: Anfragen an den Tunnelport (SERVER_PORT des Sockets, von waitress; davor DNAT im Dienst wg
+    von <WG_NETZ>.1:TUNNEL_WEB_PORT) dürfen nur koppeln und daten, alles andere 404. X-Forwarded-* und Forwarded fallen
+    dort weg, damit ProxyFix (ohne Traefik) keine andere Adresse oder ein anderes Schema einsetzt. Host-Kopf und
+    X-Forwarded-Port ändern SERVER_PORT hier nicht (die Hülle sieht die rohe Umgebung vor ProxyFix)."""
+
+    def __init__(self, wsgi_app, port: int = TUNNEL_WEB_PORT):
+        self.app = wsgi_app
+        self.port = str(port)
+
+    def __call__(self, environ, start_response):
+        if str(environ.get("SERVER_PORT", "")) != self.port:
+            return self.app(environ, start_response)
+        for k in [k for k in environ if k.startswith("HTTP_X_FORWARDED_") or k == "HTTP_FORWARDED"]:
+            del environ[k]
+        if environ.get("SCRIPT_NAME") or environ.get("PATH_INFO") not in TUNNEL_PFADE:
+            koerper = b'{"ok": false, "error": "Nicht gefunden"}'
+            start_response("404 NOT FOUND", [("Content-Type", "application/json"), ("Content-Length", str(len(koerper)))])
+            return [koerper]
+        return self.app(environ, start_response)
+
+
 def register(app, an) -> None:
     """Routen; nur im Betrieb ohne CME (anlage_asterisk.register)"""
     datadir = Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push"))
+    # ganz außen (nach setup_auth): der Tunnelport sieht nur die zwei Standort-Pfade
+    app.wsgi_app = TunnelWeg(app.wsgi_app)
 
     def schreiben() -> None:
         try:
