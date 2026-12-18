@@ -597,6 +597,44 @@ Internet: <name>@SIP_PUBLIC_DOMAIN --> Kamailio --> Jigasi (wenn der Raum einen 
   `/etc/letsencrypt/renewal-hooks/deploy/prosody-cme-web.sh` an und führt es aus (kopiert das Zertifikat für `<domain>` und
   `auth.<domain>`, startet Prosody, Jicofo, Videobridge und Jigasi neu).
 
+### Leitungen vor der CME (Tab Leitungen)
+
+Statt direkt an der CME können SIP-Anbieter an Kamailio von cme-web enden. Kamailio meldet sich beim Anbieter an,
+nimmt dessen Anrufe an und gibt sie als E.164-Nummer (`+49…`) über einen SIP-Trunk an die CME. Abgehend schickt die
+CME alles über denselben Trunk, und Kamailio wählt die Leitung nach der Absendernummer. Die Codecs gehen unverändert
+durch (keine Umrechnung), die Medien laufen über rtpengine.
+
+```
+Anbieter  <-- UDP/TCP 5080 (Router) -->  Kamailio  <-- UDP 5065 (LAN) -->  CME
+```
+
+Voraussetzungen:
+- Am Router UDP und TCP 5080 auf den Docker-Host weiterleiten (`LEITUNG_PORT`), dazu wie für die Apps die
+  RTP-Ports von rtpengine (40000–40199).
+- Eine öffentliche Adresse: `SIP_PUBLIC_IP`, sonst der A-Eintrag von `SIP_GW_NAME`. Ohne sie lehnt cme-web das
+  Speichern einer aktiven Leitung ab („Öffentliche IP fehlt“).
+- `TRUNK_PORT` (Standard 5065) ist nur für die CME; Anfragen von anderen Adressen verwirft Kamailio stumm.
+
+Einrichtung:
+1. Tab **Leitungen**: je Anbieter Server, Port, Transport (UDP/TCP), Anmeldung (Benutzer, Kennwort, optional
+   Anmeldename und Realm), Ortsvorwahl, Rufnummern (einzeln oder Blöcke wie `+4961879990X`), Nummernformat zum
+   Anbieter (`+49…`, `49…`, `0049…`, national), woher die gerufene Nummer eingehend kommt (R-URI, To oder „nur
+   Kontoname“, dann gilt die erste Rufnummer) und welche Kopfzeilen den Absender tragen (From, PAI, PPI).
+   Global: Standardleitung und „Ohne passende Absendernummer ablehnen“ (gilt nie für 110/112).
+2. Die erste aktive Leitung startet Kamailio nach bis zu 20 s neu (ebenso das Abschalten der letzten und ein Wechsel
+   der öffentlichen Adresse); laufende Gespräche über Kamailio brechen dabei ab. Weitere Änderungen wirken ohne
+   Neustart.
+3. Tab **Einrichtung**, Zeile „Trunk zu cme-web“: zeigt die Befehle für die CME (URI-Klasse, eingehender Dial-Peer,
+   abgehender Dial-Peer zu Kamailio mit den Eigenschaften des heutigen Dial-Peers zum Anbieter, aber mit
+   schlechterer preference) und führt sie erst auf Knopfdruck aus. Umschalten auf den neuen Weg = preferences
+   tauschen; der alte Dial-Peer bleibt als Rückweg.
+4. Die Leitung beim Anbieter an genau einer Stelle anmelden: Ist dasselbe Konto noch an der CME (oder an einer
+   anderen Anlage) angemeldet, landen Anrufe dort.
+
+Der Tab zeigt je Leitung „angemeldet“, „ohne Anmeldung“, „aus“ oder „Fehler: nicht angemeldet“. Kennwörter stehen
+verschlüsselt in der Datenbank und im Klartext nur in `trunk-uacreg` im Volume `softphone-data` (0600), nie im
+Protokoll.
+
 ### Einrichtung (Tab Einrichtung)
 
 Statusseite für eine neue Umgebung: Umgebungsvariablen, Verbindung zur CME, Zertifikat und DNS des Gateways,
