@@ -285,9 +285,16 @@ def extensions(d: Daten) -> str:
     return "\n".join(out) + "\n"
 
 
+def am_rand(d: Daten, l: dict) -> bool:
+    """Leitung am Rand-Proxy (Standort der Art rand): Der Rand meldet sie beim Anbieter an, Asterisk schickt über
+    Kamailio und den Tunnel dorthin (gekoppelt oder nicht, sonst wechselte der Weg mit dem Zustand des Tunnels)"""
+    return any(s["id"] == l.get("standort") and s.get("art") == "rand" for s in d.standorte)
+
+
 def am_proxy(d: Daten, l: dict) -> bool:
-    """Leitung an einem Standort mit Proxy (standort.proxy=1): sie läuft über Kamailio und den Proxy am Standort"""
-    return any(s["id"] == l.get("standort") and s.get("proxy") for s in d.standorte)
+    """Leitung an einem Standort mit Proxy (standort.proxy=1): sie läuft über Kamailio und den Proxy am Standort.
+    Nicht am Rand-Proxy, der hat eigene Regeln (am_rand)."""
+    return any(s["id"] == l.get("standort") and s.get("proxy") and s.get("art", "standort") != "rand" for s in d.standorte)
 
 
 def erzeugt(d: Daten, l: dict) -> bool:
@@ -301,8 +308,8 @@ def erzeugt(d: Daten, l: dict) -> bool:
 
 def ueber_kamailio(d: Daten, l: dict) -> bool:
     """Leitung nach draußen, deren Signalisierung über Kamailio (HOST_IP:5080) läuft: UDP und TCP, nicht am Standort
-    mit Proxy (der hat seinen eigenen Weg). TLS baut Asterisk selbst auf (transport-tls)."""
-    return not am_proxy(d, l) and l["transport"] != "tls"
+    mit Proxy und nicht am Rand (beide haben ihren eigenen Weg). TLS baut Asterisk selbst auf (transport-tls)."""
+    return not am_proxy(d, l) and not am_rand(d, l) and l["transport"] != "tls"
 
 
 def leitungen_ohne_anmeldung(d: Daten, aufloesen) -> list[tuple[str, int]]:
@@ -353,8 +360,10 @@ def pjsip(d: Daten, host_ip: str, medien_ip: str | None = None) -> str:
         method="tlsv1_2", verify_server="yes", ca_list_path="/etc/ssl/certs"))
     for l in erz:
         n, transport = f"leitung-{l['id']}", f"transport-{l['transport']}"
-        # Am Standort mit Proxy geht alles über Kamailio (Port 5064, wie die Geräte); cme-st/cme-ln sagen ihm, wohin
-        proxy = f"sip:{host_ip}:5064;lr;cme-st={l['standort']};cme-ln={l['id']}" if am_proxy(d, l) else None
+        # Am Standort mit Proxy und am Rand geht alles über Kamailio (Port 5064, wie die Geräte); cme-st/cme-ln sagen
+        # ihm, wohin
+        rand = am_rand(d, l)
+        proxy = f"sip:{host_ip}:5064;lr;cme-st={l['standort']};cme-ln={l['id']}" if am_proxy(d, l) or rand else None
         if proxy:         # Asterisk -> Kamailio immer UDP (Port 5064); ins LAN geht der Proxy nach server_uri (transport=...)
             transport = "transport-udp"
         elif ueber_kamailio(d, l):
@@ -378,16 +387,18 @@ def pjsip(d: Daten, host_ip: str, medien_ip: str | None = None) -> str:
             # das line-Kürzel kennt und Asterisk erreicht, kommt sonst als Leitung in deren Kontext
             deny="0.0.0.0/0.0.0.0" if proxy else None, permit=f"{host_ip}/255.255.255.255" if proxy else None))
         # Nachfragen (OPTIONS) nur ohne Anmeldung: Manche Provider antworten nicht, die Leitung gälte dann als tot
-        out.append(_abschnitt(n, type="aor", contact=server, qualify_frequency=None if l["anmelden"] else 60))
+        # Am Rand fragt der Rand selbst nach (Asterisk erreicht den Anbieter nicht)
+        out.append(_abschnitt(n, type="aor", contact=server, qualify_frequency=None if l["anmelden"] or rand else 60))
         if not proxy:     # TLS: an der Adresse erkannt
             out.append(_abschnitt(n, type="identify", endpoint=n, match=l["host"]))
         elif not am_proxy(d, l):
+            # Am Rand nennt Kamailio die Leitung immer in X-CME-Amt-Leitung (der Rand erkennt sie an seiner Anmeldung)
             # Anfragen ohne line-Parameter: Kamailio nennt die Leitung, ohne Anmeldung nur von ihren Adressen (Datei
             # leitungen), mit Anmeldung nur von der Adresse, die die Anmeldung bestätigt hat (wie früher match=host)
             out.append(_abschnitt(n, type="identify", endpoint=n, match_header=f"X-CME-Amt-Leitung: {l['id']}"))
         if auth:
             out.append(_abschnitt(n, type="auth", auth_type="userpass", username=l["benutzer"], password=l["kennwort"]))
-        if l["anmelden"]:
+        if l["anmelden"] and not rand:      # am Rand meldet der Rand an (uac_reg), nicht Asterisk
             # Asterisk gäbe sonst nach 10 Versuchen für immer auf, nach einer Ablehnung sofort. Mit fatal_retry_interval
             # versucht es auch nach 401 weiter, auth_rejection_permanent macht daraus die lange Pause (zustand()).
             out.append(_abschnitt(

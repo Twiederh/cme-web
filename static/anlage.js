@@ -178,7 +178,7 @@ async function api(path, opts = {}) {
       <div class="row"><div><label>Nummer</label><input name="nummer" required inputmode="numeric" pattern="[1-9][0-9]{1,4}"
           title="2 bis 5 Ziffern" placeholder="24" value="${esc(a ? a.nummer : "")}" ${a ? "disabled" : ""}></div>
         <div><label>Name (zeigen die anderen Geräte an)</label><input name="name" required maxlength="60" value="${esc(a ? a.name : "")}"></div></div>
-      <div class="row"><div><label>Standort</label><select name="standort">${wahl(D.standorte.map(s => [s.id, s.name]), a && a.standort)}</select></div>
+      <div class="row"><div><label>Standort</label><select name="standort">${wahl(orte().map(s => [s.id, s.name]), a && a.standort)}</select></div>
         <div>${D.rufnummern.length ? `<label>Nummer nach draußen</label><select name="abgehend">${wahl([["", "keine, nur intern und Notruf"],
           ...D.rufnummern.map(r => [r.e164, `${r.e164} (${leitungName(r.leitung)})`])], a && a.abgehend)}</select>` : ""}</div></div>
       <div class="actions"><button class="primary" type="submit">${a ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
@@ -239,9 +239,12 @@ async function api(path, opts = {}) {
           IPv4-Adresse oder DNS-Name, optional mit :Port (Standard 51820, UDP am Proxy). Leer lassen, wenn der Proxy die Zentrale über ihren öffentlichen Namen erreicht.</div></div>` : ""}
       <div class="actions"><button class="primary" type="submit">${s ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
 
+  // Der Rand-Proxy (art rand) ist kein Standort für Anschlüsse; er hat einen eigenen Tab (static/rand.js)
+  const orte = () => D.standorte.filter(s => s.art !== "rand");
   const ARTEN = [["provider", "Provider (SIP-Anschluss)"], ["fritzbox", "Fritz!Box"], ["sip", "Anderes SIP-Konto"], ["trunk", "TK-Anlage (feste Adresse)"]];
   const leitungName = (id) => (D.leitungen.find(l => l.id === id) || {}).name || "";
   const zustandLeitung = (l) => !l.kennwort_lesbar ? badge("bad", "Kennwort neu eingeben")
+    : D.standorte.some(s => s.art === "rand" && s.id === l.standort) ? badge("neutral", "über den Rand-Proxy")
     : badge({ angemeldet: "ok", "ohne Anmeldung": "ok", "meldet sich an": "warn", "": "neutral" }[l.zustand] || "bad", l.zustand || "unbekannt");
 
   // w: Werte der Felder. Bei einer neuen Leitung die Vorgaben der gewählten Art, dazu was schon eingetippt ist.
@@ -251,7 +254,7 @@ async function api(path, opts = {}) {
     return `<form data-form="leitung" data-key="${esc(l ? l.id : "neu")}" autocomplete="off">
       <div class="row">${liste("art", "Art", ARTEN)}${feld("name", "Name", 'required maxlength="60" placeholder="Festnetz"')}</div>
       <div class="row">${feld("host", w.art === "fritzbox" ? "Adresse der Fritz!Box" : "Server", 'required autocapitalize="none" spellcheck="false"')}
-        ${liste("standort", "Standort", D.standorte.map(s => [s.id, s.name]))}</div>
+        ${liste("standort", D.standorte.some(s => s.art === "rand") ? "Ort" : "Standort", D.standorte.map(s => [s.id, s.art === "rand" ? `Rand-Proxy (${s.name})` : s.name]))}</div>
       <div class="row">${feld("benutzer", "Benutzername", 'autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="100"')}
         <div><label>Kennwort</label><input name="kennwort" type="password" autocomplete="new-password" maxlength="128"
           placeholder="${l && l.kennwort_gesetzt ? (l.kennwort_lesbar ? "gespeichert, leer lassen zum Behalten" : "bitte neu eingeben") : ""}"></div></div>
@@ -271,12 +274,20 @@ async function api(path, opts = {}) {
         <div class="row">${liste("format", "Rufnummern wählen als", [["e164", "+49…"], ["ohneplus", "49…"], ["national", "0…"]])}
           ${liste("absender", "Eigene Nummer melden in", [["pai", "P-Asserted-Identity"], ["from", "From"], ["konto", "gar nicht, das Konto bestimmt sie"]])}</div>
         <div class="row"><div><label>Anmeldung</label><label class="check"><input type="checkbox" name="anmelden" ${w.anmelden ? "checked" : ""}>
-            bei der Gegenstelle anmelden</label></div><div></div></div></details>
+            bei der Gegenstelle anmelden</label></div><div></div></div>
+        <div class="row"><div><label>Rand-Proxy</label><label class="check"><input type="checkbox" name="mehrfach" ${w.mehrfach ? "checked" : ""}>
+            Mehrfachanmeldung erlaubt</label><label class="check"><input type="checkbox" name="ersatz" ${w.ersatz ? "checked" : ""}>
+            Ersatz Zentrale (nur ohne Mehrfachanmeldung)</label></div>
+          <div class="hint">Mehrfachanmeldung: Der Anbieter erlaubt mehrere Anmeldungen desselben Kontos (z. B. Client-Konten), Rand und Zentrale
+            können beide angemeldet sein. Ersatz Zentrale: Ist der Rand-Proxy länger weg, meldet die Zentrale die Leitung selbst an.</div></div>
+        <div class="row"><div><label>Reserve</label><label class="check"><input type="checkbox" name="reserve" ${w.reserve ? "checked" : ""}>
+            Reserveleitung</label></div><div class="hint">Anrufe über eine Reserveleitung klingeln bei allen Telefonen.</div></div></details>
       <div class="actions"><button class="primary" type="submit">${l ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
   };
   const leitungWerte = (f) => ({ ...Object.fromEntries(["art", "name", "host", "standort", "benutzer", "minuten", "gleichzeitig", "transport", "port",
       "format", "absender", "gerufen"].map(n => [n, f.elements[n].value.trim()])),
-    ausland: f.elements.ausland.checked ? 1 : 0, anmelden: f.elements.anmelden.checked ? 1 : 0, kennwort: f.elements.kennwort.value });
+    ausland: f.elements.ausland.checked ? 1 : 0, anmelden: f.elements.anmelden.checked ? 1 : 0, kennwort: f.elements.kennwort.value,
+    ...Object.fromEntries(["mehrfach", "ersatz", "reserve"].map(n => [n, f.elements[n].checked ? 1 : 0])) });
 
   const formRufnummer = (r) => `<form data-form="rufnummer" data-key="${esc(r ? r.e164 : "")}">
       <div class="row"><div><label>Rufnummer mit Vorwahl</label><input name="nummer" required inputmode="tel" placeholder="06187 1111"
@@ -285,7 +296,10 @@ async function api(path, opts = {}) {
       <div class="row"><div><label>Klingelt bei</label><select name="ziel">${[["Anschlüsse", D.anschluesse], ["Gruppen", D.gruppen],
           ["Ansagemenüs", D.menues.map(m => ({ nummer: m.number, name: m.name }))],
           ["Konferenzräume", D.konferenzen.map(k => ({ nummer: k.number, name: k.name }))]].filter(([, l]) => l.length).map(([t, l]) =>
-          `<optgroup label="${t}">${wahl(l.map(z => [z.nummer, `${z.nummer} ${z.name}`]), r && r.ziel)}</optgroup>`).join("")}</select></div><div></div></div>
+          `<optgroup label="${t}">${wahl(l.map(z => [z.nummer, `${z.nummer} ${z.name}`]), r && r.ziel)}</optgroup>`).join("")}</select></div>
+        ${D.standorte.some(s => s.art === "rand") ? `<div><label>Im Notbetrieb an</label><select name="notbetrieb_an">${wahl([["", "niemand (nur bei Anschlüssen: dessen Apps)"],
+          ...D.anschluesse.map(a => [a.nummer, `${a.nummer} ${a.name}`])], r && r.notbetrieb_an)}</select>
+          <div class="hint">Ist der Rand-Proxy von der Zentrale getrennt, klingeln Anrufe auf dieser Nummer bei den Apps dieses Anschlusses.</div></div>` : "<div></div>"}</div>
       <div class="actions"><button class="primary" type="submit">${r ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
   const e164 = (t) => {
     const n = t.replace(/[\s/().-]/g, "");
@@ -355,10 +369,10 @@ async function api(path, opts = {}) {
       ${D.leitungen.length && D.anschluesse.length ? neu("rufnummer", "Rufnummer anlegen", formRufnummer)
         : '<div class="body muted">Zuerst eine Leitung und einen Anschluss anlegen.</div>'}`;
     // Standort-Proxy (standort_proxy.py, standort_status.py): Kopplung, Tunnel, Abruf, Geräte, Notrufweg
-    const mitProxy = D.standorte.some(s => s.proxy) || AGENT;
-    $("#standort-card").innerHTML = `<h2>Standorte <span class="count">(${D.standorte.length})</span></h2>
+    const mitProxy = orte().some(s => s.proxy) || AGENT;
+    $("#standort-card").innerHTML = `<h2>Standorte <span class="count">(${orte().length})</span></h2>
       <table><thead><tr><th>Name</th><th>Vorwahl</th><th>Notrufleitung</th>${mitProxy ? "<th>Proxy</th>" : ""}<th></th></tr></thead><tbody>
-      ${D.standorte.map(s => `<tr><td>${esc(s.name)}</td><td class="mono">${s.vorwahl ? "0" + esc(s.vorwahl) : '<span class="muted">–</span>'}</td>
+      ${orte().map(s => `<tr><td>${esc(s.name)}</td><td class="mono">${s.vorwahl ? "0" + esc(s.vorwahl) : '<span class="muted">–</span>'}</td>
         <td>${s.notruf_leitung === null ? badge("bad", "fehlt") : esc(leitungName(s.notruf_leitung))}</td>${mitProxy ? `<td>${proxyZelle(s)}</td>` : ""}<td>${knoepfe("standort", s.id)}</td></tr>
         ${offen === `standort/${s.id}` ? `<tr><td colspan="${mitProxy ? 5 : 4}">${formStandort(s)}</td></tr>` : ""}`).join("")}</tbody></table>
       ${neu("standort", "Standort anlegen", formStandort)}
@@ -677,7 +691,8 @@ async function api(path, opts = {}) {
         ...(f.elements.sekunden ? { sekunden: v("sekunden") } : {}) });
       if (art === "konferenz") Object.assign(b, { number: v("nummer"), pin: v("pin"), mpin: v("mpin"), max: v("max"),
         music: f.elements.music.checked ? "default" : "", announce: f.elements.announce.checked, aufzeichnen: f.elements.aufzeichnen.checked });
-      if (art === "rufnummer") Object.assign(b, { leitung: v("leitung"), ziel: v("ziel") });
+      if (art === "rufnummer") Object.assign(b, { leitung: v("leitung"), ziel: v("ziel"),
+        ...(f.elements.notbetrieb_an ? { notbetrieb_an: v("notbetrieb_an") } : {}) });
       r = await api(url(art, key), { method: "PUT", body: JSON.stringify(b) });
     }
     btn.disabled = false;

@@ -41,6 +41,11 @@ TABS = ("anlage", "softphone", "users", "phonebook", "recording")
 NACHHOLEN = 10          # s, so oft wird ein gescheitertes Neuladen wiederholt
 AUFLOESEN = 600         # s, so oft werden die Adressen der Leitungen ohne Anmeldung neu aufgelöst (Datei leitungen)
 TLS_OHNE_ANMELDUNG = "Leitung über TLS nur mit Anmeldung: ohne Anmeldung erreicht der Anbieter die Anlage nicht."
+STANDORT_ARTEN = ("standort", "rand")      # rand: Rand-Proxy (höchstens einer, Kopplung nur „Zentrale verbindet“)
+RAND_SCHON = "Es gibt schon einen Rand-Proxy."
+RAND_OHNE_ADRESSE = "Der Rand-Proxy braucht die Adresse des Proxys: die Zentrale verbindet sich dorthin."
+ERSATZ_MIT_MEHRFACH = ("Ersatz Zentrale nur ohne Mehrfachanmeldung: Erlaubt der Anbieter mehrere Anmeldungen, "
+                       "ist die Zentrale ohnehin dauernd mit angemeldet.")
 RE_NUMMER = re.compile(r"[1-9][0-9]{1,4}")
 RE_NOTRUF = re.compile(r"11[0-9]?")       # 110, 112 und die übrigen 11x müssen immer nach draußen gehen
 
@@ -56,7 +61,7 @@ RE_MINUTEN = re.compile(r"/minuten/(\d+)/(\d{8})\s*:\s*(\d+)")
 NEULADEN = {"mailboxes.conf": "module reload app_voicemail.so", "confbridge_anlage.conf": "module reload app_confbridge.so", "extensions_anlage.conf": "dialplan reload", "pjsip_anlage.conf": "module reload res_pjsip.so"}
 
 _PROVIDER = {"port": 5060, "transport": "udp", "anmelden": 1, "format": "e164", "gerufen": "to", "absender": "pai",
-             "ausland": 0, "minuten": 120, "gleichzeitig": 2, "benutzer": ""}
+             "ausland": 0, "minuten": 120, "gleichzeitig": 2, "benutzer": "", "mehrfach": 0, "ersatz": 0, "reserve": 0}
 LEITUNG_ARTEN = {      # Vorgaben je Art, alles änderbar
     "provider": _PROVIDER,
     "sip": _PROVIDER,
@@ -174,6 +179,9 @@ def hinweise(d: waehlplan.Daten, zustand: dict, verbraucht: dict, unaufloesbar=f
             else:
                 melde("bad", f"Leitung {name}: über TLS nur mit Anmeldung, ohne Anmeldung erreicht der Anbieter die Anlage nicht.")
             continue
+        if waehlplan.am_rand(d, l) and not any(x["id"] == l["standort"] and x.get("proxy") for x in d.standorte):
+            melde("bad", f"Leitung {name}: liegt am Rand-Proxy, der ist nicht gekoppelt. Über diese Leitung geht nichts, "
+                         "bis er gekoppelt ist oder die Leitung an der Zentrale liegt.")
         if not l["anmelden"] and l.get("host") in unaufloesbar:
             melde("warn", f"Leitung {name}: {l['host']} lässt sich nicht auflösen. Anrufe von draußen kommen nur von den "
                           "zuletzt bekannten Adressen an.")
@@ -243,7 +251,7 @@ class AsteriskAnlage:
         d = waehlplan.Daten(
             # token_hash und kopplung_hash bleiben in der Datenbank (standort_proxy.py)
             standorte=alle("SELECT id, name, vorwahl, notruf_leitung, proxy, wg_ip, wg_pub, gekoppelt, zuletzt, kopplung_bis, "
-                           "proxy_adresse FROM standort ORDER BY id"),
+                           "proxy_adresse, art FROM standort ORDER BY id"),
             anschluesse=alle("SELECT * FROM anschluss ORDER BY nummer"),
             gruppen=[{**g, "mitglieder": json.loads(g["mitglieder"])} for g in alle("SELECT * FROM gruppe ORDER BY nummer")],
             rufnummern=alle("SELECT * FROM rufnummer ORDER BY e164"),
@@ -473,8 +481,9 @@ class AsteriskAnlage:
     def anmelden(self, key: str) -> None:
         """Leitung nach geändertem Zugang gleich neu anmelden; sie ist dabei kurz nicht erreichbar. Ein neues Kennwort benutzt Asterisk sonst erst beim nächsten Auffrischen,
         und ein falsches fiele bis dahin nicht auf."""
-        l = next((l for l in self.daten().leitungen if str(l["id"]) == key), None)
-        if not self.ami or self.offen or not l or not l["anmelden"] or not l["kennwort_lesbar"]:
+        d = self.daten()
+        l = next((l for l in d.leitungen if str(l["id"]) == key), None)
+        if not self.ami or self.offen or not l or not l["anmelden"] or not l["kennwort_lesbar"] or waehlplan.am_rand(d, l):
             return
         try:
             self.ami.command(f"pjsip send register leitung-{l['id']}")
@@ -534,10 +543,13 @@ class AsteriskAnlage:
             if not re.fullmatch(r"[0-9]{1,5}", str(roh[feld])) or not von <= int(roh[feld]) <= bis:
                 raise AnlageError(f"{was}: {von} bis {bis}.")
             w[feld] = int(roh[feld])
-        for feld, was in (("anmelden", "Anmelden"), ("ausland", "Ausland")):
-            if roh[feld] not in (0, 1):          # auch True und False
+        for feld, was in (("anmelden", "Anmelden"), ("ausland", "Ausland"), ("mehrfach", "Mehrfachanmeldung erlaubt"),
+                          ("ersatz", "Ersatz Zentrale"), ("reserve", "Reserve")):
+            if roh.get(feld, 0) not in (0, 1):          # auch True und False
                 raise AnlageError(f"{was}: ja oder nein.")
-            w[feld] = int(roh[feld])
+            w[feld] = int(roh.get(feld, 0))
+        if w["ersatz"] and w["mehrfach"]:
+            raise AnlageError(ERSATZ_MIT_MEHRFACH)
         w["benutzer"] = str(roh["benutzer"] or "").strip(" ")
         if not re.fullmatch(r"[!-~]{0,100}", w["benutzer"]):
             raise AnlageError("Benutzername: bis 100 Zeichen ohne Leerzeichen und Umlaute.")
@@ -575,13 +587,19 @@ class AsteriskAnlage:
         elif any(r["e164"] == key for r in d.rufnummern):
             raise AnlageError(f"Die Rufnummer {key} gibt es schon.")
         l = self._vorhanden(d.leitungen, "id", self._id(b.get("leitung")), "Die Leitung")
+        alt = next((r for r in d.rufnummern if r["e164"] == key), {})
+        # Ersatzziel im Notbetrieb des Rands: nur ein Anschluss (der Rand kennt nur dessen Apps); fehlt das Feld, bleibt es
+        nb = str(b.get("notbetrieb_an", alt.get("notbetrieb_an")) or "").strip() or None
+        if nb is not None and not any(a["nummer"] == nb for a in d.anschluesse):
+            raise AnlageError(f"Im Notbetrieb an: nur ein Anschluss, {nb} ist keiner.")
         ziel = str(b.get("ziel") or "")
         self._vorhanden(d.anschluesse + d.gruppen + [{"nummer": m["number"]} for m in d.menues + list(d.konferenzen)],
                         "nummer", ziel, "Das Ziel")
         if l["gerufen"] == "fest" and any(r["leitung"] == l["id"] and r["e164"] != key for r in d.rufnummern):
             raise AnlageError(f"Die Leitung {l['name']} meldet die gerufene Nummer nicht, sie kann nur eine Rufnummer haben.")
-        c.execute("INSERT INTO rufnummer (e164, leitung, ziel) VALUES (?, ?, ?) ON CONFLICT (e164) DO UPDATE "
-                  "SET leitung = excluded.leitung, ziel = excluded.ziel", (key, l["id"], ziel))
+        c.execute("INSERT INTO rufnummer (e164, leitung, ziel, notbetrieb_an) VALUES (?, ?, ?, ?) ON CONFLICT (e164) DO UPDATE "
+                  "SET leitung = excluded.leitung, ziel = excluded.ziel, notbetrieb_an = excluded.notbetrieb_an",
+                  (key, l["id"], ziel, nb))
 
     def _postfach(self, c, d: waehlplan.Daten, key: str, b: dict) -> None:
         self._vorhanden(d.anschluesse + d.gruppen, "nummer", key, "Die Nummer")
@@ -796,6 +814,14 @@ class AsteriskAnlage:
                 if not re.fullmatch(r"([1-9][0-9]{1,4})?", werte["vorwahl"]):
                     raise AnlageError("Vorwahl: nur Ziffern, zum Beispiel 06187.")
                 alt = {} if key == "neu" else self._vorhanden(d.standorte, "id", self._id(key), "Den Standort")
+                # Art nur beim Anlegen: standort (Standort, ggf. mit Proxy) oder rand (Rand-Proxy, höchstens einer)
+                st_art = b.get("art", alt.get("art", "standort"))
+                if st_art not in STANDORT_ARTEN:
+                    raise AnlageError("Art: standort oder rand.")
+                if alt and st_art != alt["art"]:
+                    raise AnlageError("Die Art eines Standorts lässt sich nicht ändern. Einen neuen anlegen.")
+                if not alt and st_art == "rand" and any(x["art"] == "rand" for x in d.standorte):
+                    raise AnlageError(RAND_SCHON)
                 notruf = b.get("notruf_leitung", alt.get("notruf_leitung"))
                 if notruf is not None:
                     notruf = self._vorhanden(d.leitungen, "id", self._id(notruf), "Die Leitung")["id"]
@@ -805,9 +831,12 @@ class AsteriskAnlage:
                     werte["adresse"] = standort_proxy.adresse_pruefen(b.get("proxy_adresse", alt.get("proxy_adresse")))
                 except ValueError as e:
                     raise AnlageError(str(e)) from None
+                if st_art == "rand" and not werte["adresse"]:
+                    raise AnlageError(RAND_OHNE_ADRESSE)
                 if not alt:
-                    return {"id": c.execute("INSERT INTO standort (name, vorwahl, notruf_leitung, proxy_adresse) "
-                                            "VALUES (:name, :vorwahl, :notruf, :adresse)", {**werte, "notruf": notruf}).lastrowid}
+                    return {"id": c.execute("INSERT INTO standort (name, vorwahl, notruf_leitung, proxy_adresse, art) "
+                                            "VALUES (:name, :vorwahl, :notruf, :adresse, :art)",
+                                            {**werte, "notruf": notruf, "art": st_art}).lastrowid}
                 c.execute("UPDATE standort SET name = :name, vorwahl = :vorwahl, notruf_leitung = :notruf, proxy_adresse = :adresse "
                           "WHERE id = :id", {**werte, "notruf": notruf, "id": alt["id"]})
             elif art == "anschluss":
@@ -819,7 +848,10 @@ class AsteriskAnlage:
                 if abgehend and not any(r["e164"] == abgehend for r in d.rufnummern):
                     raise AnlageError(f"Die Rufnummer {abgehend} gibt es nicht.")
                 name = _name(b)
-                standort = self._vorhanden(d.standorte, "id", self._id(b.get("standort")), "Den Standort")["id"]
+                ort = self._vorhanden(d.standorte, "id", self._id(b.get("standort")), "Den Standort")
+                if ort["art"] == "rand":
+                    raise AnlageError("Am Rand-Proxy gibt es keine Anschlüsse, nur Leitungen.")
+                standort = ort["id"]
                 c.execute("INSERT INTO anschluss (nummer, name, standort, abgehend) VALUES (?, ?, ?, ?) "
                           "ON CONFLICT (nummer) DO UPDATE SET name = excluded.name, standort = excluded.standort, "
                           "abgehend = excluded.abgehend", (key, name, standort, abgehend))
@@ -878,7 +910,9 @@ class AsteriskAnlage:
                 liste, was = (d.anschluesse, "Den Anschluss") if art == "anschluss" else (d.gruppen, "Die Gruppe")
                 self._vorhanden(liste, "nummer", key, was)
                 stoert = [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == key] + self.menue_nutzer(d, key)
-                if art == "anschluss":
+                if art == "anschluss":       # auch als Ersatzziel im Notbetrieb des Rands
+                    stoert += [f"Rufnummer {r['e164']} (im Notbetrieb)" for r in d.rufnummern
+                               if r.get("notbetrieb_an") == key and r["ziel"] != key]
                     stoert = ([f"Gerät {g['name']}" for g in self.geraete(key)]
                               + [f"Gruppe {g['nummer']}" for g in d.gruppen if key in g["mitglieder"]] + stoert)
                 sql, wert = f"DELETE FROM {art} WHERE nummer = ?", key
@@ -1087,6 +1121,10 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         umgebung.register(app, dienste.Client(agent_url, os.environ.get("AGENT_TOKEN", "")),
                           Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push")), gekoppelt=lambda: an.db.anlage().execute(
                               "SELECT COUNT(*) FROM standort WHERE proxy = 1 AND wg_ip IS NOT NULL").fetchone()[0])
+
+    @app.get("/static/rand.js")
+    def anlage_rand_js():               # Tab „Rand-Proxy“
+        return send_file(BASE / "static" / "rand.js", mimetype="text/javascript", max_age=0)
 
     @app.get("/static/umgebung.js")
     def anlage_umgebung_js():           # ohne AGENT_URL gibt es die API nicht (404), die Karten bleiben verborgen

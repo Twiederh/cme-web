@@ -26,6 +26,7 @@ import binascii
 import hashlib
 import hmac
 import ipaddress
+import json
 import math
 import os
 import re
@@ -271,12 +272,13 @@ def zentrale_url() -> str:
     return f"https://{gw}" if gw else ""
 
 
-def befehl(code: str, zentrale_url: str, image_tag: str, zentrale_verbindet: str = "") -> str:
+def befehl(code: str, zentrale_url: str, image_tag: str, zentrale_verbindet: str = "", rand: bool = False) -> str:
     """Befehl für den Rechner am Standort. zentrale_verbindet = "<Schlüssel der Zentrale>@<Tunneladresse des Proxys>"
-    (Standort mit Adresse des Proxys), sonst verbindet sich der Proxy mit zentrale_url wie in T2."""
+    (Standort mit Adresse des Proxys), sonst verbindet sich der Proxy mit zentrale_url wie in T2. rand: Rand-Proxy
+    (--rand statt --standort; immer mit Adresse, die Zentrale verbindet)."""
     ziel = f"--zentrale-verbindet {zentrale_verbindet}" if zentrale_verbindet else f"--zentrale {zentrale_url}"
     return (f"curl -fsSL {INSTALL_URL.format(tag=image_tag or 'main')} | "
-            f"sudo bash -s -- --standort {code} {ziel}")
+            f"sudo bash -s -- {'--rand' if rand else '--standort'} {code} {ziel}")
 
 
 def voraussetzung(mit_adresse: bool = False) -> str:
@@ -344,8 +346,9 @@ def zu_token(conn, token: str) -> int | None:
     return gefunden
 
 
-def daten(standort_id: int, d) -> dict:
-    """Antwort des Abrufs. d = Anlagendaten mit Klartext-Kennwörtern (AsteriskAnlage.daten(klartext=True))."""
+def daten(standort_id: int, d, db=None, datadir=None) -> dict:
+    """Antwort des Abrufs. d = Anlagendaten mit Klartext-Kennwörtern (AsteriskAnlage.daten(klartext=True)).
+    Beim Rand-Proxy (art rand) dazu der Abschnitt rand (rand_block; braucht db und datadir)."""
     ort = next((s for s in d.standorte if s["id"] == standort_id), None)
     if ort is None:
         raise KeyError(standort_id)
@@ -368,8 +371,94 @@ def daten(standort_id: int, d) -> dict:
             # wie der Kontext notruf: die eigene Nummer, wenn die Notrufleitung die des Anschlusses ist, sonst L_NR der Leitung
             nr = a["abgehend"] if a["abgehend"] and nummern.get(a["abgehend"]) == leitung["id"] else erste
             absender[a["nummer"]] = waehlplan.format_nummer(leitung["format"], nr) if nr else ""
-    return {"notruf": notruf, "absender": absender, "sip_domain": os.environ.get("SIP_DOMAIN", "").strip(),
-            "image_tag": os.environ.get("IMAGE_TAG", "").strip()}
+    aus = {"notruf": notruf, "absender": absender, "sip_domain": os.environ.get("SIP_DOMAIN", "").strip(),
+           "image_tag": os.environ.get("IMAGE_TAG", "").strip()}
+    if ort.get("art") == "rand":
+        aus["rand"] = rand_block(ort, d, db, datadir)
+    return aus
+
+
+def rand_id(conn) -> int | None:
+    """Der Rand-Proxy der Installation (höchstens einer) oder None"""
+    zeile = conn.execute("SELECT id FROM standort WHERE art = 'rand' ORDER BY id LIMIT 1").fetchone()
+    return zeile[0] if zeile else None
+
+
+def rand_kuerzel(token_hash: str | None, leitung_id: int) -> str:
+    """line-Kürzel einer Leitung am Rand: abgeleitet aus dem Token des Rands (nur sein sha256 liegt in der DB), je Leitung
+    verschieden, gleichbleibend bis zum nächsten Koppeln. Nichts Neues zu speichern, und ein Kürzel verrät kein Token."""
+    return hashlib.sha256(f"cme-rand-kuerzel\0{token_hash or ''}\0{leitung_id}".encode()).hexdigest()[:16]
+
+
+def _lesen(pfad: Path) -> str | None:
+    try:
+        return pfad.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def rand_block(ort: dict, d, db, datadir) -> dict:
+    """Was der Rand-Proxy braucht (Abschnitt rand des Abrufs). Von Geräten nie ein Kennwort, nur HA1 (wie flexisip-passwd,
+    Realm SIP_DOMAIN); Zugänge der Leitungen am Rand im Klartext (der Rand meldet sie an). Nur Apps (keine Tischtelefone:
+    die stehen im LAN der Zentrale oder eines Standorts, nie draußen)."""
+    import phoneapp
+    rid = ort["id"]
+    realm = os.environ.get("SIP_DOMAIN", "").strip() or "cme-web"
+    mobil = (db.get("cme-phoneapp-mobile", {}) if db is not None else {}) or {}
+    apps = {n: m for n, m in mobil.items() if isinstance(m, dict) and m.get("art", "app") != "telefon"}
+    ha1, nach_nummer = [], {}
+    for name, m in sorted(apps.items()):
+        nr, pw = str(m.get("number", "")), str(m.get("password", ""))
+        if not nr or not (h := phoneapp.ha1(name, pw, realm)):
+            continue
+        ha1.append({"geraet": name, "nummer": nr, "ha1": h})
+        nach_nummer.setdefault(nr, []).append(name)
+    th = None
+    if db is not None:
+        zeile = db.anlage().execute("SELECT token_hash FROM standort WHERE id = ?", (rid,)).fetchone()
+        th = zeile[0] if zeile else None
+    am_rand = [l for l in d.leitungen if l["standort"] == rid]
+    ids = {l["id"] for l in am_rand}
+    leitungen = [{"id": l["id"], "kuerzel": rand_kuerzel(th, l["id"]), "server": l["host"], "port": l["port"],
+                  "transport": l["transport"], "benutzer": l["benutzer"], "kennwort": l.get("kennwort") or "",
+                  "format": l["format"], "gerufen": l["gerufen"], "mehrfach": l.get("mehrfach", 0),
+                  "ersatz": l.get("ersatz", 0),
+                  "nummern": [r["e164"] for r in d.rufnummern if r["leitung"] == l["id"]]} for l in am_rand]
+    ln_von = {r["e164"]: r["leitung"] for r in d.rufnummern}
+    anschluesse = []
+    for a in d.anschluesse:
+        # Freigabe Ausland: die der Leitung, über die der Rand im Notbetrieb wählt (abgehend am Rand, sonst die erste)
+        lid = ln_von.get(a["abgehend"]) if a["abgehend"] else None
+        leitung = next((l for l in am_rand if l["id"] == lid), am_rand[0] if am_rand else None)
+        anschluesse.append({"nummer": a["nummer"], "abgehend": a["abgehend"],
+                            "ausland": int(leitung["ausland"]) if leitung else 0, "apps": nach_nummer.get(a["nummer"], [])})
+    nummern = {a["nummer"] for a in d.anschluesse}
+    rufnummern = [{"nummer": r["e164"], "anschluss": r["ziel"] if r["ziel"] in nummern else None,
+                   "notbetrieb_an": r.get("notbetrieb_an")} for r in d.rufnummern if r["leitung"] in ids]
+    push = None
+    datadir = Path(datadir) if datadir is not None else None
+    import einrichtung
+    if datadir is not None and einrichtung.apns_da(datadir):
+        try:
+            meta = json.loads((datadir / "apns" / "apns.json").read_text())
+        except (OSError, ValueError):
+            meta = {}
+        push = {"apns_key": _lesen(datadir / "apns" / "AuthKey.p8") or "", "key_id": str(meta.get("key_id", "")),
+                "team_id": str(meta.get("team_id", "")), "env": str(meta.get("env", ""))}
+    elif db is not None:
+        import push_zentrale
+        if push_zentrale.gesetzt(db) and push_zentrale.url():
+            push = {"zentrale_url": push_zentrale.url(), "schluessel": push_zentrale._dokument(db)["schluessel"]}
+    schluessel = {str(m["instanz"]): str(m["push_key"]) for m in apps.values() if m.get("instanz") and m.get("push_key")}
+    tls = None
+    if datadir is not None:
+        cert, key = _lesen(datadir / "tls" / "cert.pem"), _lesen(datadir / "tls" / "key.pem")
+        tls = {"cert": cert, "key": key} if cert and key else None
+    domains = db.get("domains", {}) if db is not None else {}
+    return {"ha1": ha1, "leitungen": leitungen, "anschluesse": anschluesse, "rufnummern": rufnummern, "push": push,
+            "geraete_schluessel": schluessel, "domains": domains if isinstance(domains, dict) and domains else {"modus": "alle", "liste": []},
+            "sip_gw_name": os.environ.get("SIP_GW_NAME", "").strip(), "sip_domain": os.environ.get("SIP_DOMAIN", "").strip(),
+            "tls": tls}
 
 
 def peers_conf(conn, wg_netz: str, jetzt: float | None = None) -> str:
@@ -411,7 +500,10 @@ def kamailio_standorte(conn) -> str:
     return ("".join(f"{r['id']} {r['wg_ip']}\n" for r in conn.execute(mit_proxy))
             + "".join(f"L{r['id']} {r['standort']}\n" for r in conn.execute(
                 "SELECT l.id, l.standort FROM leitung l JOIN standort s ON s.id = l.standort "
-                "WHERE s.proxy = 1 AND s.wg_ip IS NOT NULL ORDER BY l.id")))
+                "WHERE s.proxy = 1 AND s.wg_ip IS NOT NULL ORDER BY l.id"))
+            # Rand-Proxy (gekoppelt): htable standort, Schlüssel rand = seine Tunneladresse (über die Zeile "<id> <wg_ip>")
+            + "".join(f"R {r['id']}\n" for r in conn.execute(
+                "SELECT id FROM standort WHERE art = 'rand' AND proxy = 1 AND wg_ip IS NOT NULL ORDER BY id")))
 
 
 def _schreiben(pfad: Path, text: str, rechte: int) -> bool:
@@ -540,8 +632,9 @@ def register(app, an) -> None:
     def kopplung_neu(sid):
         b = request.get_json(force=True, silent=True)
         b = b if isinstance(b, dict) else {}
-        zeile = an.db.anlage().execute("SELECT proxy_adresse FROM standort WHERE id = ?", (sid,)).fetchone()
+        zeile = an.db.anlage().execute("SELECT proxy_adresse, art FROM standort WHERE id = ?", (sid,)).fetchone()
         mit_adresse = bool(zeile and zeile["proxy_adresse"])
+        ist_rand = bool(zeile and zeile["art"] == "rand")
         if grund := voraussetzung(mit_adresse):
             return jsonify(ok=False, error=grund), 409
         if zeile is None:
@@ -580,7 +673,8 @@ def register(app, an) -> None:
             if not pub:
                 return jsonify(ok=False, error=TUNNEL_STARTET_KOPPLUNG), 503
         aus = {"ok": True, "code": code, "gueltig_bis": bis,
-               "befehl": befehl(code, zentrale_url(), os.environ.get("IMAGE_TAG", "").strip(), zentrale_verbindet=verbindet)}
+               "befehl": befehl(code, zentrale_url(), os.environ.get("IMAGE_TAG", "").strip(), zentrale_verbindet=verbindet,
+                                rand=ist_rand)}
         if auftrag:
             aus["auftrag"] = auftrag
         return jsonify(aus), 200, {"Cache-Control": "no-store"}
@@ -633,4 +727,4 @@ def register(app, an) -> None:
             sperre.fehlschlag(ip, _uhr())
             return jsonify(ok=False, error="Token fehlt oder ist falsch."), 401
         c.execute("UPDATE standort SET zuletzt = ? WHERE id = ?", (_jetzt(), sid))
-        return jsonify(ok=True, **daten(sid, an.daten(klartext=True))), 200, {"Cache-Control": "no-store"}
+        return jsonify(ok=True, **daten(sid, an.daten(klartext=True), db=an.db, datadir=datadir)), 200, {"Cache-Control": "no-store"}

@@ -342,6 +342,39 @@ check(c.get("/api/anlage").get_json()["standorte"][0]["notruf_leitung"] == 3, "N
 check("Zentrale" in c.delete("/api/anlage/leitung/3").get_json()["error"], "Notrufleitung wird noch benutzt")
 ok("standort", "1", name="Zentrale", vorwahl="6187", notruf_leitung=None)
 
+# --- Leitung am Rand-Proxy: Asterisk meldet sich nicht selbst an, schickt über Kamailio mit cme-st (der Rand meldet an) ---
+s, j = put("standort", "neu", name="Rand", art="rand", proxy_adresse="rand.example.test")
+rid = j["id"]
+s, j = put("leitung", "neu", name="Randamt", art="provider", standort=rid, host="sip.rand.test", benutzer="rk1", kennwort=PW, mehrfach=1)
+check(s == 200, f"Leitung am Rand angelegt {j}")
+rl = j["id"]
+teil = pj.read_text().split(f"[leitung-{rl}]", 1)[1].split("\n; ", 1)[0]
+check(f"outbound_proxy = sip:192.168.1.110:5064\;lr\;cme-st={rid}\;cme-ln={rl}\n" in teil and "transport = transport-udp\n" in teil,
+      f"Rand: über Kamailio mit cme-st und cme-ln {teil}")
+check("type = registration" not in teil and "server_uri" not in teil, "Rand: keine Anmeldung von Asterisk")
+check(f"match_header = X-CME-Amt-Leitung: {rl}\n" in teil and "match = sip.rand.test" not in teil, "Rand: erkannt an X-CME-Amt-Leitung")
+check("deny = 0.0.0.0/0.0.0.0\n" in teil and "permit = 192.168.1.110/255.255.255.255\n" in teil, "Rand: nur von Kamailio")
+check("t38" not in teil and "qualify_frequency" not in teil, "Rand: kein T.38, keine Nachfrage")
+check(f"[leitung-{rl}]\ntype = aor\ncontact = sip:sip.rand.test:5060\n" in pj.read_text(), "Rand: aor mit dem Server")
+l = leitungen()[rl]
+check((l["mehrfach"], l["ersatz"], l["reserve"]) == (1, 0, 0), "Eigenschaften in der Liste")
+nein("leitung", str(rl), "Mehrfachanmeldung", ersatz=1)
+ok("leitung", str(rl), mehrfach=0, ersatz=1)
+check(leitungen()[rl]["ersatz"] == 1, "Ersatz Zentrale ohne Mehrfachanmeldung")
+nein("rufnummer", "+4961879999", "Anschluss", neu=True, leitung=rl, ziel="21", notbetrieb_an="30")
+ok("rufnummer", "+4961879999", neu=True, leitung=rl, ziel="30", notbetrieb_an="22")
+check(next(x for x in c.get("/api/anlage").get_json()["rufnummern"] if x["e164"] == "+4961879999")["notbetrieb_an"] == "22", "notbetrieb_an")
+r = c.delete("/api/anlage/anschluss/22")
+check(r.status_code == 400 and "+4961879999 (im Notbetrieb)" in r.get_json()["error"], f"Anschluss als Ersatzziel: Löschen abgelehnt {r.get_json()}")
+ok("rufnummer", "+4961879999", leitung=rl, ziel="30", notbetrieb_an="")
+check(next(x for x in c.get("/api/anlage").get_json()["rufnummern"] if x["e164"] == "+4961879999")["notbetrieb_an"] is None, "leer = NULL")
+# Leitung an die Zentrale holen: wieder mit eigener Anmeldung über Kamailio
+ok("leitung", str(rl), standort=1)
+teil = pj.read_text().split(f"[leitung-{rl}]", 1)[1]
+check("cme-st=" not in teil.split("[leitung-", 1)[0] and "type = registration" in pj.read_text().split(f"; Randamt", 1)[1], "an der Zentrale: Asterisk meldet an")
+check(c.delete("/api/anlage/rufnummer/+4961879999").status_code == 200 and c.delete(f"/api/anlage/leitung/{rl}").status_code == 200
+      and c.delete(f"/api/anlage/standort/{rid}").status_code == 200, "Rand wieder weg")
+
 # --- Ansagemenüs ---
 import json, sqlite3
 import menue

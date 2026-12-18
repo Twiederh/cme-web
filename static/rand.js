@@ -1,0 +1,137 @@
+// Tab „Rand-Proxy“ (Betrieb ohne CME, static/anlage.html): der eine Rand-Proxy der Installation (Standort der Art rand).
+// Er steht draußen mit fester Adresse, die Zentrale verbindet sich zu ihm (Tunnel), Apps und Leitungen erreichen die
+// Anlage über ihn. Anlegen, Adresse, Koppeln/Verwerfen/Entkoppeln wie die Karte „Standorte“ (gleiche Endpunkte,
+// standort_proxy.py), Zustand aus /api/anlage/standorte/status. Leitungen am Rand legt man im Tab Anlage an (Ort „Rand“).
+// Benutzt die Helfer aus anlage.js (api, esc, badge, showMsg) und kopieren aus phoneapp.js.
+(() => {
+  const karte = document.getElementById("rand-card");
+  if (!karte) return;
+  let D = null, ZUSTAND = null, KOPPLUNG = null, MELDUNG = null, AGENT = false, laeuft = false;
+  const uhrzeit = (t) => new Date(t * 1000).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+  const rand = () => (D && D.standorte || []).find(s => s.art === "rand");
+
+  async function laden() {
+    if (laeuft) return;
+    laeuft = true;
+    try {
+      const j = await api("/api/anlage");
+      if (!j.ok) { karte.innerHTML = `<h2>Rand-Proxy</h2><div class="body"><div class="msg bad">${esc(j.error || "Fehler beim Laden")}</div></div>`; return; }
+      D = j;
+      const r = rand();
+      if (window.UMGEBUNG && !AGENT) AGENT = !!(await window.UMGEBUNG.laden());
+      ZUSTAND = null;
+      if (r && r.proxy) {
+        const z = await api("/api/anlage/standorte/status");
+        ZUSTAND = z.ok ? (z.standorte || []).find(x => x.id === r.id) || null : null;
+      }
+      // gemerkter Befehl nur, solange der Server den Code als offen meldet
+      if (KOPPLUNG && (!r || r.proxy || !(r.kopplung_bis && r.kopplung_bis * 1000 > Date.now()))) KOPPLUNG = null;
+      zeigen();
+    } finally { laeuft = false; }
+  }
+
+  const tunnel = (z) => !z || z.tunnel === "unbekannt" ? badge("", "Tunnel unbekannt")
+    : z.tunnel === "ok" ? badge("ok", "Tunnel steht")
+    : badge("bad", `Tunnel weg seit ${z.seit ? uhrzeit(z.seit) : "Start"}`);
+
+  function zeigen() {
+    const r = rand();
+    const meld = MELDUNG ? `<div class="msg ${MELDUNG.ok ? "ok" : "bad"}">${esc(MELDUNG.text)}</div>` : "";
+    const hinweis = `<div class="hint">Ein Rechner draußen mit fester Adresse (z. B. ein kleiner Server im Rechenzentrum). Apps und Leitungen
+      erreichen die Anlage über ihn; die Zentrale verbindet sich zu ihm, sie braucht dafür keine Portweiterleitung. Ist die Zentrale weg,
+      nehmen die Apps über den Rand weiter Anrufe an (Notbetrieb). Höchstens ein Rand-Proxy je Anlage.</div>`;
+    if (!r) {
+      karte.innerHTML = `<h2>Rand-Proxy</h2><div class="body">${hinweis}
+        <form data-rand="anlegen" autocomplete="off"><div class="row"><div><label>Name</label><input name="name" required maxlength="60" value="Rand"></div>
+          <div><label>Adresse des Rand-Proxys</label><input name="proxy_adresse" class="mono" required maxlength="259" placeholder="rand.example.de"></div></div>
+          <div class="hint">IPv4-Adresse oder DNS-Name, optional mit :Port (Standard 51820, UDP am Rand-Proxy).</div>
+          <div class="actions"><button class="primary" type="submit">Rand-Proxy anlegen</button></div><div class="msg"></div></form></div>`;
+      return;
+    }
+    const leitungen = D.leitungen.filter(l => l.standort === r.id);
+    const knopf = (art, text, cls = "small") => `<button class="${cls}" type="button" data-rand="${art}">${text}</button>`;
+    let kopplung;
+    if (r.proxy) {
+      const z = ZUSTAND;
+      kopplung = `<div>${tunnel(z)} <span class="mono">${esc(r.wg_ip || "")}</span></div>
+        <div class="muted">${z ? `Abruf ${z.abruf === "nie" ? "noch nie" : esc(z.zuletzt || "")}${z.abruf === "alt" ? " (zu alt)" : ""}` : r.zuletzt ? `Abruf ${esc(r.zuletzt)}` : "noch kein Abruf"}</div>
+        <div class="actions">${knopf("entkoppeln", "Entkoppeln", "small danger")}</div>`;
+    } else if (r.kopplung_bis && r.kopplung_bis * 1000 > Date.now()) {
+      kopplung = `<div class="muted">Code gültig bis ${uhrzeit(r.kopplung_bis)}</div>
+        ${KOPPLUNG ? `<div class="geraet"><input class="mono" readonly value="${esc(KOPPLUNG)}" style="flex:1;min-width:260px" onclick="this.select()">${knopf("kopieren", "Kopieren")}</div>
+          <div class="hint">Auf dem Rand-Proxy als root ausführen. Der Code gilt einmal. Dort muss UDP
+            ${esc(r.proxy_adresse.includes(":") ? r.proxy_adresse.split(":")[1] : "51820")} von der Zentrale aus erreichbar sein.</div>` : ""}
+        <div class="actions">${knopf("verwerfen", "Verwerfen")}</div>`;
+    } else {
+      kopplung = AGENT ? `<div class="actions">${knopf("koppeln", "Rand-Proxy koppeln", "primary")}</div>`
+        : '<div class="muted">Koppeln geht nur in der Installation (mit Dienste-Agent).</div>';
+    }
+    karte.innerHTML = `<h2>Rand-Proxy</h2><div class="body">${hinweis}
+      <form data-rand="speichern" autocomplete="off"><div class="row"><div><label>Name</label><input name="name" required maxlength="60" value="${esc(r.name)}"></div>
+        <div><label>Adresse des Rand-Proxys</label><input name="proxy_adresse" class="mono" required maxlength="259" value="${esc(r.proxy_adresse || "")}"></div></div>
+        <div class="actions"><button class="primary" type="submit">Speichern</button>${r.proxy || (r.kopplung_bis && r.kopplung_bis * 1000 > Date.now()) ? "" : knopf("loeschen", "Löschen", "small danger")}</div>
+        <div class="msg"></div></form>
+      <h3>Kopplung</h3>${kopplung}${meld}
+      <h3>Leitungen am Rand</h3>
+      ${leitungen.length ? `<ul>${leitungen.map(l => `<li>${esc(l.name)} <span class="muted mono">${esc(l.host)}</span>
+          ${l.mehrfach ? badge("neutral", "Mehrfachanmeldung") : ""}${l.ersatz ? badge("neutral", "Ersatz Zentrale") : ""}${l.reserve ? badge("neutral", "Reserve") : ""}</li>`).join("")}</ul>`
+        : '<div class="muted">Noch keine. Im Tab Anlage bei einer Leitung als Ort den Rand-Proxy wählen.</div>'}
+      <div class="hint">Leitungen am Rand meldet der Rand-Proxy beim Anbieter an, ohne T.38.</div></div>`;
+  }
+
+  karte.addEventListener("submit", async (e) => {
+    const f = e.target.closest("form[data-rand]");
+    if (!f) return;
+    e.preventDefault();
+    const r = rand(), btn = f.querySelector("button[type=submit]");
+    const b = { name: f.elements.name.value, proxy_adresse: f.elements.proxy_adresse.value.trim(), ...(r ? {} : { art: "rand", neu: true }) };
+    btn.disabled = true;
+    const j = await api(`/api/anlage/standort/${r ? r.id : "neu"}`, { method: "PUT", body: JSON.stringify(b) });
+    btn.disabled = false;
+    if (!j.ok) { showMsg(f.querySelector(".msg"), false, j.error || "Fehler"); return; }
+    MELDUNG = null;
+    await laden();
+    if (window.anlageLaden) window.anlageLaden();
+  });
+
+  karte.addEventListener("click", async (e) => {
+    const k = e.target.closest("button[data-rand]");
+    if (!k || k.type === "submit") return;
+    const r = rand(), art = k.dataset.rand, basis = `/api/anlage/standort/${r.id}`;
+    MELDUNG = null;
+    if (art === "kopieren") { k.textContent = await kopieren(KOPPLUNG) ? "Kopiert" : "Bitte markieren"; return; }
+    if (art === "verwerfen") { await api(basis + "/kopplung", { method: "DELETE" }); KOPPLUNG = null; return laden(); }
+    if (art === "entkoppeln") {
+      if (!confirm("Apps und Leitungen über den Rand-Proxy sind dann nicht erreichbar, bis er neu gekoppelt ist.")) return;
+      const j = await api(basis + "/proxy", { method: "DELETE" });
+      if (!j.ok) MELDUNG = { ok: false, text: j.error || "Fehler" };
+      return laden();
+    }
+    if (art === "loeschen") {
+      if (!confirm("Rand-Proxy löschen?")) return;
+      const j = await api(basis, { method: "DELETE" });
+      if (!j.ok) MELDUNG = { ok: false, text: j.error || "Fehler" };
+      await laden();
+      if (window.anlageLaden) window.anlageLaden();
+      return;
+    }
+    // koppeln: Einmalcode, bei ausgeschaltetem Tunnel erst nach Rückfrage (Agent schaltet STANDORTE ein)
+    k.disabled = true;
+    let j = await api(basis + "/kopplung", { method: "POST", body: "{}" });
+    if (!j.ok && j.bestaetigen) {
+      if (!confirm([].concat(j.bestaetigen).join("\n\n") + "\n\nTrotzdem fortfahren?")) { k.disabled = false; return; }
+      j = await api(basis + "/kopplung", { method: "POST", body: JSON.stringify({ bestaetigt: true }) });
+    }
+    if (!j.ok) {
+      MELDUNG = { ok: false, text: (j.error || "Fehler") + (j.auftrag ? " Der Tunnel wird eingeschaltet, danach noch einmal koppeln." : "") };
+      return laden();
+    }
+    KOPPLUNG = j.befehl;
+    if (j.auftrag) MELDUNG = { ok: true, text: "Der Tunnel wird eingeschaltet, Kamailio und rtpengine starten neu." };
+    await laden();
+  });
+
+  addEventListener("hashchange", () => { if (location.hash === "#rand") laden(); });
+  addEventListener("load", laden);     // umgebung.js ist erst danach da (Agent erkennen)
+  setInterval(() => { if (location.hash === "#rand" && !karte.querySelector("input:focus")) laden(); }, 30000);
+})();

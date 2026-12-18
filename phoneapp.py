@@ -45,6 +45,13 @@ RE_HOST = re.compile(r"^[A-Za-z0-9.\-:\[\]]{1,253}$")
 RE_REC_ID = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
 # Passwörter/Namen in der Flexisip-Passwortdatei (Grammatik "token" ohne Leerzeichen und ";")
 RE_PW_TOKEN = re.compile(r"^[A-Za-z0-9._!%*+~-]{1,64}$")
+
+
+def ha1(name: str, pw: str, realm: str) -> str | None:
+    """MD5-HA1 (Anmeldename:Realm:Kennwort) wie in flexisip-passwd; None, wenn Name oder Kennwort dort nicht erlaubt wären"""
+    if not (RE_PW_TOKEN.match(pw or "") and RE_PW_TOKEN.match(name or "")):
+        return None
+    return hashlib.md5(f"{name}:{realm}:{pw}".encode()).hexdigest()
 ENVS = ("auto", "sandbox", "production")
 DEVICE_PREFIX = "CSF"          # Geraetename der App am Router (wie cme_web.SOFTPHONE_PREFIX)
 # Mobilgeraete (iPhone/iPad) einer Rufnummer: EIN Pool "MOB<Nummer>", den cme-web (sharedline.py) mit Ziel
@@ -357,11 +364,10 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         lines = ["version:1"]
         for name, v in sorted(m.items()):
             num, pw = v.get("number", ""), v.get("password", "")
-            if num and RE_PW_TOKEN.match(pw) and RE_PW_TOKEN.match(name):
-                # Fertiger HA1 statt clrtxt: aus clrtxt rechnet Flexisip den Hash mit der Rufnummer (User des From),
-                # die App aber mit ihrem Anmeldenamen -> "Passwords did not match", 403
-                ha1 = hashlib.md5(f"{name}:{realm}:{pw}".encode()).hexdigest()
-                lines += [f"{num}@{d} md5:{ha1} ; {name}" for d in domains]
+            # Fertiger HA1 statt clrtxt: aus clrtxt rechnet Flexisip den Hash mit der Rufnummer (User des From),
+            # die App aber mit ihrem Anmeldenamen -> "Passwords did not match", 403
+            if num and (h := ha1(name, pw, realm)):
+                lines += [f"{num}@{d} md5:{h} ; {name}" for d in domains]
         try:
             _write(flexisip_passwd, "\n".join(lines) + "\n", 0o600)
         except OSError as e:

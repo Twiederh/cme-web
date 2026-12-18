@@ -49,7 +49,7 @@ def heute(sid):
 spalten = {r[1] for r in conn.execute("PRAGMA table_info(standort)")}
 check({"proxy", "wg_ip", "wg_pub", "token_hash", "gekoppelt", "zuletzt", "kopplung_hash", "kopplung_bis", "proxy_adresse"} <= spalten,
       "Spalten da")
-check(conn.execute("PRAGMA user_version").fetchone()[0] == 9, "DB-Version 9")
+check(conn.execute("PRAGMA user_version").fetchone()[0] == 10, "DB-Version 10")
 check(conn.execute("SELECT proxy_adresse FROM standort WHERE id = 1").fetchone()[0] is None, "ohne Adresse: NULL (Proxy verbindet)")
 check(conn.execute("SELECT proxy FROM standort WHERE id = 1").fetchone()[0] == 0, "Standort ohne Proxy")
 
@@ -593,6 +593,162 @@ check(conn.execute("SELECT wg_ip FROM standort WHERE id = ?", (s5,)).fetchone()[
 standort_proxy.entkoppeln(conn, s4)
 standort_proxy.entkoppeln(conn, s5)
 check(conn.execute("SELECT wg_ip, kopplung_pub FROM standort WHERE id = ?", (s5,)).fetchone()[:] == (None, None), "entkoppeln löscht die Reservierung")
+
+# ================================================================ Rand-Proxy (R1): Standortart rand, Abruf mit Rand-Block
+import hashlib, json as _json
+att.werte["STANDORTE"], att.aufrufe = "1", []
+uhr[0] = T1 + 1000
+t3 = standort_proxy.einrichten(conn, s3, schluessel(60))["token"]
+def abruf(tok):
+    return c.get("/client/v1/standort/daten", headers={"Authorization": f"Bearer {tok}"})
+vorher_s3, vorher_s2 = abruf(t3).get_data(), heute(s2)
+check(standort_proxy.rand_id(conn) is None, "ohne Rand: rand_id None")
+check(all(s["art"] == "standort" for s in c.get("/api/anlage").get_json()["standorte"]), "Standorte: art = standort")
+
+# test_rand_braucht_adresse
+r = c.put("/api/anlage/standort/neu", json={"name": "Rand", "art": "rand"})
+check(r.status_code == 400 and "Adresse des Proxys" in r.get_json()["error"], f"Rand ohne Adresse: 400 {r.get_json()}")
+r = c.put("/api/anlage/standort/neu", json={"name": "Rand", "art": "insel", "proxy_adresse": "rand.example.test"})
+check(r.status_code == 400 and "Art" in r.get_json()["error"], "unbekannte Art: 400")
+rid = put("standort", "neu", name="Rand", art="rand", proxy_adresse="rand.example.test")["id"]
+check(standort_proxy.rand_id(conn) == rid, "rand_id findet den Rand")
+ort = next(x for x in c.get("/api/anlage").get_json()["standorte"] if x["id"] == rid)
+check(ort["art"] == "rand" and ort["proxy_adresse"] == "rand.example.test", "Standortliste: art rand")
+# test_rand_hoechstens_einer
+r = c.put("/api/anlage/standort/neu", json={"name": "Rand 2", "art": "rand", "proxy_adresse": "rand2.example.test"})
+check(r.status_code == 400 and r.get_json()["error"] == "Es gibt schon einen Rand-Proxy.", f"zweiter Rand: 400 {r.get_json()}")
+r = c.put(f"/api/anlage/standort/{s3}", json={"name": "Laden", "art": "rand", "proxy_adresse": "x.example.test"})
+check(r.status_code == 400 and "Art" in r.get_json()["error"], "Art eines Standorts lässt sich nicht ändern")
+r = c.put(f"/api/anlage/standort/{rid}", json={"name": "Rand", "proxy_adresse": ""})
+check(r.status_code == 400 and "Adresse des Proxys" in r.get_json()["error"], "Adresse des Rands lässt sich nicht leeren")
+put("standort", str(rid), name="Rand am Netz")
+check(next(x for x in c.get("/api/anlage").get_json()["standorte"] if x["id"] == rid)["art"] == "rand", "Speichern ohne art behält rand")
+r = c.put("/api/anlage/anschluss/41", json={"neu": True, "name": "Rand", "standort": rid})
+check(r.status_code == 400 and "Rand-Proxy" in r.get_json()["error"], "keine Anschlüsse am Rand")
+
+# test_rand_ohne_standorte_bestaetigen: Kopplung wie „Zentrale verbindet“, STANDORTE aus → Rückfrage, dann Agent-Auftrag
+att.werte["STANDORTE"], att.aufrufe = "", []
+r = kopplung(rid)
+check(r.status_code == 409 and r.get_json()["bestaetigen"] == standort_proxy.STANDORTE_EIN
+      and not any(m == "PUT" for m, *_ in att.aufrufe), f"Rand, STANDORTE aus: Rückfrage {r.get_json()}")
+r = kopplung(rid, bestaetigt=True)
+j = r.get_json()
+check(r.status_code == 200 and ("PUT", "/umgebung", {"STANDORTE": "1"}) in att.aufrufe and j["auftrag"] == "a1",
+      f"Rand bestätigt: Agent bekommt STANDORTE=1 {att.aufrufe}")
+rip = conn.execute("SELECT wg_ip FROM standort WHERE id = ?", (rid,)).fetchone()[0]
+check(f"--rand {j['code']} --zentrale-verbindet {schluessel(42)}@{rip}" in j["befehl"] and "--standort" not in j["befehl"],
+      f"Befehl für den Rand: {j['befehl']}")
+att.werte["STANDORTE"] = "1"
+k = koppeln(j["code"], schluessel(61), ip=rip, https=False)
+check(k.status_code == 200 and k.get_json()["standort"] == rid, f"Rand gekoppelt durch den Tunnel {k.status_code}")
+trand = k.get_json()["token"]
+check(standort_proxy.kamailio_standorte(conn).endswith(f"R {rid}\n") and f"{rid} {rip}\n" in standort_proxy.kamailio_standorte(conn),
+      f"Datei standorte: Zeile R <id> {standort_proxy.kamailio_standorte(conn)!r}")
+
+# Leitungen am Rand, Eigenschaften
+PW2 = "Rand;Geheim-0815"
+lr = put("leitung", "neu", name="Easybell", art="provider", standort=rid, host="sip.easybell.test", benutzer="eb1",
+         kennwort=PW2, mehrfach=1)["id"]
+lt = put("leitung", "neu", name="Sipgate", art="provider", standort=rid, host="sip.sipgate.test", benutzer="sg1",
+         kennwort=PW2 + "x", ersatz=1, reserve=1)["id"]
+lz = {x["id"]: x for x in c.get("/api/anlage").get_json()["leitungen"]}
+check((lz[lr]["mehrfach"], lz[lr]["ersatz"], lz[lr]["reserve"]) == (1, 0, 0)
+      and (lz[lt]["mehrfach"], lz[lt]["ersatz"], lz[lt]["reserve"]) == (0, 1, 1), "Leitungseigenschaften gespeichert")
+r = c.put(f"/api/anlage/leitung/{lr}", json={"ersatz": 1})
+check(r.status_code == 400 and "Mehrfachanmeldung" in r.get_json()["error"], f"Ersatz Zentrale mit Mehrfachanmeldung: 400 {r.get_json()}")
+for feld in ("mehrfach", "ersatz", "reserve"):
+    r = c.put(f"/api/anlage/leitung/{lt}", json={feld: "ja"})
+    check(r.status_code == 400, f"{feld}: nur ja oder nein")
+check(f"L{lr} {rid}\nL{lt} {rid}\n" in standort_proxy.kamailio_standorte(conn), "standorte: Leitungen am Rand")
+put("anschluss", "35", neu=True, name="Rand-Test", standort=1)
+put("rufnummer", "+4961875555", neu=True, leitung=lr, ziel="21")
+put("rufnummer", "+4961876666", neu=True, leitung=lr, ziel="35")
+# test_notbetrieb_an_nur_anschluss
+put("gruppe", "60", neu=True, name="Alle", mitglieder=["21", "22"])
+r = c.put("/api/anlage/rufnummer/+4961877777", json={"neu": True, "leitung": lr, "ziel": "60", "notbetrieb_an": "60"})
+check(r.status_code == 400 and "Anschluss" in r.get_json()["error"], f"Im Notbetrieb an: Gruppe 400 {r.get_json()}")
+r = c.put("/api/anlage/rufnummer/+4961877777", json={"neu": True, "leitung": lr, "ziel": "60", "notbetrieb_an": "99"})
+check(r.status_code == 400, "Im Notbetrieb an: unbekannte Nummer 400")
+put("rufnummer", "+4961877777", neu=True, leitung=lr, ziel="60", notbetrieb_an="35")
+put("rufnummer", "+4961876666", leitung=lr, ziel="35")
+check(next(x for x in c.get("/api/anlage").get_json()["rufnummern"] if x["e164"] == "+4961877777")["notbetrieb_an"] == "35",
+      "notbetrieb_an gespeichert")
+put("rufnummer", "+4961877777", leitung=lr, ziel="60")
+check(next(x for x in c.get("/api/anlage").get_json()["rufnummern"] if x["e164"] == "+4961877777")["notbetrieb_an"] == "35",
+      "ohne Feld bleibt notbetrieb_an")
+put("anschluss", "35", name="Rand-Test", standort=1, abgehend="+4961876666")
+
+# Geräte, Push, Zertifikat
+G = "/api/phoneapp/mobiles"
+check(c.post(G, json={"name": "LABr1", "dn": "21"}).get_json()["ok"] and c.post(G, json={"name": "LABr2", "dn": "35"}).get_json()["ok"]
+      and c.post(G, json={"name": "LABtisch", "dn": "21", "art": "telefon"}).get_json()["ok"], "Geräte angelegt")
+mob = an.db.get("cme-phoneapp-mobile", {})
+mob["LABr1"].update(instanz="11111111-2222-3333-4444-555555555555", push_key=schluessel(70))
+mob["LABtisch"].update(instanz="99999999-2222-3333-4444-555555555555", push_key=schluessel(71))
+an.db.put("cme-phoneapp-mobile", mob)
+pws = [v["password"] for v in mob.values()]
+
+def rand_heute():
+    return standort_proxy.daten(rid, an.daten(klartext=True), db=an.db, datadir=dat)
+
+with contextlib.redirect_stdout(protokoll):
+    a = abruf(trand)
+check(a.status_code == 200 and "rand" in a.get_json(), f"Abruf des Rands mit Rand-Block {a.status_code}")
+rb = a.get_json()["rand"]
+roh = a.get_data(as_text=True)
+# test_rand_daten_ohne_klartext
+check(not any(p in roh for p in pws) and not any(p in _json.dumps(rand_heute()) for p in pws), "kein Gerätekennwort im Abruf")
+check(sorted(rb["ha1"], key=lambda x: x["geraet"]) == [
+          {"geraet": "LABr1", "nummer": "21", "ha1": hashlib.md5(f"LABr1:anlage.test:{mob['LABr1']['password']}".encode()).hexdigest()},
+          {"geraet": "LABr2", "nummer": "35", "ha1": hashlib.md5(f"LABr2:anlage.test:{mob['LABr2']['password']}".encode()).hexdigest()}],
+      f"HA1 nur der Apps, Realm SIP_DOMAIN {rb['ha1']}")
+# test_rand_daten_leitungen_nur_am_rand
+check(sorted(l["id"] for l in rb["leitungen"]) == sorted([lr, lt]), f"nur Leitungen am Rand {[l['id'] for l in rb['leitungen']]}")
+le = next(l for l in rb["leitungen"] if l["id"] == lr)
+check({k: le[k] for k in ("server", "port", "transport", "benutzer", "kennwort", "format", "gerufen", "mehrfach", "ersatz")}
+      == {"server": "sip.easybell.test", "port": 5060, "transport": "udp", "benutzer": "eb1", "kennwort": PW2, "format": "e164",
+          "gerufen": "to", "mehrfach": 1, "ersatz": 0} and sorted(le["nummern"]) == ["+4961875555", "+4961876666", "+4961877777"],
+      f"Leitung mit Zugang {le}")
+check(len(le["kuerzel"]) == 16 and le["kuerzel"] != next(l for l in rb["leitungen"] if l["id"] == lt)["kuerzel"]
+      and le["kuerzel"] == rand_heute()["rand"]["leitungen"][0]["kuerzel"], "Kürzel je Leitung, gleichbleibend")
+check(PW2 not in protokoll.getvalue(), "Kennwort der Leitung nicht im Protokoll")
+an_ = {x["nummer"]: x for x in rb["anschluesse"]}
+check(an_["21"]["apps"] == ["LABr1"] and an_["35"]["apps"] == ["LABr2"] and an_["35"]["abgehend"] == "+4961876666"
+      and an_["35"]["ausland"] == 0 and all("LABtisch" not in x["apps"] for x in rb["anschluesse"]), f"Anschlüsse {rb['anschluesse']}")
+ru = {x["nummer"]: x for x in rb["rufnummern"]}
+check(set(ru) == {"+4961875555", "+4961876666", "+4961877777"}
+      and ru["+4961877777"] == {"nummer": "+4961877777", "anschluss": None, "notbetrieb_an": "35"}
+      and ru["+4961875555"] == {"nummer": "+4961875555", "anschluss": "21", "notbetrieb_an": None}, f"Rufnummern nur am Rand {ru}")
+check(rb["geraete_schluessel"] == {"11111111-2222-3333-4444-555555555555": schluessel(70)}, "Push-Schlüssel nur der Apps")
+check(rb["push"] is None and rb["tls"] is None and rb["sip_gw_name"] == "anlage.test" and rb["sip_domain"] == "anlage.test"
+      and rb["domains"]["modus"] == "alle", f"ohne Push und Zertifikat {rb['push']} {rb['tls']}")
+os.environ["PUSH_ZENTRALE_URL"] = "https://push.example.test"
+an.db.put("push-zentrale", {"schluessel": "cpz1.0123abcd." + "A" * 43})
+check(rand_heute()["rand"]["push"] == {"zentrale_url": "https://push.example.test", "schluessel": "cpz1.0123abcd." + "A" * 43},
+      "Push über die Zentrale")
+(dat / "apns").mkdir(parents=True, exist_ok=True)
+(dat / "apns" / "AuthKey.p8").write_text("-----BEGIN PRIVATE KEY-----\nAPNS\n-----END PRIVATE KEY-----\n")
+(dat / "apns" / "apns.json").write_text('{"key_id": "KEY123", "team_id": "TEAM45", "env": "prod"}')
+check(rand_heute()["rand"]["push"] == {"apns_key": "-----BEGIN PRIVATE KEY-----\nAPNS\n-----END PRIVATE KEY-----\n",
+                                       "key_id": "KEY123", "team_id": "TEAM45", "env": "prod"}, "eigener APNs-Schlüssel geht vor")
+(dat / "tls").mkdir(parents=True, exist_ok=True)
+(dat / "tls" / "cert.pem").write_text("ZERT")
+(dat / "tls" / "key.pem").write_text("SCHL")
+check(rand_heute()["rand"]["tls"] == {"cert": "ZERT", "key": "SCHL"}, "Zertifikat im Abruf")
+os.environ.pop("PUSH_ZENTRALE_URL")
+
+# Oberfläche: eigener Tab, die Karte „Standorte“ blendet den Rand aus
+seite = c.get("/?anlage=1").get_data(as_text=True)
+check('id="tab-rand"' in seite and "/static/rand.js" in seite and c.get("/static/rand.js").status_code == 200, "Tab Rand-Proxy mit rand.js")
+check('s.art !== "rand"' in c.get("/static/anlage.js").get_data(as_text=True), "anlage.js: Karte Standorte ohne den Rand")
+# test_ohne_rand_unveraendert: Abruf eines normalen Standorts byteweise wie vorher, ohne Rand-Block
+check(abruf(t3).get_data() == vorher_s3 and heute(s2) == vorher_s2 and "rand" not in heute(s3), "normaler Standort unverändert")
+# hinweise: Leitung am Rand, Rand nicht gekoppelt
+standort_proxy.entkoppeln(conn, rid)
+check(any(h["stufe"] == "bad" and "Easybell" in h["text"] and "Rand-Proxy" in h["text"] for h in c.get("/api/anlage").get_json()["hinweise"]),
+      "Hinweis: Leitung am Rand, Rand nicht gekoppelt")
+check("R " not in standort_proxy.kamailio_standorte(conn), "entkoppelt: keine Zeile R")
+standort_proxy.entkoppeln(conn, s3)
 
 # --- ANLAGE=cme: keine Routen ---
 os.environ["ANLAGE"] = "cme"
