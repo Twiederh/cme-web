@@ -69,7 +69,9 @@ PY
   [ -f "$DBDIR/lokal_r" ] || printf 'key_name(str) key_type(int) value_type(int) key_value(str) expires(int,null)\n' > "$DBDIR/lokal_r"
   # Tabellen aus dem Abruf (0600 unter /run), im Datenordner nur Verweise
   python3 "$HILFE" tabellen "$RD" /run/kamailio /run/kamailio/uacdb "$OEFF" "$LOKAL" >/dev/null
-  for t in ha1 num ln lauth dom; do ln -sf "/run/kamailio/${t}_r" "$DBDIR/${t}_r"; done
+  for t in ha1 num ln lauth dom nb; do ln -sf "/run/kamailio/${t}_r" "$DBDIR/${t}_r"; done
+  # Notbetrieb: dispatcher prüft die Zentrale im Tunnel (Satz 1), wie am Standort
+  printf '1 sip:%s:5060;transport=tcp 0 0 socket=tcp:%s:5060\n' "$ZENTRALE" "$WG_IP" > /run/kamailio/dispatcher.list
   # Geheimnis für den Prüfwert cme-a (Teil der App bei einer Haarnadel): einmal erzeugt, bleibt über Neustarts. Kamailio
   # liest es aus geheim_r (nur unter /run, 0600; im Datenordner nur der Verweis), nie aus einer Befehlszeile
   # gültig: genau eine Zeile aus 32 Hexziffern (grep liest die Datei, das Geheimnis steht nie in einer Befehlszeile)

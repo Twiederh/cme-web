@@ -6,7 +6,7 @@
 #              Adressen; fail2ban (nftables, NET_ADMIN)
 #   rtpengine  Medien zwischen draußen (ext, RAND_OEFFENTLICH) und Tunnel (tunnel/<wg_ip>)
 #   traefik    :443 /client/v1/ und :80 /.well-known/acme-challenge/ → cme-web der Zentrale durch den Tunnel
-#   relay      Push (RELAY_ROLLE=rand; Logik folgt in Aufgabe 5, bis dahin wie örtlich, nur 127.0.0.1)
+#   relay      Push im Notbetrieb (RELAY_ROLLE=rand, nur 127.0.0.1; Zugang und Geräteschlüssel aus ./wg/rand/)
 # Die Kopplung (standort.json) und die Daten des Rands (HA1, Leitungen, Zertifikat; alles 0600) liegen im Ordner ./wg
 # (install.sh --rand legt ihn an). Keine Klartext-Kennwörter der Geräte auf dem Rand, nur HA1.
 # RAND_OEFFENTLICH in .env: öffentliche IPv4, wenn der Rechner hinter NAT steht; leer = Adresse der Standardroute.
@@ -91,20 +91,26 @@ services:
       com.centurylinklabs.watchtower.enable: "false"
 
   relay:
-    # TODO R1 Aufgabe 5: RELAY_ROLLE=rand (Weg der Pushes am Rand). Bis dahin läuft der Relay wie „örtlich“
-    # (nur zentral ist besonders) und bindet nur 127.0.0.1.
+    # Push im Notbetrieb (RELAY_ROLLE=rand, nur 127.0.0.1 für Kamailio): Zugang (push.json) und Geräteschlüssel
+    # (geraete.json) aus dem Abruf, nur lesend. Die Dateien gehören root (0600, Ordner 0700, schreibt wg): deshalb als
+    # root, aber ohne Capabilities (kein DAC_OVERRIDE: liest nur Dateien, die root gehören).
     image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-push-relay:${IMAGE_TAG:?IMAGE_TAG = Commit-SHA der Version}
     container_name: cme-rand-relay
     network_mode: host
     restart: unless-stopped
+    user: "0"
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
     environment:
       RELAY_ROLLE: rand
       RELAY_HTTP_HOST: 127.0.0.1
       RELAY_LOCALPUSH_HOST: 127.0.0.1
       RELAY_DATA_DIR: /data
+      RELAY_RAND_DIR: /data/wg/rand
       TZ: Europe/Berlin
     volumes:
       - relay:/data
+      - ./wg/rand:/data/wg/rand:ro
     labels:
       com.centurylinklabs.watchtower.enable: "false"
 

@@ -719,6 +719,19 @@ ru = {x["nummer"]: x for x in rb["rufnummern"]}
 check(set(ru) == {"+4961875555", "+4961876666", "+4961877777"}
       and ru["+4961877777"] == {"nummer": "+4961877777", "anschluss": None, "notbetrieb_an": "35"}
       and ru["+4961875555"] == {"nummer": "+4961875555", "anschluss": "21", "notbetrieb_an": None}, f"Rufnummern nur am Rand {ru}")
+# Notbetrieb am Rand: Notrufleitung nur, wenn sie am Rand liegt; Frist für „Ersatz Zentrale“; Vorwahl je Anschluss
+nb = rb["notbetrieb"]
+check(set(nb) == {"notruf_leitung", "ersatz_nach", "notrufe"} and nb["ersatz_nach"] == 300 and nb["notrufe"][:2] == ["110", "112"]
+      and (nb["notruf_leitung"] is None or nb["notruf_leitung"] in (lr, lt)), f"notbetrieb im Abruf {nb}")
+check(all("vorwahl" in x for x in rb["anschluesse"]), "Vorwahl je Anschluss")
+_alt = os.environ.get("RAND_ERSATZ_NACH")
+for wert, soll in (("20", 20), ("1", 5), ("x", 300), ("999999", 86400)):
+    os.environ["RAND_ERSATZ_NACH"] = wert
+    check(rand_heute()["rand"]["notbetrieb"]["ersatz_nach"] == soll, f"RAND_ERSATZ_NACH={wert} -> {soll}")
+if _alt is None:
+    os.environ.pop("RAND_ERSATZ_NACH")
+else:
+    os.environ["RAND_ERSATZ_NACH"] = _alt
 check(rb["geraete_schluessel"] == {"11111111-2222-3333-4444-555555555555": schluessel(70)}, "Push-Schlüssel nur der Apps")
 check(rb["push"] is None and rb["tls"] is None and rb["sip_gw_name"] == "anlage.test" and rb["sip_domain"] == "anlage.test"
       and rb["domains"]["modus"] == "alle", f"ohne Push und Zertifikat {rb['push']} {rb['tls']}")

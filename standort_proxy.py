@@ -431,8 +431,11 @@ def rand_block(ort: dict, d, db, datadir) -> dict:
         # Freigabe Ausland: die der Leitung, über die der Rand im Notbetrieb wählt (abgehend am Rand, sonst die erste)
         lid = ln_von.get(a["abgehend"]) if a["abgehend"] else None
         leitung = next((l for l in am_rand if l["id"] == lid), am_rand[0] if am_rand else None)
+        # vorwahl: Ortsnetz des Standorts des Anschlusses (Notbetrieb am Rand wählt Ortsnummern wie [e164])
+        vorwahl = next((str(o.get("vorwahl") or "") for o in d.standorte if o["id"] == a["standort"]), "")
         anschluesse.append({"nummer": a["nummer"], "abgehend": a["abgehend"],
-                            "ausland": int(leitung["ausland"]) if leitung else 0, "apps": nach_nummer.get(a["nummer"], [])})
+                            "ausland": int(leitung["ausland"]) if leitung else 0, "apps": nach_nummer.get(a["nummer"], []),
+                            "vorwahl": vorwahl})
     nummern = {a["nummer"] for a in d.anschluesse}
     rufnummern = [{"nummer": r["e164"], "anschluss": r["ziel"] if r["ziel"] in nummern else None,
                    "notbetrieb_an": r.get("notbetrieb_an")} for r in d.rufnummern if r["leitung"] in ids]
@@ -464,7 +467,21 @@ def rand_block(ort: dict, d, db, datadir) -> dict:
     return {"ha1": ha1, "leitungen": leitungen, "anschluesse": anschluesse, "rufnummern": rufnummern, "push": push,
             "geraete_schluessel": schluessel, "domains": domains if isinstance(domains, dict) and domains else {"modus": "alle", "liste": []},
             "sip_gw_name": os.environ.get("SIP_GW_NAME", "").strip(), "sip_domain": os.environ.get("SIP_DOMAIN", "").strip(),
-            "eigene_domains": eigene, "tls": tls}
+            "eigene_domains": eigene, "tls": tls,
+            # Notbetrieb am Rand: Notrufleitung des Rands (nur wenn am Rand), Abmelden der Leitungen „Ersatz Zentrale“
+            # nach so vielen Sekunden ohne Zentrale (RAND_ERSATZ_NACH, Standard 300)
+            "notbetrieb": {"notruf_leitung": ort.get("notruf_leitung") if ort.get("notruf_leitung") in ids else None,
+                           "ersatz_nach": _ersatz_nach(),
+                           # Notrufziele wie im Abschnitt notruf (110, 112; NOTRUF_TEST nur in der Testanlage)
+                           "notrufe": [*NOTRUFE, *([t] if (t := os.environ.get("NOTRUF_TEST", "").strip())
+                                                   and t not in NOTRUFE else [])]}}
+
+
+def _ersatz_nach() -> int:
+    try:
+        return max(5, min(int(os.environ.get("RAND_ERSATZ_NACH", "") or 300), 86400))
+    except ValueError:
+        return 300
 
 
 def peers_conf(conn, wg_netz: str, jetzt: float | None = None) -> str:

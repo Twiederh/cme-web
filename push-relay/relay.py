@@ -78,8 +78,11 @@ class Config:
     # Leer = <RELAY_DATA_DIR>/fcm/firebase-sa.json (cme-web legt die Datei dort ab, wie den APNs-Schlüssel)
     fcm_sa_path: str = os.getenv("FCM_SERVICE_ACCOUNT", "")
     fcm_project: str = os.getenv("FCM_PROJECT", "softphone-3f8d8")
-    # Rolle: "oertlich" (wie bisher, neben Kamailio) oder "zentral" (zentraler Push-Dienst, zentrale.py)
+    # Rolle: "oertlich" (wie bisher, neben Kamailio), "zentral" (zentraler Push-Dienst, zentrale.py) oder "rand"
+    # (Rand-Proxy R1, Pushes im Notbetrieb: Zugang und Geräteschlüssel aus rand_dir, siehe RandPush)
     rolle: str = os.getenv("RELAY_ROLLE", "") or "oertlich"
+    # Rolle rand: Dateien des Abrufs (push.json, geraete.json; nur lesen)
+    rand_dir: str = os.getenv("RELAY_RAND_DIR", "/data/wg/rand")
     # Zentraler Push-Dienst, an den der oertliche Relay ohne eigenen APNs-Schluessel weiterreicht
     zentrale_url: str = os.getenv("PUSH_ZENTRALE_URL", "")
     # Nur fuer Tests: APNs-Attrappe statt der Apple-Hosts (leer = Apple)
@@ -207,6 +210,95 @@ class KeyStore:
                 pass
         self._bump += 1
         log.info("Hochgeladener APNs-Schlüssel gelöscht")
+
+
+# ---------------------------------------------------------------------------
+# Rolle rand (Rand-Proxy R1): Zugang aus <rand_dir>/push.json, geschrieben vom Abruf (standort_abruf.py) aus dem Block
+# "rand" von cme-web: {"apns_key", "key_id", "team_id", "env"} (eigener APNs-Schlüssel der Anlage) oder
+# {"zentrale_url", "schluessel"} (zentraler Push-Dienst) oder null (kein Push). Nur lesen, neu bei geänderter mtime.
+# ---------------------------------------------------------------------------
+
+
+class RandPush:
+    def __init__(self, cfg: Config):
+        self.pfad = Path(cfg.rand_dir) / "push.json"
+        self._mtime: int | None = None
+        self._daten: dict = {}
+        self._gewarnt = False
+
+    def mtime(self) -> int:
+        try:
+            return self.pfad.stat().st_mtime_ns
+        except OSError:
+            return 0
+
+    def lesen(self) -> dict:
+        mt = self.mtime()
+        if mt != self._mtime:
+            self._mtime = mt
+            self._daten = {}
+            if mt:
+                try:
+                    roh = json.loads(self.pfad.read_text())
+                    self._daten = roh if isinstance(roh, dict) else {}
+                    self._gewarnt = False
+                except (OSError, ValueError) as e:
+                    if not self._gewarnt:
+                        log.warning("%s unlesbar: %s", self.pfad, type(e).__name__)
+                        self._gewarnt = True
+        return self._daten
+
+
+class RandKeyStore(KeyStore):
+    """APNs-Zugang aus push.json (nur lesen). Ungültige Werte gelten als „kein Zugang“."""
+
+    def __init__(self, cfg: Config, quelle: RandPush | None = None):
+        super().__init__(cfg)
+        self.quelle = quelle or RandPush(cfg)
+
+    @property
+    def version(self) -> tuple:
+        return (self.quelle.mtime(), self._bump)
+
+    def current(self) -> dict | None:
+        d = self.quelle.lesen()
+        pem, kid, tid = d.get("apns_key"), d.get("key_id"), d.get("team_id")
+        if not (isinstance(pem, str) and "BEGIN PRIVATE KEY" in pem and isinstance(kid, str) and ID_RE.match(kid)
+                and isinstance(tid, str) and ID_RE.match(tid)):
+            return None
+        env = d.get("env") if d.get("env") in ("auto", "sandbox", "production") else "auto"
+        return {"key_id": kid, "team_id": tid, "env": env, "pem": pem, "source": "rand", "uploaded": None}
+
+    @property
+    def source(self) -> str:
+        return "rand" if self.current() else "none"
+
+    def save(self, pem, key_id, team_id, env) -> None:
+        raise KeyError_("Am Rand kommt der Schlüssel aus dem Abruf")
+
+    def delete(self) -> None:
+        raise KeyError_("Am Rand kommt der Schlüssel aus dem Abruf")
+
+
+class RandZentrale(weiterleitung.Zentrale):
+    """Zentraler Push-Dienst mit Adresse und Schlüssel aus push.json (statt PUSH_ZENTRALE_URL und zentrale.json)."""
+
+    def __init__(self, cfg: Config, quelle: RandPush | None = None):
+        super().__init__("", Path(cfg.data_dir) / "zentrale")
+        self.quelle = quelle or RandPush(cfg)
+
+    def _laden(self) -> str:
+        d = self.quelle.lesen()
+        url, sl = d.get("zentrale_url"), d.get("schluessel")
+        if not (isinstance(url, str) and url.startswith(("https://", "http://")) and isinstance(sl, str) and sl.strip()):
+            self.url = ""
+            return ""
+        self.url = url.strip().rstrip("/")
+        return sl.strip()
+
+    @property
+    def aktiv(self) -> bool:
+        return bool(self._laden()) and bool(self.url)
 
 
 # ---------------------------------------------------------------------------
@@ -668,7 +760,10 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs, fcm: "FCMSender | None
     fcm = fcm or FCMSender(cfg)
     weiter = weiter or weiterleitung.Zentrale(cfg.zentrale_url, Path(cfg.data_dir) / "zentrale")
     laufend: set[asyncio.Task] = set()     # Weiterleitungen, die ein Abbruch des Aufrufers nicht stoppen darf
-    geraete = pushenc.GeraeteSchluessel(Path(cfg.data_dir) / "zentrale" / "geraete.json")
+    rand = cfg.rolle == "rand"
+    # Rolle rand: Geräteschlüssel aus dem Abruf; sonst schreibt sie cme-web ins gemeinsame Volume
+    geraete = pushenc.GeraeteSchluessel(Path(cfg.rand_dir) / "geraete.json" if rand
+                                        else Path(cfg.data_dir) / "zentrale" / "geraete.json")
 
     async def push(request: web.Request) -> web.Response:
         q = dict(request.query)
@@ -682,12 +777,20 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs, fcm: "FCMSender | None
             q["from-name"] = anrufername(hexa)
         # verschluesselt (App meldet cme-enc=1 und cme-web hat ihren Schluessel): Name und Nummer nicht ins Protokoll
         gkey = None
-        if q.get("enc", "") == "1" and not q.get("cancel", ""):
+        if (rand or q.get("enc", "") == "1") and not q.get("cancel", ""):
             gkey = geraete.fuer(pushenc.instanz_id(q.get("uid", "")))
+        if rand:
+            # Rand: Name und Nummer nur verschlüsselt (Pflicht, egal was Kamailio schickt). Ohne Schlüssel des Geräts
+            # (oder beim Abbruch) gehen sie gar nicht hinaus, auch nicht an Local Push oder FCM.
+            if not gkey:
+                for k in ("from-uri", "from-name", "display-name"):
+                    q.pop(k, None)
         log.info("push-request: %s", {k: (v[:16] + "…" if k == "token" and len(v) > 16 else v)
-                                      for k, v in q.items() if not (gkey and k in ("from-uri", "from-name"))})
+                                      for k, v in q.items() if not ((gkey or rand) and k in ("from-uri", "from-name"))})
 
         if q.get("pn-provider", "") == "fcm":
+            if rand:
+                q = {k: v for k, v in q.items() if k not in ("from-uri", "from-name")}
             return await fcm_push(q)
 
         token = voip_token(q.get("token", "") or q.get("pn-prid", ""))
@@ -708,8 +811,8 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs, fcm: "FCMSender | None
         hub.last_push = {"time": int(time.time()), "via": "",
                          "from": "" if gkey else call["display-name"] or call["from-uri"]}
 
-        # 1) Local Push (nur Anrufe; den Abbruch kennt die Extension nicht, er geht über APNs)
-        if not cancel and await hub.notify(token, call):
+        # 1) Local Push (nur Anrufe; den Abbruch kennt die Extension nicht, er geht über APNs). Am Rand nie (kein LAN).
+        if not cancel and not rand and await hub.notify(token, call):
             hub.last_push["via"] = "local-push"
             log.info("Anruf %s per Local Push zugestellt", call["call-id"][:12])
             return web.json_response({"delivered": "local-push"})
@@ -850,11 +953,37 @@ async def write_status(cfg: Config, hub: LocalPushHub, apns: APNs, every: float 
         await asyncio.sleep(every)
 
 
+def app_runner(cfg: Config, app: web.Application) -> web.AppRunner:
+    """Am Rand ohne Access-Log: die Anfrage-URL von Kamailio enthält Name und Nummer des Anrufers."""
+    if cfg.rolle == "rand":
+        return web.AppRunner(app, access_log=None)
+    return web.AppRunner(app)
+
+
+async def rand_dienst(cfg: Config) -> None:
+    """Rolle rand: nur der HTTP-Teil für Kamailio (127.0.0.1), kein Local Push, keine Outbox (keine cme-web am Rand)."""
+    quelle = RandPush(cfg)
+    apns = APNs(cfg, RandKeyStore(cfg, quelle))
+    weiter = RandZentrale(cfg, quelle)
+    hub = LocalPushHub(cfg)
+    if not apns.configured and not weiter.aktiv:
+        log.warning("Rand: kein Push-Zugang in %s – Apps werden im Notbetrieb nicht geweckt", quelle.pfad)
+    runner = app_runner(cfg, build_app(cfg, hub, apns, weiter=weiter))
+    await runner.setup()
+    await web.TCPSite(runner, cfg.http_host, cfg.http_port).start()
+    log.info("Rand: HTTP %s:%s (Push im Notbetrieb, Name und Nummer nur verschlüsselt)", cfg.http_host, cfg.http_port)
+    asyncio.create_task(write_status(cfg, hub, apns, weiter=weiter))
+    await asyncio.Event().wait()
+
+
 async def main():
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
     cfg = Config()
+    if cfg.rolle == "rand":
+        await rand_dienst(cfg)
+        return
     apns = APNs(cfg)
     if cfg.rolle == "zentral":
         if not apns.configured:

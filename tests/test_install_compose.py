@@ -304,6 +304,9 @@ check(rd["services"]["rtpengine"]["environment"]["RTPENGINE_ROLLE"] == "rand"
 check(rd["services"]["relay"]["environment"]["RELAY_ROLLE"] == "rand"
       and rd["services"]["relay"]["environment"]["RELAY_HTTP_HOST"] == "127.0.0.1"
       and rd["services"]["relay"]["environment"]["RELAY_LOCALPUSH_HOST"] == "127.0.0.1", "Rand relay: Rolle rand, nur 127.0.0.1")
+rl = rd["services"]["relay"]
+check(rl["environment"]["RELAY_RAND_DIR"] == "/data/wg/rand" and "./wg/rand:/data/wg/rand:ro" in rl["volumes"]
+      and rl.get("cap_drop") == ["ALL"] and not rl.get("cap_add"), "Rand relay: rand/ nur lesend, ohne Capabilities")
 tr = rd["services"]["traefik"]
 check(tr["image"] == "${TRAEFIK_IMAGE:-traefik:v3.3.5}" and tr["cap_drop"] == ["ALL"] and tr["cap_add"] == ["NET_BIND_SERVICE"]
       and "no-new-privileges:true" in tr["security_opt"], "Rand traefik: Image, nur NET_BIND_SERVICE, no-new-privileges")

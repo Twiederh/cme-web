@@ -59,7 +59,7 @@ def aufloesen(host):
 
 
 geaendert = rt.schreiben(rd, ziel, uac, OEFF, aufloesen)
-check(set(geaendert) == {"ha1", "num", "ln", "lauth", "dom", "uacreg"}, f"erstes Schreiben: alles neu ({geaendert})")
+check(set(geaendert) == {"ha1", "num", "ln", "lauth", "dom", "nb", "uacreg"}, f"erstes Schreiben: alles neu ({geaendert})")
 check(rt.schreiben(rd, ziel, uac, OEFF, aufloesen) == [], "unverändert: nichts neu geschrieben")
 for o in (ziel, uac):
     check(stat.S_IMODE(o.stat().st_mode) == 0o700, f"{o.name}: 0700")
@@ -206,7 +206,79 @@ for gesetzt in ({"WITH_TLS"}, set()):
           "Leitung: fremde Adresse 403 ohne F2B")
     # Tunnel nur von der Zentrale
     check(any('$si != "${ZENTRALE}"' in z or '$si != "10.99.0.1"' in z for z in q), "Tunnel nur von der Zentrale")
-    check(r.get("route[NOTBETRIEB]") and any('"503"' in z for z in r["route[NOTBETRIEB]"]), "NOTBETRIEB: Platzhalter mit 503")
+    # Notbetrieb (Aufgabe 5): Zentrale tot laut dispatcher -> Routen NB_*; Hooks an den Eingängen
+    check(not r.get("route[NOTBETRIEB]"), "Platzhalter NOTBETRIEB (503) weg")
+    check(any('if (!ds_is_active("1")) $var(nb) = 1;' in z for z in rr), "request_route: $var(nb) aus dem dispatcher")
+    for name, ziel in (("route[REGISTER_APP]", "route(NB_REGISTER);"), ("route[VON_APP]", "route(NB_APP);"),
+                       ("route[VON_LEITUNG]", "route(NB_REIN);")):
+        t = "\n".join(r[name])
+        check(f"if ($var(nb) == 1) {{\n{ziel}" in t, f"{name}: im Notbetrieb {ziel}")
+    t = "\n".join(r["route[REGISTER_APP]"])
+    check(t.index("www_authenticate") < t.index("route(NB_REGISTER);") < t.index("route(ZUR_ZENTRALE);"),
+          "REGISTER_APP: Notbetrieb erst nach dem Digest, vor der Zentrale")
+    t = "\n".join(r["route[VON_APP]"])
+    check(t.index("proxy_authenticate") < t.index("route(NB_APP);") < t.index("route(ZUR_ZENTRALE);"),
+          "VON_APP: Notbetrieb erst nach dem Digest")
+    t = "\n".join(r["route[VON_LEITUNG]"])
+    check(t.index("$sht(ln=>q:$si:$var(id))") < t.index("route(NB_REIN);"), "VON_LEITUNG: Notbetrieb erst nach der Adressprüfung")
+    t = "\n".join(r["route[VON_ADRESSE]"])
+    check('"480", "Zentrale nicht erreichbar"' in t, "VON_ADRESSE: im Notbetrieb 480")
+    nr = "\n".join(r["route[NB_REGISTER]"])
+    check("if ($var(ex) > 60) $var(ex) = 60;" in nr and 'save("location")' in nr and "$shtex(nbr=>$avp(lk)) = $var(ex);" in nr,
+          "NB_REGISTER: höchstens 60 s, Registrar am Rand")
+    check('ts_append("location"' in nr, "NB_REGISTER: wartender Anruf bekommt das Gerät")
+    na = "\n".join(r["route[NB_APP]"])
+    check(na.index("nz:$rU") < na.index("route(NB_NOTRUF);") < na.index("a:$rU") < na.index("route(NB_INTERN);")
+          < na.index("route(NB_RAUS);"), "NB_APP: Notruf vor intern vor hinaus")
+    check('"503", "Zentrale nicht erreichbar"' in na and 'is_present_hf("Replaces")' in na, "NB_APP: nur neue Anrufe")
+    ra = "\n".join(r["route[NB_RAUS]"])
+    check('$var(w) =~ "^11(5|6[0-9]{3}|8[0-9]{2,3})$"' in ra and 'if ($var(w) =~ "^118") $var(teuer) = 1;' in ra,
+          "NB_RAUS: Sondernummern unverändert, 118xx kostet")
+    check('if (!($var(e) =~ "^\\+49") || $var(e) =~ "^\\+49900") $var(teuer) = 1;' in ra,
+          "NB_RAUS: Ausland (^00 / ^+ ohne 49) und 0900 kosten")
+    check('$var(e) = "+" + $(var(w){s.substr,2,0});' in ra and '$var(e) = "+49" + $(var(w){s.substr,1,0});' in ra
+          and "av:$var(nr)" in ra, "NB_RAUS: 00 -> +, 0 -> +49, sonst Vorwahl")
+    check('$var(teuer) == 1 && $sht(nb=>au:$var(nr)) == $null' in ra and '"403", "Ausland nicht freigegeben"' in ra,
+          "NB_RAUS: teuer nur mit Freigabe")
+    check('"^\\+[1-9][0-9]{4,16}$"' in ra and '"^\\+490"' in ra, "NB_RAUS: E.164 geprüft wie [e164]")
+    check("al:$var(nr)" in ra and "as:$var(nr)" in ra and "lf:$var(lid)" in ra, "NB_RAUS: Leitung und Absender des Anschlusses")
+    nn = "\n".join(r["route[NB_NOTRUF]"])
+    check("$sht(nb=>nl)" in nn and "$var(abs) = $sht(nb=>ns);" in nn and "$var(wahl) = $rU;" in nn,
+          "NB_NOTRUF: Notrufleitung, Absender standard, Ziel unverändert")
+    nh = "\n".join(r["route[NB_HINAUS]"])
+    check("route(NACH_DRAUSSEN);" in nh and 't_on_failure("LEITUNG_AUTH");' in nh and "uac_replace_from(" in nh
+          and 'add_rr_param(";cme-nb=$var(nbw)");' in nh, "NB_HINAUS: Digest der Leitung, Absender, Prüfwert")
+    check("direction=ext direction=ext" in nh and "X-CME" not in nh, "NB_HINAUS: Medien draußen, keine X-CME-*")
+    ni = "\n".join(r["route[NB_REIN]"])
+    check(ni.index("rf:$var(id)") < ni.index("rz:$rU") < ni.index("rz:$tU") and '"480"' in ni,
+          "NB_REIN: Kontoname, R-URI, To; sonst 480")
+    nru = "\n".join(r["route[NB_RUF]"])
+    check('sht_iterator_start("nbi", "lokal")' in nru and "route(NB_PUSH);" in nru and 'lookup_to_dset("location"' in nru
+          and 'ts_store("$var(ruri)");' in nru and nru.index("t_newtran()") < nru.index("ts_store("),
+          "NB_RUF: gemerkte Geräte, Push, Registrar, tsilo")
+    check(nru.count("$du = $null;") >= 2, "NB_RUF: Warte-Zweig ohne $du")
+    np = "\n".join(r["route[NB_PUSH]"])
+    check("&enc=1" in np and "127.0.0.1:8092" in np and "pushed=>$var(pk)" in np, "NB_PUSH: immer enc=1, einmal je Anruf")
+    pa = "\n".join(r["route[NB_PUSH_ABBRUCH]"])
+    check("cancel=1" in pa and "cme-srtp" in pa and "$var(pc_keep)" in pa, "NB_PUSH_ABBRUCH: nur cme-srtp=1, ohne annehmendes Gerät")
+    nz = "\n".join(r["branch_route[NB_ZWEIG]"])
+    check("set_forward_no_connect();" in nz and "drop;" in nz and "RTP/SAVP" in nz, "NB_ZWEIG: bestehende Verbindung, nie zum Anrufer")
+    nd = "\n".join(r["route[NB_DIALOG]"])
+    check('"403", "Verbinden nicht erlaubt"' in nd and "route(NACH_DRAUSSEN);" in nd and 'rtpengine_delete();' in nd,
+          "NB_DIALOG: kein REFER, nur nach draußen, BYE gibt frei")
+    npw = "\n".join(r["route[NB_PRUEFWERT]"])
+    check(npw.index('$var(nbw) = "";') < npw.index("{s.md5}") and '":nb:"' in npw, "NB_PRUEFWERT: fail-closed, eigener Prüfwert")
+    wdn = "\n".join(r["route[WITHINDLG]"])
+    i_nb = wdn.index(";cme-nb=[0-9a-f]+")
+    check('$var(vonz) != 1 && is_present_hf("Route")' in wdn[max(0, i_nb - 120):i_nb]
+          and wdn.index("route(NB_PRUEFWERT);", i_nb) < wdn.index('$var(nbw) != "" && $var(nbr) == $var(nbw)', i_nb)
+          < wdn.index("route(NB_DIALOG);", i_nb) < wdn.index("loose_route()"),
+          "WITHINDLG: Notbetrieb-Dialog nur mit passendem Prüfwert, vor loose_route")
+    nt = "\n".join(r["route[NB_TAKT]"])
+    check('uac_reg_disable("l_uuid", "$var(lk)");' in nt and 'uac_reg_enable("l_uuid", "$var(lk)");' in nt
+          and "uac.reg_unregister" in nt and "$sht(nb=>en)" in nt and "$sht(nb=>ea:$var(lid))" in nt
+          and "$(sht(nb=>abruf){s.int}) > $sht(nbz=>zurueck)" in nt and "$sht(nbz=>zurueck)" in nt, "NB_TAKT: Ersatz-Leitung ab/an")
+    check(not re.search(r'xlog\([^)]*\$var\(lk\)', nt), "NB_TAKT: Kürzel nie im Protokoll")
     # Folgeanfragen von draußen (Prüfbericht Task 3): nur bekannte Dialoge (art) und nur mit der eigenen Route, vor
     # loose_route(); sonst 404 und F2B, ACK still verworfen. Fremde Identität auch im Dialog weg.
     wd = r["route[WITHINDLG]"]
@@ -329,6 +401,58 @@ for gesetzt in ({"WITH_TLS"}, set()):
     else:
         check(not any("tls:" in z for z in auswerten(VORLAGE, gesetzt) if z.startswith("listen=")), "ohne Zertifikat kein TLS")
 check(not re.search(r"^listen=udp:.*:5061", VORLAGE, re.M), "kein UDP für Apps")
+# Notbetrieb: dispatcher wie am Standort, Registrar höchstens 60 s, rtimer
+for z in ('modparam("dispatcher", "ds_ping_interval", 5)', 'modparam("dispatcher", "ds_probing_threshold", 2)',
+          'modparam("dispatcher", "ds_probing_mode", 1)', 'modparam("registrar", "max_expires", 60)',
+          'modparam("rtimer", "exec", "timer=nb;route=NB_TAKT")', 'modparam("tm", "fr_timer", 3000)'):
+    check(z in VORLAGE, f"Vorlage: {z}")
+check("printf '1 sip:%s:5060;transport=tcp 0 0 socket=tcp:%s:5060\\n' \"$ZENTRALE\" \"$WG_IP\"" in ep,
+      "entrypoint: dispatcher-Liste mit der Zentrale im Tunnel")
+check("for t in ha1 num ln lauth dom nb;" in ep, "entrypoint: Tabelle nb verlinkt")
+
+# Tabelle nb (rand_tabellen.notbetrieb)
+nbd = tmp / "nb"
+nbd.mkdir()
+(nbd / "leitungen.json").write_text(json.dumps([
+    {"id": 4, "kuerzel": K1, "server": "198.51.100.7", "port": 5060, "transport": "udp", "benutzer": "k4", "kennwort": PROVIDER_KW,
+     "format": "national", "gerufen": "to", "mehrfach": 0, "ersatz": 1, "ersatz_aktiv": True, "nummern": ["+496187990", "+496187991"],
+     "unbekannt": "egal"},
+    {"id": 5, "kuerzel": K2, "server": "198.51.100.8", "port": 5060, "transport": "udp", "benutzer": "k5", "kennwort": "x",
+     "format": "ohneplus", "gerufen": "fest", "mehrfach": 1, "ersatz": 1, "nummern": ["+4930555"]},
+]))
+(nbd / "anschluesse.json").write_text(json.dumps([
+    {"nummer": "21", "abgehend": "+4930555", "ausland": 1, "vorwahl": "6187"},
+    {"nummer": "22", "abgehend": "+4989111", "ausland": 0},
+    {"nummer": "23", "abgehend": None},
+    {"nummer": "x; drop", "abgehend": "+4930555"},
+]))
+(nbd / "rufnummern.json").write_text(json.dumps([
+    {"nummer": "+496187990", "anschluss": "21"}, {"nummer": "+496187991", "anschluss": None, "notbetrieb_an": "22"},
+    {"nummer": "+4930555", "anschluss": "23"}, {"nummer": "+4940999", "anschluss": "21"},
+]))
+(nbd / "notbetrieb.json").write_text(json.dumps({"notruf_leitung": 5, "ersatz_nach": 1, "notrufe": ["110", "112", "abc"],
+                                                 "neu": 1}))
+(tmp / "abruf.ok").write_text("")
+nbt = dict(rt.notbetrieb(nbd))
+check(nbt.get("a:21") == "1" and nbt.get("av:21") == "6187" and nbt.get("au:21") == "1" and "au:22" not in nbt,
+      f"nb: Anschlüsse, Vorwahl, Ausland ({nbt})")
+check(nbt.get("al:21") == "5" and nbt.get("as:21") == "4930555", "nb: abgehend über ihre Leitung im Format (ohneplus)")
+check(nbt.get("al:22") == "4" and nbt.get("as:22") == "06187990", "nb: Nummer nicht am Rand -> erste Leitung, deren Nummer")
+check("al:23" not in nbt and "a:23" in nbt, "nb: ohne abgehend nur Notruf")
+check(not any("drop" in k for k in nbt), "nb: kaputte Anschlussnummer fällt heraus")
+check(nbt.get("ers:4") == K1 and nbt.get("ea:4") == "1" and "ers:5" not in nbt, "nb: Ersatz nur ohne mehrfach")
+check(nbt.get("nl") == "5" and nbt.get("ns") == "4930555", "nb: Notrufleitung und standard im Format")
+check(nbt.get("nz:110") == "1" and nbt.get("nz:112") == "1" and "nz:abc" not in nbt, "nb: Notrufziele")
+check(nbt.get("rz:+496187990") == "21" and nbt.get("rz:06187990") == "21" and nbt.get("rz:00496187990") == "21"
+      and nbt.get("rz:496187990") == "21", "nb: gerufene Nummer in allen Schreibweisen")
+check(nbt.get("rz:+496187991") == "22", "nb: „Im Notbetrieb an“")
+check("rz:+4940999" not in nbt, "nb: nur Nummern der Leitungen am Rand")
+check(nbt.get("rf:5") == "23", "nb: Nur der Kontoname -> einzige Nummer der Leitung")
+check(nbt.get("en") == "5", "nb: Ersatz-Frist mindestens 5 s")
+check(nbt.get("abruf", "").isdigit(), "nb: Zeit des letzten Abrufs")
+check(PROVIDER_KW not in json.dumps(nbt), "nb: kein Kennwort")
+(nbd / "leitungen.json").write_text("[]")
+check(rt.notbetrieb(nbd) == [], "nb: ohne Leitung am Rand leer (alles 480/503)")
 ep = (ROOT / "kamailio" / "entrypoint.sh").read_text()
 check("ra_ok ||" in ep and "exit 1" in ep[ep.index("ra_ok ||"):ep.index("ra_ok ||") + 200]
       and "grep -c ''" in ep and "grep -qxE '[0-9a-f]{32}'" in ep, "entrypoint: ohne gültiges Geheimnis für cme-a kein Start")

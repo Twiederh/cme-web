@@ -7,7 +7,7 @@
 # Aufbau:
 #   Apps (TLS 5061), Anbieter (UDP/TCP 5060), Gegenstellen (Adressen)  -->  Rand  --TCP ${WG_IP} -> ${ZENTRALE}:5060-->  Zentrale
 #
-# - Kein Registrar. Kennwörter der Geräte gibt es am Rand nicht, nur HA1 (htable ha1/num aus rand/ha1). Der Rand prüft
+# - Kein Registrar (außer im Notbetrieb). Kennwörter der Geräte gibt es am Rand nicht, nur HA1 (htable ha1/num aus rand/ha1). Der Rand prüft
 #   den Digest der Apps selbst und gibt die Anfrage ohne Zugangsdaten an die Zentrale weiter (X-CME-Rand: app,
 #   X-CME-Rand-Geraet: <Gerät>, X-CME-Quelle: <ip>:<port>); Anmeldungen mit Path (received = Adresse der App), Anfragen der
 #   Zentrale an eine App kommen mit dieser Route und gehen über die TLS-Verbindung der App hinaus.
@@ -23,7 +23,15 @@
 #   cme-srtp=1), Wahl je Call-ID in htable srtp. Zum Tunnel immer RTP/AVP.
 # - Aus dem Tunnel nur von der Zentrale (${ZENTRALE}), sonst 403. fail2ban wie an der Zentrale (route F2B), nie für den
 #   Tunnel, private Netze und Adressen der Anbieter.
-# - Notbetrieb folgt in Aufgabe 5 (route NOTBETRIEB, hier nur 503).
+# - Notbetrieb: dispatcher prüft die Zentrale alle 5 s mit OPTIONS durch den Tunnel (Satz 1, Liste von entrypoint.sh),
+#   tot nach 2 Fehlschlägen, gesund nach der ersten Antwort; $var(nb) = 1 solange tot. Dann (routes NB_*):
+#   Anmeldung der Apps hier mit höchstens 60 s (NB_REGISTER, Digest wie immer), Anrufe der Apps an Anschlüsse
+#   (NB_INTERN), hinaus über die Leitung des Anschlusses (NB_RAUS; Ausland, 0900, 118xx nur mit Freigabe, keine
+#   Minutengrenzen), Notruf über die Notrufleitung (NB_NOTRUF, Absender standard), Anrufe der Anbieter an die Apps des
+#   Anschlusses bzw. „Im Notbetrieb an“ mit Push über den Relay am Rand (NB_REIN, Name nur verschlüsselt). Daten aus
+#   htable nb (rand_tabellen.py). Gespräche des Notbetriebs tragen cme-nb im Record-Route und laufen am Rand zu Ende,
+#   auch wenn die Zentrale zurück ist. Leitungen „Ersatz Zentrale“ ohne „mehrfach“ meldet der Rand nach
+#   RAND_ERSATZ_NACH ohne Zentrale ab (route NB_TAKT) und erst nach einem Abruf mit ersatz_aktiv = nein wieder an.
 
 ####### Global ##########
 debug=${LOG_LEVEL}
@@ -81,6 +89,13 @@ loadmodule "auth.so"
 loadmodule "nathelper.so"
 loadmodule "pike.so"
 loadmodule "sdpops.so"
+loadmodule "dispatcher.so"
+loadmodule "usrloc.so"
+loadmodule "registrar.so"
+loadmodule "tsilo.so"
+loadmodule "http_client.so"
+loadmodule "rtimer.so"
+loadmodule "jsonrpcs.so"
 #!ifdef WITH_TLS
 loadmodule "tls.so"
 modparam("tls", "config", "/run/kamailio/tls.cfg")
@@ -88,7 +103,9 @@ modparam("tls", "config", "/run/kamailio/tls.cfg")
 
 modparam("ctl", "binrpc", "unix:/run/kamailio/kamailio_ctl")
 
-modparam("tm", "fr_timer", 10000)
+# 3 s ohne vorläufige Antwort (wie am Standort): gilt auch für die OPTIONS des dispatcher an die Zentrale, mit 10 s
+# dauerte das Erkennen des Notbetriebs bis 20 s statt 10-12 s
+modparam("tm", "fr_timer", 3000)
 # Klingeln bis 180 s: die Zentrale (bzw. Asterisk) beendet früher
 modparam("tm", "fr_inv_timer", 180000)
 modparam("rr", "enable_full_lr", 1)
@@ -113,6 +130,35 @@ modparam("uac", "auth_username_avp", "$avp(la_u)")
 modparam("uac", "auth_password_avp", "$avp(la_p)")
 modparam("uac", "auth_realm_avp", "$avp(la_r)")
 
+# Notbetrieb: Zentrale per OPTIONS prüfen (wie der Standort-Proxy)
+modparam("dispatcher", "list_file", "/run/kamailio/dispatcher.list")
+modparam("dispatcher", "ds_ping_method", "OPTIONS")
+modparam("dispatcher", "ds_ping_from", "sip:rand@${WG_IP}")
+modparam("dispatcher", "ds_ping_interval", 5)
+modparam("dispatcher", "ds_probing_mode", 1)
+modparam("dispatcher", "ds_probing_threshold", 2)
+modparam("dispatcher", "ds_inactive_threshold", 1)
+
+# Registrar nur im Notbetrieb (NB_REGISTER): im Speicher, höchstens 60 s, Schlüssel nur die Nummer
+modparam("usrloc", "db_mode", 0)
+modparam("usrloc", "use_domain", 0)
+modparam("registrar", "max_expires", 60)
+modparam("registrar", "min_expires", 10)
+modparam("registrar", "default_expires", 60)
+modparam("registrar", "gruu_enabled", 0)
+modparam("registrar", "received_avp", "$avp(rcv)")
+modparam("nathelper", "received_avp", "$avp(rcv)")
+# per Push geweckte App meldet sich an: Anruf an sie anhängen (ts_append)
+modparam("tsilo", "use_domain", 0)
+modparam("http_client", "connection_timeout", 2)
+
+# Takt des Notbetriebs (Leitungen „Ersatz Zentrale“ ab- und anmelden)
+modparam("rtimer", "timer", "name=nb;interval=5;mode=1;")
+modparam("rtimer", "exec", "timer=nb;route=NB_TAKT")
+# uac.reg_unregister aus der Konfiguration (jsonrpc_exec); FIFO nur unter /run/kamailio (0700)
+modparam("jsonrpcs", "transport", 2)
+modparam("jsonrpcs", "fifo_name", "/run/kamailio/kamailio_rpc.fifo")
+
 modparam("db_text", "db_mode", 1)
 modparam("htable", "db_url", "text://${DBDIR}")
 # Gültigkeit mitschreiben: nach einem Neustart laufen die Einträge weiter ab statt neu
@@ -123,9 +169,23 @@ modparam("htable", "htable", "num=>size=8;dbtable=num_r;")
 modparam("htable", "htable", "ln=>size=4;dbtable=ln_r;")
 modparam("htable", "htable", "lauth=>size=4;dbtable=lauth_r;")
 modparam("htable", "htable", "dom=>size=4;dbtable=dom_r;")
+# Notbetrieb (rand_tabellen.py: Anschlüsse, Leitung hinaus und Absender, Notruf, gerufene Nummern, Ersatz Zentrale)
+modparam("htable", "htable", "nb=>size=8;dbtable=nb_r;")
+# Zustand des Notbetriebs: tot = seit wann ohne Zentrale, zurueck = seit wann wieder da, ab:<Leitung> = abgemeldet
+modparam("htable", "htable", "nbz=>size=4;")
+# Push im Notbetrieb: einmal je Anruf und Token; nbp: geweckte Apps je Call-ID (Abbruch-Push), nbvon: Anrufer (klingelt
+# nicht selbst)
+modparam("htable", "htable", "pushed=>size=8;autoexpire=300;")
+modparam("htable", "htable", "nbp=>size=8;autoexpire=300;")
+modparam("htable", "htable", "nbvon=>size=8;autoexpire=300;")
+# Gespräche des Notbetriebs je Call-ID (route NB_DIALOG): t: From-Tag des Anrufers, a:/b: SRTP beim Anrufer/Gerufenen,
+# l: Leitung, ls: Seite der Leitung (a = Anrufer, b = Gerufener)
+modparam("htable", "htable", "nbd=>size=8;autoexpire=86400;")
+# im Notbetrieb angemeldete Geräte: <Gerät> -> Quelle (ip:port), Gültigkeit wie gewährt (höchstens 60 s)
+modparam("htable", "htable", "nbr=>size=8;")
 # Geheimnis für den Prüfwert cme-a (Schlüssel ra): entrypoint.sh schreibt es aus dem Datenordner nach /run/kamailio/geheim_r
 modparam("htable", "htable", "geheim=>size=1;dbtable=geheim_r;")
-# Angenommene Anmeldungen der Apps (für den Notbetrieb, Aufgabe 5): <Gerät> -> "<Contact>|<Nummer>|<ip:port>",
+# Angenommene Anmeldungen der Apps (für den Push im Notbetrieb): <Gerät> -> "<Contact>|<Nummer>|<ip:port>|<Instanz>",
 # Gültigkeit wie von der Zentrale gewährt; entrypoint.sh legt sie alle 20 s und beim Beenden ab
 modparam("htable", "htable", "lokal=>size=8;autoexpire=604800;dbtable=lokal_r;dbmode=1;")
 # Je Call-ID: art = app | leitung | adresse | ziel (Gegenstelle einer Wahl der Zentrale), q:<ci> = Quelle draußen.
@@ -143,6 +203,9 @@ modparam("htable", "htable", "ban=>size=8;autoexpire=600;")
 ####### Routing ##########
 request_route {
 	route(QUELLE);
+	# Notbetrieb: Zentrale nicht erreichbar (dispatcher)
+	$var(nb) = 0;
+	if (!ds_is_active("1")) $var(nb) = 1;
 	if (!mf_process_maxfwd_header("10")) {
 		sl_send_reply("483", "Too Many Hops");
 		exit;
@@ -159,6 +222,7 @@ request_route {
 	route(WITHINDLG);
 	if (is_method("CANCEL")) {
 		if (t_check_trans()) {
+			if ($sht(nbp=>$ci) != $null) route(NB_PUSH_ABBRUCH);
 			t_relay();
 		}
 		exit;
@@ -309,6 +373,15 @@ route[BEIN] {
 
 route[WITHINDLG] {
 	if (!has_totag()) return;
+	# Gespräch des Notbetriebs (Record-Route mit cme-nb): läuft am Rand zu Ende, auch wenn die Zentrale zurück ist. Nur
+	# mit dem Prüfwert dieser Call-ID; eine gefälschte Route geht den normalen Weg (und scheitert dort).
+	if ($var(vonz) != 1 && is_present_hf("Route") && $(hdr(Route)[*]{s.tolower}) =~ ";cme-nb=[0-9a-f]+") {
+		$var(nbr) = $(hdr(Route)[*]{s.tolower}{re.subst,/^.*;cme-nb=([0-9a-f]+).*$/\1/});
+		route(NB_PRUEFWERT);
+		if ($var(nbw) != "" && $var(nbr) == $var(nbw)) {
+			route(NB_DIALOG);
+		}
+	}
 	if ($var(vonz) != 1) {
 		# Teil nach draußen eines zurückgekehrten Anrufs (route BEIN): an der eigenen Record-Route erkannt
 		if ($(route_uri{uri.param,cme-z}) == "1") setflag(4);
@@ -514,6 +587,28 @@ route[REGISTER_APP] {
 	}
 	$avp(lk) = $(au{s.tolower});
 	consume_credentials();
+	# RFC 5626 (baresip sipnat=outbound, reg-id): libre überwacht die Verbindung nur mit "Require: outbound"
+	$avp(ob) = 0;
+	if ($ct =~ ";reg-id=" && is_present_hf("Supported") && $hdr(Supported) =~ "outbound") {
+		$avp(ob) = 1;
+	}
+	# für die lokale Ablage im onreply (Push im Notbetrieb): Contact, Nummer, Quelle, Instanz (Schlüssel für enc)
+	$avp(li) = "";
+	if ($ct =~ "\+sip\.instance=") {
+		$avp(li) = $(ct{re.subst,/^.*\+sip\.instance="?<?([^">;,]*)>?"?.*$/\1/});
+		if (!($avp(li) =~ "^urn:uuid:[0-9A-Fa-f-]{36}$")) $avp(li) = "";
+	}
+	$avp(lq) = $si + ":" + $sp;
+	$avp(ln) = $tU;
+	if ($ct == "*") {
+		$avp(lc) = "*";
+	} else if ($ct != $null) {
+		route(CONTACT_URI);
+		$avp(lc) = $var(curi);
+	}
+	if ($var(nb) == 1) {
+		route(NB_REGISTER);
+	}
 	remove_hf("Path");
 	remove_hf("Route");
 	append_hf("Supported: path\r\n");
@@ -523,20 +618,6 @@ route[REGISTER_APP] {
 	if (!add_path_received()) {
 		sl_send_reply("500", "Path nicht gesetzt");
 		exit;
-	}
-	# RFC 5626 (baresip sipnat=outbound, reg-id): libre überwacht die Verbindung nur mit "Require: outbound"
-	$avp(ob) = 0;
-	if ($ct =~ ";reg-id=" && is_present_hf("Supported") && $hdr(Supported) =~ "outbound") {
-		$avp(ob) = 1;
-	}
-	# für die lokale Ablage im onreply (Notbetrieb): Contact, Nummer, Quelle
-	$avp(lq) = $si + ":" + $sp;
-	$avp(ln) = $tU;
-	if ($ct == "*") {
-		$avp(lc) = "*";
-	} else if ($ct != $null) {
-		route(CONTACT_URI);
-		$avp(lc) = $var(curi);
 	}
 	t_on_reply("REGISTER");
 	if (!t_relay()) {
@@ -579,6 +660,9 @@ route[VON_APP] {
 	remove_hf("Route");
 	if (nat_uac_test("18")) {
 		set_contact_alias();
+	}
+	if ($var(nb) == 1) {
+		route(NB_APP);
 	}
 	append_hf("X-CME-Rand: app\r\nX-CME-Rand-Geraet: $var(g)\r\nX-CME-Quelle: $si:$sp\r\n");
 	if (is_method("INVITE|SUBSCRIBE|REFER")) {
@@ -629,6 +713,9 @@ route[VON_LEITUNG] {
 	}
 	remove_hf("Route");
 	remove_hf("P-Preferred-Identity");
+	if ($var(nb) == 1) {
+		route(NB_REIN);
+	}
 	# Benutzer der R-URI wie auf dem direkten Weg (gerufen=ruri: Asterisk nimmt ihn als Extension). Dort meldet Asterisk
 	# sich mit dem Kontonamen an (contact_user = Kontoname escaped, waehlplan.py) und der Anbieter ruft sip:<Konto>@…,
 	# hier ruft er das Kürzel des Rands: dafür derselbe escapte Kontoname (lauth r:, rand_tabellen.py; fehlt er, weil
@@ -686,6 +773,12 @@ route[VON_ADRESSE] {
 	}
 	if (!has_body("application/sdp")) {
 		sl_send_reply("488", "Not Acceptable Here");
+		exit;
+	}
+	# Adressen kennt nur die Zentrale
+	if ($var(nb) == 1) {
+		xlog("L_INFO", "Notbetrieb: Anruf an $ru von $si abgelehnt\n");
+		sl_send_reply("480", "Zentrale nicht erreichbar");
 		exit;
 	}
 	if ($sht(art=>$ci) != $null && ($sht(art=>$ci) != "adresse" || $sht(artq=>$ci) != $si)) {
@@ -1018,7 +1111,7 @@ onreply_route[REGISTER] {
 		$sht(lokal=>$avp(lk)) = $null;
 		return;
 	}
-	$sht(lokal=>$avp(lk)) = $avp(lc) + "|" + $avp(ln) + "|" + $avp(lq);
+	$sht(lokal=>$avp(lk)) = $avp(lc) + "|" + $avp(ln) + "|" + $avp(lq) + "|" + $avp(li);
 	$shtex(lokal=>$avp(lk)) = $(var(le){s.int});
 }
 
@@ -1115,15 +1208,589 @@ route[ZWEIG_ENDE] {
 		rtpengine_delete("$var(rz)");
 	}
 	route(RUF_WEG);
+	if ($sht(nbp=>$ci) != $null) route(NB_PUSH_ABBRUCH);
 	# Niemand angenommen (negative Schlussantwort): Dialog gibt es nicht
 	$sht(art=>$var(k)) = $null;
 	$sht(artq=>$var(k)) = $null;
 }
 
-# ---------------- Notbetrieb (Aufgabe 5) ----------------
-# Zentrale nicht erreichbar: folgt (Anmeldungen aus htable lokal, interne Anrufe, Leitungen ohne „mehrfach“). Bis dahin
-# nicht aufgerufen; als Haken für Aufgabe 5.
-route[NOTBETRIEB] {
-	sl_send_reply("503", "Zentrale nicht erreichbar");
+
+# ================================================================ Notbetrieb
+# Zentrale nicht erreichbar ($var(nb) = 1, dispatcher). Daten aus htable nb (rand_tabellen.py), Anmeldungen der Apps aus
+# lokal (Contact|Nummer|Quelle|Instanz, gemerkt bei jeder 200 der Zentrale) und dem Registrar (nur Anmeldungen im
+# Notbetrieb, höchstens 60 s). Gespräche des Notbetriebs: Record-Route mit cme-nb (Prüfwert), Medien draußen zu draußen,
+# SRTP nur zu Apps, die es können (Merker in nbd).
+# Prüfwert cme-nb ($var(nbw)) aus Call-ID und Geheimnis des Rands; ohne Geheimnis "" (dann kein Gespräch im Notbetrieb)
+route[NB_PRUEFWERT] {
+	$var(nbw) = "";
+	if ($sht(geheim=>ra) == $null) return;
+	if (!($sht(geheim=>ra) =~ "^[0-9a-f]{32}$")) return;
+	$var(nbx) = $sht(geheim=>ra) + ":nb:" + $ci;
+	$var(nbw) = $(var(nbx){s.md5}{s.substr,0,16});
+}
+
+# Anmeldung einer App im Notbetrieb (Digest schon geprüft, $avp(lk/lc/lq/li/ob) gesetzt): Registrar am Rand, höchstens
+# 60 s; abgemeldet ("Nicht stören"): auch aus lokal (kein Push mehr). Ein Anruf, der auf das Gerät wartet (Push), bekommt
+# es als neuen Zweig (ts_append).
+route[NB_REGISTER] {
+	$var(ex) = 60;
+	if (is_present_hf("Expires")) {
+		$var(ex) = $(hdr(Expires){s.trim}{s.int});
+	}
+	$var(cl) = $(ct{s.tolower});
+	if ($var(cl) =~ ";expires=[0-9]+") {
+		$var(ex) = $(var(cl){re.subst,/^.*;expires=([0-9]+).*$/\1/}{s.int});
+	}
+	if ($var(ex) > 60) $var(ex) = 60;
+	if ($avp(ob) == 1 && $var(ex) > 0 && $ct != "*") {
+		append_to_reply("Require: outbound\r\nFlow-Timer: 30\r\n");
+	}
+	fix_nated_register();
+	if (!save("location")) {
+		xlog("L_WARN", "Notbetrieb: Anmeldung von $avp(lk) nicht gespeichert\n");
+		sl_reply_error();
+		exit;
+	}
+	if ($ct == "*" || $var(ex) == 0) {
+		$sht(lokal=>$avp(lk)) = $null;
+		$sht(nbr=>$avp(lk)) = $null;
+		xlog("L_INFO", "Notbetrieb: $avp(lk) ($tU) abgemeldet\n");
+		exit;
+	}
+	if ($ct == $null) exit;
+	$sht(nbr=>$avp(lk)) = $avp(lq);
+	$shtex(nbr=>$avp(lk)) = $var(ex);
+	# lokal nur ergänzen (ein vorhandener Eintrag behält die Gültigkeit von der Zentrale, die Pushes brauchen ihn)
+	if ($sht(lokal=>$avp(lk)) == $null && $avp(lc) != $null && $avp(lc) != "*") {
+		$sht(lokal=>$avp(lk)) = $avp(lc) + "|" + $avp(ln) + "|" + $avp(lq) + "|" + $avp(li);
+		$shtex(lokal=>$avp(lk)) = 3600;
+	}
+	xlog("L_INFO", "Notbetrieb: $avp(lk) ($tU) angemeldet für $var(ex) s\n");
+	$var(tsa) = ts_append("location", "sip:$tU@${REALM}");
 	exit;
+}
+
+# Neue Anfrage einer App im Notbetrieb (Digest geprüft, $var(g) = Gerät): nur Anrufe; Notruf, Anschluss am Rand oder hinaus
+route[NB_APP] {
+	if (is_method("OPTIONS")) {
+		sl_send_reply("200", "OK");
+		exit;
+	}
+	if (!is_method("INVITE") || is_present_hf("Replaces")) {
+		sl_send_reply("503", "Zentrale nicht erreichbar");
+		exit;
+	}
+	if (!has_body("application/sdp")) {
+		sl_send_reply("488", "Not Acceptable Here");
+		exit;
+	}
+	route(NB_PRUEFWERT);
+	if ($var(nbw) == "") {
+		xlog("L_ERR", "Notbetrieb: Geheimnis fehlt, Anruf abgelehnt\n");
+		sl_send_reply("500", "Notbetrieb nicht möglich");
+		exit;
+	}
+	if ($rU == $null || $rU == "") {
+		sl_send_reply("404", "Not Found");
+		exit;
+	}
+	$var(nr) = $fU;
+	$sht(nbd=>t:$ci) = $ft;
+	if (search_body("m=audio [0-9]+ RTP/SAVP")) {
+		$sht(nbd=>a:$ci) = 1;
+	}
+	if ($sht(nb=>nz:$rU) != $null) {
+		route(NB_NOTRUF);
+	}
+	# andere Domain als die eigenen: Adressen kennt nur die Zentrale
+	$var(rdk) = "@d=" + $(rd{s.tolower}{re.subst,/\.$//});
+	if ($sht(dom=>$var(rdk)) == $null && $(rd{s.tolower}) != "${REALM}") {
+		xlog("L_INFO", "Notbetrieb: Anruf an eine Adresse abgelehnt\n");
+		sl_send_reply("480", "Zentrale nicht erreichbar");
+		exit;
+	}
+	if ($sht(nb=>a:$rU) != $null) {
+		route(NB_INTERN);
+	}
+	route(NB_RAUS);
+}
+
+# Anruf an einen Anschluss am Rand: alle Apps der Nummer (nicht das anrufende Gerät)
+route[NB_INTERN] {
+	$var(ziel) = $rU;
+	$sht(nbvon=>$ci) = $si + ":" + $sp;
+	$var(ohne) = $var(g);
+	add_rr_param(";cme-nb=$var(nbw)");
+	record_route();
+	xlog("L_INFO", "Notbetrieb: Anruf von $fU an $var(ziel)\n");
+	route(NB_RUF);
+}
+
+# Anruf hinaus: Leitung des Anschlusses (nb al:/as:), Wahl wie die Kontexte e164 und format von Asterisk
+route[NB_RAUS] {
+	if ($sht(nb=>al:$var(nr)) == $null || $sht(nb=>as:$var(nr)) == $null) {
+		xlog("L_INFO", "Notbetrieb: $var(nr) hat keine Leitung am Rand\n");
+		sl_send_reply("403", "Keine Leitung im Notbetrieb");
+		exit;
+	}
+	$var(lid) = $sht(nb=>al:$var(nr));
+	$var(w) = $rU;
+	if (!($var(w) =~ "^\+?[0-9]+$")) {
+		sl_send_reply("404", "Nummer ungültig");
+		exit;
+	}
+	$var(teuer) = 0;
+	if ($var(w) =~ "^11(5|6[0-9]{3}|8[0-9]{2,3})$") {
+		# Sondernummern unverändert; 118xx kostet
+		$var(wahl) = $var(w);
+		if ($var(w) =~ "^118") $var(teuer) = 1;
+	} else {
+		if ($var(w) =~ "^\+") {
+			$var(e) = $var(w);
+		} else if ($var(w) =~ "^00") {
+			$var(e) = "+" + $(var(w){s.substr,2,0});
+		} else if ($var(w) =~ "^0") {
+			$var(e) = "+49" + $(var(w){s.substr,1,0});
+		} else if ($sht(nb=>av:$var(nr)) != $null) {
+			$var(e) = "+49" + $sht(nb=>av:$var(nr)) + $var(w);
+		} else {
+			sl_send_reply("404", "Nummer ungültig");
+			exit;
+		}
+		if (!($var(e) =~ "^\+[1-9][0-9]{4,16}$") || $var(e) =~ "^\+490") {
+			sl_send_reply("404", "Nummer ungültig");
+			exit;
+		}
+		# Ausland (nicht +49) und 0900 nur mit Freigabe (POSIX kennt kein (?!49): als zweite Prüfung)
+		if (!($var(e) =~ "^\+49") || $var(e) =~ "^\+49900") $var(teuer) = 1;
+		$var(f) = $sht(nb=>lf:$var(lid));
+		if ($var(f) == "ohneplus") {
+			$var(wahl) = $(var(e){s.substr,1,0});
+		} else if ($var(f) == "national") {
+			if ($var(e) =~ "^\+49") {
+				$var(wahl) = "0" + $(var(e){s.substr,3,0});
+			} else {
+				$var(wahl) = "00" + $(var(e){s.substr,1,0});
+			}
+		} else {
+			$var(wahl) = $var(e);
+		}
+	}
+	if ($var(teuer) == 1 && $sht(nb=>au:$var(nr)) == $null) {
+		xlog("L_INFO", "Notbetrieb: $var(nr) darf nicht ins Ausland/0900/118xx\n");
+		sl_send_reply("403", "Ausland nicht freigegeben");
+		exit;
+	}
+	$var(abs) = $sht(nb=>as:$var(nr));
+	route(NB_HINAUS);
+}
+
+# Notruf (nb nz:): über die Notrufleitung (nl, sonst erste am Rand), Absender standard (ns), Ziel unverändert
+route[NB_NOTRUF] {
+	if ($sht(nb=>nl) == $null || $sht(nb=>ns) == $null) {
+		xlog("L_ERR", "Notbetrieb: Notruf $rU von $fU ohne Leitung am Rand\n");
+		sl_send_reply("503", "Keine Notrufleitung");
+		exit;
+	}
+	$var(lid) = $sht(nb=>nl);
+	$var(wahl) = $rU;
+	$var(abs) = $sht(nb=>ns);
+	xlog("L_WARN", "Notbetrieb: Notruf $rU von $fU über Leitung $var(lid)\n");
+	route(NB_HINAUS);
+}
+
+# Hinaus über Leitung $var(lid) an $var(wahl) mit Absender $var(abs); Digest wie ZU_LEITUNG (failure_route LEITUNG_AUTH)
+route[NB_HINAUS] {
+	if ($sht(lauth=>z:$var(lid)) == $null) {
+		sl_send_reply("503", "Leitung unbekannt");
+		exit;
+	}
+	$ru = "sip:" + $var(wahl) + "@" + $sht(lauth=>z:$var(lid));
+	$du = $null;
+	route(NACH_DRAUSSEN);
+	if ($var(draussen) == 0) {
+		sl_send_reply("503", "Leitung nicht erreichbar");
+		exit;
+	}
+	$var(lh) = $(sht(lauth=>z:$var(lid)){s.select,0,:});
+	add_rr_param(";cme-nb=$var(nbw)");
+	record_route();
+	uac_replace_from("sip:$var(abs)@$var(lh)");
+	$sht(nbd=>l:$ci) = $var(lid);
+	$sht(nbd=>ls:$ci) = "b";
+	$avp(ln) = $var(lid);
+	route(FIX_PT);
+	rtpengine_offer("RTP/AVP replace-origin replace-session-connection ICE=remove direction=ext direction=ext");
+	$sht(ruf=>m:$ci) = 1;
+	route(RUF_OFFEN);
+	t_on_failure("LEITUNG_AUTH");
+	t_on_reply("NB_ANTWORT");
+	xlog("L_INFO", "Notbetrieb: Anruf von $fU über Leitung $var(lid)\n");
+	if (!t_relay()) {
+		route(RUF_ZURUECK);
+		sl_reply_error();
+	}
+	exit;
+}
+
+# Anruf eines Anbieters im Notbetrieb ($var(id) = Leitung): gerufene Nummer -> Anschluss (oder „Im Notbetrieb an“)
+route[NB_REIN] {
+	if (!is_method("INVITE")) {
+		sl_send_reply("480", "Zentrale nicht erreichbar");
+		exit;
+	}
+	$var(ziel) = "";
+	if ($sht(nb=>rf:$var(id)) != $null) {
+		$var(ziel) = $sht(nb=>rf:$var(id));
+	} else if ($rU != $null && $sht(nb=>rz:$rU) != $null) {
+		$var(ziel) = $sht(nb=>rz:$rU);
+	} else if ($tU != $null && $sht(nb=>rz:$tU) != $null) {
+		$var(ziel) = $sht(nb=>rz:$tU);
+	}
+	if ($var(ziel) == "") {
+		xlog("L_INFO", "Notbetrieb: Anruf über Leitung $var(id) ohne Ziel\n");
+		sl_send_reply("480", "Temporarily Unavailable");
+		exit;
+	}
+	if (!has_body("application/sdp")) {
+		sl_send_reply("488", "Not Acceptable Here");
+		exit;
+	}
+	route(NB_PRUEFWERT);
+	if ($var(nbw) == "") {
+		xlog("L_ERR", "Notbetrieb: Geheimnis fehlt, Anruf abgelehnt\n");
+		sl_send_reply("500", "Notbetrieb nicht möglich");
+		exit;
+	}
+	if (nat_uac_test("18")) {
+		set_contact_alias();
+	}
+	$sht(nbd=>t:$ci) = $ft;
+	$sht(nbd=>l:$ci) = $var(id);
+	$sht(nbd=>ls:$ci) = "a";
+	$var(ohne) = "";
+	add_rr_param(";cme-nb=$var(nbw)");
+	record_route();
+	xlog("L_INFO", "Notbetrieb: Anruf über Leitung $var(id) an $var(ziel)\n");
+	route(NB_RUF);
+}
+
+# Klingeln bei allen Apps der Nummer $var(ziel) (außer Gerät $var(ohne)): gemerkte Verbindungen (lokal), Anmeldungen
+# im Notbetrieb (Registrar) und Push an iOS (kommen per ts_append dazu). Warte-Zweig an einen Port ohne Empfänger hält
+# den Anruf bis zu 30 s offen, bis eine geweckte App sich anmeldet.
+route[NB_RUF] {
+	$var(video) = "0";
+	if (search_body("m=video [1-9]")) $var(video) = "1";
+	$var(fn) = $fn;
+	if ($var(fn) == $null) $var(fn) = "";
+	$var(ruri) = "sip:" + $var(ziel) + "@${REALM}";
+	$var(erste) = "";
+	$var(gepusht) = "";
+	# Schlüssel sammeln, Gültigkeit erst danach prüfen ($sht beachtet sie, der Iterator nicht)
+	sht_iterator_start("nbi", "lokal");
+	while (sht_iterator_next("nbi")) {
+		if ($(shtitval(nbi){s.select,1,|}) == $var(ziel) && $shtitkey(nbi) != $var(ohne)) {
+			$avp(nb_k) = $shtitkey(nbi);
+		}
+	}
+	sht_iterator_end("nbi");
+	$var(i) = 0;
+	while ($(avp(nb_k)[$var(i)]) != $null) {
+		$var(dk) = $(avp(nb_k)[$var(i)]);
+		$var(i) = $var(i) + 1;
+		if ($sht(lokal=>$var(dk)) != $null) {
+			$var(v) = $sht(lokal=>$var(dk));
+			$var(cu) = $(var(v){s.select,0,|});
+			if ($(var(cu){uri.param,pn-prid}) != "") {
+				route(NB_PUSH);
+			}
+			# im Notbetrieb angemeldet: kommt aus dem Registrar (lookup_to_dset)
+			if ($sht(nbr=>$var(dk)) == $null) {
+				$var(q) = $(var(v){s.select,2,|});
+				if ($var(erste) == "") {
+					$var(erste) = $var(cu);
+					$ru = $var(cu);
+					$du = "sip:" + $var(q) + ";transport=tls";
+				} else {
+					$var(sru) = $ru;
+					$var(sdu) = $du;
+					$ru = $var(cu);
+					$du = "sip:" + $var(q) + ";transport=tls";
+					append_branch();
+					$ru = $var(sru);
+					$du = $var(sdu);
+				}
+			}
+		}
+	}
+	$avp(nb_k) = $null;
+	if ($var(gepusht) != "") {
+		$sht(nbp=>$ci) = $var(gepusht);
+	}
+	# Warte-Zweig nur mit Push: an einen Port ohne Empfänger, endet nach fr_timer (30 s) mit 408
+	if ($var(erste) != "") {
+		if ($var(gepusht) != "") {
+			# append_branch übernimmt $du: Ziel des Warte-Zweigs ist seine URI
+			$var(sru) = $ru;
+			$var(sdu) = $du;
+			$ru = "sip:wait@${LOKAL}:9;transport=udp";
+			$du = $null;
+			append_branch();
+			$ru = $var(sru);
+			$du = $var(sdu);
+		}
+		lookup_to_dset("location", "$var(ruri)");
+	} else if ($var(gepusht) != "") {
+		$ru = "sip:wait@${LOKAL}:9;transport=udp";
+		$du = $null;
+		lookup_to_dset("location", "$var(ruri)");
+	} else {
+		# nur Anmeldungen im Notbetrieb
+		$ru = $var(ruri);
+		$du = $null;
+		if (!lookup("location")) {
+			xlog("L_INFO", "Notbetrieb: keine App für $var(ziel)\n");
+			sl_send_reply("480", "Temporarily Unavailable");
+			exit;
+		}
+	}
+	# tsilo braucht die Transaktion schon vor t_relay
+	if (!t_newtran()) {
+		sl_reply_error();
+		exit;
+	}
+	ts_store("$var(ruri)");
+	route(FIX_PT);
+	setflag(2);
+	$sht(ruf=>m:$ci) = 1;
+	route(RUF_OFFEN);
+	t_set_fr(60000, 30000);
+	t_on_branch("NB_ZWEIG");
+	t_on_reply("NB_ANTWORT");
+	if (!t_relay()) {
+		route(RUF_ZURUECK);
+		t_reply("500", "Server Error");
+	}
+	exit;
+}
+
+# Push an das Gerät $var(dk) (lokal $var(v), Contact $var(cu)), einmal je Anruf. Name und Nummer verschlüsselt der Relay
+# am Rand nur mit Schlüssel des Geräts, sonst lässt er sie weg.
+route[NB_PUSH] {
+	$var(prid) = $(var(cu){uri.param,pn-prid});
+	$var(pk) = $ci + "|" + $var(prid);
+	if ($sht(pushed=>$var(pk)) != $null) return;
+	$sht(pushed=>$var(pk)) = 1;
+	$var(inst) = $(var(v){s.select,3,|});
+	if ($var(inst) == $null) $var(inst) = "";
+	$var(url) = "http://127.0.0.1:8092/push?pn-prid=" + $(var(prid){s.escape.param})
+		+ "&app-id=" + $(var(cu){uri.param,pn-param})
+		+ "&pn-provider=" + $(var(cu){uri.param,pn-provider})
+		+ "&call-id=" + $(ci{s.escape.param})
+		+ "&from-uri=" + $(fu{s.escape.param})
+		+ "&from-name-hex=" + $(var(fn){s.encode.hexa})
+		+ "&uid=" + $(var(inst){s.escape.param})
+		+ "&video=" + $var(video) + "&enc=1";
+	$var(rc) = http_client_query("$var(url)", "$var(res)");
+	xlog("L_INFO", "Notbetrieb: Push an $var(dk): HTTP $var(rc)\n");
+	if ($var(gepusht) == "") {
+		$var(gepusht) = $var(dk);
+	} else {
+		$var(gepusht) = $var(gepusht) + "," + $var(dk);
+	}
+}
+
+# Abbruch-Push an die geweckten Apps eines Anrufs (nbp), außer der Quelle $var(pc_keep) (hat angenommen); nur Apps mit
+# cme-srtp=1 (ältere zeigten ihn als neuen Anruf). Danach vergessen.
+route[NB_PUSH_ABBRUCH] {
+	$var(lst) = $sht(nbp=>$ci);
+	$sht(nbp=>$ci) = $null;
+	if ($var(lst) == $null || $var(lst) == "") return;
+	if ($var(pc_keep) == $null) $var(pc_keep) = "";
+	$var(n) = $(var(lst){s.count,,});
+	$var(j) = 0;
+	while ($var(j) <= $var(n)) {
+		$var(dk) = $(var(lst){s.select,$var(j),,});
+		$var(j) = $var(j) + 1;
+		$var(go) = 0;
+		if ($sht(lokal=>$var(dk)) != $null) {
+			$var(v) = $sht(lokal=>$var(dk));
+			$var(cu) = $(var(v){s.select,0,|});
+			$var(go) = 1;
+			if ($var(pc_keep) != "" && ($(var(v){s.select,2,|}) == $var(pc_keep) || $sht(nbr=>$var(dk)) == $var(pc_keep))) {
+				$var(go) = 0;
+			}
+			if ($(var(cu){uri.param,cme-srtp}) != "1") $var(go) = 0;
+		}
+		if ($var(go) == 1) {
+			$var(inst) = $(var(v){s.select,3,|});
+			if ($var(inst) == $null) $var(inst) = "";
+			$var(url) = "http://127.0.0.1:8092/push?cancel=1&pn-prid=" + $(var(cu){uri.param,pn-prid}{s.escape.param})
+				+ "&app-id=" + $(var(cu){uri.param,pn-param})
+				+ "&pn-provider=" + $(var(cu){uri.param,pn-provider})
+				+ "&call-id=" + $(ci{s.escape.param})
+				+ "&uid=" + $(var(inst){s.escape.param});
+			$var(rc) = http_client_query("$var(url)", "$var(res)");
+			xlog("L_INFO", "Notbetrieb: Abbruch-Push an $var(dk): HTTP $var(rc)\n");
+		}
+	}
+	$var(pc_keep) = "";
+}
+
+# Zweig an eine App: nur über eine bestehende TLS-Verbindung, nie das anrufende Gerät, SRTP für Apps, die es können
+branch_route[NB_ZWEIG] {
+	if ($ru =~ "^sip:wait@") return;
+	$var(za) = $du;
+	if ($var(za) == $null || $var(za) == "") $var(za) = $ru;
+	if ($sht(nbvon=>$ci) != $null && $(var(za){uri.host}) + ":" + $(var(za){uri.port}) == $sht(nbvon=>$ci)) {
+		drop;
+	}
+	set_forward_no_connect();
+	if ($ru =~ "pn-provider=|cme-srtp=1") {
+		setbflag(1);
+		rtpengine_offer("RTP/SAVP replace-origin replace-session-connection ICE=remove via-branch=1 direction=ext direction=ext");
+	} else {
+		rtpengine_offer("RTP/AVP replace-origin replace-session-connection ICE=remove via-branch=1 direction=ext direction=ext");
+	}
+}
+
+# Antworten im Notbetrieb: keine X-CME-* hinaus, Medien beantworten, Annahme merken (Abbruch-Push an die übrigen)
+onreply_route[NB_ANTWORT] {
+	route(X_CME_WEG);
+	if (nat_uac_test("18")) {
+		set_contact_alias();
+	}
+	if (is_method("INVITE") && $rs =~ "^2") {
+		if ($sht(ruf=>a:$ci) == $null || $sht(ruf=>a:$ci) == 0) {
+			$sht(ruf=>a:$ci) = 1;
+			if (isbflagset(1)) $sht(nbd=>b:$ci) = 1;
+			if ($sht(nbp=>$ci) != $null) {
+				$var(pc_keep) = $si + ":" + $sp;
+				route(NB_PUSH_ABBRUCH);
+			}
+		}
+	}
+	if (has_body("application/sdp")) {
+		route(FIX_PT);
+		if (isflagset(2) && is_method("INVITE")) {
+			rtpengine_answer("replace-origin replace-session-connection ICE=remove via-branch=1");
+		} else {
+			rtpengine_manage("replace-origin replace-session-connection ICE=remove");
+		}
+	}
+}
+
+# Folgeanfrage in einem Gespräch des Notbetriebs (Prüfwert stimmt): am Rand zu Ende führen
+route[NB_DIALOG] {
+	if (!loose_route()) {
+		if (is_method("ACK")) {
+			if (t_check_trans()) {
+				t_relay();
+			}
+			exit;
+		}
+		sl_send_reply("404", "Not here");
+		exit;
+	}
+	if (is_method("REFER")) {
+		sl_send_reply("403", "Verbinden nicht erlaubt");
+		exit;
+	}
+	handle_ruri_alias();
+	route(NACH_DRAUSSEN);
+	if ($var(draussen) == 0) {
+		sl_send_reply("403", "Ziel nicht erlaubt");
+		exit;
+	}
+	# Seite des Ziels: Anfrage vom Anrufer -> Gerufener (b), sonst Anrufer (a)
+	$var(seite) = "a";
+	if ($ft == $sht(nbd=>t:$ci)) $var(seite) = "b";
+	$var(proto) = "RTP/AVP";
+	if ($sht(nbd=>ls:$ci) == $var(seite)) {
+		$avp(ln) = $sht(nbd=>l:$ci);
+		t_on_failure("LEITUNG_AUTH");
+	} else {
+		set_forward_no_connect();
+		if ($sht(nbd=>$var(seite):$ci) == 1) $var(proto) = "RTP/SAVP";
+	}
+	if (is_method("BYE")) {
+		rtpengine_delete();
+		route(RUF_WEG);
+	} else if (has_body("application/sdp")) {
+		route(FIX_PT);
+		if (is_method("ACK")) {
+			rtpengine_manage("replace-origin replace-session-connection ICE=remove");
+		} else {
+			rtpengine_manage("$var(proto) replace-origin replace-session-connection ICE=remove direction=ext direction=ext");
+		}
+	}
+	t_on_reply("NB_ANTWORT");
+	if (!t_relay()) {
+		sl_reply_error();
+	}
+	exit;
+}
+
+# Takt (rtimer, alle 5 s): Beginn und Ende des Notbetriebs; Leitungen „Ersatz Zentrale“ ohne „mehrfach“ (nb ers:) nach
+# RAND_ERSATZ_NACH (nb en) ohne Zentrale oder bei ersatz_aktiv (nb ea:) abmelden (sonst wären sie zweimal angemeldet),
+# wieder an erst mit Zentrale und einem Abruf danach (nb abruf), der ersatz_aktiv = nein meldet.
+route[NB_TAKT] {
+	if (!ds_is_active("1")) {
+		if ($sht(nbz=>tot) == $null) {
+			$sht(nbz=>tot) = $Ts;
+			$sht(nbz=>zurueck) = $null;
+			xlog("L_WARN", "Notbetrieb: Zentrale nicht erreichbar\n");
+		}
+	} else if ($sht(nbz=>tot) != $null) {
+		$sht(nbz=>tot) = $null;
+		$sht(nbz=>zurueck) = $Ts;
+		xlog("L_WARN", "Notbetrieb beendet: Zentrale wieder erreichbar\n");
+	}
+	$var(en) = 300;
+	if ($sht(nb=>en) != $null) $var(en) = $(sht(nb=>en){s.int});
+	sht_iterator_start("nbt", "nb");
+	while (sht_iterator_next("nbt")) {
+		if ($(shtitkey(nbt){s.substr,0,4}) == "ers:") {
+			$avp(nb_l) = $(shtitkey(nbt){s.substr,4,0});
+		}
+	}
+	sht_iterator_end("nbt");
+	$var(i) = 0;
+	while ($(avp(nb_l)[$var(i)]) != $null) {
+		$var(lid) = $(avp(nb_l)[$var(i)]);
+		$var(i) = $var(i) + 1;
+		$var(lk) = "";
+		if ($sht(nb=>ers:$var(lid)) != $null) $var(lk) = $sht(nb=>ers:$var(lid));
+		# Leitung inzwischen ohne Ersatz (lk leer): nichts tun
+		if ($var(lk) != "") {
+			$var(aus) = 0;
+			if ($sht(nb=>ea:$var(lid)) != $null) $var(aus) = 1;
+			if ($sht(nbz=>tot) != $null && $Ts - $sht(nbz=>tot) >= $var(en)) $var(aus) = 1;
+			if ($var(aus) == 1) {
+				if ($sht(nbz=>ab:$var(lid)) == $null) {
+					$sht(nbz=>ab:$var(lid)) = 1;
+					$var(j) = '{"jsonrpc":"2.0","method":"uac.reg_unregister","params":["l_uuid","' + $var(lk) + '"],"id":1}';
+					jsonrpc_exec("$var(j)");
+					uac_reg_disable("l_uuid", "$var(lk)");
+					xlog("L_WARN", "Notbetrieb: Leitung $var(lid) abgemeldet (Ersatz Zentrale)\n");
+				} else {
+					# uac.reg_reload (neue Daten) schaltet die Anmeldung wieder ein
+					uac_reg_status("$var(lk)");
+					if ($rc != -2) {
+						$var(j) = '{"jsonrpc":"2.0","method":"uac.reg_unregister","params":["l_uuid","' + $var(lk) + '"],"id":1}';
+						jsonrpc_exec("$var(j)");
+						uac_reg_disable("l_uuid", "$var(lk)");
+					}
+				}
+			} else if ($sht(nbz=>ab:$var(lid)) != $null && $sht(nbz=>tot) == $null) {
+				if ($sht(nbz=>zurueck) == $null || $(sht(nb=>abruf){s.int}) > $sht(nbz=>zurueck)) {
+					$sht(nbz=>ab:$var(lid)) = $null;
+					uac_reg_enable("l_uuid", "$var(lk)");
+					uac_reg_refresh("$var(lk)");
+					xlog("L_WARN", "Notbetrieb: Leitung $var(lid) wieder angemeldet\n");
+				}
+			}
+		}
+	}
+	$avp(nb_l) = $null;
 }

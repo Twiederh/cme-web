@@ -151,6 +151,9 @@ def rand_schreiben(rand: dict, kopplung: dict) -> None:
                              ("rufnummern.json", "rufnummern"), ("push.json", "push"),
                              ("geraete.json", "geraete_schluessel"), ("domains.json", "domains")):
         _wenn_anders(rd / name, _json(rand.get(schluessel, {} if schluessel == "geraete_schluessel" else None)))
+    # Notbetrieb (Notrufleitung, RAND_ERSATZ_NACH); ältere Zentrale ohne das Feld: {} (Standardwerte am Rand)
+    nb = rand.get("notbetrieb")
+    _wenn_anders(rd / "notbetrieb.json", _json(nb if isinstance(nb, dict) else {}))
     # Namen für Kamailio am Rand: Gateway-Name, Realm des Digest, eigene Domains für Adressanrufe von draußen
     _wenn_anders(rd / "name.json", _json({k: rand.get(k) or ("" if k != "eigene_domains" else [])
                                           for k in ("sip_gw_name", "sip_domain", "eigene_domains")}))
