@@ -1090,6 +1090,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     import dienste
     agent_url = os.environ.get("AGENT_URL", "").strip()
     abgleichen = modul.register(app, an, dienste.Client(agent_url, os.environ.get("AGENT_TOKEN", "")) if agent_url else None)
+    import fax_anlage                    # Faxnummern: Ablage und Versand (Benutzerseite wie mit CME)
+    fax_anlage.register(app, an, demo)
     import setupstatus
     setupstatus.register_anlage(app, an, cfgdir)    # Tab „Einrichtung“
     import einrichtung

@@ -38,6 +38,7 @@ MODULE: dict[str, dict] = {
     "konferenzen": _modul("Konferenzräume", False, hinweis="Rechenzeit je Teilnehmer"),
     "telefonbuch": _modul("Telefonbuch", False),
     "chat": _modul("Chat", False, hinweis="Nachrichten zwischen den Apps"),
+    "fax": _modul("Fax", False, hinweis="empfangene und gesendete Faxe als PDF"),
     "sprache": _modul("Spracherkennung", True, 300, 150),
     "aufzeichnung": _modul("Aufzeichnung", True, 100, 0, "etwa 0,5 MB je Gesprächsminute"),
     "abschrift": _modul("Abschrift", True, 1500, 3000, "2 Prozessorkerne"),
@@ -89,6 +90,9 @@ def fuer_waehlplan(d: waehlplan.Daten, weg: set[str]) -> waehlplan.Daten:
         neu["konferenzen"] = ()
     if "aufzeichnung" in weg:
         neu["aufnahme"] = {}
+    if "fax" in weg:
+        nummern = {f["nummer"] for f in d.faxe}
+        neu.update(faxe=(), rufnummern=[r for r in d.rufnummern if r["ziel"] not in nummern])
     return dataclasses.replace(d, **neu) if neu else d
 
 
@@ -113,6 +117,9 @@ def nutzer(kennung: str, d: waehlplan.Daten) -> list[str]:
         return [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] in nummern] + _menues_mit(d, "conf")
     if kennung == "voicemail":
         return _menues_mit(d, "voicemail")
+    if kennung == "fax":
+        nummern = {f["nummer"] for f in d.faxe}
+        return [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] in nummern]
     return []
 
 
@@ -123,7 +130,7 @@ def _ausgeschaltet(kennung: str) -> ModulFehler:
 def pruefen(weg: set[str], art: str, b: dict, d: waehlplan.Daten) -> None:
     """Vor dem Speichern: nichts anlegen oder ändern, was zu einem ausgeschalteten Modul gehört oder darauf zeigt.
     Löschen prüft das nicht."""
-    selbst = {"menue": "ansagemenue", "konferenz": "konferenzen", "postfach": "voicemail"}.get(art)
+    selbst = {"menue": "ansagemenue", "konferenz": "konferenzen", "postfach": "voicemail", "fax": "fax"}.get(art)
     if selbst in weg:
         raise _ausgeschaltet(selbst)
     if art == "rufnummer":
@@ -131,6 +138,8 @@ def pruefen(weg: set[str], art: str, b: dict, d: waehlplan.Daten) -> None:
         for kennung, liste in (("ansagemenue", d.menues), ("konferenzen", d.konferenzen)):
             if kennung in weg and any(x["number"] == ziel for x in liste):
                 raise _ausgeschaltet(kennung)
+        if "fax" in weg and any(f["nummer"] == ziel for f in d.faxe):
+            raise _ausgeschaltet("fax")
     if art == "menue":
         for a in _aktionen(b):
             kennung = {"conf": "konferenzen", "voicemail": "voicemail"}.get(a.get("action"))

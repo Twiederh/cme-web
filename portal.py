@@ -254,7 +254,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                 out["voicemail"].append({"number": n, "id": v["mbid"](n), "name": name,
                                          "email": boxes[n].get("email", ""), "messages": msgs,
                                          "new": sum(m["folder"] == "INBOX" for m in msgs)})
-        if f and f.get("enabled"):
+        an = f.get("enabled") if f else None
+        if an() if callable(an) else an:       # ohne CME: Funktion (Modul Fax)
             mine = set(nums)
             out["fax"] = {"enabled": True,
                           "numbers": [x for x in faxnums.values() if x["number"] in mine],

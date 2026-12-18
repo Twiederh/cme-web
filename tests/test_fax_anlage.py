@@ -27,9 +27,11 @@ class Ami:
         self.befehle.append(cmd)
         return ""
 
+    antwort = None
+
     def run(self, aktion):
         self.aktionen.append(aktion)
-        return [{"Response": "Success"}]
+        return self.antwort or [{"Response": "Success"}]
 
 
 ami = Ami()
@@ -116,4 +118,66 @@ check([x["nummer"] for x in an.daten().faxe] == ["8100"], "nur noch 8100")
 r = c.delete("/api/anlage/rufnummer/+4961874191296")
 check(r.status_code == 400 and "Fax 8100" in r.get_json()["error"], "Rufnummer, die eine Faxnummer nach draußen nutzt, bleibt")
 
-print("Task 1 ok")
+
+# --- Senden (fax_anlage.py) ---
+import io, json, subprocess
+from pathlib import Path
+pdf = Path(d) / "probe.pdf"
+subprocess.run(["gs", "-q", "-sDEVICE=pdfwrite", "-o", str(pdf), "-c", "showpage"], check=True)
+def senden(von, an_="+4930123", **w):
+    return c.post("/api/vmapps/fax/send", data={"to": an_, "from": von, "header": "Büro", "file": (io.BytesIO(pdf.read_bytes()), "a.pdf"), **w},
+                  content_type="multipart/form-data")
+r = senden("8100")
+check(r.status_code == 200 and r.get_json()["ok"], f"Fax von 8100 gesendet {r.get_json()}")
+o = ami.aktionen[-1]
+check(o["Action"] == "Originate" and o["Channel"] == "Local/+4930123@fax-raus/n" and o["Context"] == "fax-senden" and o["Exten"] == "s",
+      f"Originate über fax-raus: {o}")
+check("FAXNR=8100" in o["Variable"] and "FAXJOB=" in o["Variable"] and "FAXSTATION=+4961874191296" in o["Variable"], f"Variablen: {o['Variable']}")
+job = r.get_json()["job"]
+check((Path(d) / "spool/fax/out" / f"{job['id']}.tif").exists(), "TIFF im Spool der Anlage")
+ok("anschluss", "21", name="Thomas", standort=1, abgehend="+4961874191296")
+r = senden("21")
+check(r.status_code == 200 and "FAXNR=21" in ami.aktionen[-1]["Variable"], "Anschluss als Absender")
+ok("fax", "8101", neu=True, name="Fax ohne Amt", mail="")
+r = senden("8101")
+check(r.status_code == 400 and r.get_json()["error"] == "Für diese Faxnummer ist keine Rufnummer nach draußen eingestellt.",
+      f"Fax ohne abgehend: {r.get_json()}")
+ok("anschluss", "22", neu=True, name="Küche", standort=1)
+r = senden("22")
+check(r.status_code == 400 and "keine Rufnummer nach draußen" in r.get_json()["error"], "Anschluss ohne abgehend")
+n = len(ami.aktionen)
+r = senden("99")
+check(r.status_code == 400 and "Absender" in r.get_json()["error"] and len(ami.aktionen) == n, "fremder Absender")
+ami.antwort = [{"Response": "Error", "Message": "kaputt"}]
+r = senden("8100")
+check(r.status_code == 400 and "abgelehnt" in r.get_json()["error"], "Ablehnung von Asterisk gemeldet")
+ami.antwort = None
+check(app.config["FAX"]["numbers"]() == [{"number": "8100", "name": "Fax Büro"}, {"number": "8101", "name": "Fax ohne Amt"}],
+      f"Faxnummern für Benutzer: {app.config['FAX']['numbers']()}")
+fd = Path(d) / "spool/fax"
+(fd / "20261218-1-1.json").write_text(json.dumps({"number": "8100", "pages": 1}))
+check([x["id"] for x in app.config["FAX"]["received"]()] == ["20261218-1-1"], "empfangene Faxe")
+check(c.get("/api/vmapps/fax/files/20261218-1-1.pdf").status_code == 404, "PDF fehlt: 404")
+en = app.config["FAX"]["enabled"]
+check(en() if callable(en) else en, "Fax an")
+
+# --- Modul fax aus ---
+r = c.put("/api/module/fax", json={"an": False})
+check(r.status_code == 400 and "Rufnummer +4961874191296" in r.get_json()["error"], f"benutztes Modul bleibt an: {r.get_json()}")
+ok("fax", "8100", name="Fax Büro", mail="fax@example.invalid", abgehend="+4961874191296")
+ok("fax", "8100", name="Fax Büro", mail="fax@example.invalid", abgehend=None)
+ok("rufnummer", "+4961874191296", leitung=lid, ziel="21")
+r = c.put("/api/module/fax", json={"an": False})
+check(r.status_code == 200, f"Modul fax aus {r.get_json()}")
+check(senden("21").status_code == 404, "Senden bei Modul aus: 404")
+check(c.get("/api/vmapps/fax/files/x.pdf").status_code == 404, "Ablage bei Modul aus: 404")
+en = app.config["FAX"]["enabled"]
+check(not (en() if callable(en) else en), "Benutzerseite: Fax aus")
+nein("fax", "8102", "ausgeschaltet", neu=True, name="x")
+nein("rufnummer", "+4961874191297", "ausgeschaltet", neu=True, leitung=lid, ziel="8100")
+import modul, waehlplan
+w = waehlplan.extensions(modul.fuer_waehlplan(an.daten(), modul.aus(an.db)))
+check("fax-empfang" not in w and "8100" not in w, "Modul aus: keine Faxzeilen im Wählplan")
+check(c.put("/api/module/fax", json={"an": True}).status_code == 200 and "8100" in waehlplan.extensions(modul.fuer_waehlplan(an.daten(), modul.aus(an.db))),
+      "Modul wieder an")
+print("ok")
