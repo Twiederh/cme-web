@@ -643,9 +643,15 @@ Einrichtung:
    der öffentlichen Adresse); laufende Gespräche über Kamailio brechen dabei ab. Weitere Änderungen wirken ohne
    Neustart.
 3. Tab **Einrichtung**, Zeile „Trunk zu cme-web“: zeigt die Befehle für die CME (URI-Klasse, eingehender Dial-Peer,
-   abgehender Dial-Peer zu Kamailio mit den Eigenschaften des heutigen Dial-Peers zum Anbieter, aber mit
-   schlechterer preference) und führt sie erst auf Knopfdruck aus. Umschalten auf den neuen Weg = preferences
-   tauschen; der alte Dial-Peer bleibt als Rückweg.
+   abgehender Dial-Peer zu Kamailio) und führt sie erst auf Knopfdruck aus. Vorlage sind die Dial-Peers des
+   Anbieters, dessen Server eine aktive Leitung im Tab Leitungen hat (sonst der erste Anbieter-Dial-Peer):
+   abgehend Ziel (`destination-pattern` oder `destination e164-pattern-map`), corlist, max-conn, Codec-Klasse,
+   DTMF, media-class und dessen preference + 1; eingehend Codec-Klasse, DTMF, `voice-class sip profiles`
+   (Namen der Anrufer) und media-class. Nicht übernommen werden Tenant, sip-profiles und bind des abgehenden
+   Dial-Peers und die Übersetzung des Absenders (Kennung und Format setzt Kamailio), nur die der gerufenen Nummer
+   (Amtsholung). Beide bekommen `asserted-id ppi` (abgehend) bzw. keine Übersetzung (eingehend, Kamailio liefert
+   E.164) und `no supplementary-service sip refer`/`moved-temporarily`. Umschalten auf den neuen Weg =
+   preferences tauschen; der alte Dial-Peer bleibt als Rückweg.
 4. Die Leitung beim Anbieter an genau einer Stelle anmelden: Ist dasselbe Konto noch an der CME (oder an einer
    anderen Anlage) angemeldet, landen Anrufe dort.
 

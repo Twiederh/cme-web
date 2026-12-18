@@ -39,8 +39,12 @@ TRUNK_URI = "CMEWEB-TRUNK"
 TRUNK_DESC_EIN = "cme-web Leitungen eingehend"
 TRUNK_DESC_AUS = "cme-web Leitungen abgehend"
 # vom Dial-Peer des Anbieters übernommen (Codec immer Klasse 3, Übersetzung nur called)
-TRUNK_UEBERNEHMEN = ("corlist outgoing", "destination-pattern", "max-conn", "media-class", "voice-class sip asserted-id",
-                     "voice-class sip options-keepalive")
+TRUNK_UEBERNEHMEN = ("corlist outgoing", "destination-pattern", "destination e164-pattern-map", "max-conn",
+                     "media-class", "voice-class sip options-keepalive")
+# vom eingehenden Dial-Peer des Anbieters übernommen (Namen der Anrufer, Aufzeichnung)
+TRUNK_EIN_UEBERNEHMEN = ("voice-class sip profiles", "media-class")
+# REFER und 302 erledigt die CME selbst, nicht über Kamailio beim Anbieter
+TRUNK_OHNE_DIENSTE = [" no supplementary-service sip moved-temporarily", " no supplementary-service sip refer"]
 
 # Zustände (Reihenfolge = Schwere)
 OK, INFO, OFF, MANUAL, WARN, BAD = "ok", "info", "off", "manual", "warn", "bad"
@@ -194,10 +198,42 @@ def ports(env: dict) -> dict[str, int]:
             "trunk": p("TRUNK_PORT", 5065)}
 
 
-def _anbieter_peer(peers: dict, host: str, uris: dict) -> str | None:
-    """Abgehender Dial-Peer zum Anbieter (heute sipgate, Dial-Peer 1): kleinster Tag mit Ziel"""
+def _ziel_host(lines: list[str]) -> str:
+    """Host aus session target (dns:x[:port], ipv4:x[:port])"""
+    t = value(lines, "session target").split(":")
+    return t[1].lower() if len(t) > 1 else ""
+
+
+def _uri_trifft(lines: list[str], server: str) -> bool:
+    """Passt eine URI-Klasse eines Anbieters auf seinen Server? (host dns:/ipv4:, pattern als Regex)"""
+    for l in lines:
+        if l.startswith("host ") and l[5:].strip().split(":")[-1].lower() == server:
+            return True
+        if l.startswith("pattern "):
+            try:
+                if re.search(l[8:].strip(), server):
+                    return True
+            except re.error:
+                continue
+    return False
+
+
+def _anbieter_peer(peers: dict, host: str, uris: dict, server: list[str] | None = None) -> str | None:
+    """Abgehender Dial-Peer zum Anbieter: der zum Server einer Leitung in cme-web, sonst der kleinste Tag mit Ziel"""
     tags = sorted((t for t, l in peers.items() if is_trunk(l, host, uris) and value(l, "session target")), key=int)
-    return tags[0] if tags else None
+    sv = {x.lower() for x in server or []}
+    passend = [t for t in tags if _ziel_host(peers[t]) in sv]
+    return (passend or tags or [None])[0]
+
+
+def _anbieter_ein(peers: dict, host: str, uris: dict, server: list[str] | None = None) -> str | None:
+    """Eingehender Dial-Peer vom Anbieter (incoming uri): der zum Server einer Leitung, sonst der kleinste Tag"""
+    def klasse(l):
+        return value(l, "incoming uri via") or value(l, "incoming uri to")
+    tags = sorted((t for t, l in peers.items() if is_trunk(l, host, uris) and not value(l, "session target")
+                   and klasse(l)), key=int)
+    passend = [t for t in tags if any(_uri_trifft(uris.get(klasse(peers[t]), []), x.lower()) for x in server or [])]
+    return (passend or tags or [None])[0]
 
 
 def _trunk_teile(peers: dict, uris: dict, host: str, port: int) -> tuple[list[str], list[str], list[str]]:
@@ -329,8 +365,9 @@ def cme_rows(cfg: str, env: dict, pilot: str = "8000", trunk_aktiv: bool = False
     return rows
 
 
-def fix_lines(row_id: str, cfg: str, env: dict) -> list[str]:
-    """Befehle für "Einrichten" (Konfigurationsmodus, Einrückung = Untermodus)"""
+def fix_lines(row_id: str, cfg: str, env: dict, server: list[str] | None = None) -> list[str]:
+    """Befehle für "Einrichten" (Konfigurationsmodus, Einrückung = Untermodus). server: Server der aktiven Leitungen
+    in cme-web; cme-trunk nimmt die Dial-Peers dieses Anbieters als Vorlage."""
     host = env.get("VM_HOST_IP", "").strip()
     if not host:
         raise ValueError("VM_HOST_IP fehlt.")
@@ -363,21 +400,32 @@ def fix_lines(row_id: str, cfg: str, env: dict) -> list[str]:
                         " session protocol sipv2", f" session target ipv4:{host}:{pt['ext']}", " session transport udp",
                         f" voice-class codec {CODEC_TAG}", " dtmf-relay rtp-nte", " no vad"]
     if row_id == "cme-trunk":
-        return trunk_lines(cfg, host, pt["trunk"], peers, uris, need_codec)
+        return trunk_lines(cfg, host, pt["trunk"], peers, uris, need_codec, server)
     raise ValueError(f"Für „{row_id}“ gibt es kein Einrichten.")
 
 
-def trunk_lines(cfg: str, host: str, port: int, peers: dict, uris: dict, need_codec: bool) -> list[str]:
+def trunk_lines(cfg: str, host: str, port: int, peers: dict, uris: dict, need_codec: bool,
+                server: list[str] | None = None) -> list[str]:
     """URI-Klasse, eingehender und abgehender Dial-Peer zu Kamailio :port (nur was fehlt).
-    Abgehend mit den Eigenschaften des Dial-Peers zum Anbieter, aber ohne dessen Ziel, Tenant und Übersetzung des
-    Absenders: Kamailio normalisiert selbst. Übernommen wird nur die Übersetzung der gerufenen Nummer (Amtsholung)."""
+    Vorlage sind die Dial-Peers des Anbieters, dessen Server eine Leitung in cme-web hat (sonst der erste Anbieter):
+    abgehend Ziel (destination-pattern bzw. e164-pattern-map), corlist, max-conn, Codec-Klasse, DTMF, media-class,
+    preference + 1; eingehend Codec-Klasse, DTMF, sip-profiles (Namen der Anrufer), media-class. Nicht übernommen:
+    Ziel, Tenant, Profile und bind abgehend und die Übersetzung des Absenders (Kamailio normalisiert, setzt die
+    Kennung und wählt die Leitung), nur die der gerufenen Nummer (Amtsholung). PPI immer: Kamailio liest den
+    Absender daraus."""
     kl, ein, aus = _trunk_teile(peers, uris, host, port)
     if ein and aus:
         raise ValueError("Den Trunk zu cme-web gibt es schon.")
-    lines = list(CODEC_LINES) if need_codec else []
     used = set(peers)
-    vor = _anbieter_peer(peers, host, uris)
+    vor = _anbieter_peer(peers, host, uris, server)
     vl = peers.get(vor, []) if vor else []
+    vi = _anbieter_ein(peers, host, uris, server)
+    il = peers.get(vi, []) if vi else []
+    codec_aus = value(vl, "voice-class codec") or CODEC_TAG
+    codec_ein = value(il, "voice-class codec") or codec_aus
+    dtmf_aus = "dtmf-relay " + (value(vl, "dtmf-relay") or "rtp-nte")
+    dtmf_ein = "dtmf-relay " + (value(il, "dtmf-relay") or value(vl, "dtmf-relay") or "rtp-nte")
+    lines = list(CODEC_LINES) if need_codec and CODEC_TAG in (codec_aus, codec_ein) else []
     # media-class (Aufzeichnung über SIPREC) gilt für beide Richtungen, wie bisher an den Dial-Peers zum Anbieter
     mc = [l for l in vl if l.startswith("media-class")] if vor else ["media-class 8999"]
     if not ein:
@@ -386,13 +434,14 @@ def trunk_lines(cfg: str, host: str, port: int, peers: dict, uris: dict, need_co
             lines += [f"voice class uri {name} sip", f" pattern {cme_pattern(host, port)}"]
         tag = free_tag(used, port)
         used.add(tag)
+        uebern = [l for l in il if l.startswith(TRUNK_EIN_UEBERNEHMEN)]
+        if not any(l.startswith("media-class") for l in uebern):
+            uebern += mc
         lines += [f"dial-peer voice {tag} voip", f" description {TRUNK_DESC_EIN}", " session protocol sipv2",
-                  " session transport udp", f" incoming uri via {name}", f" voice-class codec {CODEC_TAG}",
-                  " dtmf-relay rtp-nte", " no vad"] + [" " + l for l in mc]
+                  " session transport udp", f" incoming uri via {name}", f" voice-class codec {codec_ein}",
+                  " " + dtmf_ein, " no vad"] + [" " + l for l in uebern] + TRUNK_OHNE_DIENSTE
     if not aus:
-        eigen = [l for l in vl if l.startswith(TRUNK_UEBERNEHMEN)]
-        if not vor:
-            eigen = ["media-class 8999", "voice-class sip asserted-id ppi"]
+        eigen = [l for l in vl if l.startswith(TRUNK_UEBERNEHMEN)] if vor else ["media-class 8999"]
         try:
             pref = int(value(vl, "preference") or 0) + 1 if vor else 2
         except ValueError:
@@ -405,8 +454,9 @@ def trunk_lines(cfg: str, host: str, port: int, peers: dict, uris: dict, need_co
             lines += [f"voice translation-profile {pname}", f" translate called {called}"]
         tag = free_tag(used, port + 4)
         lines += [f"dial-peer voice {tag} voip", f" description {TRUNK_DESC_AUS}"] + [" " + l for l in eigen] + [
-            f" preference {pref}", " session protocol sipv2", f" session target ipv4:{host}:{port}",
-            " session transport udp", f" voice-class codec {CODEC_TAG}", " dtmf-relay rtp-nte", " no vad"]
+            " voice-class sip asserted-id ppi", f" preference {pref}", " session protocol sipv2",
+            f" session target ipv4:{host}:{port}", " session transport udp", f" voice-class codec {codec_aus}",
+            " " + dtmf_aus, " no vad"] + TRUNK_OHNE_DIENSTE
         if called:
             lines.append(f" translation-profile outgoing {pname}")
     return lines
@@ -607,6 +657,12 @@ def register(app, router, apply, demo: bool, cfgdir: Path) -> None:
         except Exception:  # noqa: BLE001
             return "8000"
 
+    def trunk_server() -> list[str]:
+        """Server der aktiven Leitungen (Vorlage für den Trunk: die Dial-Peers dieses Anbieters)"""
+        doc = open_db(cfgdir).get("trunk", {}) or {}
+        return [str(l.get("server") or "") for l in doc.get("leitungen", [])
+                if isinstance(l, dict) and l.get("aktiv", True) and l.get("server")]
+
     def trunk_aktiv() -> bool:
         """Gibt es im Tab Leitungen eine aktive Leitung? (dann Zeile cme-trunk)"""
         doc = open_db(cfgdir).get("trunk", {}) or {}
@@ -655,7 +711,7 @@ def register(app, router, apply, demo: bool, cfgdir: Path) -> None:
         if err:
             raise SetupError(err)
         try:
-            lines = fix_lines(row_id, cfg, env())
+            lines = fix_lines(row_id, cfg, env(), trunk_server() if row_id == "cme-trunk" else None)
         except ValueError as e:
             raise SetupError(str(e)) from None
         if (request.get_json(silent=True) or {}).get("apply"):
