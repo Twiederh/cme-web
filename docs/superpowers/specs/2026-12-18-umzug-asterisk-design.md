@@ -16,17 +16,17 @@ Die CME (vcube 192.168.11.4) und der Stack `cmeconfig` auf docker01 werden durch
 | 1 | +4961874191279 | Keller | 279 |
 | 2 | +4961874191286 | Thomas Wiederhold | 286 |
 | 4 | +4961872024990 | Thomas | 990 |
-| 5 | +4961874170058 | Petra | **offen** (058 hat 0 vorn) |
-| 8 | +4961874192090 | – | **offen** (090) |
-| 9 | +4961874192092 | Windows | **offen** (092) |
+| 5 | +4961874170058 | Petra | 158 |
+| 8 | +4961874192090 | – | 190 |
+| 9 | +4961874192092 | Windows | 192 |
 | 11 | +4961874191282 | Petra Wiederhold | 282 |
 | 16 | +4961874191278 | Haustür (GDS3727) | 278 |
 | 17 | +4961874191283 | test | 283 |
 | 6, 7, 10, 12–15 | 300–306 | – | 300–306 |
 
-Geräte: Gigaset N610 (Pool 1: 286 und 282), 8845 (Pool 4: 286, 990, 058, 090 → künftig 286 plus BLF), ATA192
+Geräte: Gigaset N610 (Pool 1: 286 und 282), 8845 (Pool 4: 286, 990, 158, 190 → künftig 286 plus BLF), ATA192
 (300/301), Pool 6/11/12/13 (weitere Geräte mit 286/282 bzw. 306), Haustür (Pool 14), Apps (MOB-Pools 282, 286,
-092). Voicemail auf 8000 (Weiterleitung bei besetzt und nach 20 s für 279, 286, 282). Leitungen: sipgate
+192). Voicemail auf 8000 (Weiterleitung bei besetzt und nach 20 s für 279, 286, 282). Leitungen: sipgate
 (Anmeldung `sipconnect.sipgate.de`), Webex Calling (Local Gateway, Anmeldung bei `…bcld.webex.com`), Dial-Peer zu
 192.168.11.112:5080. 90 Dateien per `tftp-server` (Klingeltöne, Hintergründe 800x480x24, Firmware 8845/6901/ATA190/
 8851).
@@ -70,7 +70,6 @@ Geräte: Gigaset N610 (Pool 1: 286 und 282), 8845 (Pool 4: 286, 990, 058, 090 �
 
 ## Offen (Thomas)
 
-- Dreistellige Nummern für …170058, …192090, …192092 (0 vorn ist ungültig).
 - Webex Calling: Die CME ist Local Gateway; die Anlage kann das nicht. Wegfallen lassen oder ersetzen?
 - Was hängt an 192.168.11.112:5080?
 - Termin für Schritt 6 (Umschalten von `sip-gw.wiederhol.de`).
