@@ -96,12 +96,16 @@ class TlsSock:
             self.puffer += teil
 
     def close(self) -> None:
+        # unter der Sperre: Sonst schloss close() den Deskriptor mitten im recv des Lesefadens, der nächste Socket
+        # des Tests bekam dieselbe Nummer, und SSL las dessen ersten 5 Bytes als TLS-Kopf (urllib sah „1.1 200 OK“,
+        # RP6 im vollen Lauf)
         self.zu = True
-        try:
-            self.s.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        self.s.close()
+        with self.sperre:
+            try:
+                self.s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.s.close()
 
 
 class Message:
