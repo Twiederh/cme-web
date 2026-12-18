@@ -218,7 +218,8 @@ for gesetzt in ({"WITH_TLS"}, set()):
     df = r["route[DIALOG_FREMD]"]
     dft = "\n".join(df)
     i_ack = next(i for i, z in enumerate(df) if 'is_method("ACK")' in z)
-    check("t_check_trans()" in df[i_ack + 1] and "t_relay();" in df[i_ack + 2], "DIALOG_FREMD: ACK auf 3xx–6xx zur Transaktion")
+    check("t_check_trans();" in df[i_ack + 1] and "exit;" in df[i_ack + 2] and "t_relay" not in dft,
+          "DIALOG_FREMD: ACK nur aufnehmen (t_check_trans), nie weiterleiten")
     check('if (!is_method("BYE|CANCEL"))' in dft and "route(F2B);" in dft and 'sl_send_reply("404"' in dft,
           "DIALOG_FREMD: 404, F2B nicht für BYE/CANCEL")
     i_draussen = next(i for i, z in enumerate(wd) if z.startswith("} else {"))
@@ -227,7 +228,7 @@ for gesetzt in ({"WITH_TLS"}, set()):
         check(f'remove_hf("{h}")' in rest, f"WITHINDLG: {h} von draußen weg")
     check('append_hf("X-CME-Rand: $sht(art=>$ci)\\r\\n");' in rest, "WITHINDLG: X-CME-Rand immer")
     wdt = "\n".join(wd)
-    check("$shtex(art=>$ci) = 32;" in wdt, "WITHINDLG: BYE verkürzt art")
+    check("$shtex(art=>$ci) = 32;" not in wdt, "WITHINDLG: BYE allein verkürzt art nicht")
     check("$sht(art=>$ci) = $sht(art=>$ci)" not in wdt, "WITHINDLG: Anfragen allein frischen art nicht auf")
     # Lebensdauer: ohne Digest kurz und an die Quelle gebunden, 2xx bestätigt, Ablehnung löscht
     for name, q in (("route[VON_ADRESSE]", "$sht(artq=>$ci) = $si;"), ("route[VON_LEITUNG]", '$sht(artq=>$ci) = "L" + $var(id);')):
@@ -237,6 +238,10 @@ for gesetzt in ({"WITH_TLS"}, set()):
     an = "\n".join(r["onreply_route[ANTWORT]"])
     check('$rm =~ "^(INVITE|UPDATE|SUBSCRIBE|NOTIFY)$"' in an and "$sht(art=>$ci) = $sht(art=>$ci)" in an,
           "ANTWORT: nur 2xx auf INVITE/UPDATE/SUBSCRIBE/NOTIFY bestätigt art")
+    check('$rm == "BYE"' in an and "$shtex(art=>$ci) = 32;" in an, "ANTWORT: 2xx auf BYE verkürzt art")
+    check('$sht(art=>$ci) == "ziel"' in an and "$sht(artq=>$ci) = $si;" in an, "ANTWORT: ziel an die annehmende Gegenstelle gebunden")
+    za = "\n".join(r["route[ZU_ADRESSE]"])
+    check("$shtex(art=>$ci) = 180;" in za, "ZU_ADRESSE: art kurz bis zur 2xx")
     ze = "\n".join(r["route[ZWEIG_ENDE]"])
     check("$sht(art=>$ci) = $null;" in ze and "$sht(artq=>$ci) = $null;" in ze, "ZWEIG_ENDE: abgelehnt → art weg")
     # art für alle Dialoge, die der Rand aufbaut (auch SUBSCRIBE/REFER), sonst scheitern deren Folgeanfragen

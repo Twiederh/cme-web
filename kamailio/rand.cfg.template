@@ -371,10 +371,6 @@ route[WITHINDLG] {
 		route(ZUR_ZENTRALE);
 	}
 	if (is_method("BYE")) {
-		# Dialog endet (beide Richtungen): art nur noch für Wiederholungen des BYE
-		if ($sht(art=>$ci) != $null) {
-			$shtex(art=>$ci) = 32;
-		}
 		rtpengine_delete();
 		route(RUF_WEG);
 	} else if (is_method("ACK") && has_body("application/sdp")) {
@@ -392,11 +388,10 @@ route[WITHINDLG] {
 # Folgeanfrage von draußen, die nicht zu einem Dialog des Rands passt ($var(dgrund)): 404, ACK ohne Transaktion still. F2B nicht für BYE
 # (nach einem Neustart des Rands kennt er laufende Gespräche nicht mehr)
 route[DIALOG_FREMD] {
-	# ACK auf 3xx–6xx (ohne Route, art schon weg): zur Transaktion, sonst wiederholt tm die Antwort ~32 s
+	# ACK auf 3xx–6xx (ohne Route, art schon weg): t_check_trans() nimmt es selbst auf, sonst wiederholt tm die Antwort
+	# ~32 s. Nie t_relay(): t_check_trans() ist auch für ein ACK auf eine 2xx wahr, das ginge an die R-URI des Absenders.
 	if (is_method("ACK")) {
-		if (t_check_trans()) {
-			t_relay();
-		}
+		t_check_trans();
 		exit;
 	}
 	xlog("L_WARN", "$rm im Dialog von $si: $var(dgrund)\n");
@@ -827,7 +822,10 @@ route[ZU_ADRESSE] {
 		sl_send_reply("403", "Ziel nicht erlaubt");
 		exit;
 	}
+	# bis zur 2xx kurz; die Gegenstelle, die annimmt, wird die Quelle des Dialogs (onreply ANTWORT)
 	$sht(art=>$ci) = "ziel";
+	$shtex(art=>$ci) = 180;
+	$sht(artq=>$ci) = $null;
 	record_route();
 	route(MEDIEN);
 	route(RUF_OFFEN);
@@ -846,11 +844,19 @@ onreply_route[ANTWORT] {
 	route(X_CME_WEG);
 	# 2xx auf INVITE/UPDATE/SUBSCRIBE/NOTIFY bestätigt den Dialog: art (und artq) volle Dauer (autoexpire 24 h). Nie
 	# durch OPTIONS/INFO/MESSAGE, nie durch eine Anfrage allein.
+	if ($rs =~ "^2" && $rm == "INVITE" && $sht(art=>$ci) == "ziel" && $sht(artq=>$ci) == $null && $Ri != "${WG_IP}") {
+		$sht(artq=>$ci) = $si;
+	}
 	if ($rs =~ "^2" && $rm =~ "^(INVITE|UPDATE|SUBSCRIBE|NOTIFY)$" && $sht(art=>$ci) != $null) {
 		$sht(art=>$ci) = $sht(art=>$ci);
 		if ($sht(artq=>$ci) != $null) {
 			$sht(artq=>$ci) = $sht(artq=>$ci);
 		}
+	}
+	# Dialog beendet (2xx auf BYE, beide Richtungen): art nur noch für Wiederholungen des BYE. Ein BYE mit falschen
+	# Tags (481) verkürzt nichts.
+	if ($rs =~ "^2" && $rm == "BYE" && $sht(art=>$ci) != $null) {
+		$shtex(art=>$ci) = 32;
 	}
 	if ($Ri != "${WG_IP}") {
 		append_hf("X-CME-Quelle: $si:$sp\r\n");
