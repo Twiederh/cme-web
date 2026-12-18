@@ -213,12 +213,14 @@ class Bruecke:
                 pass
 
     async def _senden_takt(self):
-        naechst = time.monotonic()
+        naechst = letzte = time.monotonic()
         while True:
-            naechst += TAKT
+            # fester Takt ohne Abdrift, aber nie dichter als 18 ms (Aufholen nach einem verspäteten Takt)
+            naechst = max(naechst + TAKT, letzte + 0.018)
             await asyncio.sleep(max(0.0, naechst - time.monotonic()))
-            if time.monotonic() - naechst > 0.2:      # weit zurück (Faden hing): Takt neu ansetzen
-                naechst = time.monotonic()
+            letzte = time.monotonic()
+            if letzte - naechst > 0.2:                # weit zurück (Faden hing): Takt neu ansetzen
+                naechst = letzte
             if not self._puffer:
                 continue
             stueck = bytes(self._puffer[:STUECK])
