@@ -1347,5 +1347,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                                           praesenz_ami.PraesenzAmi(app.config["PRAESENZ"], verbindung) if app.config.get("PRAESENZ") else None,
                                           leitungsanzeige(verbindung)))
         an.halten.start()
+        import ki_empfang                # KI-Empfang: ARI-App ki-empfang (nur mit ARI_URL und ARI_PASS)
+        if not demo:
+            ki_empfang.register(app, an)
     if not demo:
         threading.Thread(target=an.nachholen, daemon=True, name="anlage").start()

@@ -79,6 +79,25 @@ class Ari:
         return self.post("/channels/externalMedia", app=self.app, external_host=host_port, format="ulaw",
                          encapsulation="rtp", transport="udp", direction="both")
 
+    def get(self, pfad: str, **params) -> dict | None:
+        """None bei 404"""
+        return self._anfrage("GET", pfad, params, fehlt_ok=True)
+
+    def lesen(self, kanal: str, name: str) -> str:
+        """Variable des Kanals, '' wenn nicht gesetzt"""
+        d = self.get(f"/channels/{kanal}/variable", variable=name)
+        return str((d or {}).get("value") or "")
+
+    def abonnieren(self, kanal: str) -> None:
+        """Ereignisse des Kanals auch außerhalb von Stasis (Auflegen beim Klingeln, Betreten einer Bridge)"""
+        self.post(f"/applications/{self.app}/subscription", eventSource=f"channel:{kanal}")
+
+    def play(self, kanal: str, medium: str) -> str:
+        return self.post(f"/channels/{kanal}/play", media=medium)["id"]
+
+    def bridge_loeschen(self, bridge: str) -> None:
+        self.delete(f"/bridges/{bridge}")
+
     def moh(self, kanal: str, an: bool) -> None:
         if an:
             self.post(f"/channels/{kanal}/moh")

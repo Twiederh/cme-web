@@ -346,9 +346,17 @@ class FakeAri(BaseHTTPRequestHandler):
         if self.path.startswith("/ari/channels/externalMedia"):
             return self._antwort(200, {"id": "em1", "channelvars": {"UNICASTRTP_LOCAL_ADDRESS": "10.0.0.1",
                                                                      "UNICASTRTP_LOCAL_PORT": "40210"}})
+        if "/play?" in self.path:
+            return self._antwort(201, {"id": "pb1"})
         if "/weg/" in self.path:
             return self._antwort(404, {"message": "Channel not found"})
         self._antwort(204)
+
+    def do_GET(self):
+        FakeAri.anfragen.append(("GET", self.path, self.headers.get("Authorization")))
+        if "/weg/" in self.path:
+            return self._antwort(404, {"message": "Provided variable was not found"})
+        self._antwort(200, {"value": "Thomas"})
 
     def do_DELETE(self):
         FakeAri.anfragen.append(("DELETE", self.path, self.headers.get("Authorization")))
@@ -379,6 +387,17 @@ def test_ari_rest():
     check(FakeAri.anfragen[-1][:2] == ("POST", "/ari/channels/k1/moh"), "Wartemusik an")
     ari.moh("k1", False)
     check(FakeAri.anfragen[-1][:2] == ("DELETE", "/ari/channels/k1/moh"), "Wartemusik aus")
+    ari.abonnieren("k1")
+    a = FakeAri.anfragen[-1]
+    check(a[:2] == ("POST", "/ari/applications/ki-empfang/subscription?eventSource=channel%3Ak1"), f"abonnieren {a}")
+    check(ari.play("k1", "sound:/x/ki-verbinde-21") == "pb1", "play liefert die ID")
+    q = parse_qs(urlsplit(FakeAri.anfragen[-1][1]).query)
+    check(FakeAri.anfragen[-1][1].startswith("/ari/channels/k1/play?") and q["media"] == ["sound:/x/ki-verbinde-21"], "play")
+    check(ari.lesen("k1", "KI_PERSON") == "Thomas", "Variable lesen")
+    check(FakeAri.anfragen[-1][:2] == ("GET", "/ari/channels/k1/variable?variable=KI_PERSON"), "GET variable")
+    check(ari.lesen("weg", "KI_PERSON") == "", "fehlende Variable leer")
+    ari.bridge_loeschen("b1")
+    check(FakeAri.anfragen[-1][:2] == ("DELETE", "/ari/bridges/b1"), "Bridge löschen")
     ari.hangup("weg")    # 404 beim Auflegen ist kein Fehler (Kanal schon weg)
     try:
         ari.answer("weg")
