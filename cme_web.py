@@ -1773,8 +1773,12 @@ def main():
         from auth import waitress_optionen
         # ohne CME zusätzlich der Tunnelport (nur koppeln und daten der Standort-Proxys)
         tunnel = not args.demo and anlage.betrieb() == "asterisk"
-        serve(app, listen=listen_adressen(args.listen, args.web_port, tunnel), threads=16,   # + Long-Polls der Mac-Apps
-              **waitress_optionen(auth))
+        # Jeder Long-Poll /client/v1/events (Mac, Windows, iOS mit offener Liste) hält einen Thread bis zu 25 s fest.
+        # Mit 16 Threads hing cme-web ab etwa 15 offenen Desktop-Apps. Ein wartender Thread schläft nur in
+        # events_cv.wait_for; 128 reichen für rund 100 Apps. connection_limit (Standard 100) muss darüber liegen,
+        # sonst nimmt waitress weitere Verbindungen gar nicht erst an.
+        serve(app, listen=listen_adressen(args.listen, args.web_port, tunnel), threads=128,
+              connection_limit=1000, **waitress_optionen(auth))
     except ImportError:
         app.run(host=args.listen, port=args.web_port, threaded=True, debug=False)
 
