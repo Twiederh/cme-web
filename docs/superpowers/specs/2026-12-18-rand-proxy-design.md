@@ -49,7 +49,8 @@ Dieser Entwurf legt R1 fest und skizziert R2 und R3 so weit, dass R1 ihnen nicht
 - Anrufe an Adressen im Notbetrieb.
 - Mehrere Rand-Proxys.
 - Update des Rands ohne Unterbrechung: Ein Neustart von Kamailio/rtpengine am Rand trennt laufende Gespräche
-  über den Rand, Apps melden sich binnen Sekunden neu an (offen, siehe 5).
+  über den Rand, Apps melden sich binnen Sekunden neu an. Entscheidung Thomas 18.12.: Die kurze Unterbrechung reicht,
+  kein zweiter Rand.
 
 **Anti-Ziele**
 - Klartext-Kennwörter der Geräte auf dem gemieteten Server. Erlaubt sind die HA1-Werte (wie heute bei Kamailio)
