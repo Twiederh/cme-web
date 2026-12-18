@@ -253,7 +253,10 @@ def extensions(d: Daten) -> str:
         erste = next((r["e164"] for r in d.rufnummern if r["leitung"] == l["id"]), "")
         out += [f"exten => {l['id']},1,Set(L_FORMAT={l['format']})", f" same => n,Set(L_AUSLAND={l['ausland']})",
                 f" same => n,Set(L_MINUTEN={l['minuten']})", f" same => n,Set(L_GLEICHZEITIG={l['gleichzeitig']})",
-                f" same => n,Set(L_NR={erste})", " same => n,Return()"]
+                f" same => n,Set(L_NR={erste})"]
+        if direkt_anmelden(d, l):        # Wert = Leitung: ein Rest aus einer anderen Leitung (Notruf-Schleife) gilt nicht
+            out += [f" same => n,Set(L_DIREKT={l['id']})"]
+        out += [" same => n,Return()"]
     out += ["", "; eigene Rufnummern, von innen und von außen gewählt", "[eigene]"]
     menue_id = {m["number"]: m["id"] for m in d.menues}
     raum_id = {r["number"]: r["id"] for r in d.konferenzen}
@@ -411,17 +414,24 @@ def pjsip(d: Daten, host_ip: str, medien_ip: str | None = None) -> str:
         konto = quote(l["benutzer"], safe="")
         param = "" if l["transport"] == "udp" else f";transport={l['transport']}"
         server = f"sip:{l['host']}:{l['port']}{param}"
-        out.append(f"; {text(l['name'])}\n" + _abschnitt(
-            n, type="endpoint", transport=transport, context=f"von-{n}", disallow="all", allow="g722,alaw,ulaw", aors=n,
-            outbound_auth=auth, from_domain=l["host"], outbound_proxy=proxy,
-            from_user=konto if konto and l["absender"] != "from" else None,
-            send_pai="yes" if l["absender"] == "pai" else None,
-            trust_id_inbound="yes", send_connected_line="no", allow_transfer="no", allow_overlap="no",
-            media_encryption="sdes" if l["transport"] == "tls" else None,
-            direct_media="no", rtp_symmetric="yes", force_rport="yes", rewrite_contact="yes", dtmf_mode="rfc4733", language="de",
-            # über Kamailio darf nur Kamailio (sendet von HOST_IP, wie der Endpunkt kamailio) die Leitung ansprechen: Wer
-            # das line-Kürzel kennt und Asterisk erreicht, kommt sonst als Leitung in deren Kontext
-            deny="0.0.0.0/0.0.0.0" if proxy else None, permit=f"{host_ip}/255.255.255.255" if proxy else None))
+        def endpunkt(name, transport, proxy):
+            return _abschnitt(
+                name, type="endpoint", transport=transport, context=f"von-{n}", disallow="all", allow="g722,alaw,ulaw", aors=n,
+                outbound_auth=auth, from_domain=l["host"], outbound_proxy=proxy,
+                from_user=konto if konto and l["absender"] != "from" else None,
+                send_pai="yes" if l["absender"] == "pai" else None,
+                trust_id_inbound="yes", send_connected_line="no", allow_transfer="no", allow_overlap="no",
+                media_encryption="sdes" if l["transport"] == "tls" else None,
+                direct_media="no", rtp_symmetric="yes", force_rport="yes", rewrite_contact="yes", dtmf_mode="rfc4733", language="de",
+                # über Kamailio darf nur Kamailio (sendet von HOST_IP, wie der Endpunkt kamailio) die Leitung ansprechen: Wer
+                # das line-Kürzel kennt und Asterisk erreicht, kommt sonst als Leitung in deren Kontext
+                deny="0.0.0.0/0.0.0.0" if proxy else None, permit=f"{host_ip}/255.255.255.255" if proxy else None)
+        out.append(f"; {text(l['name'])}\n" + endpunkt(n, transport, proxy))
+        if direkt_anmelden(d, l):
+            # Mehrfachanmeldung am Rand: zweiter Weg hinaus direkt über Kamailio (die Zentrale ist dort ohnehin angemeldet).
+            # [raus] und [notruf] nehmen ihn, wenn der Weg über den Rand scheitert (L_DIREKT), bevor cme-web den
+            # Tunnelausfall bemerkt (bis TUNNEL_GESUND)
+            out.append(endpunkt(f"{n}-direkt", "transport-leitung", zentral_weg(host_ip, l)))
         # Nachfragen (OPTIONS) nur ohne Anmeldung: Manche Provider antworten nicht, die Leitung gälte dann als tot
         # Am Rand fragt der Rand selbst nach (Asterisk erreicht den Anbieter nicht)
         out.append(_abschnitt(n, type="aor", contact=server, qualify_frequency=None if l["anmelden"] or rand else 60))

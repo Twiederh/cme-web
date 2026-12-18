@@ -88,9 +88,11 @@
           ${r.proxy && lz[l.id] ? anbieter(lz[l.id]) : ""}
           ${l.mehrfach ? badge("neutral", "Mehrfachanmeldung") : ""}${l.ersatz ? badge("neutral", "Ersatz Zentrale") : ""}${l.reserve ? badge("neutral", "Reserve") : ""}</li>`).join("")}</ul>`
         : '<div class="muted">Noch keine. Im Tab Anlage bei einer Leitung als Ort den Rand-Proxy wählen.</div>'}
-      <div class="hint">Leitungen am Rand meldet der Rand-Proxy beim Anbieter an, ohne T.38. Mit „Ersatz Zentrale“ meldet die Zentrale
-        die Leitung selbst an, wenn der Tunnel 5 Minuten weg ist, und gibt sie nach 5 Minuten stabilem Tunnel zurück. Mit Mehrfachanmeldung
-        ist die Zentrale dauernd mit angemeldet. Eine Reserveleitung lässt bei Anrufen alle Geräte aller Anschlüsse klingeln.</div></div>`;
+      <div class="hint">Leitungen am Rand meldet der Rand-Proxy beim Anbieter an, ohne T.38. Mit „Ersatz Zentrale“ meldet der Rand
+        die Leitung 5 Minuten nach dem Ausfall des Tunnels ab, die Zentrale meldet sie erst danach selbst an (etwa 6½ bis 8½ Minuten nach
+        dem Ausfall; sie bemerkt ihn erst, wenn der letzte Handshake 3 Minuten zurückliegt). Dazwischen ist die Leitung etwa 1½ bis
+        3½ Minuten bei niemandem angemeldet – mit Absicht, damit sie nie doppelt angemeldet ist. Nach 5 Minuten stabilem Tunnel gibt die
+        Zentrale sie zurück. Mit Mehrfachanmeldung ist die Zentrale dauernd mit angemeldet, ohne Lücke. Eine Reserveleitung lässt bei Anrufen alle Geräte aller Anschlüsse klingeln.</div></div>`;
   }
 
   karte.addEventListener("submit", async (e) => {

@@ -446,15 +446,46 @@ check(f"outbound_proxy = sip:192.168.1.110:5064\;lr\;cme-ln={rl}\n" in teil and 
 import standort_proxy as SP
 dz = SP.daten(rid, an.daten(klartext=True), db=an.db, datadir=Path(d + "/push"), ersatz_aktiv=an.ersatz.gemeldet())
 check(next(x for x in dz["rand"]["leitungen"] if x["id"] == rl)["ersatz_aktiv"] is True, "Abruf: ersatz_aktiv = ja")
+# Neustart von cme-web mitten im Ersatz: Stand aus rand-ersatz.json, Anmeldung schon im ersten schreiben()
+import json, stat as _stat
+sd = Path(d + "/cfg") / E.ERSATZ_DATEI
+check(sd.is_file() and _stat.S_IMODE(sd.stat().st_mode) == 0o600 and json.loads(sd.read_text())["aktiv"] == [rl]
+      and json.loads(sd.read_text())["tunnel_weg"] == T0, "Stand gespeichert (0600)")
+def neustart():
+    neu = E.AsteriskAnlage(Path(d + "/cfg"))
+    neu.ami = ami
+    neu.offen.clear()
+    neu.schreiben()
+    return neu
+an_alt = an
+an = neustart()
+teil = pj.read_text().split("; Randamt", 1)[1].split("\n; ", 1)[0]
+check(an.ersatz.angemeldet() == {rl} and an._tunnel_weg == T0 and "type = registration" in teil and "cme-st=" not in teil,
+      "Neustart im Ersatz: Leitung bleibt angemeldet, keine Lücke")
+check(rl in an.ersatz.gemeldet(), "Neustart im Ersatz: Abruf meldet weiter ersatz_aktiv")
+an.ersatz_pruefen(T0 + 340, None)
+check(an.ersatz.angemeldet() == {rl}, "Neustart, wg noch unbekannt: nichts abgeben")
 ami.befehle.clear()
 an.ersatz_pruefen(T0 + 400, {"zeit": T0 + 400, "peers": {"PUBRAND": T0 + 390}})
 check(an.ersatz.angemeldet() == {rl}, "Tunnel wieder da: noch nicht abgeben")
+# Neustart im Rückgabefenster: stabil_seit läuft weiter, kein sofortiges Abgeben, keine Doppelanmeldung
+an = neustart()
+check(an.ersatz.angemeldet() == {rl} and an.ersatz.stabil_seit == T0 + 400 and rl in an.ersatz.gemeldet(),
+      "Neustart im Rückgabefenster: weiter angemeldet, Fenster läuft weiter")
+an.ersatz_pruefen(T0 + 650, {"zeit": T0 + 650, "peers": {"PUBRAND": T0 + 640}})
+check(an.ersatz.angemeldet() == {rl} and not any("unregister" in b for b in ami.befehle), "vor 300 s stabil: nicht abgeben")
 an.ersatz_pruefen(T0 + 700, {"zeit": T0 + 700, "peers": {"PUBRAND": T0 + 690}})
 check(not an.ersatz.angemeldet() and ami.befehle and ami.befehle[0] == f"pjsip send unregister leitung-{rl}",
       f"nach 300 s stabil: erst abmelden {ami.befehle}")
 teil = pj.read_text().split("; Randamt", 1)[1].split("\n; ", 1)[0]
 check(f"cme-st={rid}" in teil and "type = registration" not in teil, "danach wieder über den Rand")
 check(an.ersatz.gemeldet() == {rl}, "Abruf meldet ersatz_aktiv bis zur Freigabe")
+an = neustart()
+check(not an.ersatz.angemeldet() and an.ersatz.gemeldet() == {rl} and "type = registration" not in
+      pj.read_text().split("; Randamt", 1)[1].split("\n; ", 1)[0], "Neustart nach dem Abmelden: Freigabefrist läuft weiter (ersatz_aktiv)")
+# weiter mit der Instanz der Web-Routen, im Stand nach dem Neustart
+an_alt.ersatz, an_alt._tunnel_weg, an_alt._direkt, an_alt._ersatz_gespeichert = an.ersatz, an._tunnel_weg, an._direkt, an._ersatz_gespeichert
+an = an_alt
 an.ersatz.takt(T0 + 700 + E.ERSATZ_FREIGABE, None, E.ersatz_kandidaten(an.daten()))
 check(an.ersatz.gemeldet() == set(), "Freigabe vorbei")
 # Mehrfachanmeldung: bei totem Tunnel abgehend direkt, danach wieder über den Rand
@@ -488,6 +519,9 @@ teil = pj.read_text().split(f"[leitung-{rl}]", 1)[1]
 check("cme-st=" not in teil.split("[leitung-", 1)[0] and "type = registration" in pj.read_text().split(f"; Randamt", 1)[1], "an der Zentrale: Asterisk meldet an")
 check(c.delete("/api/anlage/rufnummer/+4961879999").status_code == 200 and c.delete(f"/api/anlage/leitung/{rl}").status_code == 200
       and c.delete(f"/api/anlage/standort/{rid}").status_code == 200, "Rand wieder weg")
+sd.write_text("{kaputt")
+check(E.AsteriskAnlage(Path(d + "/cfg")).ersatz.angemeldet() == frozenset(), "kaputter Stand: wie ohne Datei")
+sd.unlink()
 
 # --- Ansagemenüs ---
 import json, sqlite3

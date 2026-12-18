@@ -54,6 +54,7 @@ ERSATZ_PUFFER = 30      # s zusätzlich vor dem Anmelden: Der Rand merkt den Aus
                         # meldet im Takt von 5 s ab; die Zentrale merkt ihn frühestens am Handshake (TUNNEL_GESUND), das
                         # kann kurz nach dem Ausfall sein. Ohne Puffer wären beide kurz zugleich angemeldet.
 ERSATZ_TAKT = 10        # s zwischen zwei Blicken auf den Tunnel
+ERSATZ_DATEI = "rand-ersatz.json"  # Stand der Ersatz Zentrale im Konfigurationsordner (übersteht Neustarts)
 ERSATZ_FREIGABE = 30    # s nach dem Abmelden an der Zentrale meldet der Abruf ersatz_aktiv noch (der Rand meldet erst an,
                         # wenn die Abmeldung sicher draußen ist)
 RE_NUMMER = re.compile(r"[1-9][0-9]{1,4}")
@@ -260,6 +261,22 @@ class ErsatzZentrale:
         with self.lock:
             return frozenset(self.aktiv)
 
+    def stand(self) -> dict:
+        """Zum Speichern (AsteriskAnlage._ersatz_speichern): übersteht einen Neustart von cme-web"""
+        with self.lock:
+            return {"aktiv": sorted(self.aktiv), "freigabe": {str(l): t for l, t in sorted(self.freigabe.items())},
+                    "stabil_seit": self.stabil_seit}
+
+    def laden(self, j: dict) -> None:
+        """Gespeicherten Stand übernehmen; Unlesbares fällt still weg (dann wie ohne Datei)"""
+        def zahl(x):
+            return float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) else None
+        with self.lock:
+            self.aktiv = {int(l) for l in j.get("aktiv") or [] if isinstance(l, int) and not isinstance(l, bool)}
+            self.freigabe = {int(l): zahl(t) for l, t in (j.get("freigabe") or {}).items()
+                             if str(l).isdigit() and zahl(t) is not None}
+            self.stabil_seit = zahl(j.get("stabil_seit"))
+
 
 ERSATZ = ErsatzZentrale()
 
@@ -313,6 +330,9 @@ class AsteriskAnlage:
         self.ersatz = ErsatzZentrale(self._ersatz_nach())
         self._tunnel_weg: float | None = None     # Ersatz: seit wann der Tunnel zum Rand weg ist (ersatz_pruefen)
         self._direkt: frozenset = frozenset()     # Leitungen mit Mehrfachanmeldung, die bei totem Tunnel direkt hinausgehen
+        self._ersatz_datei = self.dir / ERSATZ_DATEI
+        self._ersatz_gespeichert: dict | None = None
+        self._ersatz_laden()
 
     @staticmethod
     def _ersatz_nach() -> int:
@@ -582,6 +602,47 @@ class AsteriskAnlage:
 
     # ---------- Ersatz Zentrale (Rand-Proxy) ----------
 
+    def _ersatz_stand(self) -> dict:
+        return {**self.ersatz.stand(), "tunnel_weg": self._tunnel_weg, "direkt": sorted(self._direkt)}
+
+    def _ersatz_laden(self) -> None:
+        """Stand vom letzten Lauf: Eine Leitung im Ersatz bleibt ab dem ersten schreiben() angemeldet (ohne die Datei
+        fehlte die registration, Asterisk ließe sie fallen, und bis zum erneuten Ersatz wäre niemand beim Anbieter
+        angemeldet); die Zeiten (Tunnel weg seit, stabil seit, abgegeben um) laufen weiter."""
+        try:
+            j = json.loads(self._ersatz_datei.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as e:
+            print(f"Anlage: Ersatz Zentrale: Stand nicht lesbar ({type(e).__name__})", flush=True)
+            return
+        if not isinstance(j, dict):
+            return
+        self.ersatz.laden(j)
+        t = j.get("tunnel_weg")
+        self._tunnel_weg = float(t) if isinstance(t, (int, float)) and not isinstance(t, bool) else None
+        self._direkt = frozenset(l for l in j.get("direkt") or [] if isinstance(l, int) and not isinstance(l, bool))
+        self._ersatz_gespeichert = self._ersatz_stand()
+        if self.ersatz.angemeldet() or self._direkt:
+            print(f"Anlage: Ersatz Zentrale vom letzten Lauf übernommen (Leitungen "
+                  f"{', '.join(str(i) for i in sorted(self.ersatz.angemeldet() | self._direkt))})", flush=True)
+
+    def _ersatz_speichern(self) -> None:
+        """Nur bei Änderung; atomar, 0600 (keine Kennwörter, aber Betriebszustand)"""
+        stand = self._ersatz_stand()
+        if stand == self._ersatz_gespeichert:
+            return
+        tmp = self._ersatz_datei.with_name(self._ersatz_datei.name + ".neu")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(stand, f)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self._ersatz_datei)
+            self._ersatz_gespeichert = stand
+        except OSError as e:
+            print(f"Anlage: Ersatz Zentrale: Stand nicht gespeichert ({type(e).__name__})", flush=True)
+
     def ersatz_pruefen(self, jetzt: float, wg: dict | None) -> None:
         """Ein Takt: Tunnelzustand des Rands aus wg/status.json (standort_status.wg_status), Ersatz weiterschalten und
         Asterisk anpassen. wg None oder kein gekoppelter Rand: nichts ändern (unbekannt ist kein Ausfall)."""
@@ -593,7 +654,7 @@ class AsteriskAnlage:
             if rand is None:
                 self._tunnel_weg = None
             if not (rand is None and self.ersatz.angemeldet()):
-                return
+                return self._ersatz_speichern()
             tunnel = "ok"              # Rand entkoppelt oder gelöscht: alles abgeben (kandidaten ist dann leer)
         else:
             tunnel = standort_status.tunnel(rand, wg, jetzt)
@@ -615,6 +676,9 @@ class AsteriskAnlage:
                       f"hinaus ({', '.join(str(i) for i in sorted(direkt ^ self._direkt))})", flush=True)
             self._direkt = direkt
             self.ersatz_anwenden(vorher, frozenset(jetzt_an))
+        # erst nach dem Abmelden: Stirbt cme-web dazwischen, gilt die Leitung beim Start noch als im Ersatz und wird im
+        # nächsten Takt sauber abgegeben (erst abmelden, dann ersatz_aktiv noch ERSATZ_FREIGABE s)
+        self._ersatz_speichern()
 
     def ersatz_anwenden(self, vorher: frozenset, nachher: frozenset) -> None:
         """Abgegebene Leitungen erst abmelden (der Abschnitt registration muss dafür noch da sein), dann die Dateien neu

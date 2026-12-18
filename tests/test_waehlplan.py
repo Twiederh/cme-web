@@ -1,5 +1,6 @@
 """Wählplan für Asterisk aus den Daten von cme-web (waehlplan.py)"""
 import os, re, sys
+from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from waehlplan import Daten, aktion_anlage, confbridge, e164, erzeugt, extensions, leitungen_ohne_anmeldung, mailboxes, pjsip, ueber_kamailio
 
@@ -621,4 +622,35 @@ def test_ersatz_pjsip():
 test_reserve_waehlt_alle()
 test_reserve_notruf_normal()
 test_ersatz_pjsip()
+
+def test_mehrfach_direkt_ausweichen():
+    """Mehrfachanmeldung am Rand: zweiter Endpunkt direkt über Kamailio, [raus] und [notruf] weichen dorthin aus"""
+    st = [{"id": 1, "name": "Zentrale", "vorwahl": "6187", "notruf_leitung": 2},
+          {"id": 5, "name": "Rand", "vorwahl": "6187", "art": "rand", "proxy": 1, "notruf_leitung": None}]
+    dr = Daten(st, [], [], [], [leitung(1, standort=5, ersatz=1), leitung(2, standort=5, mehrfach=1), leitung(3)])
+    x = abschnitte(pjsip(dr, "192.168.1.110"))
+    e = x.get(("leitung-2-direkt", "endpoint"))
+    check(e is not None and e["outbound_proxy"] == "sip:192.168.1.110:5064;lr;cme-ln=2" and e["transport"] == "transport-leitung"
+          and e["aors"] == "leitung-2" and e["outbound_auth"] == x[("leitung-2", "endpoint")]["outbound_auth"]
+          and e["context"] == "von-leitung-2" and e["deny"] == "0.0.0.0/0.0.0.0" and e["permit"] == "192.168.1.110/255.255.255.255",
+          f"Mehrfach am Rand: Endpunkt leitung-2-direkt {e}")
+    check(("leitung-1-direkt", "endpoint") not in x and ("leitung-3-direkt", "endpoint") not in x, "nur Mehrfach am Rand")
+    xe = abschnitte(pjsip(_ersetzen(dr, ersatz=frozenset({2})), "192.168.1.110"))
+    check(("leitung-2-direkt", "endpoint") not in xe, "schon direkt (Tunnel weg erkannt): kein zweiter Endpunkt")
+    ext = extensions(dr)
+    leit = ext[ext.index("[leitung]"):ext.index("[eigene]")]
+    check(" same => n,Set(L_DIREKT=2)" in leit and leit.count("L_DIREKT") == 1, "L_DIREKT nur an der Mehrfach-Leitung am Rand")
+    conf = (Path(__file__).resolve().parent.parent / "asterisk" / "etc-anlage" / "extensions.conf").read_text()
+    raus = conf[conf.index("[raus]"):conf.index("[amt-kanal]")]
+    check('"${L_DIREKT}" = "${LEITUNG}" & ${REGEX("^(CHANUNAVAIL|CONGESTION)$" ${DIALSTATUS})}]?direkt' in raus
+          and "(direkt),Dial(PJSIP/${ZIEL}@leitung-${LEITUNG}-direkt,120,b(amt-kanal^s^1)U(amt-beginn))" in raus,
+          "[raus]: bei totem Weg über den Rand direkt, mit denselben Grenzen")
+    notruf = conf[conf.index("[notruf]"):]
+    i = notruf.index("Dial(PJSIP/${EXTEN}@leitung-${LEITUNG}-direkt)")
+    check('GotoIf($["${L_DIREKT}" != "${LEITUNG}"]?naechste)' in notruf[:i], "[notruf]: dieselbe Leitung direkt vor der nächsten")
+    ohne = Daten([st[0]], [], [], [], [leitung(3)])
+    check("L_DIREKT" not in extensions(ohne) and "-direkt" not in pjsip(ohne, "192.168.1.110"), "ohne Rand: nichts davon")
+
+
+test_mehrfach_direkt_ausweichen()
 print("ok")
