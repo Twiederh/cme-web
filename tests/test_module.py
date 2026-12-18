@@ -119,7 +119,7 @@ def liste(client=None):
 
 
 # --- Modulliste ---
-check(set(modul.MODULE) == {"voicemail", "ansagemenue", "konferenzen", "telefonbuch", "chat", "fax", "sprache", "aufzeichnung", "abschrift", "cisco"},
+check(set(modul.MODULE) == {"voicemail", "ansagemenue", "konferenzen", "telefonbuch", "chat", "fax", "jitsi", "sprache", "aufzeichnung", "abschrift", "cisco"},
       "feste Kennungen")
 check({k for k, m in modul.MODULE.items() if m["container"]} == {"sprache", "aufzeichnung", "abschrift", "cisco"}, "Container-Module")
 check(modul.MODULE["abschrift"]["bedarf"] == {"speicher_mb": 1500, "platz_mb": 3000, "ports": [], "hinweis": "2 Prozessorkerne"},

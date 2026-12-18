@@ -59,6 +59,7 @@ PY
   sources+=(/opt/cme-anlage/*.conf)   # danach: ueberschreibt gleichnamige
   [ -e /etc/asterisk/cme/confbridge_anlage.conf ] || : > /etc/asterisk/cme/confbridge_anlage.conf
   [ -e /etc/asterisk/cme/pjsip_anlage.conf ] || : > /etc/asterisk/cme/pjsip_anlage.conf
+  [ -e /etc/asterisk/cme/extensions_confwait.conf ] || : > /etc/asterisk/cme/extensions_confwait.conf
   [ -e /etc/asterisk/cme/extensions_anlage.conf ] || printf '[von-geraet]\n[anschluss]\n[abgehend]\n[leitung]\n[eigene]\n[postfach]\n' > /etc/asterisk/cme/extensions_anlage.conf
 fi
 for src in "${sources[@]}"; do

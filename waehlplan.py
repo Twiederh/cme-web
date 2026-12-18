@@ -42,6 +42,7 @@ class Daten:
     aufnahme: dict = field(default_factory=dict)    # Aufzeichnung: enabled, mode, notice, leitungen (IDs), ansage (WAV vorhanden)
     voicemail: bool = True          # Modul Voicemail (modul.py); aus: keine Abfrage *98
     faxe: list | tuple = ()         # Faxnummern (Tabelle fax): nummer, name, mail, abgehend
+    jitsi: list | tuple = ()        # Jitsi-Räume (Dokument cme-jitsi): number, jid (Raum@MUC), name, room
 
 
 def namen(d: Daten) -> dict[str, str]:
@@ -123,6 +124,8 @@ def aktion_anlage(a: dict, d: Daten) -> list[str]:
         return [f"Goto(ivr-{ziel},s,1)"]
     if kind == "conf" and ziel in {str(r["id"]) for r in d.konferenzen}:
         return [f"Goto(conf-{ziel},s,1)"]
+    if kind == "jitsi" and ziel in {j["number"] for j in d.jitsi}:
+        return [f"Goto(von-geraet,{ziel},1)"]
     if kind == "repeat":
         return ["Goto(s,menu)"]
     return list(AUFLEGEN)
@@ -183,7 +186,8 @@ def von_adresse(d: Daten) -> list[str]:
     [anrufer] lässt Kanäle mit ADRESSE ohne Rechte, [zum-geraet] gibt sie Kamailio als X-CME-Adresse mit."""
     ziele = [*((x["nummer"], f"Goto(von-geraet,{x['nummer']},klingeln)") for x in [*d.anschluesse, *d.gruppen]),
              *((m["number"], f"Goto(ivr-{m['id']},s,1)") for m in d.menues),
-             *((r["number"], f"Goto(conf-{r['id']},s,1)") for r in d.konferenzen)]
+             *((r["number"], f"Goto(conf-{r['id']},s,1)") for r in d.konferenzen),
+             *((j["number"], f"Goto(von-geraet,{j['number']},1)") for j in d.jitsi)]
     out = ["", "; Anrufe von draußen über eine Adresse: nur interne Ziele, alles andere legt auf", "[von-adresse]"]
     for nummer, sprung in ziele:
         out += [f"exten => {nummer},1,{ADRESSE_MERKEN[0]}", *(f" same => n,{z}" for z in [*ADRESSE_MERKEN[1:], sprung])]
@@ -220,6 +224,13 @@ def extensions(d: Daten) -> str:
         out += [f"exten => {g['nummer']},1,Gosub(anrufer,s,1)", _klingeln(g["mitglieder"], g["sekunden"]), *danach(g["nummer"])]
     out += [f"exten => {m['number']},1,Goto(ivr-{m['id']},s,1)" for m in d.menues]
     out += [f"exten => {r['number']},1,Goto(conf-{r['id']},s,1)" for r in d.konferenzen]
+    # Jitsi-Räume: Warteraum [cme-confwait] (jitsi.confwait_dialplan) wählt Jigasi über Kamailio, Raum in JITSI_RAUM (vererbt,
+    # nie aus einer Kopfzeile). Die Aufnahme einer Leitung endet vorher wie vor einem Konferenzraum.
+    for j in d.jitsi:
+        raum = re.sub(r"[^-a-z0-9._@]", "", str(j["jid"]).lower())
+        schritte_ = [*([RAUM_EVENT, "StopMixMonitor()"] if aufnahme_modus(d) else []), f"Set(__JITSI_RAUM={raum})",
+                     "Goto(cme-confwait,confwait,1)"]
+        out += [f"exten => {j['number']},1,{schritte_[0]}", *(f" same => n,{z}" for z in schritte_[1:])]
     for f in d.faxe:            # Fax empfangen (fester Kontext fax-empfang): nie aufgezeichnet, PDF per Mail
         out += [f"exten => {f['nummer']},1,Set(FAXNUM={f['nummer']})", f" same => n,Set(FAXMAIL={_mail(f['mail'])})",
                 f" same => n,Set(FAXNAME={text(f['name']).replace('(', ' ').replace(')', ' ').strip() or f['nummer']})",
@@ -275,9 +286,10 @@ def extensions(d: Daten) -> str:
     menue_id = {m["number"]: m["id"] for m in d.menues}
     raum_id = {r["number"]: r["id"] for r in d.konferenzen}
     fax = {f["nummer"] for f in d.faxe}
+    direkt = fax | {j["number"] for j in d.jitsi}     # Ziele mit eigener Zeile in [von-geraet] ohne Marke klingeln
     out += [f"exten => {r['e164']},1," + (f"Goto(ivr-{menue_id[r['ziel']]},s,1)" if r["ziel"] in menue_id
                                           else f"Goto(conf-{raum_id[r['ziel']]},s,1)" if r["ziel"] in raum_id
-                                          else f"Goto(von-geraet,{r['ziel']},1)" if r["ziel"] in fax
+                                          else f"Goto(von-geraet,{r['ziel']},1)" if r["ziel"] in direkt
                                           else f"Goto(von-geraet,{r['ziel']},klingeln)") for r in d.rufnummern]
     if fax:     # herein: an diese Nummern weder Ansage noch Aufzeichnung, das zerstörte den Faxton
         out += ["", "; Rufnummern mit einer Faxnummer als Ziel", "[faxziel]",

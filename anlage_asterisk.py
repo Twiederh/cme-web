@@ -37,7 +37,7 @@ from nachrichten import list_messages
 from phoneapp import AppError
 
 BASE = Path(__file__).resolve().parent
-TABS = ("anlage", "softphone", "users", "phonebook", "recording")
+TABS = ("anlage", "softphone", "users", "phonebook", "recording", "fax", "jitsi")
 NACHHOLEN = 10          # s, so oft wird ein gescheitertes Neuladen wiederholt
 AUFLOESEN = 600         # s, so oft werden die Adressen der Leitungen ohne Anmeldung neu aufgelöst (Datei leitungen)
 TLS_OHNE_ANMELDUNG = "Leitung über TLS nur mit Anmeldung: ohne Anmeldung erreicht der Anbieter die Anlage nicht."
@@ -253,8 +253,18 @@ class AsteriskAnlage:
         namen = waehlplan.namen(d)
         raeume = [{**json.loads(z["inhalt"]), "id": z["id"], "name": z["name"], "number": z["nummer"]}
                   for z in alle("SELECT * FROM konferenz ORDER BY id")]
-        return dataclasses.replace(d, konferenzen=raeume, aufnahme=self.aufnahme_daten(),
+        return dataclasses.replace(d, konferenzen=raeume, aufnahme=self.aufnahme_daten(), jitsi=self.jitsi_raeume(),
                                    menues=[self._menue_zeile(m, namen) for m in alle("SELECT * FROM menue ORDER BY id")])
+
+    def jitsi_raeume(self) -> list[dict]:
+        """Jitsi-Räume mit Nummer aus dem Dokument cme-jitsi (Tab Jitsi), jid = Raum@MUC"""
+        import jitsi
+        s = self.db.get("cme-jitsi", {})
+        s = s if isinstance(s, dict) else {}
+        muc = str(s.get("muc") or "")
+        return [{"number": str(x["number"]), "jid": jitsi.room_jid(str(x.get("room") or ""), muc), "name": str(x.get("name") or ""),
+                 "room": str(x.get("room") or "")}
+                for x in s.get("rooms") or [] if isinstance(x, dict) and x.get("number") and x.get("room")]
 
     def aufnahme_daten(self) -> dict:
         """Einstellungen der Aufzeichnung für den Wählplan (Dokument cme-recording, ohne CME standardmäßig aus)"""
@@ -501,7 +511,8 @@ class AsteriskAnlage:
             raise AnlageError("Nummer: 2 bis 5 Ziffern, nicht mit 0 am Anfang und keine Notrufnummer (11x).")
         for art, liste in (("Anschluss", d.anschluesse), ("Gruppe", d.gruppen),
                            ("Menü", [{"nummer": m["number"]} for m in d.menues]),
-                           ("Konferenzraum", [{"nummer": r["number"]} for r in d.konferenzen]), ("Fax", d.faxe)):
+                           ("Konferenzraum", [{"nummer": r["number"]} for r in d.konferenzen]), ("Fax", d.faxe),
+                           ("Jitsi-Raum", [{"nummer": j["number"]} for j in d.jitsi])):
             if any(x["nummer"] == nummer for x in liste):
                 raise AnlageError(f"Die Nummer {nummer} gibt es schon ({art}).")
 
@@ -577,7 +588,8 @@ class AsteriskAnlage:
             raise AnlageError(f"Die Rufnummer {key} gibt es schon.")
         l = self._vorhanden(d.leitungen, "id", self._id(b.get("leitung")), "Die Leitung")
         ziel = str(b.get("ziel") or "")
-        self._vorhanden(d.anschluesse + d.gruppen + list(d.faxe) + [{"nummer": m["number"]} for m in d.menues + list(d.konferenzen)],
+        self._vorhanden(d.anschluesse + d.gruppen + list(d.faxe)
+                        + [{"nummer": m["number"]} for m in d.menues + list(d.konferenzen) + list(d.jitsi)],
                         "nummer", ziel, "Das Ziel")
         if l["gerufen"] == "fest" and any(r["leitung"] == l["id"] and r["e164"] != key for r in d.rufnummern):
             raise AnlageError(f"Die Leitung {l['name']} meldet die gerufene Nummer nicht, sie kann nur eine Rufnummer haben.")
@@ -636,7 +648,8 @@ class AsteriskAnlage:
         ziele = {"dial": (lambda t: t in {x["nummer"] for x in [*d.anschluesse, *d.gruppen]},
                           "Durchstellen: Anschluss oder Gruppe auswählen."),
                  "voicemail": (lambda t: t in {p["nummer"] for p in d.postfaecher if p["eingeschaltet"]}, "Postfach auswählen."),
-                 "conf": (lambda t: t in {str(r["id"]) for r in d.konferenzen}, "Konferenzraum auswählen.")}
+                 "conf": (lambda t: t in {str(r["id"]) for r in d.konferenzen}, "Konferenzraum auswählen."),
+                 "jitsi": (lambda t: t in {j["number"] for j in d.jitsi}, "Jitsi-Raum auswählen.")}
 
         def frei(nummer: str) -> None:
             if not alt or nummer != alt["number"]:
@@ -1034,6 +1047,40 @@ def acme_haken_setzen(cfgdir: Path) -> None:
                                 lambda domains: gateway_namen_setzen(cfgdir, domains)]
 
 
+class JitsiAnlage:
+    """Was jitsi.register im Betrieb ohne CME von der Anlage braucht. Räume stehen im Dokument cme-jitsi, ihre Nummern im
+    gemeinsamen Nummernraum. Fehler als JitsiError (Fehlerbehandlung des Tabs Jitsi)."""
+
+    def __init__(self, an: "AsteriskAnlage"):
+        self.an, self.lock = an, an.lock
+
+    def _ohne_jitsi(self) -> waehlplan.Daten:
+        return dataclasses.replace(self.an.daten(), jitsi=())
+
+    def nummer_frei(self, nummer: str) -> None:
+        """Gegen alle anderen Nummern der Anlage; die Räume selbst ersetzt das Speichern als Ganzes"""
+        import jitsi
+        if "jitsi" in modul.aus(self.an.db):
+            raise jitsi.JitsiError(str(modul._ausgeschaltet("jitsi")))
+        try:
+            self.an._frei(self._ohne_jitsi(), nummer)
+        except AnlageError as e:
+            raise jitsi.JitsiError(str(e)) from None
+
+    def noch_benutzt(self, weg: set) -> None:
+        """Weggefallene Nummern (gelöscht oder umnummeriert), auf die eine Rufnummer oder ein Menü zeigt"""
+        import jitsi
+        d = self.an.daten()
+        stoert = [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] in weg]
+        for nr in sorted(weg):
+            stoert += [x for x in self.an.menue_nutzer(d, nr, ("jitsi",)) if x not in stoert]
+        if stoert:
+            raise jitsi.JitsiError("Wird noch benutzt: " + ", ".join(stoert) + ".")
+
+    def wahlplan_neu(self) -> None:
+        self.an.schreiben()
+
+
 def register(app, router, demo: bool, cfgdir: Path) -> None:
     """Ersetzt im Betrieb ohne CME den größten Teil von cme_web.create_app"""
     import acme
@@ -1092,6 +1139,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     abgleichen = modul.register(app, an, dienste.Client(agent_url, os.environ.get("AGENT_TOKEN", "")) if agent_url else None)
     import fax_anlage                    # Faxnummern: Ablage und Versand (Benutzerseite wie mit CME)
     fax_anlage.register(app, an, demo)
+    import jitsi                         # Jitsi-Räume: Nummern im Nummernraum, Warteraum liest JITSI_RAUM, keine Dial-Peers
+    jitsi.register(app, router, nicht, demo, cfgdir, ami=an.ami, anlage=JitsiAnlage(an))
     import setupstatus
     setupstatus.register_anlage(app, an, cfgdir)    # Tab „Einrichtung“
     import einrichtung

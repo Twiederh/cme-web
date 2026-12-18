@@ -344,20 +344,24 @@ def moh_classes(text: str) -> list[dict]:
     return out
 
 
-def confwait_dialplan(host_ip: str, conf_port: int, moh: str, hdr_file: str, hook_url: str) -> str:
+def confwait_dialplan(host_ip: str, conf_port: int, moh: str, hdr_file: str, hook_url: str, anlage: bool = False) -> str:
     """Asterisk-Kontext [cme-confwait]: Kamailio schickt jeden Anruf an einen Jitsi-Raum zuerst hierher.
     Asterisk wählt Jigasi sofort an (über Kamailio, Raum im Header X-CME-Room). Lehnt Jicofo ab (kein Gastgeber),
-    nimmt Asterisk an, meldet cme-web den Wartenden, spielt Ansage und Wartemusik und versucht es erneut."""
+    nimmt Asterisk an, meldet cme-web den Wartenden, spielt Ansage und Wartemusik und versucht es erneut.
+    anlage: Betrieb ohne CME, der Wählplan der Anlage setzt den Raum in JITSI_RAUM (nie aus einer Kopfzeile, die käme
+    vom Anrufer); Bindestrich zuerst, sonst fiele er in FILTER weg."""
     if not re.fullmatch(r"[0-9.]{7,15}", host_ip) or (moh and not RE_MOH.match(moh)) \
             or not re.fullmatch(r"https?://[A-Za-z0-9.:/_-]{1,200}", hook_url) or not re.fullmatch(r"[A-Za-z0-9/._-]{1,200}", hdr_file):
         raise JitsiError("Warteraum: Adresse, Wartemusik oder Ziel ungültig.")
     dial = f"PJSIP/kamailio/sip:conf@{host_ip}:{conf_port}"
     hold = f"MusicOnHold({moh},15)" if moh else "Wait(15)"
     mopt = f"m({moh})" if moh else ""
+    raum = ("${{FILTER(-a-z0-9._@,${{TOLOWER(${{JITSI_RAUM}})}})}}" if anlage
+            else "${{FILTER(a-z0-9._@,${{TOLOWER(${{PJSIP_HEADER(read,X-CME-Room)}})}})}}").format()
     return f"""; Von cme-web erzeugt (Tab Jitsi) - Aenderungen hier gehen verloren.
 ; Warteraum fuer Anrufe an Jitsi-Raeume, solange noch kein Gastgeber im Raum ist.
 [cme-confwait]
-exten => confwait,1,Set(ROOM=${{FILTER(a-z0-9._@,${{TOLOWER(${{PJSIP_HEADER(read,X-CME-Room)}})}})}})
+exten => confwait,1,Set(ROOM={raum})
  same => n,GotoIf($["${{ROOM}}" = ""]?bad)
  same => n,Set(WHO=${{FILTER(A-Za-z0-9 ._,${{CALLERID(name)}})}})
  same => n,ExecIf($["${{WHO}}" = ""]?Set(WHO=${{FILTER(0-9+,${{CALLERID(num)}})}}))
@@ -579,7 +583,9 @@ echo TRUST=neu
 
 # ---------------- Flask ----------------
 
-def register(app, router, apply, demo: bool, cfgdir: Path, ami=None) -> None:
+def register(app, router, apply, demo: bool, cfgdir: Path, ami=None, anlage=None) -> None:
+    """anlage: Betrieb ohne CME (anlage_asterisk.JitsiAnlage): nummer_frei(nummer), noch_benutzt(weggefallene Nummern),
+    wahlplan_neu(), lock. Dann keine Dial-Peers, Räume brauchen eine Nummer im Nummernraum der Anlage."""
     db = open_db(cfgdir)
     key_path = cfgdir / "cme-jitsi-ssh"
     known = cfgdir / "cme-jitsi-known_hosts"
@@ -682,6 +688,10 @@ def register(app, router, apply, demo: bool, cfgdir: Path, ami=None) -> None:
         save(s)
         write_conf(s)
 
+    def klassen() -> list[dict]:
+        """Wartemusik: Klassen aus dem Tab Voicemail (CME); die Anlage hat nur ihre Klasse default"""
+        return moh_classes(_read(cfgdir / "musiconhold.conf")) or ([{"id": "default", "name": "Standard"}] if anlage else [])
+
     @app.errorhandler(JitsiError)
     def on_err(e):
         return jsonify(ok=False, error=str(e)), 400
@@ -694,12 +704,13 @@ def register(app, router, apply, demo: bool, cfgdir: Path, ami=None) -> None:
     def jitsi_status():
         s = settings()
         out = {"ok": True, "settings": {**{k: s[k] for k in ("host", "user", "port", "rooms", "dialout", "codec")}, "moh": s.get("moh", "")},
-               "moh": moh_classes(_read(cfgdir / "musiconhold.conf")),
+               "moh": klassen(),
                "pubkey": pubkey(), "host_ip": host_ip, "conf_port": conf_port,
                "public_domain": os.environ.get("SIP_PUBLIC_DOMAIN", "").strip(), "jigasi": None, "error": None,
                "lobby": {"installed": False, "mail": bool(os.environ.get("VM_SMTP_HOST") and os.environ.get("VM_SMTP_USER")),
                          "url": lobby_url(), "last": last_lobby}}
-        peers = parse_peers(router.show("show running-config | section dial-peer voice"))
+        out["anlage"] = anlage is not None
+        peers = {} if anlage else parse_peers(router.show("show running-config | section dial-peer voice"))
         out["cme_peers"] = [{"tag": t, **{k: p[k] for k in ("desc", "pattern", "target")}} for t, p in sorted(peers.items())
                             if p["desc"].startswith(PEER_DESC) or (s.get("jigasi_ip") and s["jigasi_ip"] in p["target"])
                             or (s["host"] and s["host"] in p["target"])]
@@ -803,7 +814,7 @@ def register(app, router, apply, demo: bool, cfgdir: Path, ami=None) -> None:
     def jitsi_moh():
         """Wartemusik des Warteraums (Klasse aus dem Tab Voicemail), gilt sofort"""
         moh = str((request.get_json(force=True) or {}).get("moh", "")).strip()
-        if moh not in [c["id"] for c in moh_classes(_read(cfgdir / "musiconhold.conf"))]:
+        if moh not in [c["id"] for c in klassen()]:
             raise JitsiError("Diese Wartemusik gibt es nicht (Tab Voicemail).")
         s = settings()
         s["moh"] = moh
@@ -825,6 +836,21 @@ def register(app, router, apply, demo: bool, cfgdir: Path, ami=None) -> None:
         moh = str(d.get("moh", s.get("moh", ""))).strip()
         if moh and not RE_MOH.match(moh):
             raise JitsiError("Wartemusik ungültig.")
+        if anlage:
+            with anlage.lock:
+                for r in rooms:
+                    if not r["number"]:
+                        raise JitsiError(f"Raum „{r['room']}“: Nummer fehlt.")
+                    anlage.nummer_frei(r["number"])
+                anlage.noch_benutzt({r["number"] for r in s["rooms"] if r.get("number")} - {r["number"] for r in rooms})
+                s.update(rooms=rooms, dialout=dialout, codec=codec, moh=moh)
+                if s["host"] and not s.get("jigasi_ip"):
+                    s["jigasi_ip"] = resolve(s["host"])
+                save(s)
+                write_conf(s)
+                _safe(lambda: write_confwait(s))
+                anlage.wahlplan_neu()
+            return jsonify(ok=True, error=None, config=[])
         s.update(rooms=rooms, dialout=dialout, codec=codec, moh=moh)
         if s["host"] and not s.get("jigasi_ip"):
             s["jigasi_ip"] = resolve(s["host"])
@@ -950,10 +976,10 @@ def register(app, router, apply, demo: bool, cfgdir: Path, ami=None) -> None:
         if not host_ip:
             return
         url = os.environ.get("CONFWAIT_HOOK_URL", "").strip() or "http://cme-web:8080/hooks/jitsi/confwait"
-        classes = [c["id"] for c in moh_classes(_read(cfgdir / "musiconhold.conf"))]
+        classes = [c["id"] for c in klassen()]
         moh = s.get("moh") if s.get("moh") in classes else (classes[0] if classes else "")
         hdr = cfgdir / "confwait.hdr"
-        text = confwait_dialplan(host_ip, conf_port, moh, "/etc/asterisk/cme/confwait.hdr", url)
+        text = confwait_dialplan(host_ip, conf_port, moh, "/etc/asterisk/cme/confwait.hdr", url, anlage=anlage is not None)
         old = _read(cfgdir / "extensions_confwait.conf")
         hdr_text = f"X-CME-Secret: {lobby_secret()}\n"
         if _read(hdr) != hdr_text:
@@ -971,10 +997,14 @@ def register(app, router, apply, demo: bool, cfgdir: Path, ami=None) -> None:
                     except Exception as e:  # noqa: BLE001
                         print(f"Jitsi: Warteraum - dialplan reload fehlgeschlagen: {e}", flush=True)
                 reload()
-                threading.Timer(60, reload).start()   # Asterisk startet beim Deploy evtl. erst nach cme-web
+                t = threading.Timer(60, reload)
+                t.daemon = True
+                t.start()   # Asterisk startet beim Deploy evtl. erst nach cme-web
 
     if not demo:
-        threading.Timer(8, lambda: _safe(write_confwait)).start()
+        t = threading.Timer(8, lambda: _safe(write_confwait))
+        t.daemon = True
+        t.start()
 
     @app.post("/api/jitsi/prosody-cert")
     def jitsi_prosody_cert():

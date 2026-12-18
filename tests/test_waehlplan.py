@@ -613,4 +613,29 @@ fs = festz("fax-senden")
 check(any("SendFAX" in z for z in fs) and any(z.startswith("exten => failed,") for z in fs), "fax-senden wie cme-faxout")
 mods = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../asterisk/etc-anlage/modules.conf")).read()
 check("load => app_system.so" in mods and "load => res_pjsip_t38.so" in mods and "load => res_fax.so" in mods and "load => res_fax_spandsp.so" in mods, "Fax-Module geladen")
+
+# --- Jitsi-Räume ---
+from dataclasses import replace as ersetzen
+check(extensions(Daten(daten().standorte, daten().anschluesse, daten().gruppen, [], [], jitsi=())) == ohne, "ohne Jitsi-Räume unverändert")
+def mit_jitsi(**w):
+    d = daten()
+    return Daten(d.standorte, d.anschluesse, d.gruppen, [{"e164": "+4961874191297", "leitung": 1, "ziel": "8800"}], [],
+                 menues=[menue(7, "40", {"5": {"action": "jitsi", "target": "8800"}, "6": {"action": "jitsi", "target": "8899"}})],
+                 jitsi=[{"number": "8800", "jid": "team-a@conference.jitsi.example.de", "name": "Team", "room": "team-a"}], **w)
+kj = kontexte(extensions(mit_jitsi()))
+j8800 = taste(kj["von-geraet"], "8800")
+check(j8800 == ["Set(__JITSI_RAUM=team-a@conference.jitsi.example.de)", "Goto(cme-confwait,confwait,1)"], f"Raum intern: {j8800}")
+check("exten => +4961874191297,1,Goto(von-geraet,8800,1)" in kj["eigene"], "Rufnummer mit Ziel Jitsi-Raum")
+check("faxziel" not in kj, "Jitsi-Raum ist kein Faxziel (Ansage und Aufzeichnung bleiben)")
+check(taste(kj["von-adresse"], "8800")[-1] == "Goto(von-geraet,8800,1)", "Jitsi-Raum über eine Adresse erreichbar")
+check(aktion_anlage({"action": "jitsi", "target": "8800"}, mit_jitsi()) == ["Goto(von-geraet,8800,1)"], "Menüaktion jitsi")
+check(aktion_anlage({"action": "jitsi", "target": "8899"}, mit_jitsi()) == ["Playback(vm-goodbye)", "Hangup()"], "unbekannter Raum: auflegen")
+ja = taste(kontexte(extensions(mit_jitsi(aufnahme={"enabled": True, "mode": "always", "leitungen": [1]})))["von-geraet"], "8800")
+check(ja[0].startswith("UserEvent(AufnahmeRaum") and ja[1] == "StopMixMonitor()" and ja[-1] == "Goto(cme-confwait,confwait,1)",
+      f"Aufzeichnung endet vor dem Jitsi-Raum: {ja}")
+jb = extensions(ersetzen(mit_jitsi(), jitsi=[{"number": "8800", "jid": "a,b)\nexten => 9,1,System(x)", "name": "x", "room": "a"}]))
+z = next(z for z in jb.splitlines() if "JITSI_RAUM=" in z)
+check(not re.search(r"[,()\s$]", z.split("JITSI_RAUM=", 1)[1][:-1]) and "System(" not in jb, f"Raum gefiltert: {z}")
+fe_ = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../asterisk/etc-anlage/extensions.conf")).read()
+check("#include cme/extensions_confwait.conf" in fe_, "Warteraum eingebunden")
 print("ok")

@@ -39,6 +39,7 @@ MODULE: dict[str, dict] = {
     "telefonbuch": _modul("Telefonbuch", False),
     "chat": _modul("Chat", False, hinweis="Nachrichten zwischen den Apps"),
     "fax": _modul("Fax", False, hinweis="empfangene und gesendete Faxe als PDF"),
+    "jitsi": _modul("Jitsi", False, hinweis="Telefon in Jitsi-Räume (Jigasi im LAN)"),
     "sprache": _modul("Spracherkennung", True, 300, 150),
     "aufzeichnung": _modul("Aufzeichnung", True, 100, 0, "etwa 0,5 MB je Gesprächsminute"),
     "abschrift": _modul("Abschrift", True, 1500, 3000, "2 Prozessorkerne"),
@@ -93,6 +94,9 @@ def fuer_waehlplan(d: waehlplan.Daten, weg: set[str]) -> waehlplan.Daten:
     if "fax" in weg:
         nummern = {f["nummer"] for f in d.faxe}
         neu.update(faxe=(), rufnummern=[r for r in d.rufnummern if r["ziel"] not in nummern])
+    if "jitsi" in weg:
+        nummern = {j["number"] for j in d.jitsi}
+        neu.update(jitsi=(), rufnummern=[r for r in neu.get("rufnummern", d.rufnummern) if r["ziel"] not in nummern])
     return dataclasses.replace(d, **neu) if neu else d
 
 
@@ -120,6 +124,9 @@ def nutzer(kennung: str, d: waehlplan.Daten) -> list[str]:
     if kennung == "fax":
         nummern = {f["nummer"] for f in d.faxe}
         return [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] in nummern]
+    if kennung == "jitsi":
+        nummern = {j["number"] for j in d.jitsi}
+        return [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] in nummern] + _menues_mit(d, "jitsi")
     return []
 
 
@@ -140,9 +147,11 @@ def pruefen(weg: set[str], art: str, b: dict, d: waehlplan.Daten) -> None:
                 raise _ausgeschaltet(kennung)
         if "fax" in weg and any(f["nummer"] == ziel for f in d.faxe):
             raise _ausgeschaltet("fax")
+        if "jitsi" in weg and any(j["number"] == ziel for j in d.jitsi):
+            raise _ausgeschaltet("jitsi")
     if art == "menue":
         for a in _aktionen(b):
-            kennung = {"conf": "konferenzen", "voicemail": "voicemail"}.get(a.get("action"))
+            kennung = {"conf": "konferenzen", "voicemail": "voicemail", "jitsi": "jitsi"}.get(a.get("action"))
             if kennung in weg:
                 raise _ausgeschaltet(kennung)
 
