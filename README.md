@@ -620,7 +620,10 @@ Einrichtung:
    Anmeldename und Realm), Ortsvorwahl, Rufnummern (einzeln oder Blöcke wie `+4961879990X`), Nummernformat zum
    Anbieter (`+49…`, `49…`, `0049…`, national), woher die gerufene Nummer eingehend kommt (R-URI, To oder „nur
    Kontoname“, dann gilt die erste Rufnummer) und welche Kopfzeilen den Absender tragen (From, PAI, PPI).
-   Global: Standardleitung und „Ohne passende Absendernummer ablehnen“ (gilt nie für 110/112).
+   „Weitere Adressen“: IPv4-Adressen, von denen der Anbieter außer seinem Server anruft (sonst 403).
+   Zwei aktive Leitungen mit demselben Server gehen nur, wenn sich beide anmelden.
+   Global: Standardleitung und „Ohne passende Absendernummer ablehnen“ (gilt nie für 110/112). 110/112 gehen
+   über die Standardleitung hinaus, ohne aktive Standardleitung über die erste aktive Leitung.
 2. Die erste aktive Leitung startet Kamailio nach bis zu 20 s neu (ebenso das Abschalten der letzten und ein Wechsel
    der öffentlichen Adresse); laufende Gespräche über Kamailio brechen dabei ab. Weitere Änderungen wirken ohne
    Neustart.
@@ -634,6 +637,10 @@ Einrichtung:
 Der Tab zeigt je Leitung „angemeldet“, „ohne Anmeldung“, „aus“ oder „Fehler: nicht angemeldet“. Kennwörter stehen
 verschlüsselt in der Datenbank und im Klartext nur in `trunk-uacreg` im Volume `softphone-data` (0600), nie im
 Protokoll.
+
+Unterdrückt die CME die Rufnummer (From `anonymous` oder `Privacy: id`), geht der Anruf mit anonymem From hinaus,
+die Nummer steht dann nur in PAI/PPI. Fordert der Anbieter auch für BYE oder re-INVITE eine Anmeldung (Digest),
+beantwortet Kamailio das nicht: vor dem Umstieg an der echten Leitung prüfen.
 
 ### Einrichtung (Tab Einrichtung)
 

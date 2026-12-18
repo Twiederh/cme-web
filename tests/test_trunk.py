@@ -100,8 +100,10 @@ def test_kamailio_trunk():
 
 
 def test_kamailio_uacreg():
-    d = T.pruefen(doc(leitung(), leitung(id=2, name="Easybell", anmeldung=False, kennwort="", nummern=["+4961879990"]),
-                      leitung(id=3, name="Digest", anmeldung=False, kennwort="x", benutzer="k3", nummern=["+4930123"])),
+    d = T.pruefen(doc(leitung(), leitung(id=2, name="Easybell", server="sip.easybell.de", anmeldung=False, kennwort="",
+                              nummern=["+4961879990"]),
+                      leitung(id=3, name="Digest", server="sip.x.de", anmeldung=False, kennwort="x", benutzer="k3",
+                              nummern=["+4930123"])),
                   geheim=GEHEIM)
     u = T.kamailio_uacreg(d, GEHEIM, "203.0.113.5")
     zeilen = u.splitlines()
@@ -112,6 +114,45 @@ def test_kamailio_uacreg():
     check(f[5] == "geh:eim \\x", "Kennwort im Klartext")
     check(f[6] == "sip:sip.giganetz.de:5060;transport=udp", "Proxy")
     check(f[11] == "203.0.113.5:5080", "Contact-Adresse")
+
+
+def test_gleicher_server():
+    """zwei Leitungen am selben Server: nur mit Anmeldung unterscheidbar (Contact-Benutzer tk<id>)"""
+    zweite = leitung(id=2, name="Zweite", nummern=["+496187888"], benutzer="konto2")
+    T.pruefen(doc(leitung(), zweite), geheim=GEHEIM)
+    fehler(lambda: T.pruefen(doc(leitung(), {**zweite, "anmeldung": False, "kennwort": ""}), geheim=GEHEIM),
+           "gleichen Server")
+    fehler(lambda: T.pruefen(doc(leitung(), {**zweite, "server": "SIP.Giganetz.de"}, leitung(id=3, name="Dritte",
+           server="sip.giganetz.de", anmeldung=False, kennwort="", nummern=["+496187777"])), geheim=GEHEIM),
+           "gleichen Server")
+    T.pruefen(doc(leitung(), {**zweite, "anmeldung": False, "kennwort": "", "aktiv": False}), geheim=GEHEIM)
+
+
+def test_weitere_adressen():
+    """Anbieter, die von anderen Adressen anrufen als der Server (SBC): Adressen von Hand"""
+    d = T.pruefen(doc(leitung(adressen="217.10.79.9, 217.10.79.10")), geheim=GEHEIM)
+    check(d["leitungen"][0]["adressen"] == ["217.10.79.9", "217.10.79.10"], "Adressen übernommen")
+    check(T.pruefen(doc(leitung()), geheim=GEHEIM)["leitungen"][0]["adressen"] == [], "ohne Adressen: leer")
+    for falsch in ("217.10.79", "300.1.1.1", "sip.example.de", "10.0.0.1/24"):
+        fehler(lambda: T.pruefen(doc(leitung(adressen=[falsch])), geheim=GEHEIM), "Adresse")
+    fehler(lambda: T.pruefen(doc(leitung(adressen=["192.0.2.9"]), leitung(id=2, name="Zweite", server="b.example",
+           nummern=["+496187888"], adressen=["192.0.2.9"])), geheim=GEHEIM), "gehört schon zu")
+    t = T.kamailio_trunk(d, {1: ["192.0.2.1", "217.10.79.9"]}, "203.0.113.5").splitlines()
+    check(["A192.0.2.1 1", "A217.10.79.10 1", "A217.10.79.9 1"] == sorted(z for z in t if z.startswith("A")),
+          "Adressen aus DNS und von Hand, ohne Doppel")
+
+
+def test_notrufleitung():
+    """110/112 brauchen immer eine Leitung: F = erste aktive, auch ohne oder mit inaktiver Standardleitung"""
+    a = leitung(id=1, aktiv=False)
+    b = leitung(id=2, name="Zwei", server="b.example", nummern=["+496187888"])
+    c = leitung(id=3, name="Drei", server="c.example", nummern=["+496187777"])
+    for standard, f in ((None, 2), (1, 2), (3, 3)):
+        d = T.pruefen(doc(a, b, c, standard=standard), geheim=GEHEIM)
+        z = T.kamailio_trunk(d, {}, "203.0.113.5").splitlines()
+        check(f"F {f}" in z, f"Notrufleitung mit Standard {standard}: {[x for x in z if x[0] in 'SF']}")
+    check(not any(x.startswith("F") for x in T.kamailio_trunk(T.pruefen(doc(a), geheim=GEHEIM), {}, "").splitlines()),
+          "keine aktive Leitung: kein F")
 
 
 for name, f in list(globals().items()):

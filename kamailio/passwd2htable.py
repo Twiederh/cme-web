@@ -212,7 +212,7 @@ TRUNK_ZEILE = [re.compile(x) for x in (
     r"(A[0-9]{1,3}(?:\.[0-9]{1,3}){3}) ([0-9]{1,3})",
     r"(K[A-Za-z0-9._+-]{1,64}) ([0-9]{1,3})",
     r"(U[0-9]{1,3}) ([A-Za-z0-9._+-]{1,64} (?:[a-z0-9.-]{1,253}|-))",
-    r"(S) ([0-9]{1,3})",
+    r"([SF]) ([0-9]{1,3})",
     r"(R) (1)",
     r"(P) ([0-9]{1,3}(?:\.[0-9]{1,3}){3})")]
 # Wie /usr/share/kamailio/dbtext/kamailio/uacreg, aber realm, auth_ha1 und auth_proxy dürfen leer sein (sonst lehnt

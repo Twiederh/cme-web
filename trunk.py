@@ -22,6 +22,7 @@ LEITUNG_PORT = 5080
 _NUMMER = re.compile(r"\+49[1-9][0-9]{3,14}")
 _BLOCK = re.compile(r"\+49[1-9][0-9]{2,13}X")
 _HOST = re.compile(r"(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
+_IPV4 = re.compile(r"(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}")
 _TOKEN = re.compile(r"[A-Za-z0-9._+-]{1,64}")
 
 
@@ -92,6 +93,15 @@ def _leitung(r: dict, alt: dict | None, geheim) -> dict:
             raise TrunkFehler(f"{name}: Rufnummer {n} ungültig (nur +49…, Block mit X am Ende).")
     if gerufen == "fest" and nummern[0].endswith("X"):
         raise TrunkFehler(f"{name}: Bei „Nur der Kontoname“ muss die erste Rufnummer eine einzelne Nummer sein.")
+    adressen = r.get("adressen") or []
+    if isinstance(adressen, str):
+        adressen = re.split(r"[\s,;]+", adressen)
+    adressen = list(dict.fromkeys(a.strip() for a in adressen if isinstance(a, str) and a.strip()))
+    if len(adressen) > 20:
+        raise TrunkFehler(f"{name}: Höchstens 20 weitere Adressen.")
+    for a in adressen:
+        if not _IPV4.fullmatch(a):
+            raise TrunkFehler(f"{name}: Adresse {a} ist keine IPv4-Adresse.")
     anmeldung = bool(r.get("anmeldung"))
     benutzer = _text(r.get("benutzer"), f"{name}: Benutzer", pflicht=anmeldung)
     if benutzer and not _TOKEN.fullmatch(benutzer):
@@ -114,7 +124,7 @@ def _leitung(r: dict, alt: dict | None, geheim) -> dict:
     return {"id": int(r["id"]), "name": name, "aktiv": bool(r.get("aktiv", True)), "server": server, "port": port,
             "transport": transport, "anmeldung": anmeldung, "benutzer": benutzer, "authname": authname,
             "kennwort": kennwort, "realm": realm, "vorwahl": vorwahl, "nummern": nummern, "format": fmt,
-            "gerufen": gerufen, "absender": absender}
+            "gerufen": gerufen, "absender": absender, "adressen": adressen}
 
 
 def pruefen(daten: dict, alt: dict | None = None, geheim=None) -> dict:
@@ -142,7 +152,18 @@ def pruefen(daten: dict, alt: dict | None = None, geheim=None) -> dict:
             if n in besitzer:
                 raise TrunkFehler(f"Nummer {n} gehört schon zu {besitzer[n]}.")
             besitzer[n] = l["name"]
+        for a in l["adressen"]:
+            if a in besitzer:
+                raise TrunkFehler(f"Adresse {a} gehört schon zu {besitzer[a]}.")
+            besitzer[a] = l["name"]
         leitungen.append(l)
+    # Anrufe von draußen erkennt Kamailio an der Adresse des Anbieters; teilen sich aktive Leitungen einen Server,
+    # unterscheidet sie nur der Contact-Benutzer der Anmeldung (tk<id>)
+    for i, a in enumerate(leitungen):
+        for b in leitungen[i + 1:]:
+            if a["aktiv"] and b["aktiv"] and a["server"] == b["server"] and not (a["anmeldung"] and b["anmeldung"]):
+                raise TrunkFehler(f"{a['name']} und {b['name']} haben den gleichen Server: Das geht nur, wenn sich "
+                                  "beide anmelden (sonst ist nicht erkennbar, für welche Leitung ein Anruf ist).")
     standard = daten.get("standard")
     if standard in ("", None):
         standard = None
@@ -187,7 +208,7 @@ def kamailio_trunk(doc: dict, adressen: dict, pub_ip: str) -> str:
                  f"{','.join(l['absender'])} {l['nummern'][0] if l['gerufen'] == 'fest' else '-'} {hauptnummer(l)}")
         for n in l["nummern"]:
             z.append(f"B{n[:-1]} {i}" if n.endswith("X") else f"N{n} {i}")
-        for ip in adressen.get(i, []):
+        for ip in sorted(set(adressen.get(i, [])) | set(l.get("adressen") or [])):
             z.append(f"A{ip} {i}")
         if l["anmeldung"]:
             z.append(f"Ktk{i} {i}")                 # Contact-Benutzer der Anmeldung (uac_reg: l_uuid)
@@ -197,6 +218,9 @@ def kamailio_trunk(doc: dict, adressen: dict, pub_ip: str) -> str:
     aktiv = {l["id"] for l in doc.get("leitungen", []) if l["aktiv"]}
     if doc.get("standard") in aktiv:
         z.append(f"S {doc['standard']}")
+    if aktiv:
+        # Notrufleitung: 110/112 gehen immer hinaus, auch ohne (aktive) Standardleitung
+        z.append(f"F {doc['standard'] if doc.get('standard') in aktiv else next(l['id'] for l in doc['leitungen'] if l['aktiv'])}")
     if doc.get("ablehnen"):
         z.append("R 1")
     if pub_ip:

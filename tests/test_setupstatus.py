@@ -278,6 +278,8 @@ check(" incoming uri via CMEWEB-TRUNK" in ein and " voice-class codec 3" in ein 
 i_aus = tl.index("dial-peer voice 5069 voip") if "dial-peer voice 5069 voip" in tl else \
     next(i for i, l in enumerate(tl) if l.startswith("dial-peer voice") and i > i_ein)
 aus = tl[i_aus:]
+# Aufzeichnung (SIPREC) auch für Anrufe von draußen: media-class wie am Dial-Peer zum Anbieter
+check(" media-class 8999" in tl[i_ein:i_aus], "eingehend mit media-class 8999")
 for z in (" description cme-web Leitungen abgehend", " corlist outgoing intern", " destination-pattern 0T",
           " max-conn 4", " media-class 8999", " voice-class sip asserted-id ppi", " voice-class sip options-keepalive",
           " preference 2", " session protocol sipv2", " session target ipv4:10.0.0.5:5065", " session transport udp",
@@ -303,6 +305,9 @@ aus = tl[next(i for i, l in enumerate(tl) if "abgehend" in l) - 1:]
 check(" preference 2" in aus and " media-class 8999" in aus and " voice-class sip asserted-id ppi" in aus
       and not any(z.startswith(" destination-pattern") for z in aus) and " session target ipv4:10.0.0.5:5075" in aus,
       "ohne Anbieter-Dial-Peer: feste Werte, Port aus TRUNK_PORT")
+i_e = next(i for i, l in enumerate(tl) if "eingehend" in l)
+check(" media-class 8999" in tl[i_e:tl.index(next(l for l in tl if "abgehend" in l))],
+      "ohne Anbieter-Dial-Peer: eingehend mit media-class 8999")
 check(tl[:4] == S.CODEC_LINES, "Codec-Klasse 3 wird mit angelegt")
 r = by(S.evaluate(ENV, ohne, trunk_aktiv=True))
 check("Ziel-Nummern von Hand" in r["cme-trunk"]["detail"], "Hinweis Ziel-Nummern von Hand")

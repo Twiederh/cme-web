@@ -1,12 +1,13 @@
 #!/bin/sh
 # Leitungen vor der CME (Weg 1): Kamailio (ANLAGE=cme) mit zwei simulierten Anbietern und einer Ersatz-CME.
-#   tests/trunk/los.sh            alle Abläufe TK1–TK8
+#   tests/trunk/los.sh            alle Abläufe TK1–TK12
 #   tests/trunk/los.sh TK2 TK4    nur diese
 #   BLEIBT=1 tests/trunk/los.sh   danach stehen lassen (wegräumen: tests/trunk/los.sh --weg)
 # TK1 Anmeldung giganetz, TK2 Anruf über easybell (E.164, G.722, Ton in beide Richtungen), TK3 giganetz nur
 # Kontoname und Anrufer 0049…, TK4 abgehend nach Absender (easybell, giganetz mit Digest, Standardleitung,
 # „ablehnen“ mit 110), TK5 fremde Adressen (5065 still, 5080 403 mit F2B-Zeile), TK6 Halten mit m=video 0 … 255,
-# TK7 anonymer Anrufer, TK8 kein Kennwort im Protokoll
+# TK7 anonymer Anrufer, TK8 kein Kennwort im Protokoll, TK9 Notruf ohne Standardleitung, TK10 Format 49… herein,
+# TK11 unterdrückte Rufnummer, TK12 Anbieter ruft von einer weiteren Adresse (von Hand)
 cd "$(dirname "$0")" || exit 1
 NETZ=${NETZ:-198.51.100}
 ERGEBNIS=$(mktemp -d /tmp/trunktest.XXXXXX)

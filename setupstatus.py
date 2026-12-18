@@ -376,6 +376,10 @@ def trunk_lines(cfg: str, host: str, port: int, peers: dict, uris: dict, need_co
         raise ValueError("Den Trunk zu cme-web gibt es schon.")
     lines = list(CODEC_LINES) if need_codec else []
     used = set(peers)
+    vor = _anbieter_peer(peers, host, uris)
+    vl = peers.get(vor, []) if vor else []
+    # media-class (Aufzeichnung über SIPREC) gilt für beide Richtungen, wie bisher an den Dial-Peers zum Anbieter
+    mc = [l for l in vl if l.startswith("media-class")] if vor else ["media-class 8999"]
     if not ein:
         name = kl[0] if kl else free_name(set(uris), TRUNK_URI)
         if not kl:
@@ -384,10 +388,8 @@ def trunk_lines(cfg: str, host: str, port: int, peers: dict, uris: dict, need_co
         used.add(tag)
         lines += [f"dial-peer voice {tag} voip", f" description {TRUNK_DESC_EIN}", " session protocol sipv2",
                   " session transport udp", f" incoming uri via {name}", f" voice-class codec {CODEC_TAG}",
-                  " dtmf-relay rtp-nte", " no vad"]
+                  " dtmf-relay rtp-nte", " no vad"] + [" " + l for l in mc]
     if not aus:
-        vor = _anbieter_peer(peers, host, uris)
-        vl = peers.get(vor, []) if vor else []
         eigen = [l for l in vl if l.startswith(TRUNK_UEBERNEHMEN)]
         if not vor:
             eigen = ["media-class 8999", "voice-class sip asserted-id ppi"]

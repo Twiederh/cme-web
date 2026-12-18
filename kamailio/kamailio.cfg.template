@@ -1928,6 +1928,7 @@ route[TRUNK_VON_ANBIETER] {
 		sl_send_reply("404", "Not Found");
 		exit;
 	}
+	$var(fmt) = $(var(ld){s.select,3, });
 	$var(vw) = $(var(ld){s.select,4, });
 	$var(ger) = $(var(ld){s.select,5, });
 	# gerufene Nummer: R-URI, To oder die feste Nummer der Leitung (Anbieter, die nur den Kontonamen nennen). Steht
@@ -1939,7 +1940,7 @@ route[TRUNK_VON_ANBIETER] {
 	} else {
 		$var(nin) = $rU;
 	}
-	route(TRUNK_NORMAL);
+	route(TRUNK_HEREIN);
 	$var(ziel) = $var(nout);
 	route(TRUNK_LEITUNG);
 	if ($var(nl) != $var(tl)) {
@@ -1948,7 +1949,7 @@ route[TRUNK_VON_ANBIETER] {
 		exit;
 	}
 	$var(nin) = $fU;
-	route(TRUNK_NORMAL);
+	route(TRUNK_HEREIN);
 	$var(anr) = $var(nout);
 	if ($var(anr) != $fU) {
 		uac_replace_from("sip:" + $var(anr) + "@" + $fd);
@@ -2033,6 +2034,9 @@ route[TRUNK_VON_CME] {
 		}
 		$var(tl) = $var(sl);
 	}
+	if ($var(notruf) == 1 && $sht(tk=>L$var(tl)) == $null && $sht(tk=>F) != $null) {
+		$var(tl) = $sht(tk=>F);       # 110/112 gehen immer hinaus: erste aktive Leitung
+	}
 	if ($var(tl) == $null || $var(tl) == "" || $sht(tk=>L$var(tl)) == $null) {
 		xlog("L_WARN", "Leitungen: keine Leitung für Absender $var(an)\n");
 		sl_send_reply("403", "Keine Leitung");
@@ -2059,7 +2063,7 @@ route[TRUNK_VON_CME] {
 	if ($var(eigen) == 1) {
 		$var(nin) = $var(an);
 	} else {
-		$var(nin) = $(sht(tk=>L$var(sl)){s.select,8, });
+		$var(nin) = $(sht(tk=>L$var(tl)){s.select,8, });
 	}
 	route(TRUNK_FORMAT);
 	$var(af) = $var(nout);
@@ -2067,7 +2071,17 @@ route[TRUNK_VON_CME] {
 	remove_hf("P-Preferred-Identity");
 	remove_hf("Remote-Party-ID");
 	remove_hf_re("^X-CME-");
-	if ($var(eigen) == 1) {
+	# unterdrückte Rufnummer (From anonymous oder Privacy: id/user): From bleibt anonym, die Nummer steht nur in
+	# PAI/PPI (ohne beide in der Leitung: PAI), Privacy: id geht mit
+	if ($(fU{s.tolower}) == "anonymous" || $(hdr(Privacy){s.tolower}) =~ "(^|[;, ])(id|user)($|[;, ])") {
+		if (!($var(abs) =~ "p[ap]i")) {
+			$var(abs) = $var(abs) + ",pai";
+		}
+		if (!is_present_hf("Privacy")) {
+			append_hf("Privacy: id\r\n");
+		}
+		uac_replace_from("\"Anonymous\"", "sip:anonymous@anonymous.invalid");
+	} else if ($var(eigen) == 1) {
 		uac_replace_from("sip:" + $var(af) + "@" + $var(srv));
 	} else {
 		uac_replace_from("\"" + $var(an) + "\"", "sip:" + $var(af) + "@" + $var(srv));
@@ -2117,6 +2131,14 @@ route[TRUNK_NORMAL] {
 	if ($var(ne) =~ "^\+[1-9][0-9]{4,16}$" && !($var(ne) =~ "^\+490")) {
 		$var(nout) = $var(ne);
 	}
+}
+
+# Nummer vom Anbieter: Leitungen im Format 49… (ohne +) schicken auch herein 49…, sonst wie TRUNK_NORMAL
+route[TRUNK_HEREIN] {
+	if ($var(fmt) == "ohneplus" && $var(nin) =~ "^49[1-9][0-9]{4,15}$") {
+		$var(nin) = "+" + $var(nin);
+	}
+	route(TRUNK_NORMAL);
 }
 
 # $var(nin) (E.164) -> $var(nout) im Format $var(fmt) der Leitung; ohne + (110, 112) unverändert

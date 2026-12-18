@@ -44,7 +44,23 @@ Anbieter  <-- UDP/TCP HOST_IP:5080 -->  Kamailio  <-- UDP HOST_IP:5065 -->  CME
    - Behoben: jetzt auch mit CME, sobald `WITH_TRUNK` gilt; ohne Leitung bleibt die Datei unverändert.
    - TK4 prüft jetzt, dass die Medienadresse Kamailios ist. `los.sh` scheitert an „didn't return ok“.
 
+## Nach der Gesamtprüfung (18.12.)
+
+Ein frischer Prüfer las den ganzen Branch. Kein kritischer Befund, acht wichtige; behoben mit Test, der vorher rot war:
+
+1. Neue öffentliche Adresse kam erst nach bis zu 10 min in den Contact der Anmeldung: jetzt alle 60 s (`test_trunk_api`).
+2. Anbieter, die von anderen Adressen anrufen als ihr Server, bekamen 403 und F2B: Feld „Weitere Adressen“ je Leitung (`test_trunk`, TK12).
+3. Zwei Leitungen hinter einer Adresse: nur noch erlaubt, wenn sich beide anmelden (`test_trunk`).
+4. Format `49…` herein wurde nicht erkannt (404): wird zu `+49…` (TK10).
+5. Eingehender Dial-Peer ohne `media-class` (keine Aufzeichnung von Anrufen von draußen): übernimmt sie vom Anbieter-Dial-Peer (`test_setupstatus`).
+6. 110/112 ohne (aktive) Standardleitung und mit unbekanntem Absender: 403. Jetzt Notrufleitung `F` (`test_trunk`, `test_trunk_htable`, TK9).
+7. Rufnummernunterdrückung der CME: Die Nummer landete im From. Jetzt From anonym, Nummer in PAI/PPI, `Privacy: id` (TK11).
+
+Nicht behoben (Entscheidung): Digest auf Folgeanfragen (BYE, re-INVITE) beantwortet Kamailio nicht. Erst an Giganetz und easybell prüfen, ob sie das verlangen; sonst bleibt ein Gespräch nach dem Auflegen beim Anbieter offen.
+
 ## Getestet
+
+- Nach der Gesamtprüfung: `tests/trunk/los.sh` 12/12 (TK9 Notruf ohne Standardleitung, TK10 `49…`, TK11 unterdrückte Rufnummer, TK12 weitere Adresse), `tests/run.sh` 72/72.
 
 - `tests/trunk/los.sh` 8/8:
   - TK1 Anmeldung bei Giganetz.
@@ -67,7 +83,8 @@ Anbieter  <-- UDP/TCP HOST_IP:5080 -->  Kamailio  <-- UDP HOST_IP:5065 -->  CME
   - die erzeugten Dial-Peers;
   - Halten und Übernehmen am 8845;
   - Shared Line über den neuen Weg.
-- Aufzeichnung über den neuen Dial-Peer (`media-class 8999`).
+- Aufzeichnung über die neuen Dial-Peers (`media-class 8999`).
+- Ob Giganetz und easybell Folgeanfragen (BYE) mit Digest beantwortet haben wollen.
 - T.38 und Fax.
 - TCP zum Anbieter: Der Ersatz-Anbieter spricht nur UDP.
 - Tab Leitungen im Browser mit echten Daten und Zuständen.

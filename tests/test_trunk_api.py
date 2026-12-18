@@ -103,6 +103,14 @@ check(app.config["TRUNK_AUFLOESEN"]() is True, "neue Adresse erkannt")
 t = (DATA / "trunk").read_text()
 check(f"A192.0.2.12 {lid}" in t and "A192.0.2.10" not in t, "Datei mit neuer Adresse")
 check(app.config["TRUNK_AUFLOESEN"]() is False, "unverändert: nichts neu")
+# neue öffentliche Adresse (dynamische IP): beide Dateien sofort neu, auch ohne geänderte Anbieteradressen
+os.environ["SIP_PUBLIC_IP"] = "203.0.113.6"
+check(app.config["TRUNK_AUFLOESEN"]() is True, "neue öffentliche Adresse erkannt")
+check("P 203.0.113.6" in (DATA / "trunk").read_text(), "trunk mit neuer öffentlicher Adresse")
+check("203.0.113.6:5080" in u.read_text() and "203.0.113.5" not in u.read_text(), "Contact der Anmeldung neu")
+check(app.config["TRUNK_AUFLOESEN"]() is False, "danach unverändert")
+os.environ["SIP_PUBLIC_IP"] = "203.0.113.5"
+app.config["TRUNK_AUFLOESEN"]()
 
 # alle aus: Neustart nötig (Kamailio ohne Leitungen)
 r = c.put("/api/trunk", json={"leitungen": [{**neu, "aktiv": False}], "standard": None})

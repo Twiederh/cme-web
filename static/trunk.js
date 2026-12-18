@@ -16,7 +16,7 @@
   const ABSENDER = [["from", "From"], ["pai", "P-Asserted-Identity"], ["ppi", "P-Preferred-Identity"]];
   const LEER = { name: "", aktiv: true, server: "", port: 5060, transport: "udp", anmeldung: true, benutzer: "",
                  authname: "", realm: "", vorwahl: "", nummern: [], format: "plus", gerufen: "ruri",
-                 absender: ["from", "pai"], kennwort_gesetzt: false };
+                 absender: ["from", "pai"], adressen: [], kennwort_gesetzt: false };
   let D = null, status = {}, bearbeiten = null, timer = null;
 
   const zustand = (l) => {
@@ -120,6 +120,8 @@
       </div>
       <div><label>Rufnummern (+49…, Block mit X am Ende, getrennt durch Komma oder Zeilenumbruch)</label>
         <textarea data-k="nummern" class="mono" rows="2" style="width:100%" placeholder="+4961871234, +496187999X">${esc(l.nummern.join(", "))}</textarea></div>
+      <div><label>Weitere Adressen des Anbieters (IPv4, nur wenn er von anderen Adressen anruft als sein Server)</label>
+        <input data-k="adressen" class="mono" style="width:100%" placeholder="217.10.79.9, 217.10.79.10" value="${esc((l.adressen || []).join(", "))}"></div>
       <div><label>Absender abgehend in</label>
         ${ABSENDER.map(([v, t]) => `<label class="check"><input type="checkbox" data-abs="${v}" ${l.absender.includes(v) ? "checked" : ""}> ${t}</label>`).join(" ")}</div>
       <div class="actions"><button type="button" class="primary" id="tk-uebernehmen">Übernehmen und speichern</button>
@@ -133,6 +135,7 @@
       });
       n.port = +n.port || 5060;
       n.nummern = n.nummern.split(/[\s,;]+/).filter(Boolean);
+      n.adressen = n.adressen.split(/[\s,;]+/).filter(Boolean);
       n.absender = [...f.querySelectorAll("[data-abs]")].filter(c => c.checked).map(c => c.dataset.abs);
       if (i >= 0) D.leitungen[i] = n; else D.leitungen.push(n);
       speichern(i >= 0 ? i : D.leitungen.length - 1);

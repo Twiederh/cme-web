@@ -20,7 +20,7 @@ import trunk
 from db import open_db
 from geheim import Geheim
 
-AUFLOESEN_S = 600
+AUFLOESEN_S = 60          # öffentliche Adresse und Anbieter: eine neue dynamische IP soll schnell im Contact stehen
 PUB_CACHE_S = 600
 UAC_REG_ONLINE = 4          # Kamailio uac: Flag „angemeldet“ in uac.reg_dump
 
@@ -127,11 +127,15 @@ def register(app, cfgdir: Path, data_dir: Path, rpc_url: str, hintergrund: bool 
                        leitung_port=trunk.LEITUNG_PORT)
 
     def neu_aufloesen() -> bool:
-        """Hosts neu auflösen, Datei nur bei geänderten Adressen neu; True, wenn neu geschrieben"""
+        """Hosts und öffentliche Adresse neu ermitteln, Dateien nur bei Änderung neu; True, wenn neu geschrieben.
+        Die öffentliche Adresse steht im Contact der Anmeldungen (uacreg contact_addr): ändert sie sich (dynamische
+        IP), startet Kamailio neu und muss die neue Datei schon vorfinden."""
         with sperre:
             d = doc()
             adr = adressen(d)
-            if adr == st["adressen"]:
+            alt_pub = st["pub"]
+            pub_ip(frisch=True)
+            if adr == st["adressen"] and st["pub"] == alt_pub:
                 return False
             st["adressen"] = adr
             dateien(d, adr)
@@ -206,9 +210,8 @@ def register(app, cfgdir: Path, data_dir: Path, rpc_url: str, hintergrund: bool 
         while True:
             time.sleep(AUFLOESEN_S)
             try:
-                pub_ip(frisch=True)
                 if neu_aufloesen():
-                    print("Leitungen: Adressen der Anbieter geändert", flush=True)
+                    print("Leitungen: Adressen der Anbieter oder öffentliche Adresse geändert", flush=True)
             except OSError as e:
                 print(f"Leitungen: Dateien nicht geschrieben ({e})", flush=True)
 

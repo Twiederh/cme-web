@@ -27,12 +27,12 @@ db = tmp / "db"
 # --trunk: htable tk, Schlüssel = erstes Wort, Wert = Rest; Unsinn fällt weg
 src = tmp / "trunk"
 src.write_text("L1 sip.giganetz.de 5060 udp plus 6187 fest from,pai,ppi +496187999 +496187999\n"
-               "N+496187999 1\nB+4961879990 2\nA217.10.68.150 2\nKtk1 1\nKkonto1 1\nU1 konto1 -\nS 1\nP 203.0.113.5\n"
+               "N+496187999 1\nB+4961879990 2\nA217.10.68.150 2\nKtk1 1\nKkonto1 1\nU1 konto1 -\nS 1\nF 2\nP 203.0.113.5\n"
                "kaputt\nX:y 1\nN+49 1;drop 2\n")
 check(lauf("--trunk", src, db) == "changed", "trunk geschrieben")
 t = (db / "trunk").read_text()
 check(t.splitlines()[0].startswith("key_name(str)"), "Kopfzeile wie die übrigen htables")
-check("N+496187999:0:0:1:0" in t and "S:0:0:1:0" in t, "Nummer und Standard")
+check("N+496187999:0:0:1:0" in t and "S:0:0:1:0" in t and "F:0:0:2:0" in t, "Nummer, Standard, Notrufleitung")
 check("L1:0:0:sip.giganetz.de 5060 udp plus 6187 fest from,pai,ppi +496187999 +496187999:0" in t, "Leitung")
 check("kaputt" not in t and "X" not in t.replace("X-", "") and "drop" not in t, "ungültige Zeilen weg")
 check(lauf("--trunk", src, db) == "unchanged", "zweiter Lauf unverändert")

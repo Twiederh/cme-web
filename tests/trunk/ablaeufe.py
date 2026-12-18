@@ -274,6 +274,95 @@ def tk8_kein_kennwort():
     check("gnkonto" in log or "Leitung" in log, "Protokoll leer?")
 
 
+def zurueck() -> None:
+    """Leitungen wie zu Beginn; Kamailio liest sie spätestens nach 20 s, bis dahin gilt die Änderung des Ablaufs"""
+    leitungen()
+    time.sleep(25)
+
+
+def _neu_laden(pruef, text: str) -> None:
+    """Kamailio liest die Datei trunk alle 20 s neu: warten, bis die Änderung wirkt"""
+    warten(pruef, text, 45)
+
+
+@scenario
+def tk9_notruf_ohne_standard():
+    """keine Standardleitung, Absender ohne Leitung: 110 geht trotzdem hinaus (erste aktive Leitung)"""
+    ruf("PUT", "/api/trunk", {"leitungen": [EASY, GIGA], "standard": None, "ablehnen": False})
+    p = cme_telefon()
+    try:
+        def abgelehnt():
+            d = raus(p, "+491701234590", "+4989111222")
+            if d.status == 200:
+                d.hangup()
+                time.sleep(2)
+            return d.status == 403
+        _neu_laden(abgelehnt, "ohne Standardleitung: unbekannter Absender nicht abgelehnt")
+        vorher = db(EASYBELL, "amt")
+        d = raus(p, "110", "+4989111222")
+        check(d.status == 200, f"110 ohne Standardleitung: {d.status}")
+        w = warten(neu(EASYBELL, "amt", vorher), "110 nicht beim Anbieter", 10)
+        check(w[0] == "110" and w[1] == "+4930555100", f"110: Anbieter sah {w}")
+        d.hangup()
+    finally:
+        zurueck()
+        p.close()
+
+
+@scenario
+def tk10_format_ohne_plus():
+    """Leitung im Format 49… (wie sipgate): gerufene Nummer und Anrufer kommen ohne + und werden +49…"""
+    ruf("PUT", "/api/trunk", {"leitungen": [{**EASY, "format": "ohneplus"}, GIGA], "standard": 1, "ablehnen": False})
+    try:
+        def angekommen():
+            vorher = db(CME, "cme")
+            anbieter_ruft(EASYBELL, f"PJSIP/anlage/sip:4930555100@{HOST}:5080", "496187555222", 10)
+            try:
+                return warten(neu(CME, "cme", vorher), "", 8)
+            except Fehler:
+                return None
+        w = warten(angekommen, "kein Anruf bei der CME", 60)
+        check(w[:2] == ["+4930555100", "+496187555222"], f"CME sah {w}")
+    finally:
+        zurueck()
+
+
+@scenario
+def tk11_rufnummer_unterdrueckt():
+    """CME unterdrückt die Rufnummer (From anonymous, Privacy: id): From bleibt anonym, Nummer nur in PAI/PPI"""
+    p = cme_telefon()
+    try:
+        for amt, absender, kopf, nr in ((EASYBELL, "+4930555100", 2, "+4930555100"),
+                                       (GIGANETZ, "+496187999100", 3, "00496187999100")):
+            vorher = db(amt, "amt")
+            d = p.call("+491701234591", extra=(f"P-Preferred-Identity: <sip:{absender}@{CME}>", "Privacy: id"),
+                       von="anonymous")
+            warten(lambda: d.state != "ringing", "keine Antwort", 15)
+            check(d.status == 200, f"{absender}: {d.status}")
+            w = warten(neu(amt, "amt", vorher), f"nicht beim Anbieter {amt}", 10)
+            check(w[1] == "anonymous", f"{absender}: From beim Anbieter {w[1]}")
+            check(nr in w[kopf], f"{absender}: Nummer nicht in der Kopfzeile ({w})")
+            d.hangup()
+    finally:
+        p.close()
+
+
+@scenario
+def tk12_weitere_adresse():
+    """Anbieter ruft von einer anderen Adresse an als sein Server (SBC): mit der Adresse von Hand kein 403"""
+    ruf("PUT", "/api/trunk", {"leitungen": [{**EASY, "adressen": [FREMD]}, GIGA], "standard": 1, "ablehnen": False})
+    try:
+        def durch():
+            with urllib.request.urlopen(f"http://{FREMD}:8099/?port=5080", timeout=15) as r:
+                return not r.read().decode().startswith("SIP/2.0 403")
+        vorher = db(CME, "cme")
+        _neu_laden(durch, "weitere Adresse: weiter 403")
+        w = warten(neu(CME, "cme", vorher), "kein Anruf bei der CME", 10)
+        check(w[:2] == ["+4930555100", "+491701234567"], f"CME sah {w}")
+    finally:
+        zurueck()
+
+
 def main(namen: list[str]) -> int:
     auswahl = [n.upper() for n in namen] or sorted(SCENARIOS, key=lambda n: int(n[2:]))
     try:
