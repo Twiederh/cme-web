@@ -722,6 +722,14 @@ check(set(ru) == {"+4961875555", "+4961876666", "+4961877777"}
 check(rb["geraete_schluessel"] == {"11111111-2222-3333-4444-555555555555": schluessel(70)}, "Push-Schlüssel nur der Apps")
 check(rb["push"] is None and rb["tls"] is None and rb["sip_gw_name"] == "anlage.test" and rb["sip_domain"] == "anlage.test"
       and rb["domains"]["modus"] == "alle", f"ohne Push und Zertifikat {rb['push']} {rb['tls']}")
+_oeff = os.environ.get("SIP_PUBLIC_DOMAIN")
+os.environ["SIP_PUBLIC_DOMAIN"] = "Example.Test"
+an.db.put("cme-phoneapp", dict(an.db.get("cme-phoneapp", {}) or {}, sip_domains=["zweite.test", "example.test"]))
+check(rand_heute()["rand"]["eigene_domains"] == ["example.test", "zweite.test"], "eigene Domains: öffentliche zuerst, ohne doppelte")
+os.environ.pop("SIP_PUBLIC_DOMAIN")
+check(rand_heute()["rand"]["eigene_domains"] == [], "ohne SIP_PUBLIC_DOMAIN keine eigenen Domains")
+if _oeff is not None:
+    os.environ["SIP_PUBLIC_DOMAIN"] = _oeff
 os.environ["PUSH_ZENTRALE_URL"] = "https://push.example.test"
 an.db.put("push-zentrale", {"schluessel": "cpz1.0123abcd." + "A" * 43})
 check(rand_heute()["rand"]["push"] == {"zentrale_url": "https://push.example.test", "schluessel": "cpz1.0123abcd." + "A" * 43},

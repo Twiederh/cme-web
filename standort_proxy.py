@@ -456,10 +456,15 @@ def rand_block(ort: dict, d, db, datadir) -> dict:
         cert, key = _lesen(datadir / "tls" / "cert.pem"), _lesen(datadir / "tls" / "key.pem")
         tls = {"cert": cert, "key": key} if cert and key else None
     domains = db.get("domains", {}) if db is not None else {}
+    # Eigene Domains für Adressanrufe von draußen (name@<Domain>): SIP_PUBLIC_DOMAIN und die weiteren SIP-Domains
+    # (Tab Softphone), wie phoneapp.sip_domains
+    oeff = os.environ.get("SIP_PUBLIC_DOMAIN", "").strip().lower()
+    weitere = ((db.get("cme-phoneapp", {}) or {}).get("sip_domains", []) if db is not None else []) or []
+    eigene = ([oeff] + [str(x).lower() for x in weitere if isinstance(x, str) and x.lower() != oeff]) if oeff else []
     return {"ha1": ha1, "leitungen": leitungen, "anschluesse": anschluesse, "rufnummern": rufnummern, "push": push,
             "geraete_schluessel": schluessel, "domains": domains if isinstance(domains, dict) and domains else {"modus": "alle", "liste": []},
             "sip_gw_name": os.environ.get("SIP_GW_NAME", "").strip(), "sip_domain": os.environ.get("SIP_DOMAIN", "").strip(),
-            "tls": tls}
+            "eigene_domains": eigene, "tls": tls}
 
 
 def peers_conf(conn, wg_netz: str, jetzt: float | None = None) -> str:

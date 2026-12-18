@@ -269,7 +269,7 @@ rand_block = {
     "push": {"zentrale_url": "https://push.example.test", "schluessel": "cpz1.0123abcd." + "A" * 43},
     "geraete_schluessel": {"0f0e": "c2NobHVlc3NlbA=="},
     "domains": {"modus": "alle", "liste": []},
-    "sip_gw_name": "sip.example.test", "sip_domain": "anlage.test",
+    "sip_gw_name": "sip.example.test", "sip_domain": "anlage.test", "eigene_domains": ["example.test", "zweite.test"],
     "tls": {"cert": ZERT, "key": SCHL},
 }
 r_srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
@@ -288,7 +288,7 @@ with contextlib.redirect_stdout(io.StringIO()) as aus_r:
     abruf.abrufen()
 check(_stat.S_IMODE(rd.stat().st_mode) == 0o700, "rand/ 0700")
 namen = ("ha1", "leitungen.json", "anschluesse.json", "rufnummern.json", "push.json", "geraete.json", "domains.json",
-         "tls/cert.pem", "tls/key.pem")
+         "name.json", "tls/cert.pem", "tls/key.pem")
 for name in namen:
     check((rd / name).is_file() and _stat.S_IMODE((rd / name).stat().st_mode) == 0o600, f"rand/{name} 0600")
 check((rd / "ha1").read_text() == "MOBanna 0123456789abcdef0123456789abcdef 21\nMOBcarl " + "e" * 32 + " 23\n",
@@ -299,6 +299,8 @@ check(json.loads((rd / "rufnummern.json").read_text()) == rand_block["rufnummern
 check(json.loads((rd / "push.json").read_text()) == rand_block["push"], "push.json")
 check(json.loads((rd / "geraete.json").read_text()) == rand_block["geraete_schluessel"], "geraete.json = Push-Schlüssel der Geräte")
 check(json.loads((rd / "domains.json").read_text()) == rand_block["domains"], "domains.json")
+check(json.loads((rd / "name.json").read_text()) == {"sip_gw_name": "sip.example.test", "sip_domain": "anlage.test",
+                                                     "eigene_domains": ["example.test", "zweite.test"]}, "name.json")
 check((rd / "tls" / "cert.pem").read_text() == ZERT and (rd / "tls" / "key.pem").read_text() == SCHL, "Zertifikat und Schlüssel")
 # Traefik: dynamische Datei mit dem Zertifikat als Inhalt, Ziel cme-web der Zentrale durch den Tunnel
 tdat = rd / "traefik" / "cme.yml"
