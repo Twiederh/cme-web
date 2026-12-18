@@ -640,6 +640,9 @@ TEE_PID=""
 # (Einmal-Passwort) hinter dem Prompt oder fehlen im Protokoll.
 protokoll_schliessen() {
     local rc=$?
+    if [ -n "${STANDORT_SICHERUNG:-}" ]; then
+        standort_zuruecklegen || true
+    fi
     if [ -n "$TEE_PID" ]; then
         exec 1>&3 2>&4 3>&- 4>&-
         wait "$TEE_PID" 2>/dev/null || true
@@ -843,11 +846,53 @@ except Exception:
 sys.exit(0 if isinstance(d, dict) and isinstance(d.get("token"), str) and d["token"] else 1)' "$CME_ZIEL/wg/standort.json"
 }
 
-# handshake_da <zentrale_pub> <seit>: hat cme-wg seit <seit> (Epoche) einen Handshake mit der Zentrale?
+# handshake_da <zentrale_pub> <seit> <vorläufiger pub>: steht der Tunnel mit dem vorläufigen Schlüssel? Zählt ein
+# Handshake mit der Zentrale seit <seit> (Epoche), oder – bei einem erneuten Lauf mit demselben Code, wenn wg schon
+# mit dem vorläufigen Schlüssel lief und die Sitzung noch gilt – ein Handshake nach dem Setzen des vorläufigen
+# Schlüssels (wg/if.pub, geschrieben von wg.sh bei jedem Schlüsselwechsel; ein Wechsel verwirft die Sitzungen) und
+# jünger als 180 s (REJECT_AFTER_TIME). Sonst käme der nächste Handshake erst mit dem Rekey der Zentrale (bis ~145 s).
 handshake_da() {
-    local liste
+    local liste ifpub="$CME_ZIEL/wg/if.pub" gesetzt=""
     liste=$(compose exec -T wg wg show cme-wg latest-handshakes 2>/dev/null) || return 1
-    awk -v p="$1" -v s="$2" '$1 == p && $2 + 0 > 0 && $2 + 0 >= s + 0 { f = 1 } END { exit !f }' <<<"$liste"
+    if [ -s "$ifpub" ] && [ "$(tr -d '[:space:]' <"$ifpub")" = "$3" ]; then
+        gesetzt=$(stat -c %Y "$ifpub")
+    fi
+    awk -v p="$1" -v s="$2" -v g="$gesetzt" -v jetzt="$(date +%s)" '
+        $1 == p && $2 + 0 > 0 && ($2 + 0 >= s + 0 || (g != "" && $2 + 1 >= g + 0 && jetzt - $2 < 180)) { f = 1 }
+        END { exit !f }' <<<"$liste"
+}
+
+# Neukopplung eines schon gekoppelten Standorts mit --zentrale-verbindet: standort.json (Token), .env (Version) und
+# die Compose-Datei bleiben bis zur erfolgreichen Kopplung als *.vorher liegen; bricht der Lauf vorher ab (kein
+# Handshake, Zentrale nicht erreichbar), legt protokoll_schliessen sie zurück, und „install.sh --standort“ ohne Code
+# repariert den alten Stand.
+STANDORT_SICHERUNG=""
+standort_sichern() {
+    local d
+    for d in wg/standort.json .env docker-compose.yml; do
+        rm -f "$CME_ZIEL/$d.vorher"
+        [ ! -f "$CME_ZIEL/$d" ] || cp -p "$CME_ZIEL/$d" "$CME_ZIEL/$d.vorher"
+    done
+    STANDORT_SICHERUNG=1
+}
+standort_sicherung_weg() {
+    rm -f "$CME_ZIEL/wg/standort.json.vorher" "$CME_ZIEL/.env.vorher" "$CME_ZIEL/docker-compose.yml.vorher"
+    STANDORT_SICHERUNG=""
+}
+standort_zuruecklegen() {
+    local d
+    STANDORT_SICHERUNG=""
+    if [ -e "$CME_ZIEL/wg/.code-verbraucht" ]; then
+        # Die Zentrale hat den Code angenommen, der alte Token gilt dort nicht mehr: nichts zurücklegen
+        rm -f "$CME_ZIEL/wg/.code-verbraucht"
+        standort_sicherung_weg
+        return 0
+    fi
+    rm -f "$CME_ZIEL/wg/vorlaeufig.key"     # wg kehrt im nächsten Takt zum eigenen Schlüssel zurück
+    for d in wg/standort.json .env docker-compose.yml; do
+        [ ! -f "$CME_ZIEL/$d.vorher" ] || mv -f "$CME_ZIEL/$d.vorher" "$CME_ZIEL/$d"
+    done
+    meldung "Die bisherige Kopplung ist wiederhergestellt. 'install.sh --standort' ohne Code startet den Proxy wieder in der bisherigen Version; zum Neukoppeln denselben Befehl erneut starten, solange die Karte Standorte den Code zeigt."
 }
 
 # Neuester Stand auf main mit cme-kamailio: nur für den Start von wg vor der Kopplung („Zentrale verbindet“). Die
@@ -906,7 +951,7 @@ print(str(e)[:200] if e else "")' "$antwort" 2>/dev/null) || text=""
             *) fehler "Kopplung abgelehnt (HTTP $http): ${text:-keine Begründung}" ;;
         esac
     fi
-    python3 - "$antwort" "$ordner" "$zentrale" "$WG_PORT" "$modus" "$TUNNEL_WEB_PORT" <<'PY' || { rm -f "$antwort" "$ordner/.standort.json.tmp"; fehler "Unerwartete Antwort der Zentrale bei der Kopplung."; }
+    python3 - "$antwort" "$ordner" "$zentrale" "$WG_PORT" "$modus" "$TUNNEL_WEB_PORT" <<'PY' || { rm -f "$antwort" "$ordner/.standort.json.tmp"; : >"$ordner/.code-verbraucht"; fehler "Unerwartete Antwort der Zentrale bei der Kopplung. Der Code ist damit verbraucht: bitte in der Karte Standorte der Zentrale einen neuen Code erzeugen (Proxy koppeln) und den neuen Befehl ausführen."; }
 import json, os, re, sys
 quelle, ordner, zentrale, wg_port, modus, web_port = sys.argv[1:7]
 try:
@@ -999,7 +1044,7 @@ standort_main() {
     protokoll_starten
     meldung "== Installation des Standort-Proxys, $(date -Iseconds) =="
     local code="" zentrale="" hat_code=0 tag="" name rc pub start ende lan domain zentrale_ip
-    local verbindet="" v_pub="" v_ip="" v_zentrale="" boot hinweis
+    local verbindet="" v_pub="" v_ip="" v_zentrale="" v_eigen="" boot hinweis
     while [ $# -gt 0 ]; do
         case "$1" in
             --standort)
@@ -1042,7 +1087,7 @@ standort_main() {
         fehler "Dieser Standort ist noch nicht gekoppelt: erst koppeln mit install.sh --standort <Code> --zentrale https://<Name der Zentrale> (Code aus der Karte „Standorte“ der Zentrale)."
     fi
     # Ein liegengebliebener vorläufiger Schlüssel (Abbruch nach der Kopplung) hielte wg auf ihm fest
-    rm -f "$CME_ZIEL/wg/vorlaeufig.key"
+    rm -f "$CME_ZIEL/wg/vorlaeufig.key" "$CME_ZIEL/wg/.code-verbraucht"
     if standort_gekoppelt; then
         pruefe_ressourcen warnen
     else
@@ -1069,7 +1114,9 @@ standort_main() {
     fi
     if [ "$hat_code" = 1 ] && [ -n "$verbindet" ]; then
         # Zentrale verbindet: vorläufiger Schlüssel aus dem Code, nur wg starten, auf die Zentrale warten
-        printf '%s\n' "$code" | vorlaeufiger_schluessel "$CME_ZIEL/wg" >/dev/null
+        v_eigen=$(printf '%s\n' "$code" | vorlaeufiger_schluessel "$CME_ZIEL/wg")
+        # schon gekoppelt: alten Stand erst nach erfolgreicher Kopplung ersetzen (sonst zurücklegen)
+        if standort_gekoppelt; then standort_sichern; fi
         standort_vorlaeufig_json "$v_ip" "$v_pub" "$v_zentrale"
         boot=$(standort_startversion)
         standort_env "$boot"
@@ -1077,10 +1124,11 @@ standort_main() {
         meldung "Starte den Tunnel (Version ${boot:0:7}), Tunneladresse $v_ip, UDP $WG_PORT …"
         compose pull wg || fehler "Das Image für den Tunnel lässt sich nicht laden."
         start=$(date +%s)
-        compose up -d wg || fehler "Der Tunnel lässt sich nicht starten ('docker compose -p $PROJEKT logs wg' zeigt den Grund)."
+        # immer frisch erzeugen: neue Version, neue standort.json, vorläufiger Schlüssel sofort aktiv
+        compose up -d --no-deps --force-recreate wg || fehler "Der Tunnel lässt sich nicht starten ('docker compose -p $PROJEKT logs wg' zeigt den Grund)."
         meldung "Warte, bis die Zentrale den Tunnel aufbaut (höchstens $HANDSHAKE_WARTEN s) …"
         ende=$((SECONDS + HANDSHAKE_WARTEN))
-        until handshake_da "$v_pub" "$start"; do
+        until handshake_da "$v_pub" "$start" "$v_eigen"; do
             if [ "$SECONDS" -ge "$ende" ]; then
                 fehler "Die Zentrale hat den Tunnel nicht aufgebaut: Adresse in der Karte Standorte und UDP 51820 zum Proxy prüfen. Der Code gilt weiter, solange die Karte ihn anzeigt; dann install.sh mit demselben Befehl erneut starten. Protokoll: docker compose -p $PROJEKT logs wg"
             fi
@@ -1090,6 +1138,7 @@ standort_main() {
         meldung "Tunnel steht. Kopple durch den Tunnel ($zentrale) …"
         tag=$(standort_koppeln "$zentrale" "$code" "$pub" verbindet)
         code=""
+        standort_sicherung_weg          # neue Kopplung gilt, der alte Token nicht mehr
         rm -f "$CME_ZIEL/wg/vorlaeufig.key"    # wg wechselt im nächsten Takt (≤ 10 s) auf private.key
         meldung "Gekoppelt: Tunneladresse $(standort_wert wg_ip), Zentrale $(standort_wert zentrale_wg_ip)."
         [ -n "$tag" ] || fehler "Die Zentrale nennt keine Version (IMAGE_TAG). Bitte an der Zentrale prüfen."

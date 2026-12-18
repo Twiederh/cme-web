@@ -1,7 +1,7 @@
 """Installationsskript installation/install.sh: einzelne Schritte über `bash install.sh --nur <funktion>`.
 Start: tests/run.sh test_install_sh
 Ohne Netz und ohne Docker: ip, ss, df, uname, curl und docker sind Attrappen im PATH."""
-import json, os, re, stat, subprocess, sys, tempfile
+import json, os, re, shutil, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -737,7 +737,7 @@ attrappe("docker", 'echo "$*" >>"$DOCKER_LOG"\n'
                    'case "$1" in\n'
                    '  ps) echo "${DOCKER_PS:-}" ;;\n'
                    '  compose) case " $* " in\n'
-                   '      *" latest-handshakes "*) [ -n "$KEIN_HANDSHAKE" ] || printf "%s\\t%s\\n" "$HANDSHAKE_PUB" "$(date +%s)" ;;\n'
+                   '      *" latest-handshakes "*) [ -n "$KEIN_HANDSHAKE" ] || printf "%s\\t%s\\n" "$HANDSHAKE_PUB" "$(( $(date +%s) - ${HANDSHAKE_ALTER:-0} ))" ;;\n'
                    '      *" exec "*) [ -n "$PING_KAPUTT" ] && exit 1 ;;\n'
                    '      *" up -d --remove-orphans "*) [ -n "$KEIN_ABRUF" ] || date >"$CME_ZIEL/wg/abruf.ok" ;;\n'
                    '    esac ;;\n'
@@ -970,8 +970,9 @@ check(werte.get("IMAGE_TAG") == ST_TAG and "# dddd" in (v_ziel / "docker-compose
 dlog = (TMP / "st-docker.log").read_text().splitlines()
 vkopf = f"compose -p cme-standort --project-directory {v_ziel} -f {v_ziel}/docker-compose.yml"
 hs = f"{vkopf} exec -T wg wg show cme-wg latest-handshakes"
-check(f"{vkopf} up -d wg" in dlog and hs in dlog and f"{vkopf} up -d --remove-orphans" in dlog
-      and dlog.index(f"{vkopf} up -d wg") < dlog.index(hs) < dlog.index(f"{vkopf} up -d --remove-orphans")
+wg_neu = f"{vkopf} up -d --no-deps --force-recreate wg"
+check(wg_neu in dlog and hs in dlog and f"{vkopf} up -d --remove-orphans" in dlog
+      and dlog.index(wg_neu) < dlog.index(hs) < dlog.index(f"{vkopf} up -d --remove-orphans")
       and f"{vkopf} exec -T wg ping -c 1 -W 2 10.99.0.1" in dlog,
       f"--zentrale-verbindet: erst nur wg, Handshake, dann der ganze Stack und Ping ({dlog})")
 clog = (TMP / "st-curl.log").read_text()
@@ -1021,5 +1022,69 @@ schief["zentrale_wg_ip"] = "10.98.0.1"
 r = v_lauf("--standort", VCODE, "--zentrale-verbindet", VERBINDET, CME_ZIEL=TMP / "standort-v-schief",
            KOPPELN_ANTWORTEN=antworten("v7", f"200 {json.dumps(schief)}"))
 check(r.returncode != 0 and "Unerwartete Antwort" in r.stdout + r.stderr, "--zentrale-verbindet: Antwort mit fremder Tunneladresse abgelehnt")
+
+check("neuen Code" in r.stdout + r.stderr and "Karte Standorte" in r.stdout + r.stderr,
+      "--zentrale-verbindet: unerwartete Antwort nach verbrauchtem Code nennt den neuen Code aus der Karte Standorte")
+
+# Erneuter Lauf mit demselben Code, wg lief schon mit dem vorläufigen Schlüssel: der Handshake vor dem Start zählt,
+# solange er nach dem Setzen des vorläufigen Schlüssels (wg/if.pub) kam und jünger als 180 s ist
+def wiederholung(name, if_pub, if_alter, hs_alter):
+    ziel_w = TMP / f"standort-v-wdh-{name}"
+    (ziel_w / "wg").mkdir(parents=True, exist_ok=True)
+    ifp = ziel_w / "wg" / "if.pub"
+    ifp.write_text(if_pub + "\n")
+    t = time.time() - if_alter
+    os.utime(ifp, (t, t))
+    return v_lauf("--standort", VCODE, "--zentrale-verbindet", VERBINDET, CME_ZIEL=ziel_w,
+                  KOPPELN_ANTWORTEN=antworten(f"w-{name}", f"200 {v_erfolg}"), HANDSHAKE_ALTER=hs_alter,
+                  CME_HANDSHAKE_WARTEN=0)
+
+
+r = wiederholung("ok", VPUB, 100, 60)
+check(r.returncode == 0 and len(zustaende()) == 1,
+      f"--zentrale-verbindet: Wiederholung, Sitzung mit vorläufigem Schlüssel noch gültig → gekoppelt ({(r.stdout + r.stderr)[-300:]})")
+r = wiederholung("alt", VPUB, 300, 200)
+check(r.returncode != 0 and "nicht aufgebaut" in r.stdout + r.stderr and not zustaende(),
+      "--zentrale-verbindet: Handshake älter als 180 s zählt nicht")
+r = wiederholung("vorher", VPUB, 30, 60)
+check(r.returncode != 0 and "nicht aufgebaut" in r.stdout + r.stderr and not zustaende(),
+      "--zentrale-verbindet: Handshake vor dem Setzen des vorläufigen Schlüssels zählt nicht")
+r = wiederholung("fremd", ZPUB, 100, 60)
+check(r.returncode != 0 and "nicht aufgebaut" in r.stdout + r.stderr and not zustaende(),
+      "--zentrale-verbindet: alter Handshake mit einem anderen eigenen Schlüssel zählt nicht")
+
+# Neukopplung eines gekoppelten Standorts: scheitert der Handshake, bleibt der alte Stand (Token, Version, Compose)
+n_ziel = TMP / "standort-v-neu"
+shutil.copytree(v_ziel, n_ziel)
+alt_sj = (n_ziel / "wg" / "standort.json").read_text()
+alt_env = (n_ziel / ".env").read_text()
+alt_compose = (n_ziel / "docker-compose.yml").read_text()
+r = v_lauf("--standort", VCODE, "--zentrale-verbindet", VERBINDET, CME_ZIEL=n_ziel, SS_TCP=tcp_st, SS_UDP=udp_st,
+           DOCKER_PS="0123456789ab", CME_WG_DA=1, KOPPELN_ANTWORTEN=antworten("n1", f"200 {v_erfolg}"), KEIN_HANDSHAKE=1,
+           CME_HANDSHAKE_WARTEN=0)
+aus = r.stdout + r.stderr
+check(r.returncode != 0 and "nicht aufgebaut" in aus and "bisherige Kopplung ist wiederhergestellt" in aus
+      and (n_ziel / "wg" / "standort.json").read_text() == alt_sj and (n_ziel / ".env").read_text() == alt_env
+      and (n_ziel / "docker-compose.yml").read_text() == alt_compose and not (n_ziel / "wg" / "vorlaeufig.key").exists()
+      and not list(n_ziel.rglob("*.vorher")),
+      f"--zentrale-verbindet: Neukopplung ohne Handshake → alter Stand zurück ({aus[-400:]})")
+r = v_lauf("--standort", CME_ZIEL=n_ziel, KOPPELN_ANTWORTEN=antworten("n2", f"403 {falsch}"), SS_TCP=tcp_st, SS_UDP=udp_st,
+           DOCKER_PS="0123456789ab")
+check(r.returncode == 0 and not zustaende(), "--zentrale-verbindet: danach repariert ein Lauf ohne Code den alten Stand")
+# Unerwartete Antwort bei der Neukopplung: Code verbraucht, nichts zurücklegen (der alte Token gilt nicht mehr)
+r = v_lauf("--standort", VCODE, "--zentrale-verbindet", VERBINDET, CME_ZIEL=n_ziel, SS_TCP=tcp_st, SS_UDP=udp_st,
+           DOCKER_PS="0123456789ab", CME_WG_DA=1, KOPPELN_ANTWORTEN=antworten("n3", f"200 {json.dumps(schief)}"))
+aus = r.stdout + r.stderr
+check(r.returncode != 0 and "neuen Code" in aus and "wiederhergestellt" not in aus
+      and "token" not in (n_ziel / "wg" / "standort.json").read_text() and not list(n_ziel.rglob("*.vorher")),
+      f"--zentrale-verbindet: Neukopplung mit unerwarteter Antwort → kein Zurücklegen ({aus[-300:]})")
+# Neukopplung mit Erfolg: neue standort.json, keine Sicherung bleibt liegen
+neu_erfolg = json.loads(v_erfolg)
+neu_erfolg["token"] = "a" * 40
+r = v_lauf("--standort", VCODE, "--zentrale-verbindet", VERBINDET, CME_ZIEL=n_ziel, SS_TCP=tcp_st, SS_UDP=udp_st,
+           DOCKER_PS="0123456789ab", CME_WG_DA=1, KOPPELN_ANTWORTEN=antworten("n4", f"200 {json.dumps(neu_erfolg)}"))
+check(r.returncode == 0 and json.loads((n_ziel / "wg" / "standort.json").read_text())["token"] == "a" * 40
+      and not list(n_ziel.rglob("*.vorher")) and not (n_ziel / "wg" / ".code-verbraucht").exists(),
+      f"--zentrale-verbindet: Neukopplung mit Erfolg ({(r.stdout + r.stderr)[-300:]})")
 
 print("alle Prüfungen bestanden")
