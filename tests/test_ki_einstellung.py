@@ -227,6 +227,20 @@ def test_anschluss_loeschen_ki():
     check(r.status_code == 400 and "KI-Empfang (Thomas)" in e and "Rufnummer +4961874191281" in e, f"Person und Vorauswahl: {e}")
 
 
+def test_tab_skript():
+    r = c.get("/static/ki.js")
+    check(r.status_code == 200 and "javascript" in r.mimetype, f"ki.js ausgeliefert {r.status_code}")
+    t = r.get_data(as_text=True)
+    check("Der Ton der Gespräche mit dem Assistenten geht an OpenAI bzw. Google." in t, "fester Hinweistext")
+    check("/api/ki/pruefen" in t and "gesetzt" in t, "Prüfknopf und „gesetzt“")
+    html = Path(__file__).resolve().parent.parent.joinpath("static", "anlage.html").read_text()
+    put()
+    a = c.get("/api/anlage").get_json()
+    check(a["ki_personen"] == [{"name": "Thomas", "anschluss": "21"}, {"name": "Petra", "anschluss": "22"}],
+          f"Personen für die Zielauswahl {a.get('ki_personen')}")
+    check('id="tab-ki"' in html and 'data-modul="ki"' in html and "/static/ki.js" in html, "Tab KI-Empfang in anlage.html")
+
+
 if __name__ == "__main__":
     for n, f in list(globals().items()):
         if n.startswith("test_"):

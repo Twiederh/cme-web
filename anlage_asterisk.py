@@ -1222,7 +1222,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                        postfaecher=an.postfaecher(d), konferenzen=an.konferenzen_aussen(d), menues=[menue_aussen(m, unbekannt.get(m["id"], [])) for m in d.menues],
                        sprache={**an.sprache.info(), "erkennung": erkennung}, mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),
                        anschluesse=[{**a, "geraete": an.geraete(a["nummer"])} for a in d.anschluesse], faxe=d.faxe,
-                       jitsi=[{k: j[k] for k in ("number", "room", "name")} for j in d.jitsi])
+                       jitsi=[{k: j[k] for k in ("number", "room", "name")} for j in d.jitsi],
+                       ki_personen=[{"name": p.get("name"), "anschluss": p.get("anschluss")}       # Zielauswahl „KI-Empfang (<Person>)“
+                                    for p in an.db.get("ki-empfang", {}).get("personen") or [] if isinstance(p, dict)])
 
     def menue_aussen(m: dict, unbekannt: list[str]) -> dict:
         """Menü für die Oberfläche: ohne die internen Felder, mit den Wörtern, die die Erkennung nicht kennt"""

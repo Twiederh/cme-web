@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
-from flask import abort, jsonify, request
+from flask import abort, jsonify, request, send_file
 
 import ki_regeln
 import modul
@@ -165,6 +165,10 @@ def register(app, an) -> KiEinstellung:
 
     def anschluesse() -> set[str]:
         return {a["nummer"] for a in an.daten().anschluesse}
+
+    @app.get("/static/ki.js")
+    def ki_js():                         # Tab KI-Empfang
+        return send_file(Path(__file__).resolve().parent / "static" / "ki.js", mimetype="text/javascript", max_age=0)
 
     @app.get("/api/ki")
     def ki_lesen():
