@@ -2,7 +2,8 @@
 # erreichen ihn; zur Zentrale geht alles durch den WireGuard-Tunnel, den die Zentrale aufbaut („Zentrale verbindet“).
 # Alle Dienste im Host-Netz:
 #   wg         Tunnel cme-wg (wg.sh rand, ListenPort 51820), Abruf der Daten (standort_abruf.py → ./wg/rand/)
-#   kamailio   SIP draußen (KAMAILIO_ROLLE=rand; Konfiguration folgt in Aufgabe 3)
+#   kamailio   SIP draußen (KAMAILIO_ROLLE=rand, rand.cfg.template): Apps über TLS 5061, Leitungen UDP/TCP 5060,
+#              Adressen; fail2ban (nftables, NET_ADMIN)
 #   rtpengine  Medien zwischen draußen (ext, RAND_OEFFENTLICH) und Tunnel (tunnel/<wg_ip>)
 #   traefik    :443 /client/v1/ und :80 /.well-known/acme-challenge/ → cme-web der Zentrale durch den Tunnel
 #   relay      Push (RELAY_ROLLE=rand; Logik folgt in Aufgabe 5, bis dahin wie örtlich, nur 127.0.0.1)
@@ -33,6 +34,7 @@ services:
     container_name: cme-rand-kamailio
     network_mode: host
     restart: unless-stopped
+    cap_add: [NET_ADMIN]                # fail2ban sperrt per nftables
     cpu_shares: 2048
     environment:
       KAMAILIO_ROLLE: rand

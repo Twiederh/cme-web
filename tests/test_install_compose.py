@@ -297,7 +297,8 @@ for d, s in rd["services"].items():
     check(s["labels"]["com.centurylinklabs.watchtower.enable"] == "false", f"Rand {d}: ohne Watchtower")
 check(rd["services"]["wg"]["entrypoint"] == ["/usr/local/bin/wg.sh", "rand"] and rd["services"]["wg"]["volumes"] == ["./wg:/data/wg"],
       "Rand wg: wg.sh rand, Ordner ./wg")
-check(rd["services"]["kamailio"]["environment"]["KAMAILIO_ROLLE"] == "rand", "Rand kamailio: Rolle rand")
+check(rd["services"]["kamailio"]["environment"]["KAMAILIO_ROLLE"] == "rand"
+      and rd["services"]["kamailio"]["cap_add"] == ["NET_ADMIN"], "Rand kamailio: Rolle rand, NET_ADMIN für fail2ban")
 check(rd["services"]["rtpengine"]["environment"]["RTPENGINE_ROLLE"] == "rand"
       and rd["services"]["rtpengine"]["environment"]["RAND_OEFFENTLICH"] == "${RAND_OEFFENTLICH:-}", "Rand rtpengine: Rolle rand, RAND_OEFFENTLICH")
 check(rd["services"]["relay"]["environment"]["RELAY_ROLLE"] == "rand"

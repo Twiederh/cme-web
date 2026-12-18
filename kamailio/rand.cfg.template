@@ -1,0 +1,920 @@
+#!KAMAILIO
+#
+# Kamailio als Rand-Proxy (KAMAILIO_ROLLE=rand, Stack installation/docker-compose.rand.yml): ein Server mit öffentlicher
+# IPv4-Adresse vor der Zentrale. Die Platzhalter (Dollar, Name in geschweiften Klammern) füllt entrypoint.sh über
+# rand_tabellen.py (öffentliche Adresse, standort.json, rand/name.json); TLS nur mit Zertifikat (#!define WITH_TLS).
+#
+# Aufbau:
+#   Apps (TLS 5061), Anbieter (UDP/TCP 5060), Gegenstellen (Adressen)  -->  Rand  --TCP ${WG_IP} -> ${ZENTRALE}:5060-->  Zentrale
+#
+# - Kein Registrar. Kennwörter der Geräte gibt es am Rand nicht, nur HA1 (htable ha1/num aus rand/ha1). Der Rand prüft
+#   den Digest der Apps selbst und gibt die Anfrage ohne Zugangsdaten an die Zentrale weiter (X-CME-Rand: app,
+#   X-CME-Rand-Geraet: <Gerät>, X-CME-Quelle: <ip>:<port>); Anmeldungen mit Path (received = Adresse der App), Anfragen der
+#   Zentrale an eine App kommen mit dieser Route und gehen über die TLS-Verbindung der App hinaus.
+# - Alles, was an die Zentrale geht, trägt X-CME-Rand: app | leitung | adresse. X-CME-* von draußen entfernt der Rand
+#   immer zuerst (QUELLE, Antworten in ANTWORT/REGISTER), P-Asserted-Identity und Ähnliches von Apps und Gegenstellen.
+# - Leitungen (rand/leitungen.json, nur UDP/TCP mit Anmeldung): der Rand meldet sie an (uac_reg, Contact
+#   sip:<Kürzel>@<öffentlich>:5060). Anrufe der Anbieter an das Kürzel nur von ihren Adressen (htable ln, q:<IP>), an
+#   die Zentrale mit X-CME-Amt-Leitung. Anrufe hinaus schickt die Zentrale mit X-CME-Leitung; der Rand setzt Ziel und
+#   Transport der Leitung und beantwortet 401/407 mit ihrem Zugang (htable lauth, nur in /run, 0600).
+# - Adressen: name@<eigene Domain> von draußen mit der Domain-Regel (htable dom) an die Zentrale; Anrufe der Zentrale mit
+#   X-CME-Ziel-Uri über TLS an die Adresse.
+# - Medien: rtpengine am Rand zwischen ext (öffentlich) und tunnel; SRTP nur zu Apps, die es können (pn-provider,
+#   cme-srtp=1), Wahl je Call-ID in htable srtp. Zum Tunnel immer RTP/AVP.
+# - Aus dem Tunnel nur von der Zentrale (${ZENTRALE}), sonst 403. fail2ban wie an der Zentrale (route F2B), nie für den
+#   Tunnel, private Netze und Adressen der Anbieter.
+# - Notbetrieb folgt in Aufgabe 5 (route NOTBETRIEB, hier nur 503).
+
+####### Global ##########
+debug=${LOG_LEVEL}
+log_stderror=yes
+memdbg=5
+memlog=5
+log_prefix="{$mt $hdr(CSeq) $ci} "
+fork=yes
+children=4
+tcp_children=4
+auto_aliases=no
+# Zwei Schnittstellen (öffentlich, Tunnel): Kamailio wählt den Socket nach der Route des Ziels, Record-Route doppelt
+mhomed=1
+# Bei jedem Start neu (entrypoint.sh): rtpengine hält Befehle sonst nach einem Neustart für Wiederholungen
+server_id=${SERVER_ID}
+server_header="Server: CME-Rand"
+user_agent_header="User-Agent: CME-Rand"
+
+# Öffentlich: UDP nur für Anbieter (Apps nie über UDP), TCP für Anbieter und Gegenstellen, TLS für Apps und Adressen
+listen=udp:${LOKAL}:5060 advertise ${OEFF}:5060
+listen=tcp:${LOKAL}:5060 advertise ${OEFF}:5060
+#!ifdef WITH_TLS
+enable_tls=yes
+listen=tls:${LOKAL}:5061 advertise ${TLS_NAME}:5061
+#!endif
+listen=tcp:${WG_IP}:5060
+
+tcp_connection_lifetime=86400
+tcp_accept_no_cl=yes
+tcp_keepalive=yes
+tcp_keepidle=60
+
+####### Module ##########
+loadmodule "kex.so"
+loadmodule "corex.so"
+loadmodule "tm.so"
+loadmodule "tmx.so"
+loadmodule "sl.so"
+loadmodule "rr.so"
+loadmodule "pv.so"
+loadmodule "maxfwd.so"
+loadmodule "textops.so"
+loadmodule "textopsx.so"
+loadmodule "siputils.so"
+loadmodule "xlog.so"
+loadmodule "sanity.so"
+loadmodule "ctl.so"
+loadmodule "db_text.so"
+loadmodule "htable.so"
+loadmodule "path.so"
+loadmodule "rtpengine.so"
+loadmodule "ipops.so"
+loadmodule "uac.so"
+loadmodule "auth.so"
+loadmodule "nathelper.so"
+loadmodule "pike.so"
+loadmodule "sdpops.so"
+#!ifdef WITH_TLS
+loadmodule "tls.so"
+modparam("tls", "config", "/run/kamailio/tls.cfg")
+#!endif
+
+modparam("ctl", "binrpc", "unix:/run/kamailio/kamailio_ctl")
+
+modparam("tm", "fr_timer", 10000)
+# Klingeln bis 180 s: die Zentrale (bzw. Asterisk) beendet früher
+modparam("tm", "fr_inv_timer", 180000)
+modparam("rr", "enable_full_lr", 1)
+# Anfragen der Zentrale an eine App: Ziel aus dem received-Parameter der Path-Route
+modparam("path", "use_received", 1)
+modparam("auth", "nonce_expire", 600)
+
+modparam("rtpengine", "rtpengine_sock", "udp:127.0.0.1:${RTPENGINE_NG_PORT}")
+
+# Mehr als 30 Anfragen in 2 s von einer Adresse draußen (außer Anbietern): 10 min gesperrt (htable ban)
+modparam("pike", "sampling_time_unit", 2)
+modparam("pike", "reqs_density_per_unit", 30)
+modparam("pike", "remove_latency", 4)
+
+# Leitungen: Anmeldung beim Anbieter (Tabelle uacreg in /run/kamailio/uacdb, 0600, schreibt entrypoint.sh aus
+# rand/leitungen.json; neu geladen per uac.reg_reload) und Digest für Anrufe hinaus (failure_route[LEITUNG_AUTH])
+modparam("uac", "reg_db_url", "text:///run/kamailio/uacdb")
+modparam("uac", "reg_contact_addr", "${OEFF}:5060")
+modparam("uac", "reg_timer_interval", 30)
+modparam("uac", "reg_retry_interval", 60)
+modparam("uac", "auth_username_avp", "$avp(la_u)")
+modparam("uac", "auth_password_avp", "$avp(la_p)")
+modparam("uac", "auth_realm_avp", "$avp(la_r)")
+
+modparam("db_text", "db_mode", 1)
+modparam("htable", "db_url", "text://${DBDIR}")
+# Gültigkeit mitschreiben: nach einem Neustart laufen die Einträge weiter ab statt neu
+modparam("htable", "db_expires", 1)
+# Aus dem Abruf (rand_tabellen.py, Dateien in /run/kamailio, im Datenordner nur Verweise), neu geladen per htable.reload
+modparam("htable", "htable", "ha1=>size=8;dbtable=ha1_r;")
+modparam("htable", "htable", "num=>size=8;dbtable=num_r;")
+modparam("htable", "htable", "ln=>size=4;dbtable=ln_r;")
+modparam("htable", "htable", "lauth=>size=4;dbtable=lauth_r;")
+modparam("htable", "htable", "dom=>size=4;dbtable=dom_r;")
+# Angenommene Anmeldungen der Apps (für den Notbetrieb, Aufgabe 5): <Gerät> -> "<Contact>|<Nummer>|<ip:port>",
+# Gültigkeit wie von der Zentrale gewährt; entrypoint.sh legt sie alle 20 s und beim Beenden ab
+modparam("htable", "htable", "lokal=>size=8;autoexpire=604800;dbtable=lokal_r;dbmode=1;")
+# Je Call-ID: art = app | leitung | adresse | ziel (Gegenstelle einer Wahl der Zentrale), q:<ci> = Quelle draußen
+modparam("htable", "htable", "art=>size=8;autoexpire=86400;")
+# SRTP zur App (1) je Call-ID, für re-INVITEs der Zentrale
+modparam("htable", "htable", "srtp=>size=8;autoexpire=86400;")
+# Erste INVITEs je Call-ID: o:<ci> offene Zweige, a:<ci> angenommen, m:<ci> Sitzung bei rtpengine (wie am Standort)
+modparam("htable", "htable", "ruf=>size=8;autoexpire=14400;initval=0;")
+modparam("htable", "htable", "ban=>size=8;autoexpire=600;")
+
+####### Routing ##########
+request_route {
+	route(QUELLE);
+	if (!mf_process_maxfwd_header("10")) {
+		sl_send_reply("483", "Too Many Hops");
+		exit;
+	}
+	if (!sanity_check()) {
+		xlog("L_WARN", "kaputte Anfrage von $si:$sp\n");
+		exit;
+	}
+	# Prüfung durch die Zentrale (OPTIONS ohne Benutzer) und Keepalives: hier beantworten
+	if (is_method("OPTIONS") && ($rU == $null || $rU == "")) {
+		sl_send_reply("200", "OK");
+		exit;
+	}
+	route(WITHINDLG);
+	if (is_method("CANCEL")) {
+		if (t_check_trans()) {
+			t_relay();
+		}
+		exit;
+	}
+	if (!is_method("ACK")) {
+		t_check_trans();
+	}
+	if ($var(vonz) == 1) {
+		route(VON_ZENTRALE);
+	}
+	route(VON_DRAUSSEN);
+}
+
+# Woher kommt die Anfrage? $var(vonz) = 1: Zentrale im Tunnel, 0: draußen. Von draußen gehen alle X-CME-* weg, bevor
+# irgendetwas sie liest oder weitergibt.
+route[QUELLE] {
+	$var(vonz) = 0;
+	if ($Ri == "${WG_IP}") {
+		if ($si != "${ZENTRALE}") {
+			xlog("L_WARN", "Anfrage im Tunnel nicht von der Zentrale: $si\n");
+			sl_send_reply("403", "Nur von der Zentrale");
+			exit;
+		}
+		$var(vonz) = 1;
+		return;
+	}
+	route(X_CME_WEG);
+	if ($sht(ln=>q:$si) == $null) {
+		if ($sht(ban=>$si) != $null) {
+			exit;
+		}
+		if (!pike_check_req()) {
+			xlog("L_WARN", "gesperrt (zu viele Anfragen): $si\n");
+			$sht(ban=>$si) = 1;
+			exit;
+		}
+	}
+	force_rport();
+}
+
+# Hinweise für die Zentrale (X-CME-*, jede Schreibweise) setzt nur der Rand selbst
+route[X_CME_WEG] {
+	remove_hf_re("^[Xx]-[Cc][Mm][Ee]-");
+}
+
+# Fehlversuch von draußen: fail2ban (entrypoint.sh) liest diese Zeilen und sperrt die Adresse nach F2B_MAXRETRY
+# Versuchen per nftables. Nie für die Zentrale, private Netze und Adressen der Anbieter. Die Adresse steht am Zeilenende.
+route[F2B] {
+	if ($var(vonz) == 1) return;
+	if ($si =~ "^(10\.|127\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)") return;
+	if ($sht(ln=>q:$si) != $null) return;
+	xlog("L_WARN", "F2B: $var(f2b) ($rm über $pr) von $si\n");
+}
+
+# Digest falsch: Rückgabe von pv_*_authenticate in $var(ar). Nicht gezählt werden abgelaufene/wiederverwendete Nonces
+# (-4, -6), fehlende Zugangsdaten (-5) und Resync (-9) – das passiert auch richtigen Geräten.
+route[AUTH_FAILED] {
+	if ($var(ar) == -4 || $var(ar) == -5 || $var(ar) == -6 || $var(ar) == -9) return;
+	if ($sht(ha1=>$(au{s.tolower})) == $null) {
+		xlog("L_WARN", "Anmeldung: unbekannter Anmeldename '$au' für $tU von $si:$sp ($ua)\n");
+	}
+	$var(f2b) = "Anmeldung fehlgeschlagen (" + $var(ar) + ")";
+	route(F2B);
+}
+
+# Socket zur Zentrale (TCP im Tunnel) und Ziel ${ZENTRALE}:5060, egal was R-URI oder Route nennen
+route[ZUR_ZENTRALE] {
+	$du = "sip:${ZENTRALE}:5060;transport=tcp";
+	force_send_socket(tcp:${WG_IP}:5060);
+}
+
+# Nach draußen: Socket passend zum Transport des nächsten Hops. Nie in den Tunnel, an private oder eigene Adressen
+# (IP im Ziel; Namen löst erst tm auf). $var(draussen) = 1: in Ordnung.
+route[NACH_DRAUSSEN] {
+	$var(draussen) = 0;
+	if (is_ipv4("$nh(d)") && ($nh(d) =~ "^(0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)"
+	    || $nh(d) == "${OEFF}" || $nh(d) == "${LOKAL}")) {
+		xlog("L_WARN", "$rm an $nh(d): kein Ziel draußen\n");
+		return;
+	}
+	$var(np) = $(nh(P){s.tolower});
+	if ($var(np) == "tls") {
+#!ifdef WITH_TLS
+		force_send_socket(tls:${LOKAL}:5061);
+#!else
+		xlog("L_WARN", "$rm an $nh(d) über TLS: kein Zertifikat am Rand\n");
+		return;
+#!endif
+	} else if ($var(np) == "tcp") {
+		force_send_socket(tcp:${LOKAL}:5060);
+	} else {
+		force_send_socket(udp:${LOKAL}:5060);
+	}
+	$var(draussen) = 1;
+}
+
+# Die CME und Webex schreiben abgelehnte Streams als "m=video 0 RTP/AVP 255"; rtpengine lehnte das ganze SDP ab
+route[FIX_PT] {
+	if (search_body(" 0 RTP/[A-Z]+ 255")) {
+		subst_body("/(m=[a-z]+ 0 RTP\/[A-Z]+) 255/\1 0/g");
+		msg_apply_changes();
+	}
+}
+
+# SDP in Anfragen: Richtung nach Herkunft. Zum Tunnel immer RTP/AVP, nach draußen SRTP nur zu einer App, die es kann
+# (srtp je Call-ID). Ohne SDP im INVITE (Late Offer): onreply[ANTWORT] setzt die Richtung.
+route[MEDIEN] {
+	if (!has_body("application/sdp")) {
+		if (is_method("INVITE")) setflag(1);
+		return;
+	}
+	if (is_method("INVITE") && !has_totag()) $sht(ruf=>m:$ci) = 1;
+	route(FIX_PT);
+	if ($var(vonz) == 1) {
+		$var(proto) = "RTP/AVP";
+		if ($sht(srtp=>$ci) == 1) $var(proto) = "RTP/SAVP";
+		rtpengine_manage("$var(proto) replace-origin replace-session-connection ICE=remove direction=tunnel direction=ext");
+	} else {
+		rtpengine_manage("RTP/AVP replace-origin replace-session-connection ICE=remove direction=ext direction=tunnel");
+	}
+}
+
+route[WITHINDLG] {
+	if (!has_totag()) return;
+	if (!loose_route()) {
+		if (is_method("ACK")) {
+			if (t_check_trans()) {
+				t_relay();
+			}
+			exit;
+		}
+		sl_send_reply("404", "Not here");
+		exit;
+	}
+	if ($var(vonz) == 1) {
+		route(X_CME_WEG);
+		# Ziel aus dem alias-Parameter des Contacts (NAT bei der App oder der Gegenstelle)
+		handle_ruri_alias();
+		route(NACH_DRAUSSEN);
+		if ($var(draussen) == 0) {
+			sl_send_reply("403", "Ziel nicht erlaubt");
+			exit;
+		}
+	} else {
+		# Anrufer draußen (Adresse, Leitung) dürfen nicht verbinden: Asterisk verbände sonst mit Rechten der Anlage
+		if (is_method("REFER") && $sht(art=>$ci) != "app") {
+			xlog("L_WARN", "REFER von $si ($sht(art=>$ci)) abgelehnt\n");
+			sl_send_reply("403", "Verbinden nicht erlaubt");
+			exit;
+		}
+		if (nat_uac_test("18")) {
+			set_contact_alias();
+		}
+		if ($sht(art=>$ci) != $null) {
+			append_hf("X-CME-Rand: $sht(art=>$ci)\r\n");
+		}
+		append_hf("X-CME-Quelle: $si:$sp\r\n");
+		route(ZUR_ZENTRALE);
+	}
+	if (is_method("BYE")) {
+		rtpengine_delete();
+		route(RUF_WEG);
+	} else if (is_method("ACK") && has_body("application/sdp")) {
+		rtpengine_manage("replace-origin replace-session-connection ICE=remove");
+	} else {
+		route(MEDIEN);
+	}
+	t_on_reply("ANTWORT");
+	if (!t_relay()) {
+		sl_reply_error();
+	}
+	exit;
+}
+
+# ---------------- von draußen ----------------
+# Neue Anfrage von draußen: Anmeldung einer App, Anruf eines Anbieters (Kürzel), Anfrage einer App, Anruf an eine Adresse
+route[VON_DRAUSSEN] {
+	if (is_method("ACK")) {
+		exit;
+	}
+	if (is_method("REGISTER")) {
+		route(REGISTER_APP);
+	}
+	# Leitung: Kürzel der Anmeldung als Benutzer der R-URI (Contact sip:<Kürzel>@…), sonst Parameter line im To
+	$var(lk) = $(rU{s.tolower});
+	if (!($var(lk) =~ "^[0-9a-f]{16}$")) {
+		$var(lk) = $(tu{uri.param,line}{s.tolower});
+	}
+	if ($var(lk) =~ "^[0-9a-f]{16}$" && $sht(ln=>$var(lk)) != $null) {
+		route(VON_LEITUNG);
+	}
+	# Apps: Absender mit eigener Domain (oder schon mit Zugangsdaten); alles andere sind Gegenstellen
+	$var(fdk) = "@d=" + $(fd{s.tolower}{re.subst,/\.$//});
+	if ($sht(dom=>$var(fdk)) != $null || is_present_hf("Proxy-Authorization")) {
+		route(VON_APP);
+	}
+	$var(rdk) = "@d=" + $(rd{s.tolower}{re.subst,/\.$//});
+	if ($sht(dom=>$var(rdk)) != $null && $rU != $null && $rU != "") {
+		route(VON_ADRESSE);
+	}
+	if (is_method("INVITE")) {
+		xlog("L_INFO", "von draußen abgelehnt: $ru von $si\n");
+	}
+	$var(f2b) = "unbekanntes Ziel";
+	route(F2B);
+	sl_send_reply("404", "Not Found");
+	exit;
+}
+
+# Anmeldung einer App: nur über TLS, Digest gegen HA1 (Realm ${REALM}), Nummer im To = Nummer des Geräts. Weiter an die
+# Zentrale ohne Zugangsdaten, mit Path (received = Adresse der App) und Gerät/Quelle.
+route[REGISTER_APP] {
+	if ($pr != "tls") {
+		$var(f2b) = "REGISTER ohne TLS";
+		route(F2B);
+		sl_send_reply("403", "Nur über TLS");
+		exit;
+	}
+	if (!is_present_hf("Authorization")) {
+		www_challenge("${REALM}", "0");
+		exit;
+	}
+	if (!pv_www_authenticate("${REALM}", "$sht(ha1=>$(au{s.tolower}))", "1")) {
+		$var(ar) = $rc;
+		route(AUTH_FAILED);
+		www_challenge("${REALM}", "0");
+		exit;
+	}
+	if ($sht(num=>$(au{s.tolower})) != $tU) {
+		xlog("L_WARN", "REGISTER: $au gehört nicht zu $tU\n");
+		$var(f2b) = "Anmeldename passt nicht zur Nummer";
+		route(F2B);
+		sl_send_reply("403", "Forbidden");
+		exit;
+	}
+	$avp(lk) = $(au{s.tolower});
+	consume_credentials();
+	remove_hf("Path");
+	remove_hf("Route");
+	append_hf("Supported: path\r\n");
+	append_hf("X-CME-Rand: app\r\nX-CME-Rand-Geraet: $avp(lk)\r\nX-CME-Quelle: $si:$sp\r\n");
+	route(ZUR_ZENTRALE);
+	# Path nennt den Socket im Tunnel, received die Adresse der App (TLS-Verbindung)
+	if (!add_path_received()) {
+		sl_send_reply("500", "Path nicht gesetzt");
+		exit;
+	}
+	# RFC 5626 (baresip sipnat=outbound, reg-id): libre überwacht die Verbindung nur mit "Require: outbound"
+	$avp(ob) = 0;
+	if ($ct =~ ";reg-id=" && is_present_hf("Supported") && $hdr(Supported) =~ "outbound") {
+		$avp(ob) = 1;
+	}
+	# für die lokale Ablage im onreply (Notbetrieb): Contact, Nummer, Quelle
+	$avp(lq) = $si + ":" + $sp;
+	$avp(ln) = $tU;
+	if ($ct == "*") {
+		$avp(lc) = "*";
+	} else if ($ct != $null) {
+		route(CONTACT_URI);
+		$avp(lc) = $var(curi);
+	}
+	t_on_reply("REGISTER");
+	if (!t_relay()) {
+		sl_reply_error();
+	}
+	exit;
+}
+
+# Anfrage einer App (Anruf, Übernehmen, Abo, Nachricht …): nur über TLS, Digest, Absender = Nummer des Geräts
+route[VON_APP] {
+	if ($pr != "tls") {
+		$var(f2b) = "App-Anfrage ohne TLS";
+		route(F2B);
+		sl_send_reply("403", "Nur über TLS");
+		exit;
+	}
+	if (!is_present_hf("Proxy-Authorization")) {
+		proxy_challenge("${REALM}", "0");
+		exit;
+	}
+	if (!pv_proxy_authenticate("${REALM}", "$sht(ha1=>$(au{s.tolower}))", "1")) {
+		$var(ar) = $rc;
+		route(AUTH_FAILED);
+		proxy_challenge("${REALM}", "0");
+		exit;
+	}
+	if ($sht(num=>$(au{s.tolower})) != $fU) {
+		xlog("L_WARN", "$rm: $au gehört nicht zu $fU\n");
+		$var(f2b) = "Absender passt nicht zum Gerät";
+		route(F2B);
+		sl_send_reply("403", "Forbidden");
+		exit;
+	}
+	$var(g) = $(au{s.tolower});
+	consume_credentials();
+	remove_hf("P-Asserted-Identity");
+	remove_hf("P-Preferred-Identity");
+	remove_hf("Remote-Party-ID");
+	remove_hf("Diversion");
+	remove_hf("Route");
+	if (nat_uac_test("18")) {
+		set_contact_alias();
+	}
+	append_hf("X-CME-Rand: app\r\nX-CME-Rand-Geraet: $var(g)\r\nX-CME-Quelle: $si:$sp\r\n");
+	if (is_method("INVITE|SUBSCRIBE|REFER")) {
+		record_route();
+	}
+	if (is_method("INVITE")) {
+		$sht(art=>$ci) = "app";
+		if (search_body("m=audio [0-9]+ RTP/SAVP")) {
+			$sht(srtp=>$ci) = 1;
+		}
+		route(MEDIEN);
+		route(RUF_OFFEN);
+	}
+	route(ZUR_ZENTRALE);
+	t_on_reply("ANTWORT");
+	if (!t_relay()) {
+		route(RUF_ZURUECK);
+		sl_reply_error();
+	}
+	exit;
+}
+
+# Anfrage eines Anbieters an das Kürzel der Anmeldung ($var(lk)): nur von seinen Adressen, an die Zentrale mit
+# R-URI sip:<Kürzel>@${ZENTRALE} und X-CME-Amt-Leitung
+route[VON_LEITUNG] {
+	$var(id) = $sht(ln=>$var(lk));
+	if ($sht(ln=>q:$si:$var(id)) == $null) {
+		xlog("L_WARN", "$rm an Leitung $var(id) von fremder Adresse $si\n");
+		sl_send_reply("403", "Nicht von der Leitung");
+		exit;
+	}
+	if (is_method("OPTIONS")) {
+		sl_send_reply("200", "OK");
+		exit;
+	}
+	remove_hf("Route");
+	remove_hf("P-Preferred-Identity");
+	$ru = "sip:" + $var(lk) + "@${ZENTRALE}";
+	append_hf("X-CME-Rand: leitung\r\nX-CME-Amt-Leitung: $var(id)\r\nX-CME-Quelle: $si:$sp\r\n");
+	if (nat_uac_test("18")) {
+		set_contact_alias();
+	}
+	if (is_method("INVITE|SUBSCRIBE|REFER")) {
+		record_route();
+	}
+	if (is_method("INVITE")) {
+		$sht(art=>$ci) = "leitung";
+		route(MEDIEN);
+		route(RUF_OFFEN);
+	}
+	xlog("L_INFO", "$rm von Leitung $var(id) ($si) an die Zentrale\n");
+	route(ZUR_ZENTRALE);
+	t_on_reply("ANTWORT");
+	if (!t_relay()) {
+		route(RUF_ZURUECK);
+		sl_reply_error();
+	}
+	exit;
+}
+
+# Anruf an name@<eigene Domain> von einer Gegenstelle: Domain-Regel für den Absender, dann an die Zentrale (sie kennt die
+# Namen; ihr 404 zählt hier als Fehlversuch, failure_route[FEHLER])
+route[VON_ADRESSE] {
+	if (is_method("OPTIONS")) {
+		sl_send_reply("200", "OK");
+		exit;
+	}
+	if (!is_method("INVITE")) {
+		sl_send_reply("405", "Method Not Allowed");
+		exit;
+	}
+	$var(pdom) = $fd;
+	route(DOMAIN_PRUEFEN);
+	if ($var(dok) == 0) {
+		xlog("L_INFO", "Domain nicht erlaubt: $var(pdom) ($var(dgrund))\n");
+		sl_send_reply("403", "Domain nicht erlaubt");
+		exit;
+	}
+	if (!has_body("application/sdp")) {
+		sl_send_reply("488", "Not Acceptable Here");
+		exit;
+	}
+	remove_hf("P-Asserted-Identity");
+	remove_hf("P-Preferred-Identity");
+	remove_hf("Remote-Party-ID");
+	remove_hf("Diversion");
+	remove_hf("Route");
+	if (nat_uac_test("18")) {
+		set_contact_alias();
+	}
+	# SRTP nur, wenn die Gegenstelle es verlangt (RTP/SAVP); nur angeboten (a=crypto bei RTP/AVP, z. B. Webex): RTP
+	if (!search_body("m=audio [0-9]+ RTP/SAVP") && search_body("a=crypto:")) {
+		sdp_remove_line_by_prefix("a=crypto:");
+		msg_apply_changes();
+	}
+	$sht(art=>$ci) = "adresse";
+	append_hf("X-CME-Rand: adresse\r\nX-CME-Quelle: $si:$sp\r\n");
+	record_route();
+	route(MEDIEN);
+	route(RUF_OFFEN);
+	xlog("L_INFO", "Anruf an $ru von $fu ($si) an die Zentrale\n");
+	route(ZUR_ZENTRALE);
+	t_on_reply("ANTWORT");
+	if (!t_relay()) {
+		route(RUF_ZURUECK);
+		sl_reply_error();
+	}
+	exit;
+}
+
+# Domain-Regel des Administrators (htable dom aus domains.json, wie DOMAIN_PRUEFEN an der Zentrale): darf mit $var(pdom)
+# telefoniert werden? Ergebnis $var(dok) 1/0, $var(dgrund) fürs Protokoll. Eigene Domains (@d) sind immer erlaubt.
+route[DOMAIN_PRUEFEN] {
+	$var(dok) = 1;
+	$var(dgrund) = "";
+	if ($sht(dom=>@m) == $null) return;
+	if ($var(pdom) != "") {
+		$var(pdom) = $(var(pdom){s.tolower}{re.subst,/\.$//});
+	}
+	$var(dk) = "@d=" + $var(pdom);
+	if ($sht(dom=>$var(dk)) != $null) return;
+	$var(hit) = 0;
+	$var(dk) = "@x=" + $var(pdom);
+	if ($sht(dom=>$var(dk)) != $null) {
+		$var(hit) = 1;
+	}
+	$var(rest) = $var(pdom);
+	while ($var(hit) == 0 && $var(rest) =~ "\.") {
+		$var(rest) = $(var(rest){re.subst,/^[^.]*\.//});
+		$var(dk) = "@x=*." + $var(rest);
+		if ($var(rest) =~ "\." && $sht(dom=>$var(dk)) != $null) {
+			$var(hit) = 1;
+		}
+	}
+	if ($sht(dom=>@m) == "nur") {
+		$var(dok) = $var(hit);
+		$var(dgrund) = "nicht in der Liste";
+	} else {
+		$var(dok) = 1 - $var(hit);
+		$var(dgrund) = "in der Liste";
+	}
+}
+
+# ---------------- von der Zentrale ----------------
+# Neue Anfrage der Zentrale: an eine App (Path-Route), an eine Leitung (X-CME-Leitung) oder an eine Adresse
+# (X-CME-Ziel-Uri). Die Hinweise werden gelesen und entfernt, nichts davon geht hinaus.
+route[VON_ZENTRALE] {
+	$var(ln) = "";
+	$var(zu) = "";
+	if (is_present_hf("X-CME-Leitung")) $var(ln) = $(hdr(X-CME-Leitung){s.trim});
+	if (is_present_hf("X-CME-Ziel-Uri")) $var(zu) = $(hdr(X-CME-Ziel-Uri){s.trim});
+	route(X_CME_WEG);
+	if ($var(ln) != "") {
+		route(ZU_LEITUNG);
+	} else if ($var(zu) != "") {
+		route(ZU_ADRESSE);
+	} else if (is_present_hf("Route")) {
+		route(ZUR_APP);
+	}
+	xlog("L_WARN", "$rm der Zentrale an $ru ohne Ziel\n");
+	sl_send_reply("403", "Ziel unbekannt");
+	exit;
+}
+
+# An eine App: vorgeladene Route (Path der Anmeldung), Ziel aus received; nur über ihre TLS-Verbindung (nicht selbst
+# aufbauen: schläft die App, weckt sie der Push der Zentrale, und sie meldet sich neu an)
+route[ZUR_APP] {
+	if (!loose_route_preloaded()) {
+		xlog("L_WARN", "$rm der Zentrale mit fremder Route $hdr(Route) an $ru\n");
+		sl_send_reply("403", "Route nicht erlaubt");
+		exit;
+	}
+	if ($(nh(P){s.tolower}) != "tls") {
+		xlog("L_WARN", "$rm der Zentrale an $nh(d): App nicht über TLS\n");
+		sl_send_reply("403", "App nur über TLS");
+		exit;
+	}
+	route(NACH_DRAUSSEN);
+	if ($var(draussen) == 0) {
+		sl_send_reply("480", "App nicht erreichbar");
+		exit;
+	}
+	set_forward_no_connect();
+	if (is_method("INVITE|SUBSCRIBE|REFER")) {
+		record_route();
+	}
+	if (is_method("INVITE")) {
+		$sht(art=>$ci) = "app";
+		route(RUF_OFFEN);
+		if (has_body("application/sdp")) {
+			$sht(ruf=>m:$ci) = 1;
+			route(FIX_PT);
+			# SRTP für Apps, die es können (cme-srtp=1 oder pn-provider im Contact); Zweige derselben Call-ID an
+			# mehrere Apps: rtpengine je Zweig (via-branch), die Wahl gilt beim Annehmen (onreply, bflag 1)
+			setflag(2);
+			if ($ru =~ "pn-provider=|cme-srtp=1") {
+				setbflag(1);
+				rtpengine_offer("RTP/SAVP replace-origin replace-session-connection ICE=remove via-branch=1 direction=tunnel direction=ext");
+			} else {
+				rtpengine_offer("RTP/AVP replace-origin replace-session-connection ICE=remove via-branch=1 direction=tunnel direction=ext");
+			}
+		} else {
+			setflag(1);
+		}
+		xlog("L_INFO", "INVITE der Zentrale an die App $nh(d):$nh(p)\n");
+	}
+	t_on_reply("ANTWORT");
+	if (!t_relay()) {
+		route(RUF_ZURUECK);
+		sl_reply_error();
+	}
+	exit;
+}
+
+# An eine Leitung (X-CME-Leitung = ID, von ZU_STANDORT der Zentrale): Ziel und Transport der Leitung, Digest mit ihrem
+# Zugang in failure_route[LEITUNG_AUTH]. Anmelden tut der Rand selbst (uac_reg), nie Asterisk.
+route[ZU_LEITUNG] {
+	if (!($var(ln) =~ "^[0-9]{1,9}$") || $sht(lauth=>z:$var(ln)) == $null) {
+		xlog("L_WARN", "$rm der Zentrale an unbekannte Leitung $var(ln)\n");
+		sl_send_reply("404", "Leitung unbekannt");
+		exit;
+	}
+	if (is_method("REGISTER")) {
+		sl_send_reply("403", "Anmeldung macht der Rand");
+		exit;
+	}
+	if ($rU != $null && $rU != "") {
+		$ru = "sip:" + $rU + "@" + $sht(lauth=>z:$var(ln));
+	} else {
+		$ru = "sip:" + $sht(lauth=>z:$var(ln));
+	}
+	$du = $null;
+	route(NACH_DRAUSSEN);
+	if ($var(draussen) == 0) {
+		sl_send_reply("403", "Ziel nicht erlaubt");
+		exit;
+	}
+	$avp(ln) = $var(ln);
+	remove_hf("Route");
+	if (is_method("INVITE|SUBSCRIBE|REFER")) {
+		record_route();
+	}
+	if (is_method("INVITE")) {
+		$sht(art=>$ci) = "leitung";
+		route(MEDIEN);
+		route(RUF_OFFEN);
+	}
+	t_on_failure("LEITUNG_AUTH");
+	xlog("L_INFO", "$rm der Zentrale über Leitung $var(ln) an $ru\n");
+	t_on_reply("ANTWORT");
+	if (!t_relay()) {
+		route(RUF_ZURUECK);
+		sl_reply_error();
+	}
+	exit;
+}
+
+# An eine Adresse (X-CME-Ziel-Uri, sip:name@domain): über TLS hinaus (DNS: _sips._tcp der Domain)
+route[ZU_ADRESSE] {
+	if (!is_method("INVITE")) {
+		sl_send_reply("405", "Method Not Allowed");
+		exit;
+	}
+	if (!($var(zu) =~ "^sips?:[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$")) {
+		xlog("L_WARN", "Ziel einer Adresse ungültig\n");
+		sl_send_reply("400", "Ziel ungueltig");
+		exit;
+	}
+	$ru = "sip:" + $(var(zu){re.subst,/^sips?://}{s.tolower}) + ";transport=tls";
+	$du = $null;
+	route(NACH_DRAUSSEN);
+	if ($var(draussen) == 0) {
+		sl_send_reply("403", "Ziel nicht erlaubt");
+		exit;
+	}
+	$sht(art=>$ci) = "ziel";
+	record_route();
+	route(MEDIEN);
+	route(RUF_OFFEN);
+	xlog("L_INFO", "Wahl der Zentrale an $ru\n");
+	t_on_reply("ANTWORT");
+	if (!t_relay()) {
+		route(RUF_ZURUECK);
+		sl_reply_error();
+	}
+	exit;
+}
+
+# ---------------- Antworten ----------------
+# X-CME-* nur vom Rand; Antworten von draußen tragen die Quelle (die Zentrale ordnet damit das annehmende Gerät zu)
+onreply_route[ANTWORT] {
+	route(X_CME_WEG);
+	if ($Ri != "${WG_IP}") {
+		append_hf("X-CME-Quelle: $si:$sp\r\n");
+		if (nat_uac_test("18")) {
+			set_contact_alias();
+		}
+	}
+	if (is_method("INVITE") && $rs =~ "^2") {
+		$sht(ruf=>a:$ci) = 1;
+		if (isbflagset(1)) {
+			$sht(srtp=>$ci) = 1;
+		}
+	}
+	if (has_body("application/sdp")) {
+		if (is_method("INVITE")) $sht(ruf=>m:$ci) = 1;
+		route(FIX_PT);
+		if (isflagset(2) && is_method("INVITE")) {
+			rtpengine_answer("replace-origin replace-session-connection ICE=remove via-branch=1");
+		} else if (isflagset(1) && is_method("INVITE")) {
+			# Angebot in der Antwort (INVITE ohne SDP): Richtung nach der Schnittstelle, auf der die Antwort ankam
+			if ($Ri == "${WG_IP}") {
+				$var(proto) = "RTP/AVP";
+				if ($sht(srtp=>$ci) == 1) $var(proto) = "RTP/SAVP";
+				rtpengine_manage("$var(proto) replace-origin replace-session-connection ICE=remove direction=tunnel direction=ext");
+			} else {
+				rtpengine_manage("RTP/AVP replace-origin replace-session-connection ICE=remove direction=ext direction=tunnel");
+			}
+		} else {
+			rtpengine_manage("replace-origin replace-session-connection ICE=remove");
+		}
+	}
+}
+
+# Angenommene Anmeldung einer App: lokal merken (Notbetrieb, Aufgabe 5), Gültigkeit wie von der Zentrale gewährt
+# (expires am eigenen Contact der Antwort); outbound wie an der Zentrale
+onreply_route[REGISTER] {
+	route(X_CME_WEG);
+	if ($rs != 200) return;
+	if ($avp(ob) == 1 && !is_present_hf("Flow-Timer")) {
+		append_hf("Require: outbound\r\nFlow-Timer: 30\r\n");
+	}
+	if ($avp(lc) == $null) return;
+	if ($avp(lc) == "*") {
+		$sht(lokal=>$avp(lk)) = $null;
+		return;
+	}
+	$var(cu) = $avp(lc);
+	route(CONTACT_KEY);
+	$var(soll) = $var(ck);
+	$var(le) = "";
+	$var(i) = 0;
+	while ($var(i) < $hdrc(Contact) && $var(le) == "") {
+		$var(h) = $(hdr(Contact)[$var(i)]);
+		$var(n) = $(var(h){s.count,,});
+		$var(j) = 0;
+		while ($var(j) <= $var(n) && $var(le) == "") {
+			$var(c) = $(var(h){s.select,$var(j),,}{s.trim});
+			$var(cu) = $(var(c){nameaddr.uri});
+			route(CONTACT_KEY);
+			if ($var(c) =~ ">") {
+				$var(pa) = $(var(c){re.subst,/^[^>]*>//});
+			} else {
+				$var(pa) = $(var(c){re.subst,/^[^;]*//});
+			}
+			if ($var(ck) == $var(soll) && $(var(pa){s.tolower}) =~ ";expires=[0-9]+") {
+				$var(le) = $(var(pa){s.tolower}{re.subst,/^.*;expires=([0-9]+).*$/\1/});
+			}
+			$var(j) = $var(j) + 1;
+		}
+		$var(i) = $var(i) + 1;
+	}
+	if ($var(le) == "" || $var(le) == "0") {
+		$sht(lokal=>$avp(lk)) = $null;
+		return;
+	}
+	$sht(lokal=>$avp(lk)) = $avp(lc) + "|" + $avp(ln) + "|" + $avp(lq);
+	$shtex(lokal=>$avp(lk)) = $(var(le){s.int});
+}
+
+# Vergleichsschlüssel eines Contacts $var(cu): $var(ck) = benutzer@host:port in Kleinbuchstaben (Port fehlt = 5060)
+route[CONTACT_KEY] {
+	$var(cport) = $(var(cu){uri.port});
+	if ($var(cport) == "") $var(cport) = "5060";
+	$var(ck) = $(var(cu){uri.user}{s.tolower}) + "@" + $(var(cu){uri.host}{s.tolower}) + ":" + $var(cport);
+}
+
+# URI des ersten Contacts ($var(curi)): ohne spitze Klammern gehören die Parameter ab dem ersten ";" zur Kopfzeile
+route[CONTACT_URI] {
+	if ($ct =~ "<") {
+		$var(curi) = $(ct{nameaddr.uri});
+	} else {
+		$var(curi) = $(ct{s.select,0,;}{s.trim});
+	}
+}
+
+# Anbieter verlangt Digest (401/407) für einen Anruf hinaus: einmal mit dem Zugang der Leitung wiederholen. Benutzer und
+# Kennwort nur aus der htable lauth (aus /run/kamailio, 0600), nie im Protokoll.
+failure_route[LEITUNG_AUTH] {
+	if (t_is_canceled()) {
+		route(ZWEIG_ENDE);
+		exit;
+	}
+	if (t_check_status("401|407") && !isflagset(3) && $avp(ln) != $null) {
+		$var(ch) = $T_rpl($hdr(WWW-Authenticate));
+		if ($var(ch) == $null) {
+			$var(ch) = $T_rpl($hdr(Proxy-Authenticate));
+		}
+		$avp(la_r) = $(var(ch){re.subst,/^.*realm="([^"]*)".*$/\1/});
+		$avp(la_u) = $sht(lauth=>u:$avp(ln));
+		$avp(la_p) = $sht(lauth=>p:$avp(ln));
+		if (uac_auth()) {
+			setflag(3);
+			xlog("L_INFO", "Leitung $avp(ln): $rm mit Digest wiederholt (Aufforderung $T_reply_code)\n");
+			t_on_failure("LEITUNG_AUTH");
+			if (t_relay()) {
+				exit;
+			}
+		} else {
+			xlog("L_WARN", "Leitung $avp(ln): Digest nicht möglich\n");
+		}
+	}
+	route(ZWEIG_ENDE);
+}
+
+# ---------------- rtpengine freigeben (wie am Standort) ----------------
+# Erstes INVITE weitergeleitet: offenen Zweig zählen, bei negativer Endantwort failure_route[FEHLER]
+route[RUF_OFFEN] {
+	if (has_totag()) return;
+	$var(n) = $shtinc(ruf=>o:$ci);      # atomar (Zweige derselben Call-ID laufen in verschiedenen Prozessen)
+	t_on_failure("FEHLER");
+}
+
+route[RUF_WEG] {
+	$sht(ruf=>o:$ci) = $null;
+	$sht(ruf=>a:$ci) = $null;
+	$sht(ruf=>m:$ci) = $null;
+}
+
+# Zweig ohne Annahme beendet. Anruf an eine Adresse, die die Zentrale nicht kennt (404): Fehlversuch der Gegenstelle.
+failure_route[FEHLER] {
+	if ($sht(art=>$ci) == "adresse" && t_check_status("404")) {
+		$var(vonz) = 0;
+		$var(f2b) = "unbekannte Adresse";
+		route(F2B);
+	}
+	route(ZWEIG_ENDE);
+}
+
+# Weiterleiten eines gezählten ersten INVITEs gescheitert (t_relay): Zweig wieder abziehen
+route[RUF_ZURUECK] {
+	if (!is_method("INVITE") || has_totag()) return;
+	xlog("L_WARN", "INVITE an $ru nicht weitergeleitet\n");
+	route(ZWEIG_ENDE);
+}
+
+route[ZWEIG_ENDE] {
+	$var(n) = $shtdec(ruf=>o:$ci);
+	if ($var(n) > 0 || $sht(ruf=>a:$ci) == 1) return;
+	if ($sht(ruf=>m:$ci) == 1) {
+		xlog("L_INFO", "niemand angenommen ($T_reply_code): Medien freigeben\n");
+		rtpengine_delete();
+	}
+	route(RUF_WEG);
+}
+
+# ---------------- Notbetrieb (Aufgabe 5) ----------------
+# Zentrale nicht erreichbar: folgt (Anmeldungen aus htable lokal, interne Anrufe, Leitungen ohne „mehrfach“). Bis dahin
+# nicht aufgerufen; als Haken für Aufgabe 5.
+route[NOTBETRIEB] {
+	sl_send_reply("503", "Zentrale nicht erreichbar");
+	exit;
+}

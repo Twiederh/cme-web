@@ -9,12 +9,185 @@ set -eu
 # sich die Adressen in standort.json oder im LAN, beendet er sich (Docker startet ihn neu). Fehlt die Standardroute
 # nur kurz (DHCP), läuft er weiter. Notrufleitung für den Notbetrieb: notruf.json (Abruf) per RPC in die htable notruf,
 # bei jeder Änderung neu; das Kennwort steht nur dort im Speicher.
-# Rand-Proxy (KAMAILIO_ROLLE=rand, Stack installation/docker-compose.rand.yml): Vorlage rand.cfg.template folgt
-# (R1, Aufgabe 3). Bis dahin nicht als Zentrale starten (die bräuchte HOST_IP, cme-web und Asterisk), sondern melden
-# und nach einer Pause enden (Docker startet neu, ohne Dauerschleife im Protokoll).
+# Rand-Proxy (KAMAILIO_ROLLE=rand, Stack installation/docker-compose.rand.yml): Vorlage rand.cfg.template, Tabellen und
+# Füllen über rand_tabellen.py. Draußen: Adresse der Standardroute, RAND_OEFFENTLICH (öffentliche IPv4) nur als
+# Überschreibung; liegt sie nicht auf dem Rechner (NAT davor), bindet Kamailio die lokale und nennt die öffentliche
+# (advertise). Tunneladressen aus standort.json, Daten aus WG_DATA/rand/ (Abruf). Tabellen (HA1, Zugänge der Leitungen,
+# uac_reg) nur unter /run/kamailio (0600), im Datenordner nur Verweise; alle 20 s neu, nur bei Änderung geladen.
+# Ändern sich Adressen, Realm, Gateway-Name oder gibt es nun (k)ein Zertifikat: Ende (Docker startet neu).
 if [ "${KAMAILIO_ROLLE:-}" = rand ]; then
-  echo "kamailio: Rolle rand: Konfiguration fehlt noch (rand.cfg.template) - Ende" >&2
-  sleep "${RAND_PAUSE:-60}"
+  IP_RE='^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$'
+  if [ -n "${RAND_OEFFENTLICH:-}" ]; then
+    printf '%s\n' "$RAND_OEFFENTLICH" | grep -Eq "$IP_RE" || { echo "kamailio: RAND_OEFFENTLICH=$RAND_OEFFENTLICH ungültig" >&2; exit 1; }
+  fi
+  WG_DATA="${WG_DATA:-/data/wg}"
+  RD="$WG_DATA/rand"
+  DATA="${KAMAILIO_DATA:-/data/kamailio}"
+  DBDIR="$DATA/db"
+  LOG_LEVEL="${KAMAILIO_LOG_LEVEL:-2}"
+  RTPENGINE_NG_PORT="${RTPENGINE_NG_PORT:-2223}"
+  VORLAGE="${KAMAILIO_VORLAGE:-/usr/local/share/kamailio/rand.cfg.template}"
+  HILFE="${RAND_TABELLEN:-/usr/local/bin/rand_tabellen.py}"
+  CTL=unix:/run/kamailio/kamailio_ctl
+  lokal() { ip -4 -o route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p'; }
+  kopplung() {
+    python3 - "$WG_DATA/standort.json" <<'PY' 2>/dev/null
+import ipaddress, json, sys
+try:
+    k = json.load(open(sys.argv[1], encoding="utf-8"))
+    a, z = (str(ipaddress.IPv4Address(k[f])) for f in ("wg_ip", "zentrale_wg_ip"))
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+print(a, z)
+PY
+  }
+  adresse_da() { ip -4 -o addr show 2>/dev/null | grep -q " inet $1/"; }
+  tls_da() { [ -s "$RD/tls/cert.pem" ] && [ -s "$RD/tls/key.pem" ]; }
+  # Zustand, bei dessen Änderung neu gestartet wird (ohne Inhalt des Zertifikats: das lädt tls.reload)
+  zustand() { echo "$(kopplung || true)|$(lokal)|$(python3 "$HILFE" namen "$RD")|$(tls_da && echo tls)"; }
+  i=0
+  until K=$(kopplung) && adresse_da "${K%% *}" && LOKAL=$(lokal) && [ -n "$LOKAL" ]; do
+    [ "${1:-}" = check ] || [ "${1:-}" = erzeugen ] && { echo "kamailio: standort.json in $WG_DATA fehlt, Tunneladresse oder Standardroute fehlt" >&2; exit 1; }
+    [ $((i % 30)) = 0 ] && echo "kamailio: Rand-Proxy wartet auf die Kopplung ($WG_DATA/standort.json), den Tunnel und die Standardroute"
+    i=$((i + 1))
+    sleep 2
+  done
+  WG_IP=${K%% *}
+  ZENTRALE=${K##* }
+  OEFF=${RAND_OEFFENTLICH:-$LOKAL}
+  N=$(python3 "$HILFE" namen "$RD")
+  REALM=${N%% *}
+  TLS_NAME=${N##* }
+  [ "$TLS_NAME" = - ] && TLS_NAME=$OEFF
+  ZUSTAND=$(zustand)
+  mkdir -p /run/kamailio "$DBDIR"
+  chmod 700 /run/kamailio
+  [ -f "$DBDIR/lokal_r" ] || printf 'key_name(str) key_type(int) value_type(int) key_value(str) expires(int,null)\n' > "$DBDIR/lokal_r"
+  # Tabellen aus dem Abruf (0600 unter /run), im Datenordner nur Verweise
+  python3 "$HILFE" tabellen "$RD" /run/kamailio /run/kamailio/uacdb "$OEFF" "$LOKAL" >/dev/null
+  for t in ha1 num ln lauth dom; do ln -sf "/run/kamailio/${t}_r" "$DBDIR/${t}_r"; done
+  TLS=""
+  if tls_da; then
+    TLS=TLS
+    TLSDIR=/run/kamailio/tls
+    mkdir -p "$TLSDIR"; chmod 700 "$TLSDIR"
+    cp "$RD/tls/cert.pem" "$TLSDIR/cert.pem"; (umask 077; cp "$RD/tls/key.pem" "$TLSDIR/key.pem")
+    cat > /run/kamailio/tls.cfg <<TLSCFG
+[server:default]
+method = TLSv1.2+
+verify_certificate = no
+require_certificate = no
+private_key = $TLSDIR/key.pem
+certificate = $TLSDIR/cert.pem
+
+# Gegenstellen draußen (Adressen): wie an der Zentrale ohne Prüfung des Zertifikats
+[client:default]
+method = TLSv1.2+
+verify_certificate = no
+require_certificate = no
+TLSCFG
+  else
+    echo "kamailio: kein Zertifikat in $RD/tls - kein TLS 5061 (Apps und Adressen erst mit Zertifikat)"
+  fi
+  SERVER_ID=$(( $(od -An -N4 -tu4 /dev/urandom) % 2000000000 + 1 ))
+  python3 "$HILFE" vorlage "$VORLAGE" /run/kamailio/kamailio.cfg $TLS LOKAL="$LOKAL" OEFF="$OEFF" TLS_NAME="$TLS_NAME" \
+    WG_IP="$WG_IP" ZENTRALE="$ZENTRALE" DBDIR="$DBDIR" LOG_LEVEL="$LOG_LEVEL" SERVER_ID="$SERVER_ID" \
+    RTPENGINE_NG_PORT="$RTPENGINE_NG_PORT" REALM="$REALM" || exit 1
+  echo "kamailio: Rand-Proxy draußen ${OEFF}${RAND_OEFFENTLICH:+ (lokal $LOKAL)} UDP/TCP 5060${TLS:+, TLS 5061 als $TLS_NAME}, Zentrale ${ZENTRALE} über den Tunnel ${WG_IP}, Realm ${REALM}"
+  [ "${1:-}" = check ] && exec kamailio -c -f /run/kamailio/kamailio.cfg
+  [ "${1:-}" = erzeugen ] && exit 0
+
+  # fail2ban wie an der Zentrale (route F2B): nie private Netze, die Zentrale im Tunnel und Adressen der Anbieter
+  F2BLOG=/run/kamailio/f2b.log
+  F2B_ON=0
+  if [ "${F2B:-1}" = 1 ] && command -v fail2ban-server >/dev/null; then
+    if nft list tables >/dev/null 2>&1; then F2B_ON=1
+    else echo "kamailio: fail2ban aus – nftables nicht erlaubt (im Stack cap_add: NET_ADMIN setzen)" >&2; fi
+  fi
+  if [ "$F2B_ON" = 1 ]; then
+    : > "$F2BLOG"
+    rm -f /etc/fail2ban/jail.d/*.conf /etc/fail2ban/jail.d/*.local
+    ANBIETER=$(python3 "$HILFE" anbieter "$RD" | tr '\n' ' ')
+    IGNORE="127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 ${ZENTRALE} ${ANBIETER} ${F2B_IGNOREIP:-}"
+    printf '[Definition]\nfailregex = ^.*F2B: .* von <HOST>$\nignoreregex =\ndatepattern = {NONE}\n' > /etc/fail2ban/filter.d/cme-sip.conf
+    printf '[Definition]\nlogtarget = STDERR\ndbfile = %s/fail2ban.sqlite3\ndbpurgeage = 7d\n' "$DATA" > /etc/fail2ban/fail2ban.local
+    cat > /etc/fail2ban/jail.d/cme-sip.local <<F2BJ
+[cme-sip]
+enabled = true
+backend = polling
+filter = cme-sip
+logpath = $F2BLOG
+maxretry = ${F2B_MAXRETRY:-10}
+findtime = ${F2B_FINDTIME:-1h}
+bantime = ${F2B_BANTIME:-1d}
+bantime.increment = true
+bantime.maxtime = 4w
+ignoreip = $IGNORE
+action = nftables[type=multiport, actname=nft-tcp, name=cme-sip-tcp, port="5060,5061", protocol=tcp]
+         nftables[type=multiport, actname=nft-udp, name=cme-sip-udp, port="5060", protocol=udp]
+F2BJ
+    mkdir -p /run/fail2ban
+    ok=0
+    if fail2ban-client -t >/dev/null 2>&1; then
+      fail2ban-server -f -x &
+      for i in 1 2 3 4 5 6 7 8 9 10; do
+        fail2ban-client ping >/dev/null 2>&1 && { ok=1; break; }
+        sleep 1
+      done
+    fi
+    if [ "$ok" = 1 ]; then
+      echo "kamailio: fail2ban an – ${F2B_MAXRETRY:-10} Fehlversuche in ${F2B_FINDTIME:-1h} sperren TCP 5060,5061/UDP 5060 für ${F2B_BANTIME:-1d}"
+    else
+      echo "kamailio: fail2ban startet nicht:" >&2
+      fail2ban-client -t >&2 || true
+      F2B_ON=0
+    fi
+  fi
+  LOGPIPE=/run/kamailio/log.pipe
+  rm -f "$LOGPIPE"
+  mkfifo "$LOGPIPE"
+  awk -W interactive -v f="$F2BLOG" -v on="$F2B_ON" '{ print; fflush() } on == 1 && / F2B: / { print >> f; fflush(f) }' < "$LOGPIPE" &
+  kamailio -DD -E -f /run/kamailio/kamailio.cfg > "$LOGPIPE" 2>&1 &
+  KPID=$!
+  ablegen() {
+    kamcmd -s "$CTL" htable.store lokal >/dev/null 2>&1 || true
+    kamcmd -s "$CTL" db_text.dump >/dev/null 2>&1 || true
+  }
+  ende() {
+    ablegen
+    [ "$F2B_ON" = 1 ] && fail2ban-client stop >/dev/null 2>&1 || true
+    kill -TERM $KPID 2>/dev/null || true
+    wait $KPID || true
+    exit "$1"
+  }
+  trap 'ende 0' TERM INT
+  i=0
+  until kamcmd -s "$CTL" core.uptime >/dev/null 2>&1 || [ "$i" -ge 30 ]; do sleep 1; i=$((i + 1)); done
+  while kill -0 $KPID 2>/dev/null; do
+    sleep 20 &
+    wait $! || true
+    ablegen
+    # Tabellen neu (nur geänderte laden); uac_reg mit den Anmeldungen bei den Anbietern
+    for t in $(python3 "$HILFE" tabellen "$RD" /run/kamailio /run/kamailio/uacdb "$OEFF" "$LOKAL" || true); do
+      if [ "$t" = uacreg ]; then
+        kamcmd -s "$CTL" uac.reg_reload >/dev/null 2>&1 && echo "kamailio: Anmeldungen der Leitungen neu geladen" \
+          || echo "kamailio: uac.reg_reload gescheitert"
+      else
+        kamcmd -s "$CTL" htable.reload "$t" >/dev/null 2>&1 || echo "kamailio: htable.reload $t gescheitert"
+      fi
+    done
+    if [ -n "$TLS" ] && tls_da && { ! cmp -s "$RD/tls/cert.pem" "$TLSDIR/cert.pem" || ! cmp -s "$RD/tls/key.pem" "$TLSDIR/key.pem"; }; then
+      cp "$RD/tls/cert.pem" "$TLSDIR/cert.pem"; (umask 077; cp "$RD/tls/key.pem" "$TLSDIR/key.pem")
+      kamcmd -s "$CTL" tls.reload >/dev/null 2>&1 && echo "kamailio: neues Zertifikat geladen" || echo "kamailio: tls.reload gescheitert"
+    fi
+    if [ "$(zustand)" != "$ZUSTAND" ]; then
+      echo "kamailio: Kopplung, Adresse, Realm, Gateway-Name oder Zertifikat (da/weg) geändert - Neustart"
+      ende 1
+    fi
+    [ "$F2B_ON" = 1 ] && [ "$(wc -c < "$F2BLOG")" -gt 1048576 ] && : > "$F2BLOG"
+  done
+  wait $KPID || true
+  [ "$F2B_ON" = 1 ] && fail2ban-client stop >/dev/null 2>&1 || true
   exit 1
 fi
 if [ "${KAMAILIO_ROLLE:-}" = standort ]; then

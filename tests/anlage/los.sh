@@ -81,6 +81,33 @@ kamailio_pruefen() {
     echo "Kamailio-Vorlage Standort-Proxy: kamailio -c FEHLER"
     return 1
   fi
+  # Vorlage des Rand-Proxys (KAMAILIO_ROLLE=rand): öffentliche und Tunneladresse an lo, Standardroute über lo, Dateien
+  # des Abrufs als Attrappe (rand_tabellen.py wie im Betrieb); mit Zertifikat (TLS 5061) und ohne, dann mit
+  # RAND_OEFFENTLICH hinter NAT (nicht auf dem Rechner: advertise)
+  for tls in 1 0; do
+    if aus=$(docker run --rm --network none --cap-add NET_ADMIN --entrypoint sh -e TLS="$tls" "$PROJEKT-kamailio" -c '
+        ip addr add 203.0.113.5/32 dev lo && ip addr add 10.99.0.3/32 dev lo && ip route add default dev lo src 203.0.113.5 || exit 1
+        mkdir -p /data/wg/rand/tls && printf "{\"wg_ip\": \"10.99.0.3\", \"zentrale_wg_ip\": \"10.99.0.1\"}" > /data/wg/standort.json
+        printf "MOBanna 0123456789abcdef0123456789abcdef 21\n" > /data/wg/rand/ha1
+        printf "[{\"id\": 1, \"kuerzel\": \"0123456789abcdef\", \"server\": \"198.51.100.7\", \"port\": 5060, \"transport\": \"udp\", \"benutzer\": \"k1\", \"kennwort\": \"x\", \"mehrfach\": 1}, {\"id\": 2, \"kuerzel\": \"fedcba9876543210\", \"server\": \"198.51.100.9\", \"port\": 5070, \"transport\": \"tcp\", \"benutzer\": \"k2\", \"kennwort\": \"y\", \"mehrfach\": 0}]" > /data/wg/rand/leitungen.json
+        printf "{\"modus\": \"nur\", \"liste\": [\"partner.test\"]}" > /data/wg/rand/domains.json
+        printf "{\"sip_gw_name\": \"sip.anlage.test\", \"sip_domain\": \"anlage.test\", \"eigene_domains\": [\"anlage.test\"]}" > /data/wg/rand/name.json
+        if [ "$TLS" = 1 ]; then
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=sip.anlage.test \
+            -keyout /data/wg/rand/tls/key.pem -out /data/wg/rand/tls/cert.pem 2>/dev/null || exit 1
+        else
+          export RAND_OEFFENTLICH=198.51.100.200
+        fi
+        KAMAILIO_ROLLE=rand WG_DATA=/data/wg /usr/local/bin/kamailio-entrypoint check >/tmp/k.log 2>&1 || { cat /tmp/k.log; exit 1; }
+        if grep -q "^#!define WITH_TLS" /run/kamailio/kamailio.cfg; then ist=1; else ist=0; fi
+        [ "$ist" = "$TLS" ] || { echo "WITH_TLS ist $ist, erwartet $TLS"; exit 1; }' 2>&1); then
+      echo "Kamailio-Vorlage Rand-Proxy (TLS=$tls): kamailio -c ok"
+    else
+      printf '%s\n' "$aus" | grep -E "ERROR|CRITICAL|error|kamailio:|WITH_TLS" | head -8
+      echo "Kamailio-Vorlage Rand-Proxy (TLS=$tls): kamailio -c FEHLER"
+      return 1
+    fi
+  done
 }
 weg() { dc --profile test down -v --remove-orphans >/dev/null 2>&1; }
 

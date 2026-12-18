@@ -1,0 +1,211 @@
+"""Kamailio des Rand-Proxys (KAMAILIO_ROLLE=rand): Tabellen aus den Dateien des Abrufs und rand.cfg.template, auf
+demselben Weg wie entrypoint.sh (kamailio/rand_tabellen.py). kamailio -c mit dem Image läuft in tests/anlage/los.sh
+(kamailio_pruefen), dieses Image hat kein Kamailio."""
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "kamailio"))
+import rand_tabellen as rt  # noqa: E402
+
+sys.path.insert(0, str(ROOT / "tests"))
+from test_kamailio_cfg import auswerten, routen  # noqa: E402
+
+fehler = 0
+
+
+def check(bed, text):
+    global fehler
+    if not bed:
+        fehler += 1
+        print("FEHLER:", text)
+
+
+GERAET_KW = "Geraete-Klartext-4711"        # Kennwort eines Geräts: kommt am Rand nie an, nur als HA1
+PROVIDER_KW = "Anbieter-Kennwort-0815"
+REALM = "anlage.test"
+HA1 = hashlib.md5(f"MOBanna:{REALM}:{GERAET_KW}".encode()).hexdigest()
+K1, K2, K3 = "0123456789abcdef", "fedcba9876543210", "00112233445566ff"
+
+tmp = Path(tempfile.mkdtemp())
+rd, ziel, uac = tmp / "rand", tmp / "run", tmp / "run" / "uacdb"
+rd.mkdir()
+(rd / "ha1").write_text(f"MOBanna {HA1} 21\nMOBbob {'b' * 32} 22\nkaputt\n")
+(rd / "leitungen.json").write_text(json.dumps([
+    {"id": 1, "kuerzel": K1, "server": "sip.anbieter.test", "port": 5060, "transport": "udp", "benutzer": "konto1",
+     "kennwort": PROVIDER_KW, "format": "e164", "gerufen": "to", "mehrfach": 1, "ersatz": 0, "nummern": ["+496187990"]},
+    {"id": 2, "kuerzel": K2, "server": "198.51.100.9", "port": 5070, "transport": "tcp", "benutzer": "konto2",
+     "kennwort": "", "format": "e164", "gerufen": "to", "mehrfach": 0, "ersatz": 0, "nummern": []},
+    # TLS erzeugt cme-web am Rand nicht; fällt heraus
+    {"id": 3, "kuerzel": K3, "server": "tls.anbieter.test", "port": 5061, "transport": "tls", "benutzer": "konto3",
+     "kennwort": "x", "format": "e164", "gerufen": "to", "mehrfach": 0, "ersatz": 0, "nummern": []},
+]))
+(rd / "domains.json").write_text(json.dumps({"modus": "nur", "liste": ["partner.test", "*.firma.test", "kaputt"]}))
+(rd / "name.json").write_text(json.dumps({"sip_gw_name": "Sip.Example.Test", "sip_domain": REALM,
+                                          "eigene_domains": ["example.test", "zweite.test"]}))
+OEFF = "203.0.113.5"
+aufgeloest = []
+
+
+def aufloesen(host):
+    aufgeloest.append(host)
+    return ["198.51.100.7"] if host == "sip.anbieter.test" else []
+
+
+geaendert = rt.schreiben(rd, ziel, uac, OEFF, aufloesen)
+check(set(geaendert) == {"ha1", "num", "ln", "lauth", "dom", "uacreg"}, f"erstes Schreiben: alles neu ({geaendert})")
+check(rt.schreiben(rd, ziel, uac, OEFF, aufloesen) == [], "unverändert: nichts neu geschrieben")
+for o in (ziel, uac):
+    check(stat.S_IMODE(o.stat().st_mode) == 0o700, f"{o.name}: 0700")
+for f in [*ziel.glob("*_r"), uac / "uacreg"]:
+    check(stat.S_IMODE(f.stat().st_mode) == 0o600, f"{f.name}: 0600")
+
+
+def tabelle(name):
+    zeilen = (ziel / f"{name}_r").read_text().splitlines()
+    check(zeilen[0] == rt.KOPF, f"{name}: Kopf von db_text")
+    out = {}
+    for z in zeilen[1:]:
+        teile = re.split(r"(?<!\\):", z)
+        out[teile[0].replace("\\:", ":")] = teile[3].replace("\\:", ":")
+    return out
+
+
+check(tabelle("ha1") == {"mobanna": HA1, "mobbob": "b" * 32}, "ha1: Gerät klein -> HA1, kaputte Zeilen fallen heraus")
+check(tabelle("num") == {"mobanna": "21", "mobbob": "22"}, "num: Gerät klein -> Nummer")
+ln = tabelle("ln")
+check(ln.get(K1) == "1" and ln.get(K2) == "2" and ln.get("i:1") == K1 and K3 not in ln, f"ln: Kürzel <-> Leitung, ohne TLS ({ln})")
+check(ln.get("q:198.51.100.7") == "1" and ln.get("q:198.51.100.7:1") == "1" and ln.get("q:198.51.100.9:2") == "1",
+      "ln: Adressen der Anbieter (aufgelöst bzw. IP)")
+check("198.51.100.9" not in aufgeloest, "IP-Adressen werden nicht aufgelöst")
+la = tabelle("lauth")
+check(la == {"u:1": "konto1", "p:1": PROVIDER_KW, "z:1": "sip.anbieter.test:5060",
+             "u:2": "konto2", "z:2": "198.51.100.9:5070;transport=tcp"}, f"lauth: Zugang und Ziel je Leitung, leeres Kennwort ohne Eintrag ({la})")
+for name in ("ha1", "num", "ln", "lauth", "dom"):
+    check(not any(re.split(r"(?<!\\):", z)[3] == "" for z in (ziel / f"{name}_r").read_text().splitlines()[1:]),
+          f"{name}: kein leerer Wert (db_text lehnt die Tabelle sonst ab)")
+dom = tabelle("dom")
+check(dom == {"@m": "nur", "@x=partner.test": "1", "@x=*.firma.test": "1", "@d=sip.example.test": "1",
+              "@d=anlage.test": "1", "@d=example.test": "1", "@d=zweite.test": "1"}, f"dom: Regel und eigene Domains ({dom})")
+uz = (uac / "uacreg").read_text().splitlines()
+check(uz[0] == rt.UACREG_KOPF and len(uz) == 3, "uacreg: Kopf und zwei Leitungen")
+u1 = re.split(r"(?<!\\):", uz[1])
+check(u1[1] == K1 and u1[2] == K1 and u1[4] == "konto1" and u1[5] == "sip.anbieter.test" and u1[8] == PROVIDER_KW,
+      f"uacreg: l_uuid = Kürzel, Konto beim Anbieter ({u1})")
+check(u1[10] == "sip\\:sip.anbieter.test\\:5060" and u1[14] == f"{OEFF}\\:5060" and u1[15] == f"udp\\:{OEFF}\\:5060",
+      f"uacreg: Proxy, Contact und Socket ({u1[10:]})")
+u2 = re.split(r"(?<!\\):", uz[2])
+check(u2[14] == f"{OEFF}\\:5060;transport=tcp" and u2[15] == f"tcp\\:{OEFF}\\:5060", f"uacreg: TCP-Leitung ({u2[14:]})")
+# NAT: Contact mit der öffentlichen, Socket mit der lokalen Adresse
+nat = re.split(r"(?<!\\):", rt.tabellen(rd, OEFF, aufloesen, "10.0.0.5")["uacreg"][0])
+check(nat[15] == "udp\\:10.0.0.5\\:5060" and nat[14] == f"{OEFF}\\:5060" and nat[3] == OEFF,
+      f"uacreg hinter NAT: Socket lokal, Contact öffentlich ({nat[14:]})")
+check((uac / "version").read_text().splitlines()[1] == "0:uacreg:5", "uac: Version der Tabelle")
+# „alle“: keine Regel
+(rd / "domains.json").write_text(json.dumps({"modus": "alle", "liste": ["partner.test"]}))
+check(rt.schreiben(rd, ziel, uac, OEFF, aufloesen) == ["dom"] and "@m" not in tabelle("dom")
+      and "@x=partner.test" not in tabelle("dom"), "Modus alle: keine Regel, nur eigene Domains")
+check(rt.namen(rd) == {"gw": "sip.example.test", "realm": REALM, "eigene": ["example.test", "zweite.test"]}, "namen")
+check(rt.namen(tmp / "fehlt") == {"gw": "", "realm": "cme-web", "eigene": []}, "namen ohne name.json")
+
+# ---------------- Vorlage ----------------
+VORLAGE = (ROOT / "kamailio/rand.cfg.template").read_text()
+WERTE = {"LOKAL": "10.0.0.5", "OEFF": OEFF, "TLS_NAME": "sip.example.test", "WG_IP": "10.99.0.9",
+         "ZENTRALE": "10.99.0.1", "DBDIR": "/data/kamailio/db", "LOG_LEVEL": "2", "SERVER_ID": "12345",
+         "RTPENGINE_NG_PORT": "2223", "REALM": REALM}
+cfg_tls = rt.vorlage_fuellen(VORLAGE, WERTE, True)
+cfg = rt.vorlage_fuellen(VORLAGE, WERTE, False)
+check(cfg_tls.splitlines()[1] == "#!define WITH_TLS" and not re.search(r"^#!define WITH_TLS", cfg, re.M),
+      "TLS nur mit Zertifikat")
+try:
+    rt.vorlage_fuellen(VORLAGE, {k: v for k, v in WERTE.items() if k != "REALM"}, False)
+    check(False, "fehlender Platzhalter muss scheitern")
+except ValueError as e:
+    check("REALM" in str(e), f"fehlender Platzhalter genannt ({e})")
+try:
+    rt.vorlage_fuellen(VORLAGE, dict(WERTE, REALM='x"; exit;'), False)
+    check(False, "Wert mit Sonderzeichen muss scheitern")
+except ValueError:
+    pass
+check(set(re.findall(r"\$\{([A-Z_]+)\}", VORLAGE)) == set(WERTE), "Vorlage nutzt genau die Platzhalter von entrypoint.sh")
+ep = (ROOT / "kamailio/entrypoint.sh").read_text()
+for k in WERTE:
+    check(f"{k}=" in ep, f"entrypoint.sh setzt {k}")
+
+# Keine Klartext-Kennwörter der Geräte; Zugänge der Anbieter nur in lauth/uacreg (0600), nie in der Konfiguration
+alles = cfg_tls + "".join(f.read_text() for f in ziel.rglob("*") if f.is_file())
+check(GERAET_KW not in alles, "Kennwort eines Geräts nirgends (nur HA1)")
+check(PROVIDER_KW not in cfg_tls, "Kennwort des Anbieters nicht in der Konfiguration")
+check(PROVIDER_KW not in "".join(f.read_text() for f in ziel.glob("*_r") if f.name != "lauth_r"),
+      "Kennwort des Anbieters nur in lauth und uacreg")
+check(not re.search(r"xlog\([^)]*(lauth=>p|nb_p|auth_password)", VORLAGE), "Kennwort nie im Protokoll")
+
+for gesetzt in ({"WITH_TLS"}, set()):
+    r = routen(auswerten(VORLAGE, gesetzt))
+    rr = r["request_route"]
+    # X-CME-* von draußen: QUELLE entfernt sie vor allem anderen; nur von der Zentrale bleiben sie bis VON_ZENTRALE
+    erste = [z for z in rr if z.startswith("route(")]
+    check(erste and erste[0] == "route(QUELLE);", f"request_route: zuerst QUELLE ({erste[:2]}, {gesetzt})")
+    q = r["route[QUELLE]"]
+    i_tunnel = next(i for i, z in enumerate(q) if "return;" in z)
+    check(any("route(X_CME_WEG);" in z for z in q[i_tunnel:]), "QUELLE: von draußen X-CME-* weg")
+    weg = r["route[X_CME_WEG]"]
+    m = re.search(r'remove_hf_re\("([^"]+)"\)', " ".join(weg))
+    check(m is not None, "X_CME_WEG: remove_hf_re")
+    if m:
+        muster = re.compile(m.group(1))
+        for h in ("X-CME-Quelle", "x-cme-rand", "X-Cme-Amt-Leitung", "X-CME-Ziel-Uri", "X-CME-Rand-Geraet"):
+            check(muster.search(h), f"X_CME_WEG trifft {h}")
+        check(not muster.search("X-CMEx") and not muster.search("Via"), "X_CME_WEG trifft sonst nichts")
+    for name in ("onreply_route[ANTWORT]", "onreply_route[REGISTER]"):
+        check(r[name] and r[name][0] == "route(X_CME_WEG);", f"{name}: X-CME-* zuerst weg (Antworten von draußen)")
+    # Was an die Zentrale geht, trägt X-CME-Rand; App-Anfragen ohne fremde Identität
+    for name, art in (("route[REGISTER_APP]", "app"), ("route[VON_APP]", "app"), ("route[VON_LEITUNG]", "leitung"),
+                      ("route[VON_ADRESSE]", "adresse")):
+        text = "\n".join(r[name])
+        check(f"X-CME-Rand: {art}" in text and "X-CME-Quelle: $si:$sp" in text, f"{name}: X-CME-Rand {art} und Quelle")
+        check("route(ZUR_ZENTRALE);" in text, f"{name}: zur Zentrale")
+    for name in ("route[VON_APP]", "route[VON_ADRESSE]"):
+        text = "\n".join(r[name])
+        for h in ("P-Asserted-Identity", "P-Preferred-Identity", "Remote-Party-ID"):
+            check(f'remove_hf("{h}")' in text, f"{name}: {h} weg")
+    # REGISTER ohne TLS: 403 und F2B, vor dem Digest
+    ra = r["route[REGISTER_APP]"]
+    i = next(i for i, z in enumerate(ra) if z.startswith('if ($pr != "tls")'))
+    block = ra[i:i + 4]
+    check(any("route(F2B);" in z for z in block) and any('sl_send_reply("403"' in z for z in block),
+          f"REGISTER ohne TLS: 403 und F2B ({block})")
+    check(i < next(j for j, z in enumerate(ra) if "www_authenticate" in z), "TLS-Prüfung vor dem Digest")
+    check(any('pv_www_authenticate("${REALM}", "$sht(ha1=>$(au{s.tolower}))"' in z for z in ra), "Digest gegen ha1")
+    check(any("$sht(num=>$(au{s.tolower})) != $tU" in z for z in ra), "Nummer im To = Nummer des Geräts")
+    check(any("add_path_received()" in z for z in ra), "Path mit received")
+    vd = r["route[VON_DRAUSSEN]"]
+    check(vd.index(next(z for z in vd if 'is_method("REGISTER")' in z)) < vd.index(next(z for z in vd if "VON_LEITUNG" in z)),
+          "REGISTER vor allem anderen")
+    # F2B: nie Tunnel, private Netze, Anbieter; Adresse am Zeilenende (fail2ban-Filter)
+    f2b = "\n".join(r["route[F2B]"])
+    check("$var(vonz) == 1" in f2b and "192\\.168\\." in f2b and "$sht(ln=>q:$si)" in f2b, "F2B: Tunnel, privat, Anbieter ausgenommen")
+    check(re.search(r'xlog\("L_WARN", "F2B: .* von \$si\\n"\)', f2b), "F2B: Zeile endet mit der Adresse")
+    # Leitung von fremder Adresse: 403 ohne F2B
+    vl = r["route[VON_LEITUNG]"]
+    i = next(i for i, z in enumerate(vl) if "$sht(ln=>q:$si:$var(id))" in z)
+    check(any('sl_send_reply("403"' in z for z in vl[i:i + 4]) and not any("F2B" in z for z in vl[i:i + 4]),
+          "Leitung: fremde Adresse 403 ohne F2B")
+    # Tunnel nur von der Zentrale
+    check(any('$si != "${ZENTRALE}"' in z or '$si != "10.99.0.1"' in z for z in q), "Tunnel nur von der Zentrale")
+    check(r.get("route[NOTBETRIEB]") and any('"503"' in z for z in r["route[NOTBETRIEB]"]), "NOTBETRIEB: Platzhalter mit 503")
+    if gesetzt:
+        check(any("tls:" in z for z in auswerten(VORLAGE, gesetzt) if z.startswith("listen=")), "TLS-Socket mit Zertifikat")
+    else:
+        check(not any("tls:" in z for z in auswerten(VORLAGE, gesetzt) if z.startswith("listen=")), "ohne Zertifikat kein TLS")
+check(not re.search(r"^listen=udp:.*:5061", VORLAGE, re.M), "kein UDP für Apps")
+
+if fehler:
+    sys.exit(f"{fehler} Prüfung(en) gescheitert")
+print("alle Prüfungen ok")
