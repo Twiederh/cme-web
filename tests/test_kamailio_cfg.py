@@ -511,4 +511,30 @@ for gesetzt in (set(), {"WITH_EXT"}):
     text = "\n".join(auswerten(NEU, gesetzt))
     for s in ("x-cisco-alarm", "service-control", "DIALOG_ABO", "NEUSTART", "ANGENOMMEN_MELDEN", "x-cme-angenommen", "adr=>@", "SHARED_LINE_PORT};transport", "X-CME-Ohne"):
         assert s not in text, s
+# Jigasi ruft in die Anlage (Fax und Jitsi ohne CME): nur Anschlüsse/Gruppen per X-CME-Ziel, kein REFER
+def test_asterisk_von_jigasi():
+    for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}):
+        r = routen(auswerten(NEU, gesetzt))
+        vj = r["route[VON_JIGASI]"]
+        conf = r["route[CONF]"]
+        i = conf.index("if ($si == $sht(conf=>@ip)) {")
+        assert conf[i + 1:i + 3] == ["route(VON_JIGASI);", "exit;"], conf[i:i + 3]
+        assert not any("${CME_IP}:${CME_PORT};transport" in z for z in conf[i:]), "Jigasi nie zur CME-Seite"
+        assert 'if (!($rU =~ "^[1-9][0-9]{1,4}$")) {' in vj and 'sl_send_reply("404", "Not Found");' in vj
+        for h in ("Jitsi-Conference-Room", "X-CME-Ziel", "X-CME-Adresse", "X-CME-Geraet", "X-CME-Room",
+                  "P-Asserted-Identity", "Remote-Party-ID"):
+            assert f'remove_hf("{h}");' in vj, h
+        assert vj.index('remove_hf("X-CME-Ziel");') < vj.index('append_hf("X-CME-Ziel: $rU\\r\\n");')
+        assert '$ru = "sip:jitsi@${CME_IP}:${CME_PORT}";' in vj
+        assert "force_send_socket(udp:${HOST_IP}:${CONF_PORT});" in vj and "route(RELAY);" in vj
+        assert 'remove_hf("X-CME-Room");' in r["route[GERAET_HDR]"]
+        dlg = r["route[WITHINDLG]"]
+        j = dlg.index('if (is_method("REFER") && $si == $sht(conf=>@ip)) {')
+        assert 'sl_send_reply("403", "Verbinden nicht erlaubt");' in dlg[j:j + 4] and j < dlg.index("route(GERAET_HDR);")
+        # Asterisk ohne X-CME-Room an den Konferenzport: nicht in den Warteraum (der wäre Kamailio selbst)
+        assert "route(TO_CONFWAIT);" not in conf
+    for gesetzt in (set(), {"WITH_EXT"}):
+        text = "\n".join(auswerten(NEU, gesetzt))
+        assert "VON_JIGASI" not in text and "sip:jitsi@" not in text
+test_asterisk_von_jigasi()
 print("ok")
