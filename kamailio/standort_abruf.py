@@ -6,11 +6,20 @@ GET <zentrale_url>/client/v1/standort/daten mit Authorization: Bearer <token>; b
 der Tunnel verschlüsselt), sonst nur HTTPS. Bei Erfolg: WG_DATA/notruf.json (0600, Antwort der Zentrale) und WG_DATA/abruf.ok (Zeit des Abrufs),
 beide atomar. Bei Fehler bleibt die alte Datei stehen, der Notbetrieb arbeitet mit dem letzten Stand.
 Der Token und die Zugangsdaten der Notrufleitung erscheinen nie im Protokoll. Nur Standardbibliothek.
+
+Rand-Proxy (R1, wg.sh rand): Trägt die Antwort einen Block "rand", entstehen daraus Dateien unter WG_DATA/rand/
+(Ordner 0700, Dateien 0600, atomar, nur bei Änderung): ha1 (Zeilen „geraet ha1 nummer“), leitungen.json,
+anschluesse.json, rufnummern.json, push.json, geraete.json (Push-Schlüssel je Instanz), domains.json, tls/cert.pem und
+tls/key.pem (weg, wenn tls null ist) und traefik/cme.yml (dynamische Konfiguration von Traefik am Rand: :443
+/client/v1/ und :80 /.well-known/acme-challenge/ an cme-web der Zentrale durch den Tunnel, Zertifikat als PEM-Inhalt;
+gehört wie alles hier root, Traefik liest als root ohne weitere Rechte als NET_BIND_SERVICE). notruf.json enthält den Block dann nicht (die Geheimnisse liegen nur
+einmal auf der Platte). Inhalte nie im Protokoll.
 """
 import http.client
 import ipaddress
 import json
 import os
+import re
 import ssl
 import sys
 import time
@@ -61,6 +70,99 @@ def _schreiben(pfad: Path, inhalt: bytes, rechte: int) -> None:
     tmp.replace(pfad)
 
 
+def _wenn_anders(pfad: Path, inhalt: bytes, rechte: int = 0o600) -> None:
+    """Nur schreiben, wenn sich der Inhalt geändert hat (Kamailio und Traefik lesen bei neuer Änderungszeit neu)"""
+    try:
+        if pfad.read_bytes() == inhalt:
+            return
+    except OSError:
+        pass
+    _schreiben(pfad, inhalt, rechte)
+
+
+def _ordner(pfad: Path) -> None:
+    pfad.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(pfad, 0o700)
+
+
+_HA1_TEIL = {"geraet": re.compile(r"[A-Za-z0-9._@+-]{1,128}"), "ha1": re.compile(r"[0-9a-fA-F]{32,64}"),
+             "nummer": re.compile(r"[0-9+*#]{1,32}")}
+
+
+def _ha1_zeilen(liste) -> bytes:
+    """Zeilen „geraet ha1 nummer“; Einträge mit Leerzeichen oder fremden Zeichen fallen heraus (sonst verschöbe ein
+    Wert die Spalten)"""
+    zeilen = []
+    for e in liste:
+        if isinstance(e, dict) and all(isinstance(e.get(k), str) and m.fullmatch(e[k]) for k, m in _HA1_TEIL.items()):
+            zeilen.append(f"{e['geraet']} {e['ha1']} {e['nummer']}\n")
+    return "".join(zeilen).encode()
+
+
+def _json(wert) -> bytes:
+    return (json.dumps(wert, ensure_ascii=False, sort_keys=True, indent=1) + "\n").encode()
+
+
+def traefik_dyn(zentrale_wg_ip: str, tls) -> bytes:
+    """Dynamische Konfiguration von Traefik am Rand (JSON in einer .yml-Datei: der File-Provider übergeht .json).
+    Nur zwei Router, alles andere beantwortet Traefik mit 404."""
+    ziel = f"http://{zentrale_wg_ip}:{TUNNEL_WEB_PORT}"
+    http = {
+        "routers": {
+            "rand-app": {"rule": "PathPrefix(`/client/v1/`)", "entryPoints": ["websecure"], "service": "rand-zentrale",
+                         "middlewares": ["rand-rate"], "tls": {}},
+            "rand-acme": {"rule": "PathPrefix(`/.well-known/acme-challenge/`)", "entryPoints": ["web"],
+                          "service": "rand-zentrale"},
+        },
+        "middlewares": {"rand-rate": {"rateLimit": {"average": 10, "burst": 40}}},     # wie cme-rate (traefik_dyn.py)
+        "services": {"rand-zentrale": {"loadBalancer": {"servers": [{"url": ziel}]}}},
+    }
+    doc = {"http": http}
+    if tls:
+        doc["tls"] = {"certificates": [{"certFile": tls["cert"], "keyFile": tls["key"]}]}
+    return (json.dumps(doc, sort_keys=True, indent=2) + "\n").encode()
+
+
+def _rand_pruefen(rand, kopplung: dict) -> None:
+    """Ganzer Block brauchbar? Sonst nichts schreiben (der Rand arbeitet mit dem letzten Stand weiter)"""
+    ok = (isinstance(rand, dict) and isinstance(rand.get("ha1"), list)
+          and all(isinstance(rand.get(k), list) for k in ("leitungen", "anschluesse", "rufnummern"))
+          and isinstance(rand.get("geraete_schluessel", {}), dict)
+          and (rand.get("push") is None or isinstance(rand["push"], dict))
+          and (rand.get("domains") is None or isinstance(rand["domains"], dict))
+          and (rand.get("tls") is None or (isinstance(rand["tls"], dict) and isinstance(rand["tls"].get("cert"), str)
+                                           and isinstance(rand["tls"].get("key"), str)
+                                           and rand["tls"]["cert"] and rand["tls"]["key"])))
+    zw = kopplung.get("zentrale_wg_ip")
+    try:
+        ipaddress.IPv4Address(zw)
+    except (ValueError, TypeError):
+        ok = False
+    if not ok:
+        raise RuntimeError("Rand-Daten der Zentrale unbrauchbar")
+
+
+def rand_schreiben(rand: dict, kopplung: dict) -> None:
+    """Dateien des Rands unter WG_DATA/rand/ (siehe oben); erst nach _rand_pruefen"""
+    rd = WG_DATA / "rand"
+    _ordner(rd)
+    _wenn_anders(rd / "ha1", _ha1_zeilen(rand["ha1"]))
+    for name, schluessel in (("leitungen.json", "leitungen"), ("anschluesse.json", "anschluesse"),
+                             ("rufnummern.json", "rufnummern"), ("push.json", "push"),
+                             ("geraete.json", "geraete_schluessel"), ("domains.json", "domains")):
+        _wenn_anders(rd / name, _json(rand.get(schluessel, {} if schluessel == "geraete_schluessel" else None)))
+    tls = rand.get("tls")
+    if tls:
+        _ordner(rd / "tls")
+        _wenn_anders(rd / "tls" / "cert.pem", tls["cert"].encode())
+        _wenn_anders(rd / "tls" / "key.pem", tls["key"].encode())
+    else:
+        for n in ("cert.pem", "key.pem"):
+            (rd / "tls" / n).unlink(missing_ok=True)
+    _ordner(rd / "traefik")
+    _wenn_anders(rd / "traefik" / "cme.yml", traefik_dyn(kopplung["zentrale_wg_ip"], tls))
+
+
 def durch_tunnel(url: str, kopplung: dict) -> bool:
     """Genau http://<zentrale_wg_ip>:TUNNEL_WEB_PORT (ohne Pfad, Zugangsdaten, Abfrage): der Weg durch den Tunnel.
     zentrale_wg_ip muss <WG_NETZ>.1 sein: im /24 der eigenen wg_ip, auf .1, nicht die eigene Adresse."""
@@ -107,6 +209,10 @@ def abrufen() -> None:
         raise RuntimeError(f"{url}: Antwort ist kein JSON") from None
     if not isinstance(daten, dict) or daten.get("ok") is not True:
         raise RuntimeError(f"{url}: Antwort ohne ok")
+    if "rand" in daten:
+        _rand_pruefen(daten["rand"], kopplung)
+        rand_schreiben(daten.pop("rand"), kopplung)
+        koerper = json.dumps(daten, ensure_ascii=False).encode()
     _schreiben(WG_DATA / "notruf.json", koerper, 0o600)
     _schreiben(WG_DATA / "abruf.ok", f"{time.strftime('%Y-%m-%d %H:%M:%S')}\n".encode(), 0o644)
 

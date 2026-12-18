@@ -1087,4 +1087,55 @@ check(r.returncode == 0 and json.loads((n_ziel / "wg" / "standort.json").read_te
       and not list(n_ziel.rglob("*.vorher")) and not (n_ziel / "wg" / ".code-verbraucht").exists(),
       f"--zentrale-verbindet: Neukopplung mit Erfolg ({(r.stdout + r.stderr)[-300:]})")
 
+# =============================================================================================================
+# Rand-Proxy (R1): install.sh --rand <Code> --zentrale-verbindet <ZentralePub>@<WG_IP>, Ziel /opt/cme-rand, Projekt cme-rand
+for t in (BOOT, ST_TAG):
+    (st_quelle / t / "docker-compose.rand.yml").write_text(f"name: cme-rand\nservices:\n  wg: {{}} # rand-{t[:4]}\n")
+    (st_quelle / t / "rand.yml").write_text("entryPoints:\n  web: {address: ':80'}\n")
+(reg / "twiederh" / "cme-push-relay" / ST_TAG).touch()
+for args, grund in ((["--rand", VCODE], "ohne --zentrale-verbindet"),
+                    (["--rand", VCODE, "--zentrale", ZENTRALE], "mit --zentrale")):
+    r = v_lauf(*args, KOPPELN_ANTWORTEN=antworten("r0", f"200 {v_erfolg}"), CME_ZIEL=TMP / "rand-falsch")
+    aus = r.stdout + r.stderr
+    check(r.returncode != 0 and "Der Rand-Proxy braucht --zentrale-verbindet" in aus
+          and "koppeln" not in (TMP / "st-curl.log").read_text() and "compose -p" not in (TMP / "st-docker.log").read_text()
+          and VCODE not in aus, f"--rand {grund}: abgelehnt ({aus.strip()[-300:]})")
+r = v_lauf("--rand", "--standort", VCODE, "--zentrale-verbindet", VERBINDET, KOPPELN_ANTWORTEN=antworten("r0", f"200 {v_erfolg}"),
+           CME_ZIEL=TMP / "rand-falsch")
+check(r.returncode != 0 and "schließen sich aus" in r.stdout + r.stderr, "--rand und --standort zusammen abgelehnt")
+# Ports des Rands: TCP 80/443/5060/5061, UDP 5060/51820 und der Medienbereich
+for proto, zeile, port in (("tcp", 'LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=900,fd=6))', "TCP 443"),
+                           ("tcp", 'LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=900,fd=7))', "TCP 80"),
+                           ("tcp", 'LISTEN 0 511 0.0.0.0:5061 0.0.0.0:* users:(("x",pid=9,fd=7))', "TCP 5061"),
+                           ("udp", 'UNCONN 0 0 0.0.0.0:51820 0.0.0.0:*', "UDP 51820"),
+                           ("udp", 'UNCONN 0 0 0.0.0.0:40150 0.0.0.0:* users:(("y",pid=8,fd=1))', "UDP 40150")):
+    mehr = {"SS_TCP": ss(f"rand-{port}", [zeile])} if proto == "tcp" else {"SS_UDP": ss(f"rand-{port}", [zeile])}
+    r = v_lauf("--rand", VCODE, "--zentrale-verbindet", VERBINDET, KOPPELN_ANTWORTEN=antworten("r1", f"200 {v_erfolg}"),
+               CME_ZIEL=TMP / f"rand-port-{port.replace(' ', '')}", **mehr)
+    aus = r.stdout + r.stderr
+    check(r.returncode != 0 and port in aus and "compose -p" not in (TMP / "st-docker.log").read_text(),
+          f"--rand: {port} belegt → Abbruch ({aus[-300:]})")
+# Erster Lauf: wie „Zentrale verbindet“, Stack des Rands, Traefik-Konfiguration, Image cme-push-relay
+r_ziel = TMP / "rand"
+r = v_lauf("--rand", VCODE, "--zentrale-verbindet", VERBINDET, CME_ZIEL=r_ziel, CME_LOG=TMP / "rand-log" / "install.log",
+           KOPPELN_ANTWORTEN=antworten("r2", f"200 {v_erfolg}"))
+aus = r.stdout + r.stderr
+check(r.returncode == 0, f"--rand: erster Lauf ({aus[-800:]})")
+check("Rand-Proxy" in aus and "Telefone am Standort" not in aus, "--rand: Meldungen des Rands")
+dlog = (TMP / "st-docker.log").read_text().splitlines()
+rkopf = f"compose -p cme-rand --project-directory {r_ziel} -f {r_ziel}/docker-compose.yml"
+check(f"{rkopf} up -d --no-deps --force-recreate wg" in dlog and f"{rkopf} up -d --remove-orphans" in dlog,
+      f"--rand: Projekt cme-rand, erst wg, dann der Stack ({dlog})")
+check("# rand-dddd" in (r_ziel / "docker-compose.yml").read_text(), "--rand: docker-compose.rand.yml der Version der Zentrale")
+check((r_ziel / "traefik" / "rand.yml").read_text().startswith("entryPoints:"), "--rand: traefik/rand.yml der Version")
+clog = (TMP / "st-curl.log").read_text()
+check(f"/cme-push-relay/manifests/{ST_TAG}" in clog, "--rand: Image cme-push-relay geprüft")
+check(json.loads((r_ziel / "wg" / "standort.json").read_text())["zentrale_url"] == TUNNEL, "--rand: gekoppelt durch den Tunnel")
+for geheim, name in ((TOKEN, "Token"), (VCODE, "Code")):
+    check(geheim not in aus and geheim not in "\n".join(dlog) and geheim not in clog, f"--rand: {name} nicht in Ausgabe/Befehlszeilen")
+# Zweiter Lauf ohne Code repariert
+r = v_lauf("--rand", CME_ZIEL=r_ziel, CME_LOG=TMP / "rand-log" / "install.log", KOPPELN_ANTWORTEN=antworten("r3", f"403 {falsch}"),
+           SS_TCP=tcp_st, SS_UDP=udp_st, DOCKER_PS="0123456789ab")
+check(r.returncode == 0 and not zustaende(), f"--rand: zweiter Lauf ohne Code ({(r.stdout + r.stderr)[-300:]})")
+
 print("alle Prüfungen bestanden")

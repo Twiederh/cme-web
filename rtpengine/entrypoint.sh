@@ -12,11 +12,19 @@ LOG_LEVEL="${RTPENGINE_LOG_LEVEL:-6}"
 # Kamailio am Standort wählt sie mit direction=lan/tunnel. LAN = Quelladresse der Standardroute wie bei Kamailio,
 # LAN_IP nur als Überschreibung. Wartet auf Kopplung, Tunneladresse und LAN, beendet sich, wenn sich wg_ip oder das LAN
 # ändern (Docker startet neu).
-if [ "${RTPENGINE_ROLLE:-}" = standort ]; then
+# Rand-Proxy (RTPENGINE_ROLLE=rand): wie der Standort, statt "lan" die Schnittstelle "ext" (Provider, Apps und
+# Gegenstellen draußen): Adresse der Standardroute; RAND_OEFFENTLICH (öffentliche IPv4) nur als Überschreibung. Liegt
+# RAND_OEFFENTLICH nicht auf dem Rechner (NAT davor), steht sie nur im SDP (ext/<Adresse der Standardroute>!<öffentlich>).
+ROLLE="${RTPENGINE_ROLLE:-}"
+if [ "$ROLLE" = standort ] || [ "$ROLLE" = rand ]; then
   WG_DATA="${WG_DATA:-/data/wg}"
+  if [ "$ROLLE" = rand ]; then NAME=Rand-Proxy; else NAME=Standort-Proxy; fi
   IP_RE='^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$'
   if [ -n "${LAN_IP:-}" ]; then
     printf '%s\n' "$LAN_IP" | grep -Eq "$IP_RE" || { echo "rtpengine: LAN_IP=$LAN_IP ungültig" >&2; exit 1; }
+  fi
+  if [ "$ROLLE" = rand ] && [ -n "${RAND_OEFFENTLICH:-}" ]; then
+    printf '%s\n' "$RAND_OEFFENTLICH" | grep -Eq "$IP_RE" || { echo "rtpengine: RAND_OEFFENTLICH=$RAND_OEFFENTLICH ungültig" >&2; exit 1; }
   fi
   # "<adresse>/<präfix>" im LAN (wie kamailio/entrypoint.sh)
   lan() {
@@ -31,14 +39,21 @@ if [ "${RTPENGINE_ROLLE:-}" = standort ]; then
   da() { hostname -I 2>/dev/null | tr ' ' '\n' | grep -qx "$1"; }
   i=0
   until W=$(wg_ip) && [ -n "$W" ] && da "$W" && L=$(lan); do
-    [ $((i % 30)) = 0 ] && echo "rtpengine: Standort-Proxy wartet auf die Kopplung ($WG_DATA/standort.json), den Tunnel und das LAN"
+    [ $((i % 30)) = 0 ] && echo "rtpengine: $NAME wartet auf die Kopplung ($WG_DATA/standort.json), den Tunnel und das LAN"
     i=$((i + 1))
     sleep 2
   done
   if [ -n "${LAN_IP:-}" ]; then HERKUNFT="aus LAN_IP"; else HERKUNFT="Schnittstelle der Standardroute"; fi
-  echo "rtpengine: Standort-Proxy, LAN ${L%/*} (${L}, ${HERKUNFT}), Tunnel ${W}, RTP ${PORTS}, Steuerung 127.0.0.1:${NG_PORT}"
+  if [ "$ROLLE" = rand ]; then
+    A=${RAND_OEFFENTLICH:-${L%/*}}
+    if da "$A"; then AUSSEN="ext/${A}"; else AUSSEN="ext/${L%/*}!${A}"; fi
+    echo "rtpengine: Rand-Proxy, draußen ${A} (${AUSSEN}), Tunnel ${W}, RTP ${PORTS}, Steuerung 127.0.0.1:${NG_PORT}"
+  else
+    AUSSEN="lan/${L%/*}"
+    echo "rtpengine: Standort-Proxy, LAN ${L%/*} (${L}, ${HERKUNFT}), Tunnel ${W}, RTP ${PORTS}, Steuerung 127.0.0.1:${NG_PORT}"
+  fi
   rtpengine --foreground --log-stderr --table=-1 \
-    --interface="lan/${L%/*}" --interface="tunnel/${W}" \
+    --interface="${AUSSEN}" --interface="tunnel/${W}" \
     --listen-ng="127.0.0.1:${NG_PORT}" \
     --port-min="${PORTS%-*}" --port-max="${PORTS#*-}" \
     --log-level="${LOG_LEVEL}" \

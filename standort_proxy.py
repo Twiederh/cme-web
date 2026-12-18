@@ -37,6 +37,7 @@ from pathlib import Path
 
 from flask import jsonify, request
 
+import auth
 import waehlplan
 
 ZENTRALE_ADRESSE = 1                       # Zentrale = <WG_NETZ>.1, Standorte ab .2
@@ -531,37 +532,135 @@ def dateien_schreiben(conn, datadir: Path) -> None:
 TUNNEL_PFADE = ("/client/v1/standort/koppeln", "/client/v1/standort/daten")
 # environ-Merkmal: Anfrage kam am Tunnelport an (nur die Hülle setzt es; Kopfzeilen landen als HTTP_* im environ)
 TUNNEL_MERKMAL = "cme.tunnel"
+# Rand-Proxy (R1): Von der Tunneladresse des Rands kommen zusätzlich die Anfragen von draußen, die Traefik am Rand
+# weiterreicht (mit X-Forwarded-For/-Proto). Merkmal wie UEBER_TRAEFIK; _NurVonTraefik lässt es stehen.
+RAND_MERKMAL = auth.UEBER_RAND
+RAND_PRAEFIXE = ("/client/v1/", "/.well-known/acme-challenge/")
+ACME_PRAEFIX = "/.well-known/acme-challenge/"
+ACME_PORT = 8089                    # lego in cme-web (acme.HTTP_PORT); Traefik der Zentrale nimmt denselben Weg
+RAND_MERKEN = 20                    # s, so lange gilt die nachgeschlagene Tunneladresse des Rands
+
+
+def _nicht_gefunden(start_response):
+    koerper = b'{"ok": false, "error": "Nicht gefunden"}'
+    start_response("404 NOT FOUND", [("Content-Type", "application/json"), ("Content-Length", str(len(koerper)))])
+    return [koerper]
+
+
+def _rand_pfad(pfad: str) -> bool:
+    """/client/v1/… oder /.well-known/acme-challenge/…, ohne Umwege (//, /./, /../ – kein Weg aus dem Präfix heraus)"""
+    if not isinstance(pfad, str) or not pfad.startswith(RAND_PRAEFIXE):
+        return False
+    teile = pfad.split("/")[1:]
+    return all(t not in ("", ".", "..") for t in teile[:-1]) and teile[-1] not in (".", "..")
+
+
+def _xff_adresse(wert: str) -> str | None:
+    """Letzter Eintrag von X-Forwarded-For (den hat Traefik am Rand gesetzt), nur eine gültige IP-Adresse"""
+    try:
+        return str(ipaddress.ip_address(wert.split(",")[-1].strip()))
+    except ValueError:
+        return None
+
+
+def _acme_weiter(environ, start_response, port: int):
+    """HTTP-01 der CA (über Traefik am Rand und den Tunnel) an lego in cme-web; Host-Kopf bleibt (lego prüft ihn).
+    Nur GET/HEAD, kleine Antwort; läuft lego nicht, 404."""
+    import http.client
+    methode = environ.get("REQUEST_METHOD", "")
+    if methode not in ("GET", "HEAD"):
+        return _nicht_gefunden(start_response)
+    try:
+        v = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            v.request(methode, environ["PATH_INFO"], headers={"Host": environ.get("HTTP_HOST", ""),
+                                                             "User-Agent": environ.get("HTTP_USER_AGENT", "")})
+            a = v.getresponse()
+            koerper = a.read(65536)
+            status, art = a.status, a.getheader("Content-Type", "text/plain")
+        finally:
+            v.close()
+    except (OSError, http.client.HTTPException):
+        return _nicht_gefunden(start_response)
+    start_response(f"{status} {http.client.responses.get(status, 'Unbekannt')}",
+                   [("Content-Type", art), ("Content-Length", str(len(koerper)))])
+    return [] if methode == "HEAD" else [koerper]
 
 
 class TunnelWeg:
     """WSGI-Hülle ganz außen: Anfragen an den Tunnelport (SERVER_PORT des Sockets, von waitress; davor DNAT im Dienst wg
     von <WG_NETZ>.1:TUNNEL_WEB_PORT) dürfen nur koppeln und daten, alles andere 404. X-Forwarded-* und Forwarded fallen
     dort weg, damit ProxyFix (ohne Traefik) keine andere Adresse oder ein anderes Schema einsetzt. Host-Kopf und
-    X-Forwarded-Port ändern SERVER_PORT hier nicht (die Hülle sieht die rohe Umgebung vor ProxyFix)."""
+    X-Forwarded-Port ändern SERVER_PORT hier nicht (die Hülle sieht die rohe Umgebung vor ProxyFix).
 
-    def __init__(self, wsgi_app, port: int = TUNNEL_WEB_PORT):
+    Rand-Proxy: Kommt die Anfrage von der Tunneladresse des Rands (rand_adresse(), None = kein Rand) und trägt sie
+    X-Forwarded-For, ist sie eine Anfrage von draußen über Traefik am Rand: erlaubt sind dann /client/v1/… und
+    /.well-known/acme-challenge/… (an lego, ACME_PORT). REMOTE_ADDR wird die echte Adresse (letzter Eintrag von
+    X-Forwarded-For; Sperren gelten je echter Adresse), das Schema kommt aus X-Forwarded-Proto (nur http/https), und
+    die Anfrage trägt UEBER_TRAEFIK und RAND_MERKMAL, nicht TUNNEL_MERKMAL (von draußen gilt HTTPS-Pflicht wie über
+    Traefik der Zentrale; push_key nur bei https). Ohne X-Forwarded-For ist der Rand ein Standort (sein eigener
+    Abruf)."""
+
+    def __init__(self, wsgi_app, port: int = TUNNEL_WEB_PORT, rand_adresse=None, acme_port: int = ACME_PORT):
         self.app = wsgi_app
         self.port = str(port)
+        self.rand_adresse = rand_adresse or (lambda: None)
+        self.acme_port = acme_port
 
     def __call__(self, environ, start_response):
         environ.pop(TUNNEL_MERKMAL, None)
+        environ.pop(RAND_MERKMAL, None)
         if str(environ.get("SERVER_PORT", "")) != self.port:
             return self.app(environ, start_response)
+        xff = environ.get("HTTP_X_FORWARDED_FOR", "")
+        proto = environ.get("HTTP_X_FORWARDED_PROTO", "").strip().lower()
         for k in [k for k in environ if k.startswith("HTTP_X_FORWARDED_") or k == "HTTP_FORWARDED"]:
             del environ[k]
+        rand = self.rand_adresse() if xff else None
+        if rand and environ.get("REMOTE_ADDR") == rand:
+            echt = _xff_adresse(xff)
+            pfad = environ.get("PATH_INFO")
+            if not echt or environ.get("SCRIPT_NAME") or not _rand_pfad(pfad):
+                return _nicht_gefunden(start_response)
+            if pfad.startswith(ACME_PRAEFIX):
+                return _acme_weiter(environ, start_response, self.acme_port)
+            environ["REMOTE_ADDR"] = echt
+            environ["wsgi.url_scheme"] = "https" if proto == "https" else "http"
+            environ[auth.UEBER_TRAEFIK] = True
+            environ[RAND_MERKMAL] = True
+            return self.app(environ, start_response)
         if environ.get("SCRIPT_NAME") or environ.get("PATH_INFO") not in TUNNEL_PFADE:
-            koerper = b'{"ok": false, "error": "Nicht gefunden"}'
-            start_response("404 NOT FOUND", [("Content-Type", "application/json"), ("Content-Length", str(len(koerper)))])
-            return [koerper]
+            return _nicht_gefunden(start_response)
         environ[TUNNEL_MERKMAL] = True
         return self.app(environ, start_response)
+
+
+def _rand_adresse_merken(an):
+    """Tunneladresse des gekoppelten Rands, bis RAND_MERKEN s gemerkt (je Anfrage keine Datenbankabfrage)"""
+    stand = {"bis": 0.0, "ip": None}
+    sperre = threading.Lock()
+
+    def adresse():
+        with sperre:
+            jetzt = time.monotonic()
+            if jetzt >= stand["bis"]:
+                try:
+                    z = an.db.anlage().execute("SELECT wg_ip FROM standort WHERE art = 'rand' AND proxy = 1 "
+                                               "AND wg_ip IS NOT NULL ORDER BY id LIMIT 1").fetchone()
+                    stand["ip"] = z[0] if z else None
+                except Exception as e:          # Datenbank nicht lesbar: wie ohne Rand (kein Weg von draußen)
+                    print(f"Rand-Proxy: Tunneladresse nicht lesbar ({type(e).__name__})", flush=True)
+                    stand["ip"] = None
+                stand["bis"] = jetzt + RAND_MERKEN
+            return stand["ip"]
+    return adresse
 
 
 def register(app, an) -> None:
     """Routen; nur im Betrieb ohne CME (anlage_asterisk.register)"""
     datadir = Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push"))
-    # ganz außen (nach setup_auth): der Tunnelport sieht nur die zwei Standort-Pfade
-    app.wsgi_app = TunnelWeg(app.wsgi_app)
+    # ganz außen (nach setup_auth): der Tunnelport sieht nur die zwei Standort-Pfade, vom Rand dazu /client/v1/
+    app.wsgi_app = TunnelWeg(app.wsgi_app, rand_adresse=_rand_adresse_merken(an))
 
     def schreiben() -> None:
         try:

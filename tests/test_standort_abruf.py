@@ -1,5 +1,6 @@
 """Standort-Proxy: Abruf der Standortdaten (kamailio/standort_abruf.py) gegen einen örtlichen HTTP-Server"""
-import importlib.util, io, contextlib, json, os, sys, tempfile, threading
+import importlib.util, io, contextlib, json, os, sys, tempfile, threading, time
+SCHLAF = time.sleep
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -250,4 +251,92 @@ abruf._schreiben(d / "probe", b"x", 0o600)
 os.fsync = echt_fsync
 check(len(aufrufe_fsync) == 1 and (d / "probe").read_bytes() == b"x", "_schreiben ruft fsync vor replace")
 srv.shutdown()
+
+# ================================================================ Rand-Proxy: Rand-Block → Dateien unter WG_DATA/rand
+import stat as _stat
+PROVIDER = "Provider-Kennwort-xyz"
+APNS = "-----BEGIN PRIVATE KEY-----\nAPNSGEHEIM\n-----END PRIVATE KEY-----\n"
+ZERT, SCHL = "-----BEGIN CERTIFICATE-----\nZERT\n-----END CERTIFICATE-----\n", "-----BEGIN PRIVATE KEY-----\nTLSSCHLUESSEL\n-----END PRIVATE KEY-----\n"
+rand_block = {
+    "ha1": [{"geraet": "MOBanna", "nummer": "21", "ha1": "0123456789abcdef0123456789abcdef"},
+            {"geraet": "MOB bob", "nummer": "22", "ha1": "f" * 32},                      # Leerzeichen: fällt heraus
+            {"geraet": "MOBcarl", "nummer": "23", "ha1": "e" * 32}],
+    "leitungen": [{"id": 1, "kuerzel": "k" * 16, "server": "sip.example.test", "port": 5060, "transport": "udp",
+                   "benutzer": "konto", "kennwort": PROVIDER, "format": "e164", "gerufen": "to", "mehrfach": 1,
+                   "ersatz": 0, "nummern": ["+496187990"]}],
+    "anschluesse": [{"nummer": "21", "abgehend": "+496187990", "ausland": 0, "apps": ["MOBanna"]}],
+    "rufnummern": [{"nummer": "+496187990", "anschluss": "21", "notbetrieb_an": None}],
+    "push": {"zentrale_url": "https://push.example.test", "schluessel": "cpz1.0123abcd." + "A" * 43},
+    "geraete_schluessel": {"0f0e": "c2NobHVlc3NlbA=="},
+    "domains": {"modus": "alle", "liste": []},
+    "sip_gw_name": "sip.example.test", "sip_domain": "anlage.test",
+    "tls": {"cert": ZERT, "key": SCHL},
+}
+r_srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=r_srv.serve_forever, daemon=True).start()
+(d / "standort.json").write_text(json.dumps({"zentrale_url": f"http://127.0.0.1:{r_srv.server_port}", "token": TOKEN,
+                                             "wg_ip": "10.99.0.7", "zentrale_wg_ip": "10.99.0.1"}))
+abruf.abrufen = echt
+abruf.time.sleep = SCHLAF
+rd = d / "rand"
+# normaler Standort (ohne Block): kein Ordner rand
+antwort.update(status=200, koerper=json.dumps({"ok": True, "notruf": None, "absender": {}}).encode())
+abruf.abrufen()
+check(not rd.exists(), "ohne Rand-Block: kein Ordner rand")
+antwort.update(status=200, koerper=json.dumps({"ok": True, "notruf": None, "absender": {}, "rand": rand_block}).encode())
+with contextlib.redirect_stdout(io.StringIO()) as aus_r:
+    abruf.abrufen()
+check(_stat.S_IMODE(rd.stat().st_mode) == 0o700, "rand/ 0700")
+namen = ("ha1", "leitungen.json", "anschluesse.json", "rufnummern.json", "push.json", "geraete.json", "domains.json",
+         "tls/cert.pem", "tls/key.pem")
+for name in namen:
+    check((rd / name).is_file() and _stat.S_IMODE((rd / name).stat().st_mode) == 0o600, f"rand/{name} 0600")
+check((rd / "ha1").read_text() == "MOBanna 0123456789abcdef0123456789abcdef 21\nMOBcarl " + "e" * 32 + " 23\n",
+      f"ha1: Zeilen geraet ha1 nummer, unbrauchbare fallen heraus ({(rd / 'ha1').read_text()!r})")
+check(json.loads((rd / "leitungen.json").read_text()) == rand_block["leitungen"], "leitungen.json wie im Abruf")
+check(json.loads((rd / "anschluesse.json").read_text()) == rand_block["anschluesse"], "anschluesse.json")
+check(json.loads((rd / "rufnummern.json").read_text()) == rand_block["rufnummern"], "rufnummern.json")
+check(json.loads((rd / "push.json").read_text()) == rand_block["push"], "push.json")
+check(json.loads((rd / "geraete.json").read_text()) == rand_block["geraete_schluessel"], "geraete.json = Push-Schlüssel der Geräte")
+check(json.loads((rd / "domains.json").read_text()) == rand_block["domains"], "domains.json")
+check((rd / "tls" / "cert.pem").read_text() == ZERT and (rd / "tls" / "key.pem").read_text() == SCHL, "Zertifikat und Schlüssel")
+# Traefik: dynamische Datei mit dem Zertifikat als Inhalt, Ziel cme-web der Zentrale durch den Tunnel
+tdat = rd / "traefik" / "cme.yml"
+check(tdat.is_file() and _stat.S_IMODE(tdat.stat().st_mode) == 0o600 and _stat.S_IMODE(tdat.parent.stat().st_mode) == 0o700,
+      "traefik/cme.yml 0600, Ordner 0700")
+check(tdat.stat().st_uid == os.geteuid() and tdat.parent.stat().st_uid == os.geteuid(),
+      "traefik/: gehört dem Abruf (Traefik am Rand liest als root ohne weitere Rechte)")
+tj = json.loads(tdat.read_text())
+ziel = tj["http"]["services"]["rand-zentrale"]["loadBalancer"]["servers"]
+check(ziel == [{"url": "http://10.99.0.1:8091"}], f"Traefik: Ziel http://<zentrale_wg_ip>:8091 ({ziel})")
+ro = tj["http"]["routers"]
+check(ro["rand-app"]["rule"] == "PathPrefix(`/client/v1/`)" and ro["rand-app"]["entryPoints"] == ["websecure"]
+      and "tls" in ro["rand-app"], "Traefik: :443 /client/v1/ mit TLS")
+check(ro["rand-acme"]["rule"] == "PathPrefix(`/.well-known/acme-challenge/`)" and ro["rand-acme"]["entryPoints"] == ["web"],
+      "Traefik: :80 nur /.well-known/acme-challenge/")
+check(set(ro) == {"rand-app", "rand-acme"}, "Traefik: sonst keine Router (alles andere 404)")
+check(tj["tls"]["certificates"] == [{"certFile": ZERT, "keyFile": SCHL}], "Traefik: Zertifikat als PEM-Inhalt")
+alles = aus_r.getvalue()
+for g, name in ((PROVIDER, "Provider-Kennwort"), (APNS, "APNs"), (SCHL, "TLS-Schlüssel"), ("0123456789abcdef0123456789abcdef", "HA1")):
+    check(g not in alles, f"{name} nicht im Protokoll")
+# nur bei Änderung schreiben
+zeiten = {n: (rd / n).stat().st_mtime_ns for n in (*namen, "traefik/cme.yml")}
+SCHLAF(0.05)
+abruf.abrufen()
+check(all((rd / n).stat().st_mtime_ns == t for n, t in zeiten.items()), "unverändert: keine Datei neu geschrieben")
+# ohne Zertifikat: tls/ weg, Traefik ohne Zertifikat
+rb2 = dict(rand_block, tls=None, push=None)
+rb2["push"] = None
+antwort.update(status=200, koerper=json.dumps({"ok": True, "notruf": None, "absender": {}, "rand": rb2}).encode())
+abruf.abrufen()
+check(not (rd / "tls" / "cert.pem").exists() and not (rd / "tls" / "key.pem").exists(), "tls null: Zertifikat und Schlüssel entfernt")
+check("tls" not in json.loads(tdat.read_text()), "tls null: Traefik ohne Zertifikat")
+check(json.loads((rd / "push.json").read_text()) is None, "push null: push.json null")
+check(not list(rd.rglob(".*.tmp")), "keine Zwischendateien")
+# kaputter Rand-Block: Fehler, nichts geschrieben
+vorher_l = (rd / "leitungen.json").read_bytes()
+antwort.update(status=200, koerper=json.dumps({"ok": True, "rand": {"ha1": "kaputt"}}).encode())
+e = fehler()
+check("Rand" in e and (rd / "leitungen.json").read_bytes() == vorher_l, f"kaputter Rand-Block: Fehler, alte Dateien bleiben ({e})")
+r_srv.shutdown()
 print("alle Prüfungen ok")

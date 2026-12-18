@@ -9,6 +9,14 @@ set -eu
 # sich die Adressen in standort.json oder im LAN, beendet er sich (Docker startet ihn neu). Fehlt die Standardroute
 # nur kurz (DHCP), läuft er weiter. Notrufleitung für den Notbetrieb: notruf.json (Abruf) per RPC in die htable notruf,
 # bei jeder Änderung neu; das Kennwort steht nur dort im Speicher.
+# Rand-Proxy (KAMAILIO_ROLLE=rand, Stack installation/docker-compose.rand.yml): Vorlage rand.cfg.template folgt
+# (R1, Aufgabe 3). Bis dahin nicht als Zentrale starten (die bräuchte HOST_IP, cme-web und Asterisk), sondern melden
+# und nach einer Pause enden (Docker startet neu, ohne Dauerschleife im Protokoll).
+if [ "${KAMAILIO_ROLLE:-}" = rand ]; then
+  echo "kamailio: Rolle rand: Konfiguration fehlt noch (rand.cfg.template) - Ende" >&2
+  sleep "${RAND_PAUSE:-60}"
+  exit 1
+fi
 if [ "${KAMAILIO_ROLLE:-}" = standort ]; then
   IP_RE='^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$'
   if [ -n "${LAN_IP:-}" ]; then

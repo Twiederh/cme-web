@@ -3,6 +3,8 @@
 #   wg.sh zentrale   cme-wg = ${WG_NETZ}.1/24, UDP 51820, Peers aus ${WG_DATA}/peers.conf (schreibt cme-web)
 #   wg.sh standort   cme-wg = Tunneladresse aus ${WG_DATA}/standort.json (Kopplung), ein Peer: die Zentrale;
 #                    dazu standort_abruf.py (Notruf-Daten von der Zentrale, alle 60 s)
+#   wg.sh rand       Rand-Proxy (R1): wie standort (die Zentrale verbindet sich, fester ListenPort 51820), der Abruf
+#                    schreibt zusätzlich die Rand-Dateien nach ${WG_DATA}/rand/; Filter außen: UDP 51820 ausdrücklich
 # Beide übernehmen Änderungen alle 10 s per wg syncconf. Die Schlüssel entstehen beim ersten Start im Volume
 # (private.key 0600, public.key); die Zentrale legt den öffentlichen Schlüssel zusätzlich als zentrale.pub für cme-web ab
 # und schreibt in jedem Takt status.json (letzter Handshake je Peer) für cme-web.
@@ -32,7 +34,7 @@ ABRUF_SKRIPT="${WG_ABRUF:-/usr/local/bin/standort_abruf.py}"
 
 log() { echo "wg: $*"; }
 
-case "$ROLLE" in zentrale|standort) ;; *) log "Rolle $ROLLE unbekannt (zentrale oder standort)"; exit 2 ;; esac
+case "$ROLLE" in zentrale|standort|rand) ;; *) log "Rolle $ROLLE unbekannt (zentrale, standort oder rand)"; exit 2 ;; esac
 # WG_NETZ: genau drei Oktette 0–255 (das vierte vergeben Zentrale .1 und cme-web für die Standorte)
 netz_ok() {
   printf '%s\n' "$1" | grep -Eq '^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){2}$'
@@ -55,9 +57,9 @@ unser_if() {
   done
   [ -s "$WG_DATA/if.pub" ] && [ "$(wg show "$WG_IF" public-key 2>/dev/null)" = "$(cat "$WG_DATA/if.pub")" ]
 }
-# Schlüssel für cme-wg: am Standort der vorläufige, solange vorlaeufig.key da ist
+# Schlüssel für cme-wg: am Standort (und Rand) der vorläufige, solange vorlaeufig.key da ist
 aktiver_schluessel() {
-  if [ "$ROLLE" = standort ] && [ -s "$WG_DATA/vorlaeufig.key" ]; then echo "$WG_DATA/vorlaeufig.key"
+  if [ "$ROLLE" != zentrale ] && [ -s "$WG_DATA/vorlaeufig.key" ]; then echo "$WG_DATA/vorlaeufig.key"
   else echo "$WG_DATA/private.key"; fi
 }
 # cme-wg ohne privaten Schlüssel: Rest eines abgebrochenen Starts (zwischen "ip link add" und syncconf), gilt als eigen
@@ -127,9 +129,14 @@ anlegen() {   # $1 = eigene Adresse mit /24
 
 # Filter für den Tunnel (beide Rollen, bei jedem Start neu): nichts von oder nach cme-wg weiterleiten (kein Weg von
 # Standort zu Standort, keiner in Docker-Netze; Kamailio und rtpengine laufen im Host-Netz). Aus cme-wg nur Antworten,
-# Ping, SIP (TCP 5060) und RTP (UDP RTP_PORTS) annehmen.
+# Ping, SIP (TCP 5060) und RTP (UDP RTP_PORTS) annehmen. Rand: außen UDP 51820 ausdrücklich erlauben (die Zentrale
+# verbindet sich dorthin; die Richtlinie ist accept, die Regel hält das fest, falls jemand sie verschärft).
 filter() {
-  web_vor=""; web_fw=""; web_ein=""
+  web_vor=""; web_fw=""; web_ein=""; aussen=""
+  if [ "$ROLLE" = rand ]; then
+    aussen="
+    iifname != \"$WG_IF\" udp dport $WG_PORT accept"
+  fi
   if [ "$ROLLE" = zentrale ] && [ -n "$WG_WEB_ZIEL" ]; then
     # nur die per DNAT umgeleitete Verbindung an <WG_NETZ>.1:8091 (beide Richtungen), sonst nichts aus dem Tunnel
     web_ct="ct status dnat ct original ip daddr $WG_NETZ.1 meta l4proto tcp ct original proto-dst $TUNNEL_WEB_PORT accept"
@@ -153,7 +160,7 @@ table inet cme-wg {
   }
   chain input {
     type filter hook input priority 0; policy accept;
-    iifname "$WG_IF" jump tunnel
+    iifname "$WG_IF" jump tunnel$aussen
   }
   chain tunnel {
     ct state established,related accept
@@ -242,7 +249,7 @@ if [ "$ROLLE" = zentrale ]; then
   done
 fi
 
-# --- Standort ---
+# --- Standort und Rand ---
 standort_lesen() {
   # Prüft die Werte, bevor sie in Befehle und die Konfiguration gehen; Ausgabe: wg_ip zentrale_pub zentrale_wg_ip endpunkt
   # (endpunkt „-“: keiner, die Zentrale verbindet)

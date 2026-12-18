@@ -59,10 +59,15 @@
 set -euo pipefail
 
 STANDORT_MODUS=0
+RAND_MODUS=0                  # Rand-Proxy (R1): wie ein Standort mit „Zentrale verbindet“, eigener Stack cme-rand
 for _arg in "$@"; do
     if [ "$_arg" = --standort ]; then STANDORT_MODUS=1; fi
+    if [ "$_arg" = --rand ]; then STANDORT_MODUS=1; RAND_MODUS=1; fi
 done
-if [ "$STANDORT_MODUS" = 1 ]; then
+if [ "$RAND_MODUS" = 1 ]; then
+    CME_ZIEL=${CME_ZIEL:-/opt/cme-rand}
+    CME_LOG=${CME_LOG:-/var/log/cme-rand-install.log}
+elif [ "$STANDORT_MODUS" = 1 ]; then
     CME_ZIEL=${CME_ZIEL:-/opt/cme-standort}
     CME_LOG=${CME_LOG:-/var/log/cme-standort-install.log}
 fi
@@ -74,7 +79,7 @@ CME_MEMINFO=${CME_MEMINFO:-/proc/meminfo}
 CME_LOG=${CME_LOG:-/var/log/cme-anlage-install.log}
 
 PROJEKT=cme
-if [ "$STANDORT_MODUS" = 1 ]; then PROJEKT=cme-standort; fi
+if [ "$RAND_MODUS" = 1 ]; then PROJEKT=cme-rand; elif [ "$STANDORT_MODUS" = 1 ]; then PROJEKT=cme-standort; fi
 STANDARD_PREFIX=ghcr.io/twiederh
 GITHUB_REPO=Twiederh/cme-web
 BILDER=(cme-web cme-voicemail cme-kamailio cme-rtpengine cme-push-relay cme-recorder)   # wie BILDER in agent.py
@@ -97,6 +102,10 @@ EIGENE_PROZESSE=(docker-proxy kamailio rtpengine python3 python)
 STANDORT_PORTS_TCP=(5060)
 STANDORT_PORTS_UDP=(5060)
 STANDORT_PORTS_UDP_BEREICH=(40000 40199)
+# Rand-Proxy: Traefik (80/443), Kamailio (5060 UDP/TCP, 5061 TLS), WireGuard (51820), rtpengine (installation/docker-compose.rand.yml)
+RAND_PORTS_TCP=(80 443 5060 5061)
+RAND_PORTS_UDP=(5060)                     # dazu 51820, solange kein eigenes cme-wg darauf sitzt
+RAND_PORTS_UDP_BEREICH=(40000 40199)
 WG_PORT=51820
 KOPPELN_WARTEN=${CME_KOPPELN_WARTEN:-300}
 KOPPELN_PAUSE=${CME_KOPPELN_PAUSE:-10}
@@ -892,7 +901,9 @@ standort_zuruecklegen() {
     for d in wg/standort.json .env docker-compose.yml; do
         [ ! -f "$CME_ZIEL/$d.vorher" ] || mv -f "$CME_ZIEL/$d.vorher" "$CME_ZIEL/$d"
     done
-    meldung "Die bisherige Kopplung ist wiederhergestellt. 'install.sh --standort' ohne Code startet den Proxy wieder in der bisherigen Version; zum Neukoppeln denselben Befehl erneut starten, solange die Karte Standorte den Code zeigt."
+    local sch=--standort ort="die Karte Standorte"
+    [ "$RAND_MODUS" != 1 ] || { sch=--rand; ort="der Tab Rand-Proxy"; }
+    meldung "Die bisherige Kopplung ist wiederhergestellt. 'install.sh $sch' ohne Code startet den Proxy wieder in der bisherigen Version; zum Neukoppeln denselben Befehl erneut starten, solange $ort den Code zeigt."
 }
 
 # Neuester Stand auf main mit cme-kamailio: nur für den Start von wg vor der Kopplung („Zentrale verbindet“). Die
@@ -904,11 +915,32 @@ standort_startversion() {
 }
 
 standort_compose_adresse() {
+    local datei=docker-compose.standort.yml
+    [ "$RAND_MODUS" != 1 ] || datei=docker-compose.rand.yml
     if [ -n "$CME_QUELLE" ]; then
-        printf '%s/%s/docker-compose.standort.yml' "${CME_QUELLE%/}" "$1"
+        printf '%s/%s/%s' "${CME_QUELLE%/}" "$1" "$datei"
     else
-        printf 'https://raw.githubusercontent.com/%s/%s/installation/docker-compose.standort.yml' "$GITHUB_REPO" "$1"
+        printf 'https://raw.githubusercontent.com/%s/%s/installation/%s' "$GITHUB_REPO" "$1" "$datei"
     fi
+}
+
+rand_traefik_adresse() {
+    if [ -n "$CME_QUELLE" ]; then
+        printf '%s/%s/rand.yml' "${CME_QUELLE%/}" "$1"
+    else
+        printf 'https://raw.githubusercontent.com/%s/%s/installation/traefik/rand.yml' "$GITHUB_REPO" "$1"
+    fi
+}
+
+# Statische Konfiguration von Traefik am Rand nach <CME_ZIEL>/traefik/rand.yml (der Stack bindet sie ein)
+rand_traefik_holen() {
+    local sha=$1 ziel="$CME_ZIEL/traefik/rand.yml" adresse
+    adresse=$(rand_traefik_adresse "$sha")
+    mkdir -p "$CME_ZIEL/traefik"
+    quelle_holen "$adresse" >"$ziel.neu" || { rm -f "$ziel.neu"; fehler "Traefik-Konfiguration des Rands (Version ${sha:0:7}) nicht erreichbar ($adresse)."; }
+    grep -q '^entryPoints:' "$ziel.neu" || { rm -f "$ziel.neu"; fehler "Unerwarteter Inhalt statt der Traefik-Konfiguration ($adresse)."; }
+    chmod 0644 "$ziel.neu"
+    mv "$ziel.neu" "$ziel"
 }
 
 # standort_koppeln <zentrale> <code> <pub> [verbindet]: Einmalcode bei der Zentrale gegen Tunneladresse und Token
@@ -951,7 +983,7 @@ print(str(e)[:200] if e else "")' "$antwort" 2>/dev/null) || text=""
             *) fehler "Kopplung abgelehnt (HTTP $http): ${text:-keine Begründung}" ;;
         esac
     fi
-    python3 - "$antwort" "$ordner" "$zentrale" "$WG_PORT" "$modus" "$TUNNEL_WEB_PORT" <<'PY' || { rm -f "$antwort" "$ordner/.standort.json.tmp"; : >"$ordner/.code-verbraucht"; fehler "Unerwartete Antwort der Zentrale bei der Kopplung. Der Code ist damit verbraucht: bitte in der Karte Standorte der Zentrale einen neuen Code erzeugen (Proxy koppeln) und den neuen Befehl ausführen."; }
+    python3 - "$antwort" "$ordner" "$zentrale" "$WG_PORT" "$modus" "$TUNNEL_WEB_PORT" <<'PY' || { rm -f "$antwort" "$ordner/.standort.json.tmp"; : >"$ordner/.code-verbraucht"; fehler "Unerwartete Antwort der Zentrale bei der Kopplung. Der Code ist damit verbraucht: bitte in der Zentrale (Karte Standorte bzw. Tab Rand-Proxy) einen neuen Code erzeugen und den neuen Befehl ausführen."; }
 import json, os, re, sys
 quelle, ordner, zentrale, wg_port, modus, web_port = sys.argv[1:7]
 try:
@@ -1042,15 +1074,23 @@ standort_bereit() {
 
 standort_main() {
     protokoll_starten
-    meldung "== Installation des Standort-Proxys, $(date -Iseconds) =="
+    # karte: wie die Meldungen vor dem Rand (Karte Standorte ohne Anführungszeichen, Tests prüfen den Wortlaut)
+    local was="des Standort-Proxys" art="Standort-Proxy" karte="Karte Standorte" schalter=--standort
+    if [ "$RAND_MODUS" = 1 ]; then was="des Rand-Proxys"; art="Rand-Proxy"; karte="Tab Rand-Proxy"; schalter=--rand; fi
+    meldung "== Installation $was, $(date -Iseconds) =="
     local code="" zentrale="" hat_code=0 tag="" name rc pub start ende lan domain zentrale_ip
-    local verbindet="" v_pub="" v_ip="" v_zentrale="" v_eigen="" boot hinweis
+    local verbindet="" v_pub="" v_ip="" v_zentrale="" v_eigen="" boot hinweis bilder
+    local gesehen_st=0 gesehen_rand=0
     while [ $# -gt 0 ]; do
         case "$1" in
-            --standort)
+            --standort | --rand)
+                if [ "$1" = --rand ]; then gesehen_rand=1; else gesehen_st=1; fi
                 shift
                 # Das nächste Wort ist der Code, auch mit „-“ vorn (token_urlsafe); fehlt er, folgt --zentrale(-verbindet)
-                if [ $# -gt 0 ] && [ "$1" != --zentrale ] && [ "$1" != --zentrale-verbindet ]; then code=$1; hat_code=1; shift; fi ;;
+                case "${1:-}" in
+                    "" | --zentrale | --zentrale-verbindet | --standort | --rand) ;;
+                    *) code=$1; hat_code=1; shift ;;
+                esac ;;
             --zentrale)
                 [ $# -ge 2 ] || fehler "--zentrale braucht die Adresse der Zentrale (https://…)."
                 zentrale=$2; shift 2 ;;
@@ -1060,8 +1100,15 @@ standort_main() {
             *) fehler "Unbekanntes Argument. Aufruf: install.sh --standort <Code> --zentrale https://<Name der Zentrale> (oder --zentrale-verbindet <Schlüssel>@<Tunneladresse>)" ;;
         esac
     done
+    if [ "$gesehen_st" = 1 ] && [ "$gesehen_rand" = 1 ]; then
+        fehler "--standort und --rand schließen sich aus: bitte den Befehl aus der Zentrale unverändert nehmen."
+    fi
     if [ -n "$zentrale" ] && [ -n "$verbindet" ]; then
-        fehler "--zentrale und --zentrale-verbindet schließen sich aus: bitte den Befehl aus der Karte „Standorte“ unverändert nehmen."
+        fehler "--zentrale und --zentrale-verbindet schließen sich aus: bitte den Befehl aus der Zentrale ($karte) unverändert nehmen."
+    fi
+    # Der Rand ist öffentlich, die Zentrale nicht: nur „Zentrale verbindet“
+    if [ "$RAND_MODUS" = 1 ] && { [ -n "$zentrale" ] || { [ "$hat_code" = 1 ] && [ -z "$verbindet" ]; }; }; then
+        fehler "Der Rand-Proxy braucht --zentrale-verbindet <Schlüssel der Zentrale>@<Tunneladresse> (Befehl aus dem Tab „Rand-Proxy“ der Zentrale)."
     fi
     if [ -n "$verbindet" ]; then
         read -r v_pub v_ip v_zentrale <<<"$(zentrale_verbindet_pruefen "$verbindet")"
@@ -1084,6 +1131,9 @@ standort_main() {
     exec 9>"$CME_ZIEL/.install.lock"
     flock -n 9 || fehler "install.sh läuft bereits (Sperre $CME_ZIEL/.install.lock). Bitte das Ende abwarten."
     if [ "$hat_code" = 0 ] && ! standort_gekoppelt; then
+        if [ "$RAND_MODUS" = 1 ]; then
+            fehler "Dieser Rand-Proxy ist noch nicht gekoppelt: erst koppeln mit install.sh --rand <Code> --zentrale-verbindet <Schlüssel>@<Tunneladresse> (Befehl aus dem Tab „Rand-Proxy“ der Zentrale)."
+        fi
         fehler "Dieser Standort ist noch nicht gekoppelt: erst koppeln mit install.sh --standort <Code> --zentrale https://<Name der Zentrale> (Code aus der Karte „Standorte“ der Zentrale)."
     fi
     # Ein liegengebliebener vorläufiger Schlüssel (Abbruch nach der Kopplung) hielte wg auf ihm fest
@@ -1095,14 +1145,21 @@ standort_main() {
     fi
     fremdes_docker              # vor apt-get: bei fremdem Docker nichts installieren
     hilfsprogramme
-    PORTS_TCP=("${STANDORT_PORTS_TCP[@]}")
-    PORTS_UDP=("${STANDORT_PORTS_UDP[@]}")
+    if [ "$RAND_MODUS" = 1 ]; then
+        PORTS_TCP=("${RAND_PORTS_TCP[@]}")
+        PORTS_UDP=("${RAND_PORTS_UDP[@]}")
+        PORTS_UDP_BEREICH=("${RAND_PORTS_UDP_BEREICH[@]}")
+        EIGENE_PROZESSE+=(traefik)
+    else
+        PORTS_TCP=("${STANDORT_PORTS_TCP[@]}")
+        PORTS_UDP=("${STANDORT_PORTS_UDP[@]}")
+        PORTS_UDP_BEREICH=("${STANDORT_PORTS_UDP_BEREICH[@]}")
+    fi
     # Zentrale verbindet: wg lauscht fest auf UDP 51820 (ein eigenes cme-wg darf dort schon sitzen, ss zeigt für
-    # WireGuard im Kernel keinen Prozess)
-    if [ "$hat_code" = 1 ] && [ -n "$verbindet" ] && ! ip link show dev cme-wg >/dev/null 2>&1; then
+    # WireGuard im Kernel keinen Prozess); am Rand immer
+    if { [ "$RAND_MODUS" = 1 ] || { [ "$hat_code" = 1 ] && [ -n "$verbindet" ]; }; } && ! ip link show dev cme-wg >/dev/null 2>&1; then
         PORTS_UDP+=("$WG_PORT")
     fi
-    PORTS_UDP_BEREICH=("${STANDORT_PORTS_UDP_BEREICH[@]}")
     pruefe_ports                # vor der Kopplung: scheitert die Installation hier, bleibt der Code gültig
     docker_installieren
     IMAGE_PREFIX=${IMAGE_PREFIX:-$(env_wert IMAGE_PREFIX)}
@@ -1130,7 +1187,7 @@ standort_main() {
         ende=$((SECONDS + HANDSHAKE_WARTEN))
         until handshake_da "$v_pub" "$start" "$v_eigen"; do
             if [ "$SECONDS" -ge "$ende" ]; then
-                fehler "Die Zentrale hat den Tunnel nicht aufgebaut: Adresse in der Karte Standorte und UDP 51820 zum Proxy prüfen. Der Code gilt weiter, solange die Karte ihn anzeigt; dann install.sh mit demselben Befehl erneut starten. Protokoll: docker compose -p $PROJEKT logs wg"
+                fehler "Die Zentrale hat den Tunnel nicht aufgebaut: Adresse in der $karte und UDP 51820 zum Proxy prüfen. Der Code gilt weiter, solange die Karte ihn anzeigt; dann install.sh mit demselben Befehl erneut starten. Protokoll: docker compose -p $PROJEKT logs wg"
             fi
             sleep "$HANDSHAKE_PAUSE"
         done
@@ -1156,23 +1213,26 @@ standort_main() {
         meldung "Vorhandene Kopplung, Version der Zentrale: ${tag:0:7}"
     fi
     standort_env "$tag"         # gleich nach der Kopplung: ein erneuter Aufruf ohne Code kennt dann die Version
-    for name in cme-kamailio cme-rtpengine; do
+    bilder=(cme-kamailio cme-rtpengine)
+    [ "$RAND_MODUS" != 1 ] || bilder+=(cme-push-relay)
+    for name in "${bilder[@]}"; do
         rc=0
         bild_da "$name" "$tag" || rc=$?
         [ "$rc" != 2 ] || fehler "Registry $IMAGE_PREFIX nicht erreichbar ($REGISTRY_FEHLER bei $name:${tag:0:7}). Später erneut versuchen."
         [ "$rc" != 1 ] || fehler "Das Image $name:${tag:0:7} gibt es nicht unter $IMAGE_PREFIX. Läuft an der Zentrale eine veröffentlichte Version?"
     done
     compose_holen "$tag" "$(standort_compose_adresse "$tag")"
-    meldung "Standort-Proxy in $CME_ZIEL, Version ${tag:0:7}"
+    [ "$RAND_MODUS" != 1 ] || rand_traefik_holen "$tag"
+    meldung "$art in $CME_ZIEL, Version ${tag:0:7}"
 
     meldung "Lade die Images …"
     compose pull || fehler "Die Images lassen sich nicht laden."
     start=$(date +%s)
-    meldung "Starte den Standort-Proxy …"
-    compose up -d --remove-orphans || fehler "Der Standort-Proxy lässt sich nicht starten ('docker compose -p $PROJEKT ps' zeigt den Stand)."
+    meldung "Starte den $art …"
+    compose up -d --remove-orphans || fehler "Der $art lässt sich nicht starten ('docker compose -p $PROJEKT ps' zeigt den Stand)."
     zentrale_ip=$(standort_wert zentrale_wg_ip)
     if [ -z "$(standort_wert endpunkt)" ]; then
-        hinweis="Die Zentrale baut den Tunnel auf: Adresse in der Karte Standorte und UDP 51820 zum Proxy prüfen."
+        hinweis="Die Zentrale baut den Tunnel auf: Adresse in der $karte und UDP 51820 zum Proxy prüfen."
     else
         hinweis="An der Zentrale muss UDP 51820 von außen erreichbar sein."
     fi
@@ -1180,11 +1240,20 @@ standort_main() {
     ende=$((SECONDS + STANDORT_WARTEN))
     until standort_bereit "$zentrale_ip" "$start"; do
         if [ "$SECONDS" -ge "$ende" ]; then
-            fehler "Der Tunnel zur Zentrale steht nicht (kein Ping an $zentrale_ip oder kein Abruf der Standortdaten). $hinweis Protokoll: docker compose -p $PROJEKT logs wg. Ein erneuter Aufruf von install.sh --standort repariert."
+            fehler "Der Tunnel zur Zentrale steht nicht (kein Ping an $zentrale_ip oder kein Abruf der Standortdaten). $hinweis Protokoll: docker compose -p $PROJEKT logs wg. Ein erneuter Aufruf von install.sh $schalter repariert."
         fi
         sleep "$STANDORT_PAUSE"
     done
 
+    if [ "$RAND_MODUS" = 1 ]; then
+        lan=$(env_wert RAND_OEFFENTLICH)
+        [ -n "$lan" ] || lan=$(host_ip)
+        meldung ""
+        meldung "Der Rand-Proxy läuft, der Tunnel zur Zentrale steht."
+        meldung "Von außen erreichbar sein müssen: TCP 80, 443, 5060, 5061 und UDP 5060, 51820, 40000-40199 an $lan."
+        meldung "  Protokoll dieser Installation: $CME_LOG"
+        return 0
+    fi
     lan=$(env_wert LAN_IP)
     [ -n "$lan" ] || lan=$(host_ip)
     domain=$(standort_wert sip_domain)
@@ -1196,7 +1265,7 @@ standort_main() {
 
 NUR_ERLAUBT=(pruefe_system pruefe_ressourcen pruefe_ports waehle_version schreibe_env einmal_passwort freies_netz
              host_ip env_wert version_schreiben compose_holen traefik_holen einmal_passwort_ablegen docker_installieren hilfsprogramme
-             wg_schluessel standort_compose_adresse standort_koppeln vorlaeufiger_schluessel)
+             wg_schluessel standort_compose_adresse standort_koppeln vorlaeufiger_schluessel rand_traefik_holen)
 
 if [ "${1:-}" = --nur ]; then
     f=${2:-}

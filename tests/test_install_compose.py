@@ -287,4 +287,32 @@ check(all(v.endswith(":ro") for d in ("kamailio", "rtpengine") for v in st["serv
 check(st["services"]["wg"]["environment"]["CA_DATEI"] == "${CA_DATEI:-}", "Standort wg: CA_DATEI")
 check(all(k in ("KAMAILIO_ROLLE", "RTPENGINE_ROLLE", "LAN_IP", "WG_DATA", "TZ", "CA_DATEI")
           for s in st["services"].values() for k in s["environment"]), "Standort: keine weiteren Einstellungen über .env")
+# Stack des Rand-Proxys (installation/docker-compose.rand.yml, R1)
+rd = lesen(os.path.join(ROOT, "installation", "docker-compose.rand.yml"))
+check(rd["name"] == "cme-rand", "Rand: Projekt cme-rand")
+check(set(rd["services"]) == {"wg", "kamailio", "rtpengine", "traefik", "relay"}, "Rand: wg, kamailio, rtpengine, traefik, relay")
+for d, s in rd["services"].items():
+    check(s["container_name"] == f"cme-rand-{d}", f"Rand {d}: Containername")
+    check(s["network_mode"] == "host" and "ports" not in s, f"Rand {d}: Host-Netz")
+    check(s["labels"]["com.centurylinklabs.watchtower.enable"] == "false", f"Rand {d}: ohne Watchtower")
+check(rd["services"]["wg"]["entrypoint"] == ["/usr/local/bin/wg.sh", "rand"] and rd["services"]["wg"]["volumes"] == ["./wg:/data/wg"],
+      "Rand wg: wg.sh rand, Ordner ./wg")
+check(rd["services"]["kamailio"]["environment"]["KAMAILIO_ROLLE"] == "rand", "Rand kamailio: Rolle rand")
+check(rd["services"]["rtpengine"]["environment"]["RTPENGINE_ROLLE"] == "rand"
+      and rd["services"]["rtpengine"]["environment"]["RAND_OEFFENTLICH"] == "${RAND_OEFFENTLICH:-}", "Rand rtpengine: Rolle rand, RAND_OEFFENTLICH")
+check(rd["services"]["relay"]["environment"]["RELAY_ROLLE"] == "rand"
+      and rd["services"]["relay"]["environment"]["RELAY_HTTP_HOST"] == "127.0.0.1"
+      and rd["services"]["relay"]["environment"]["RELAY_LOCALPUSH_HOST"] == "127.0.0.1", "Rand relay: Rolle rand, nur 127.0.0.1")
+tr = rd["services"]["traefik"]
+check(tr["image"] == "${TRAEFIK_IMAGE:-traefik:v3.3.5}" and tr["cap_drop"] == ["ALL"] and tr["cap_add"] == ["NET_BIND_SERVICE"]
+      and "no-new-privileges:true" in tr["security_opt"], "Rand traefik: Image, nur NET_BIND_SERVICE, no-new-privileges")
+check(tr["volumes"] == ["./traefik/rand.yml:/etc/traefik/traefik.yml:ro", "./wg/rand/traefik:/etc/traefik/dyn:ro"],
+      "Rand traefik: statische Datei und dynamische aus dem Abruf, nur lesend")
+check(all(v.endswith(":ro") for d in ("kamailio", "rtpengine") for v in rd["services"][d]["volumes"] if "/data/wg" in v),
+      "Rand: ./wg nur lesend bei kamailio und rtpengine")
+check("docker.sock" not in str(rd), "Rand: kein Docker-Zugriff")
+tstat = lesen(os.path.join(ROOT, "installation", "traefik", "rand.yml"))
+check(tstat["entryPoints"]["web"]["address"] == ":80" and tstat["entryPoints"]["websecure"]["address"] == ":443"
+      and tstat["entryPoints"]["ping"]["address"].startswith("127.0.0.1:") and tstat["providers"]["file"]["directory"] == "/etc/traefik/dyn"
+      and "forwardedHeaders" not in str(tstat) and "certificatesResolvers" not in tstat, "Rand traefik.yml: 80/443, Ping lokal, kein ACME")
 print("alle Prüfungen bestanden")

@@ -1,0 +1,111 @@
+# Rand-Proxy (R1): der öffentliche Rand einer Anlage ohne CME. Provider, Apps von unterwegs und Gegenstellen draußen
+# erreichen ihn; zur Zentrale geht alles durch den WireGuard-Tunnel, den die Zentrale aufbaut („Zentrale verbindet“).
+# Alle Dienste im Host-Netz:
+#   wg         Tunnel cme-wg (wg.sh rand, ListenPort 51820), Abruf der Daten (standort_abruf.py → ./wg/rand/)
+#   kamailio   SIP draußen (KAMAILIO_ROLLE=rand; Konfiguration folgt in Aufgabe 3)
+#   rtpengine  Medien zwischen draußen (ext, RAND_OEFFENTLICH) und Tunnel (tunnel/<wg_ip>)
+#   traefik    :443 /client/v1/ und :80 /.well-known/acme-challenge/ → cme-web der Zentrale durch den Tunnel
+#   relay      Push (RELAY_ROLLE=rand; Logik folgt in Aufgabe 5, bis dahin wie örtlich, nur 127.0.0.1)
+# Die Kopplung (standort.json) und die Daten des Rands (HA1, Leitungen, Zertifikat; alles 0600) liegen im Ordner ./wg
+# (install.sh --rand legt ihn an). Keine Klartext-Kennwörter der Geräte auf dem Rand, nur HA1.
+# RAND_OEFFENTLICH in .env: öffentliche IPv4, wenn der Rechner hinter NAT steht; leer = Adresse der Standardroute.
+name: cme-rand
+
+services:
+  wg:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-kamailio:${IMAGE_TAG:?IMAGE_TAG = Commit-SHA der Version}
+    container_name: cme-rand-wg
+    entrypoint: ["/usr/local/bin/wg.sh", "rand"]
+    network_mode: host
+    cap_add: [NET_ADMIN]
+    restart: unless-stopped
+    environment:
+      WG_DATA: /data/wg
+      CA_DATEI: ${CA_DATEI:-}            # nur Installationstest: eigener Vertrauensanker für den Abruf
+      TZ: Europe/Berlin
+    volumes:
+      - ./wg:/data/wg                   # /opt/cme-rand/wg (0700): Schlüssel, standort.json, rand/ (Abruf)
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+
+  kamailio:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-kamailio:${IMAGE_TAG:?IMAGE_TAG = Commit-SHA der Version}
+    container_name: cme-rand-kamailio
+    network_mode: host
+    restart: unless-stopped
+    cpu_shares: 2048
+    environment:
+      KAMAILIO_ROLLE: rand
+      RAND_OEFFENTLICH: ${RAND_OEFFENTLICH:-}
+      WG_DATA: /data/wg
+      TZ: Europe/Berlin
+    volumes:
+      - ./wg:/data/wg:ro
+      - kamailio:/data/kamailio
+    depends_on: [wg, rtpengine]
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+
+  rtpengine:
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-rtpengine:${IMAGE_TAG:?IMAGE_TAG = Commit-SHA der Version}
+    container_name: cme-rand-rtpengine
+    network_mode: host
+    restart: unless-stopped
+    cpu_shares: 4096
+    environment:
+      RTPENGINE_ROLLE: rand
+      RAND_OEFFENTLICH: ${RAND_OEFFENTLICH:-}   # leer = Adresse der Schnittstelle der Standardroute
+      WG_DATA: /data/wg
+      TZ: Europe/Berlin
+    volumes:
+      - ./wg:/data/wg:ro
+    depends_on: [wg]
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+
+  traefik:
+    image: ${TRAEFIK_IMAGE:-traefik:v3.3.5}
+    container_name: cme-rand-traefik
+    network_mode: host
+    restart: unless-stopped
+    # Als root ohne Capabilities außer NET_BIND_SERVICE: im Host-Netz verbietet Docker die Netz-Sysctl
+    # ip_unprivileged_port_start, und ein anderer Benutzer bekäme NET_BIND_SERVICE nicht (keine ambient Capabilities).
+    # Ohne DAC_OVERRIDE liest root nur die eigenen Dateien (./wg/rand/traefik, 0600, schreibt der Abruf als root).
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping", "--ping.entryPoint=ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    environment:
+      TZ: Europe/Berlin
+    volumes:
+      - ./traefik/rand.yml:/etc/traefik/traefik.yml:ro
+      - ./wg/rand/traefik:/etc/traefik/dyn:ro
+    depends_on: [wg]
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+
+  relay:
+    # TODO R1 Aufgabe 5: RELAY_ROLLE=rand (Weg der Pushes am Rand). Bis dahin läuft der Relay wie „örtlich“
+    # (nur zentral ist besonders) und bindet nur 127.0.0.1.
+    image: ${IMAGE_PREFIX:-ghcr.io/twiederh}/cme-push-relay:${IMAGE_TAG:?IMAGE_TAG = Commit-SHA der Version}
+    container_name: cme-rand-relay
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      RELAY_ROLLE: rand
+      RELAY_HTTP_HOST: 127.0.0.1
+      RELAY_LOCALPUSH_HOST: 127.0.0.1
+      RELAY_DATA_DIR: /data
+      TZ: Europe/Berlin
+    volumes:
+      - relay:/data
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+
+volumes:
+  kamailio:
+  relay:

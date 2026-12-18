@@ -97,6 +97,9 @@ def client_ip(req) -> str:
 
 
 UEBER_TRAEFIK = "cme.ueber_traefik"
+# Anfrage von draußen über Traefik am Rand-Proxy und den Tunnel: standort_proxy.TunnelWeg hat REMOTE_ADDR und Schema
+# schon aus X-Forwarded-* gesetzt und UEBER_TRAEFIK gesetzt (nur die Hülle setzt dieses Merkmal)
+UEBER_RAND = "cme.ueber_rand"
 
 
 def _sitzung_https():
@@ -121,6 +124,9 @@ class _NurVonTraefik:
         self.ip = traefik_ip
 
     def __call__(self, environ, start_response):
+        if environ.get(UEBER_RAND) is True:
+            environ[UEBER_TRAEFIK] = True
+            return self.roh(environ, start_response)
         environ.pop(UEBER_TRAEFIK, None)
         if self.ip and environ.get("REMOTE_ADDR") == self.ip:
             environ[UEBER_TRAEFIK] = True

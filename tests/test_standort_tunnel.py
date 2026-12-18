@@ -27,6 +27,12 @@ c = app.test_client()
 P = standort_proxy.TUNNEL_WEB_PORT
 TUNNEL = f"http://10.99.0.1:{P}"
 TUNNEL_ENV = {"REMOTE_ADDR": "10.99.0.2"}
+# Rand-Proxy (R1): Tunneladresse 10.99.0.9, vor der ersten Anfrage angelegt (die Hülle merkt sich die Adresse bis 20 s)
+an = app.config["ANLAGE"]
+_k = an.db.anlage()
+_k.execute("INSERT INTO standort (name, art, proxy, wg_ip) VALUES ('Rand', 'rand', 1, '10.99.0.9')")
+_k.commit()
+RAND_ENV = {"REMOTE_ADDR": "10.99.0.9"}
 
 check(P == 8091, "Tunnelport 8091 (Aufgabe 1)")
 
@@ -124,3 +130,123 @@ check(holen(p2, "/api/anlage", {"Host": f"127.0.0.1:{p1}", "X-Forwarded-Port": s
       "waitress: Tunnelport trotz Host/X-Forwarded-Port des normalen Ports")
 check(holen(p2, "/client/v1/standort/daten") == 200, "waitress: Tunnelport lässt daten durch")
 srv.close()
+
+
+# =============================================================================================================
+# Rand-Proxy: von der Tunneladresse des Rands zusätzlich /client/v1/ und /.well-known/acme-challenge/ mit X-Forwarded-*
+import auth
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def rand(methode, pfad, kopf=None, env=None, **kw):
+    return c.open(pfad, method=methode, base_url=TUNNEL, environ_base=env or RAND_ENV, headers=kopf or {}, **kw)
+
+
+XFF = {"X-Forwarded-For": "203.0.113.7", "X-Forwarded-Proto": "https"}
+r = rand("GET", "/client/v1/info?ext=21", XFF)
+check(r.status_code != 404, f"Rand: /client/v1/info mit X-Forwarded-For erreicht die Route ({r.status_code} {r.get_data()[:80]})")
+r = tunnel("GET", "/client/v1/info?ext=21", headers=XFF)
+check(r.status_code == 404, f"Standort-Adresse: /client/v1/info weiter 404 ({r.status_code})")
+for pfad in ("/api/anlage", "/", "/hooks/jitsi/lobby", "/client/v1/../api/anlage", "/client/v1/./info", "//client/v1/info",
+             "/client/v1", "/.well-known/acme", "/static/anlage.js"):
+    r = rand("GET", pfad, XFF)
+    check(r.status_code == 404, f"Rand: {pfad} -> 404 ({r.status_code})")
+r = rand("GET", "/client/v1/info?ext=21")
+check(r.status_code == 404, f"Rand ohne X-Forwarded-For: wie ein Standort, /client/v1/info 404 ({r.status_code})")
+r = rand("GET", "/client/v1/standort/daten")
+check(r.status_code == 401, f"Rand ohne X-Forwarded-For: eigener Abruf daten erreicht die Route ({r.status_code})")
+r = rand("GET", "/client/v1/info?ext=21", {"X-Forwarded-For": "kaputt", "X-Forwarded-Proto": "https"})
+check(r.status_code == 404, f"Rand mit unbrauchbarem X-Forwarded-For: 404 ({r.status_code})")
+# lego läuft nicht (kein Zertifikatsauftrag): acme-challenge 404
+r = rand("GET", "/.well-known/acme-challenge/abc", {"X-Forwarded-For": "203.0.113.7", "X-Forwarded-Proto": "http"})
+check(r.status_code == 404, f"Rand: acme-challenge ohne lego 404 ({r.status_code})")
+# Geräteschlüssel nur über https: über den Rand gilt wie von Traefik UEBER_TRAEFIK + Schema
+gesehen_env = []
+
+
+def merken(environ, start_response):
+    gesehen_env.append(dict(environ))
+    start_response("200 OK", [("Content-Type", "text/plain")])
+    return [b"ok"]
+
+
+hw = standort_proxy.TunnelWeg(merken, P, rand_adresse=lambda: "10.99.0.9")
+
+
+def roh(pfad, remote, kopf, methode="GET", hw=hw):
+    env = {"REQUEST_METHOD": methode, "PATH_INFO": pfad, "SCRIPT_NAME": "", "QUERY_STRING": "", "SERVER_PORT": str(P),
+           "SERVER_NAME": "10.99.0.1", "REMOTE_ADDR": remote, "wsgi.url_scheme": "http", "HTTP_HOST": "sip.example.test"}
+    env.update({"HTTP_" + k.upper().replace("-", "_"): v for k, v in kopf.items()})
+    status = []
+    teile = hw(env, lambda s, h, *a: status.append(s))
+    körper = b"".join(teile)
+    return status[0], körper
+
+
+gesehen_env.clear()
+st, _ = roh("/client/v1/info", "10.99.0.9", {"X-Forwarded-For": "198.51.100.1, 203.0.113.7", "X-Forwarded-Proto": "https",
+                                             "X-Forwarded-Host": "fremd.test", "Forwarded": "for=1.2.3.4"})
+e = gesehen_env[-1]
+check(st.startswith("200") and e["REMOTE_ADDR"] == "203.0.113.7" and e["wsgi.url_scheme"] == "https",
+      f"Rand: Adresse = letzter Eintrag von X-Forwarded-For, Schema https ({st} {e.get('REMOTE_ADDR')} {e.get('wsgi.url_scheme')})")
+check(e.get(auth.UEBER_TRAEFIK) is True and e.get(standort_proxy.RAND_MERKMAL) is True
+      and standort_proxy.TUNNEL_MERKMAL not in e, "Rand: gilt wie Traefik (UEBER_TRAEFIK), nicht als Tunnel-Merkmal (kein HTTP ohne TLS)")
+check(not [k for k in e if k.startswith("HTTP_X_FORWARDED_") or k == "HTTP_FORWARDED"], "Rand: X-Forwarded-* danach entfernt")
+roh("/client/v1/info", "10.99.0.9", {"X-Forwarded-For": "203.0.113.7", "X-Forwarded-Proto": "ftp"})
+check(gesehen_env[-1]["wsgi.url_scheme"] == "http", "Rand: unbekanntes Proto gilt als http")
+roh("/client/v1/info", "10.99.0.9", {"X-Forwarded-For": "203.0.113.7"})
+check(gesehen_env[-1]["wsgi.url_scheme"] == "http", "Rand: ohne Proto http")
+n = len(gesehen_env)
+st, _ = roh("/client/v1/info", "10.99.0.2", {"X-Forwarded-For": "203.0.113.7", "X-Forwarded-Proto": "https"})
+check(st.startswith("404") and len(gesehen_env) == n, "Standort-Adresse mit X-Forwarded-For: 404, App nicht aufgerufen")
+# kein Rand eingerichtet: alles wie bisher
+hw0 = standort_proxy.TunnelWeg(merken, P, rand_adresse=lambda: None)
+st, _ = roh("/client/v1/info", "10.99.0.9", {"X-Forwarded-For": "203.0.113.7", "X-Forwarded-Proto": "https"}, hw=hw0)
+check(st.startswith("404"), "ohne Rand: /client/v1/info durch den Tunnel 404")
+# Merkmal von außen nicht setzbar (normaler Port löscht es)
+gesehen_env.clear()
+env = {"REQUEST_METHOD": "GET", "PATH_INFO": "/x", "SERVER_PORT": "8080", "REMOTE_ADDR": "1.2.3.4", "wsgi.url_scheme": "http",
+       standort_proxy.RAND_MERKMAL: True}
+hw(env, lambda *a: None)
+check(standort_proxy.RAND_MERKMAL not in gesehen_env[-1], "normaler Port: Rand-Merkmal gelöscht")
+# _NurVonTraefik (Installation) lässt die Werte der Rand-Hülle stehen
+w = auth._NurVonTraefik(merken, "172.31.0.14")
+gesehen_env.clear()
+w({"REMOTE_ADDR": "203.0.113.7", "wsgi.url_scheme": "https", auth.UEBER_TRAEFIK: True, standort_proxy.RAND_MERKMAL: True,
+   "REQUEST_METHOD": "GET", "PATH_INFO": "/client/v1/info"}, lambda *a: None)
+check(gesehen_env[-1].get(auth.UEBER_TRAEFIK) is True and gesehen_env[-1]["REMOTE_ADDR"] == "203.0.113.7",
+      "_NurVonTraefik: über den Rand bleibt UEBER_TRAEFIK und die Adresse")
+gesehen_env.clear()
+w({"REMOTE_ADDR": "203.0.113.7", "wsgi.url_scheme": "https", auth.UEBER_TRAEFIK: True, "REQUEST_METHOD": "GET",
+   "PATH_INFO": "/client/v1/info"}, lambda *a: None)
+check(not gesehen_env[-1].get(auth.UEBER_TRAEFIK), "_NurVonTraefik: ohne Rand-Merkmal weiter gelöscht")
+
+# acme-challenge: an lego (127.0.0.1:<acme>) mit dem Host der CA-Anfrage, nur GET/HEAD
+lego = []
+
+
+class Lego(BaseHTTPRequestHandler):
+    def do_GET(self):
+        lego.append((self.path, self.headers.get("Host"), self.headers.get("X-Forwarded-For")))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"tok.schluessel")
+
+    def log_message(self, *a):
+        pass
+
+
+lsrv = ThreadingHTTPServer(("127.0.0.1", 0), Lego)
+threading.Thread(target=lsrv.serve_forever, daemon=True).start()
+hwa = standort_proxy.TunnelWeg(merken, P, rand_adresse=lambda: "10.99.0.9", acme_port=lsrv.server_port)
+st, k = roh("/.well-known/acme-challenge/tok", "10.99.0.9", {"X-Forwarded-For": "203.0.113.7", "X-Forwarded-Proto": "http"}, hw=hwa)
+check(st.startswith("200") and k == b"tok.schluessel" and lego[-1][:2] == ("/.well-known/acme-challenge/tok", "sip.example.test"),
+      f"acme-challenge an lego mit Host der Anfrage ({st} {k!r} {lego})")
+st, _ = roh("/.well-known/acme-challenge/tok", "10.99.0.9", {"X-Forwarded-For": "203.0.113.7"}, methode="POST", hw=hwa)
+check(st.startswith("404"), f"acme-challenge: POST 404 ({st})")
+n = len(lego)
+st, _ = roh("/.well-known/acme-challenge/tok", "10.99.0.2", {"X-Forwarded-For": "203.0.113.7"}, hw=hwa)
+check(st.startswith("404") and len(lego) == n, "acme-challenge von einer Standort-Adresse: 404, lego nicht gefragt")
+lsrv.shutdown()
+print("alle Prüfungen bestanden")
