@@ -249,7 +249,8 @@ class AsteriskAnlage:
             rufnummern=alle("SELECT * FROM rufnummer ORDER BY e164"),
             leitungen=leitungen,
             postfaecher=alle("SELECT * FROM postfach ORDER BY nummer"),
-            faxe=alle("SELECT * FROM fax ORDER BY nummer"))
+            faxe=alle("SELECT * FROM fax ORDER BY nummer"),
+            ki=self.db.get("ki-empfang", {}).get("an") is True)
         namen = waehlplan.namen(d)
         raeume = [{**json.loads(z["inhalt"]), "id": z["id"], "name": z["name"], "number": z["nummer"]}
                   for z in alle("SELECT * FROM konferenz ORDER BY id")]
@@ -588,9 +589,14 @@ class AsteriskAnlage:
             raise AnlageError(f"Die Rufnummer {key} gibt es schon.")
         l = self._vorhanden(d.leitungen, "id", self._id(b.get("leitung")), "Die Leitung")
         ziel = str(b.get("ziel") or "")
-        self._vorhanden(d.anschluesse + d.gruppen + list(d.faxe)
-                        + [{"nummer": m["number"]} for m in d.menues + list(d.konferenzen) + list(d.jitsi)],
-                        "nummer", ziel, "Das Ziel")
+        ki, person = waehlplan.ki_ziel(ziel)
+        if ki:                      # KI-Empfang, ki:<anschluss> mit Vorauswahl der Person (kein Platz im Nummernraum)
+            if person or ziel != "ki":
+                self._vorhanden(d.anschluesse, "nummer", person, "Das Ziel")
+        else:
+            self._vorhanden(d.anschluesse + d.gruppen + list(d.faxe)
+                            + [{"nummer": m["number"]} for m in d.menues + list(d.konferenzen) + list(d.jitsi)],
+                            "nummer", ziel, "Das Ziel")
         if l["gerufen"] == "fest" and any(r["leitung"] == l["id"] and r["e164"] != key for r in d.rufnummern):
             raise AnlageError(f"Die Leitung {l['name']} meldet die gerufene Nummer nicht, sie kann nur eine Rufnummer haben.")
         c.execute("INSERT INTO rufnummer (e164, leitung, ziel) VALUES (?, ?, ?) ON CONFLICT (e164) DO UPDATE "
@@ -912,8 +918,12 @@ class AsteriskAnlage:
                 self._vorhanden(liste, "nummer", key, was)
                 stoert = [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == key] + self.menue_nutzer(d, key)
                 if art == "anschluss":
+                    ki = self.db.get("ki-empfang", {})
                     stoert = ([f"Gerät {g['name']}" for g in self.geraete(key)]
-                              + [f"Gruppe {g['nummer']}" for g in d.gruppen if key in g["mitglieder"]] + stoert)
+                              + [f"Gruppe {g['nummer']}" for g in d.gruppen if key in g["mitglieder"]] + stoert
+                              + [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == f"ki:{key}"]
+                              + [f"KI-Empfang ({p.get('name')})" for p in ki.get("personen") or []
+                                 if isinstance(p, dict) and p.get("anschluss") == key])
                 sql, wert = f"DELETE FROM {art} WHERE nummer = ?", key
             if stoert:
                 raise AnlageError("Wird noch benutzt: " + ", ".join(stoert) + ".")

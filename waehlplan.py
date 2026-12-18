@@ -43,6 +43,16 @@ class Daten:
     voicemail: bool = True          # Modul Voicemail (modul.py); aus: keine Abfrage *98
     faxe: list | tuple = ()         # Faxnummern (Tabelle fax): nummer, name, mail, abgehend
     jitsi: list | tuple = ()        # Jitsi-Räume (Dokument cme-jitsi): number, jid (Raum@MUC), name, room
+    ki: bool = False                # KI-Empfang an (Dokument ki-empfang „an“ und Modul ki); aus: Ziel ki → Rückfall
+
+
+def ki_ziel(ziel: str) -> tuple[bool, str]:
+    """Rufnummer-Ziel „ki“ (Person wird gefragt) oder „ki:<anschluss>“ (Vorauswahl) -> (ist KI, Anschluss oder '')"""
+    if ziel == "ki":
+        return True, ""
+    if ziel.startswith("ki:"):
+        return True, ziel[3:]
+    return False, ""
 
 
 def namen(d: Daten) -> dict[str, str]:
@@ -302,13 +312,25 @@ def extensions(d: Daten) -> str:
     raum_id = {r["number"]: r["id"] for r in d.konferenzen}
     fax = {f["nummer"] for f in d.faxe}
     direkt = fax | {j["number"] for j in d.jitsi}     # Ziele mit eigener Zeile in [von-geraet] ohne Marke klingeln
-    out += [f"exten => {r['e164']},1," + (f"Goto(ivr-{menue_id[r['ziel']]},s,1)" if r["ziel"] in menue_id
-                                          else f"Goto(conf-{raum_id[r['ziel']]},s,1)" if r["ziel"] in raum_id
-                                          else f"Goto(von-geraet,{r['ziel']},1)" if r["ziel"] in direkt
-                                          else f"Goto(von-geraet,{r['ziel']},klingeln)") for r in d.rufnummern]
+    for r in d.rufnummern:
+        ki, person = ki_ziel(r["ziel"])
+        if ki and not d.ki:         # KI-Empfang oder Modul aus: Rückfall (Klingeln, sonst Postfach)
+            out.append(f"exten => {r['e164']},1,Goto(ki-empfang,s,rueckfall)")
+        elif ki and person:
+            out += [f"exten => {r['e164']},1,Set(__KI_PERSON={person})", " same => n,Goto(ki-empfang,s,1)"]
+        elif ki:
+            out.append(f"exten => {r['e164']},1,Goto(ki-empfang,s,1)")
+        else:
+            out.append(f"exten => {r['e164']},1," + (f"Goto(ivr-{menue_id[r['ziel']]},s,1)" if r["ziel"] in menue_id
+                                                     else f"Goto(conf-{raum_id[r['ziel']]},s,1)" if r["ziel"] in raum_id
+                                                     else f"Goto(von-geraet,{r['ziel']},1)" if r["ziel"] in direkt
+                                                     else f"Goto(von-geraet,{r['ziel']},klingeln)"))
     if fax:     # herein: an diese Nummern weder Ansage noch Aufzeichnung, das zerstörte den Faxton
         out += ["", "; Rufnummern mit einer Faxnummer als Ziel", "[faxziel]",
                 *(f"exten => {r['e164']},1,Return()" for r in d.rufnummern if r["ziel"] in fax)]
+    if kinr := [r["e164"] for r in d.rufnummern if ki_ziel(r["ziel"])[0]]:
+        # herein: Gespräche mit dem Assistenten werden nie aufgezeichnet, auch nicht das Durchstellen danach
+        out += ["", "; Rufnummern mit dem KI-Empfang als Ziel", "[kiziel]", *(f"exten => {e},1,Return()" for e in kinr)]
     def satz(m: dict, art: str, ext: str) -> str | None:
         datei = menue.satz_datei("menue", m["id"], art, ext)
         return f"/etc/asterisk/cme/sounds/{datei}" if datei in m.get("satz_dateien", ()) else None

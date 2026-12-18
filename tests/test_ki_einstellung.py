@@ -174,6 +174,58 @@ def test_modul_aus_404():
         modul.aus = alt
 
 
+# ---------- Ziel „ki“ für Rufnummern ----------
+def rput(e164, **w):
+    r = c.put(f"/api/anlage/rufnummer/{e164}", json=w)
+    return r.status_code, r.get_json()
+
+
+def leitung() -> int:
+    d = an.daten()
+    if d.leitungen:
+        return d.leitungen[0]["id"]
+    r = c.put("/api/anlage/leitung/neu", json={"name": "Amt", "art": "trunk", "standort": 1, "host": "10.0.0.5"})
+    return r.get_json()["id"]
+
+
+def test_ki_ziel_pruefen():
+    l = leitung()
+    s, j = rput("+4961874191280", neu=True, leitung=l, ziel="ki")
+    check(s == 200, f"Ziel ki gespeichert {j}")
+    s, j = rput("+4961874191281", neu=True, leitung=l, ziel="ki:21")
+    check(s == 200, f"Ziel ki:21 gespeichert {j}")
+    s, j = rput("+4961874191282", neu=True, leitung=l, ziel="ki:99")
+    check(s == 400 and "Das Ziel" in j["error"], f"ki:99 abgelehnt {j}")
+    s, j = rput("+4961874191282", neu=True, leitung=l, ziel="ki:")
+    check(s == 400, "ki: ohne Anschluss abgelehnt")
+    alt = modul.aus
+    modul.aus = lambda db, agent=None: {"ki"}
+    try:
+        s, j = rput("+4961874191282", neu=True, leitung=l, ziel="ki")
+        check(s == 400 and "KI-Empfang" in j["error"] and "ausgeschaltet" in j["error"], f"Modul aus: {j}")
+    finally:
+        modul.aus = alt
+
+
+def test_wählplan_daten_ki():
+    put(an=True)
+    check(an.daten().ki is True, "Daten.ki: KI-Empfang an")
+    put(an=False)
+    check(an.daten().ki is False, "Daten.ki: aus")
+    put(an=True)
+    check(modul.fuer_waehlplan(an.daten(), {"ki"}).ki is False, "Modul aus: Daten.ki falsch (Rückfall)")
+    check(modul.nutzer("ki", an.daten()) == ["Rufnummer +4961874191280", "Rufnummer +4961874191281"],
+          f"nutzer: {modul.nutzer('ki', an.daten())}")
+
+
+def test_anschluss_loeschen_ki():
+    r = c.delete("/api/anlage/anschluss/22")
+    check(r.status_code == 400 and "KI-Empfang (Petra)" in r.get_json()["error"], f"Person: {r.get_json()}")
+    r = c.delete("/api/anlage/anschluss/21")
+    e = r.get_json()["error"]
+    check(r.status_code == 400 and "KI-Empfang (Thomas)" in e and "Rufnummer +4961874191281" in e, f"Person und Vorauswahl: {e}")
+
+
 if __name__ == "__main__":
     for n, f in list(globals().items()):
         if n.startswith("test_"):
