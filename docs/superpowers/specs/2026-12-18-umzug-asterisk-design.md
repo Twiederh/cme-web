@@ -52,6 +52,7 @@ Geräte: Gigaset N610 (Pool 1: 286 und 282), 8845 (Pool 4: 286, 990, 158, 190 �
   wird einmalig über die Oberfläche bzw. die API angelegt (Skript im Scratch, nicht im Repo).
 - Keine zweite Leitung je Cisco-Telefon.
 - Kein Webex Calling: Der Local Gateway der CME fällt mit dem Umzug weg (Entscheidung Thomas 18.12.).
+- Kein Dial-Peer zu 192.168.11.112:5080: entfällt (Entscheidung Thomas 18.12.).
 
 ## Anti-Ziele
 
@@ -71,5 +72,4 @@ Geräte: Gigaset N610 (Pool 1: 286 und 282), 8845 (Pool 4: 286, 990, 158, 190 �
 
 ## Offen (Thomas)
 
-- Was hängt an 192.168.11.112:5080?
 - Termin für Schritt 6 (Umschalten von `sip-gw.wiederhol.de`).
