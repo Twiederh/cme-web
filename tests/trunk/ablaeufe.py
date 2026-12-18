@@ -24,7 +24,7 @@ EASY = {"id": 1, "name": "easybell", "server": EASYBELL, "port": 5060, "transpor
         "absender": ["from", "pai"], "aktiv": True}
 GIGA = {"id": 2, "name": "giganetz", "server": GIGANETZ, "port": 5060, "transport": "udp", "anmeldung": True,
         "benutzer": "gnkonto", "kennwort": KENNWORT, "vorwahl": "6187", "nummern": ["+496187999100"],
-        "format": "nullnull", "gerufen": "fest", "absender": ["from", "ppi"], "aktiv": True}
+        "format": "nullnull", "gerufen": "fest", "absender": ["pai"], "aktiv": True}   # Kennung im From, Nummer in PAI
 
 
 class Fehler(Exception):
@@ -185,11 +185,11 @@ def tk4_abgehend():
     """Leitung nach dem Absender: easybell, giganetz (Digest), unbekannt → Standardleitung, ablehnen mit 110"""
     p = cme_telefon()
     try:
-        for ziel, absender, ppi, amt, nr, von in (
-                ("+491701234567", "+4930555100", True, EASYBELL, "+491701234567", "+4930555100"),
-                ("+491701234568", "+4930555205", True, EASYBELL, "+491701234568", "+4930555205"),
-                ("+491701234569", "+496187999100", False, GIGANETZ, "00491701234569", "6187999100"),
-                ("+491701234570", "+4989111222", True, EASYBELL, "+491701234570", "+4930555100")):
+        for ziel, absender, ppi, amt, nr, von, pai in (
+                ("+491701234567", "+4930555100", True, EASYBELL, "+491701234567", "+4930555100", "+4930555100"),
+                ("+491701234568", "+4930555205", True, EASYBELL, "+491701234568", "+4930555205", "+4930555205"),
+                ("+491701234569", "+496187999100", False, GIGANETZ, "00491701234569", "gnkonto", "00496187999100"),
+                ("+491701234570", "+4989111222", True, EASYBELL, "+491701234570", "+4930555100", "+4930555100")):
             vorher = db(amt, "amt")
             d = raus(p, ziel, absender, ppi)
             check(d.status == 200, f"{absender} → {ziel}: {d.status}")
@@ -197,7 +197,8 @@ def tk4_abgehend():
             check(d.remote_rtp and d.remote_rtp[0] == HOST, f"{ziel}: Medien an {d.remote_rtp}, nicht über rtpengine")
             w = warten(neu(amt, "amt", vorher), f"{ziel}: nicht beim Anbieter {amt}", 10)
             check(w[0] == nr, f"{ziel}: Anbieter sah Nummer {w[0]}")
-            check(w[1].endswith(von), f"{absender}: Anbieter sah Absender {w[1]}")
+            check(w[1] == von, f"{absender}: Anbieter sah im From {w[1]}")
+            check(f"sip:{pai}@" in w[2], f"{absender}: PAI beim Anbieter {w[2]}")
             check(TON in d.hears(), f"{ziel}: kein Echo")
             d.hangup()
         leitungen(ablehnen=True)
@@ -282,7 +283,7 @@ def zurueck() -> None:
 
 def _neu_laden(pruef, text: str) -> None:
     """Kamailio liest die Datei trunk alle 20 s neu: warten, bis die Änderung wirkt"""
-    warten(pruef, text, 45)
+    return warten(pruef, text, 45)
 
 
 @scenario
@@ -332,16 +333,17 @@ def tk11_rufnummer_unterdrueckt():
     """CME unterdrückt die Rufnummer (From anonymous, Privacy: id): From bleibt anonym, Nummer nur in PAI/PPI"""
     p = cme_telefon()
     try:
-        for amt, absender, kopf, nr in ((EASYBELL, "+4930555100", 2, "+4930555100"),
-                                       (GIGANETZ, "+496187999100", 3, "00496187999100")):
+        for amt, absender, von, nr in ((EASYBELL, "+4930555100", "anonymous", "+4930555100"),
+                                      (GIGANETZ, "+496187999100", "gnkonto", "00496187999100")):
             vorher = db(amt, "amt")
             d = p.call("+491701234591", extra=(f"P-Preferred-Identity: <sip:{absender}@{CME}>", "Privacy: id"),
                        von="anonymous")
             warten(lambda: d.state != "ringing", "keine Antwort", 15)
             check(d.status == 200, f"{absender}: {d.status}")
             w = warten(neu(amt, "amt", vorher), f"nicht beim Anbieter {amt}", 10)
-            check(w[1] == "anonymous", f"{absender}: From beim Anbieter {w[1]}")
-            check(nr in w[kopf], f"{absender}: Nummer nicht in der Kopfzeile ({w})")
+            # mit Kennung im From bleibt sie dort (der Anbieter erkennt das Konto daran), sonst anonym
+            check(w[1] == von, f"{absender}: From beim Anbieter {w[1]}")
+            check(f"sip:{nr}@" in w[2], f"{absender}: Nummer nicht in PAI ({w})")
             d.hangup()
     finally:
         p.close()
@@ -360,6 +362,37 @@ def tk12_weitere_adresse():
         w = warten(neu(CME, "cme", vorher), "kein Anruf bei der CME", 10)
         check(w[:2] == ["+4930555100", "+491701234567"], f"CME sah {w}")
     finally:
+        zurueck()
+
+
+@scenario
+def tk13_kennung_im_from():
+    """Leitung wie sipgate: Kennung im From, Nummer im Format 49… nur in PPI, auch bei unterdrückter Rufnummer"""
+    ruf("PUT", "/api/trunk", {"leitungen": [{**EASY, "benutzer": "1234567e0", "absender": ["ppi"],
+                                             "format": "ohneplus"}, GIGA], "standard": 1, "ablehnen": False})
+    p = cme_telefon()
+    try:
+        def mit_kennung():
+            vorher = db(EASYBELL, "amt")
+            d = raus(p, "+491701234592", "+4930555100")
+            if d.status != 200:
+                return None
+            d.hangup()
+            w = warten(neu(EASYBELL, "amt", vorher), "nicht beim Anbieter", 10)
+            return w if w[1] == "1234567e0" else None
+        w = _neu_laden(mit_kennung, "Kennung nicht im From")
+        check(w[0] == "491701234592", f"Ziel im Format 49…: {w[0]}")
+        check("sip:4930555100@" in w[3] and not w[2], f"Nummer nur in PPI: {w}")
+        vorher = db(EASYBELL, "amt")
+        d = p.call("+491701234593", extra=("P-Preferred-Identity: <sip:+4930555100@" + CME + ">", "Privacy: id"),
+                   von="anonymous")
+        warten(lambda: d.state != "ringing", "keine Antwort", 15)
+        check(d.status == 200, f"unterdrückt: {d.status}")
+        w = warten(neu(EASYBELL, "amt", vorher), "unterdrückt nicht beim Anbieter", 10)
+        check(w[1] == "1234567e0" and "sip:4930555100@" in w[3], f"unterdrückt: Anbieter sah {w}")
+        d.hangup()
+    finally:
+        p.close()
         zurueck()
 
 

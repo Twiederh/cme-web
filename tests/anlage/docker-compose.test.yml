@@ -35,6 +35,8 @@ services:
                                   # während der Ansage bricht sie hörbar früher ab (Ablauf M10)
       NOTRUF_TEST: "9110"         # Notrufziel für den Notbetrieb am Standort (Abläufe P7): nie echte 110/112 wählen
       LEITUNG_MEDIEN_IP: ${NETZ:-172.30.77}.10   # keine veröffentlichten Ports: Medien der Leitungen direkt an Asterisk
+      KI_RTP_HOST: ${NETZ:-172.30.77}.20  # web läuft im Netzwerkraum von netz: Ton des KI-Empfangs dorthin
+      KI_AGENT_URL: ws://${NETZ:-172.30.77}.34:9092   # Agent-Attrappe (Abläufe KE) statt des echten Agenten
       CONFWAIT_HOOK_URL: http://${HOST_IP}:8080/hooks/jitsi/confwait   # Warteraum (Ablauf J2): Asterisk erreicht cme-web unter HOST_IP
   anlage-asterisk:
     build: ./asterisk
@@ -178,6 +180,10 @@ services:
     image: ${PROJEKT:-anlagetest}-web
     container_name: !reset null
     depends_on: [anlage-web]
+  ki-agent:                     # KI-Empfang (Abläufe KE): Agent aus dem cme-web-Image, Adresse wie im Stack (.15)
+    image: ${PROJEKT:-anlagetest}-web
+    container_name: !reset null
+    depends_on: [anlage-web]
   cisco:                        # TFTP/HTTP für Cisco-Telefone (aus dem cme-web-Image), im Netzwerkraum der Anlage
     image: ${PROJEKT:-anlagetest}-web
     container_name: !reset null
@@ -196,6 +202,22 @@ services:
     networks:
       anlage:
         ipv4_address: ${NETZ:-172.30.77}.33
+  ki:                           # Attrappen für den KI-Empfang (Abläufe KE): Agent (WS 9092), Home Assistant (8123),
+    image: ${PROJEKT:-anlagetest}-web     # Steuerung (8097); cme-web-Image wegen websockets
+    container_name: !reset null
+    init: true
+    entrypoint: []
+    command: ["python3", "-u", "/anlage/ki/attrappe.py"]
+    healthcheck:
+      disable: true
+    environment:
+      HA_TOKEN: ha-test-token
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ./tests/anlage:/anlage:ro
+    networks:
+      anlage:
+        ipv4_address: ${NETZ:-172.30.77}.34
   fremd:                        # fremdes Gerät im selben Netz
     image: python:3.12-slim
     init: true
@@ -222,6 +244,7 @@ services:
       FREMD: ${NETZ:-172.30.77}.31
       GEGENSTELLE: ${NETZ:-172.30.77}.32
       JIGASI: ${NETZ:-172.30.77}.33
+      KI: ${NETZ:-172.30.77}.34
       SPRACHE: ${NETZ:-172.30.77}.12:9091
       AMT_KENNWORT: ${AMI_SECRET}
       STANDORT_NETZ: ${STANDORT_NETZ:-172.30.81}

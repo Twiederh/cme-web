@@ -206,6 +206,19 @@ Oben im Tab stehen Hinweise, solange etwas fehlt, zum Beispiel eine Notrufleitun
   (ICS-Link oder CalDAV) je eigener Nummer ein; der Administrator verbirgt Anschlüsse oder macht sie fest unsichtbar im Tab
   Benutzer. Mit CME zeigt sie nur frei und spricht. Heranholen (`**<Nummer>`) gibt es nur ohne CME. Einzelheiten und Grenzen:
   `docs/superpowers/specs/2026-12-17-besetztanzeige-bericht.md`.
+- **KI-Empfang** (18.12., noch nicht ausgerollt): Ein Assistent nimmt Anrufe an, fragt, wen der Anrufer sprechen will,
+  und stellt an die Tischtelefone, mit Ankündigung an die App der Person (annehmen mit Taste 1) oder ins Postfach.
+  Einrichten:
+  1. Im Stack muss `ARI_PASS` gesetzt sein (beliebiges langes Kennwort; die Installation erzeugt es mit `install.sh`,
+     nach einem Update ohne den Wert einmal `install.sh` erneut laufen lassen). Ohne `ARI_PASS` sagt die Anlage nur
+     „nicht erreichbar“ an und nimmt eine Nachricht auf.
+  2. Tab **KI-Empfang**: Modell (OpenAI Realtime oder Google Gemini Live) und dessen API-Schlüssel, Personen mit
+     Anschluss und Home-Assistant-Entität (`person.…`), Home-Assistant-Adresse und ein langlebiges Zugriffstoken
+     (Profil in Home Assistant → Sicherheit), Liste der Nummern, die direkt durchgestellt werden, Nachtzeiten.
+     „Prüfen“ zeigt, ob Agent und Home Assistant erreichbar sind.
+  3. Tab **Anlage**, Rufnummern: Ziel „KI-Empfang“ für die gewünschte Nummer.
+  Es wird nichts aufgezeichnet. Ton und Inhalt des Gesprächs gehen an OpenAI bzw. Google. Einzelheiten und Grenzen:
+  `docs/superpowers/specs/2026-12-18-ki-empfang-bericht.md`.
 
 ## Installation auf einem eigenen Server
 
@@ -620,6 +633,8 @@ Einrichtung:
    Anmeldename und Realm), Ortsvorwahl, Rufnummern (einzeln oder Blöcke wie `+4961879990X`), Nummernformat zum
    Anbieter (`+49…`, `49…`, `0049…`, national), woher die gerufene Nummer eingehend kommt (R-URI, To oder „nur
    Kontoname“, dann gilt die erste Rufnummer) und welche Kopfzeilen den Absender tragen (From, PAI, PPI).
+   Ohne „From“ steht im From die Kennung des Kontos (Feld Benutzer, auch ohne Anmeldung) und die Nummer nur in
+   PAI/PPI, so erwarten es sipgate (PPI) und Deutsche Giganetz.
    „Weitere Adressen“: IPv4-Adressen, von denen der Anbieter außer seinem Server anruft (sonst 403).
    Zwei aktive Leitungen mit demselben Server gehen nur, wenn sich beide anmelden.
    Global: Standardleitung und „Ohne passende Absendernummer ablehnen“ (gilt nie für 110/112). 110/112 gehen
@@ -628,9 +643,16 @@ Einrichtung:
    der öffentlichen Adresse); laufende Gespräche über Kamailio brechen dabei ab. Weitere Änderungen wirken ohne
    Neustart.
 3. Tab **Einrichtung**, Zeile „Trunk zu cme-web“: zeigt die Befehle für die CME (URI-Klasse, eingehender Dial-Peer,
-   abgehender Dial-Peer zu Kamailio mit den Eigenschaften des heutigen Dial-Peers zum Anbieter, aber mit
-   schlechterer preference) und führt sie erst auf Knopfdruck aus. Umschalten auf den neuen Weg = preferences
-   tauschen; der alte Dial-Peer bleibt als Rückweg.
+   abgehender Dial-Peer zu Kamailio) und führt sie erst auf Knopfdruck aus. Vorlage sind die Dial-Peers des
+   Anbieters, dessen Server eine aktive Leitung im Tab Leitungen hat (sonst der erste Anbieter-Dial-Peer):
+   abgehend Ziel (`destination-pattern` oder `destination e164-pattern-map`), corlist, Codec-Klasse,
+   DTMF, media-class und dessen preference + 1 (kein `max-conn`: über den Trunk laufen am Ende alle Anrufe
+   nach draußen); eingehend Codec-Klasse, DTMF, `voice-class sip profiles`
+   (Namen der Anrufer) und media-class. Nicht übernommen werden Tenant, sip-profiles und bind des abgehenden
+   Dial-Peers und die Übersetzung des Absenders (Kennung und Format setzt Kamailio), nur die der gerufenen Nummer
+   (Amtsholung). Beide bekommen `asserted-id ppi` (abgehend) bzw. keine Übersetzung (eingehend, Kamailio liefert
+   E.164) und `no supplementary-service sip refer`/`moved-temporarily`. Umschalten auf den neuen Weg =
+   preferences tauschen; der alte Dial-Peer bleibt als Rückweg.
 4. Die Leitung beim Anbieter an genau einer Stelle anmelden: Ist dasselbe Konto noch an der CME (oder an einer
    anderen Anlage) angemeldet, landen Anrufe dort.
 

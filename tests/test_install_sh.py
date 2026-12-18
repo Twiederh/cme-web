@@ -222,10 +222,10 @@ for k, v in (("IMAGE_TAG", SHA1), ("HOST_IP", "192.168.1.5"), ("NETZ", "172.30.3
              ("WEB_PORT", "8080"), ("COMPOSE_PROFILES", ""), ("IMAGE_PREFIX", "ghcr.io/twiederh"),
              ("CME_ZIEL", str(ziel))):
     check(werte.get(k) == v, f"schreibe_env: {k}={v!r} ({werte.get(k)!r})")
-geheim = {k: werte.get(k, "") for k in ("AMI_SECRET", "CME_SECRET_KEY", "AGENT_TOKEN")}
+geheim = {k: werte.get(k, "") for k in ("AMI_SECRET", "CME_SECRET_KEY", "AGENT_TOKEN", "ARI_PASS")}
 for k, v in geheim.items():
     check(re.fullmatch(r"[0-9a-f]{64}", v) is not None, f"schreibe_env: {k} 64 Hex-Zeichen")
-check(len(set(geheim.values())) == 3, "schreibe_env: Geheimnisse verschieden")
+check(len(set(geheim.values())) == 4, "schreibe_env: Geheimnisse verschieden")
 check("CME_WEB_PASS" not in werte, "schreibe_env: kein CME_WEB_PASS (Einmal-Passwort-Anmeldung)")
 check("TRAEFIK_IMAGE" not in werte, "schreibe_env: ohne TRAEFIK_IMAGE kein Eintrag (Compose nimmt das feste Tag)")
 # Compose verlangt diese Werte (${…:?}); alle da

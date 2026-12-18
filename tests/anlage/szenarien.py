@@ -5539,6 +5539,340 @@ def t5_trace_gleiche_ip(lab):
         trace_aus()
 
 
+# ---------- KI-Empfang (Abläufe KE): Agent und Home Assistant sind Attrappen (ki/attrappe.py) ----------
+
+KI = os.environ.get("KI", "")             # Attrappe: Agent WS 9092, Home Assistant 8123, Steuerung 8097
+KI_TON = 0x5B                             # μ-law, den die Attrappe als Agent schickt
+FREMDE_NR = "+491709999999"               # Anrufer vom Amt, der nicht in der Liste steht
+APP = ";cme-srtp=1"                       # LABa und LABb melden sich als App (sonst gelten sie als Tischtelefone)
+
+
+def ki(methode: str, pfad: str, daten=None):
+    roh = None if daten is None else json.dumps(daten).encode()
+    if methode == "POST" and roh is None:
+        roh = b""
+    r = urllib.request.Request(f"http://{KI}:8097{pfad}", method=methode, data=roh,
+                               headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(r, timeout=10) as a:
+        return json.loads(a.read())
+
+
+def ulaw_lin(u: int) -> int:
+    u = ~u & 0xFF
+    x = (((u & 0x0F) << 3) + 0x84) << ((u >> 4) & 7)
+    return -(x - 0x84) if u & 0x80 else x - 0x84
+
+
+def alaw_lin(a: int) -> int:
+    a ^= 0x55
+    e, m = (a >> 4) & 7, a & 0x0F
+    x = (m << 4) + 8 if e == 0 else ((m << 4) + 0x108) << (e - 1)
+    return x if a & 0x80 else -x
+
+
+def nahe(x: int, y: int) -> bool:
+    """zwei Pegel nach G.711-Umrechnung (μ-law ↔ A-law, Rundung in Asterisk): höchstens 7 % auseinander"""
+    return (x >= 0) == (y >= 0) and abs(x - y) <= max(abs(x), abs(y)) * 0.07 + 16
+
+
+def hoert_agent(d, text: str = "") -> None:
+    """Das Gerät hört den Ton der Attrappe (μ-law → A-law in Asterisk) und nur den"""
+    got = d.hears()
+    check(len(got) == 1 and nahe(alaw_lin(next(iter(got))), ulaw_lin(KI_TON)),
+          f"{text}{d.phone.device} hört {sorted(got)} statt des Agenten")
+
+
+def agent_hoert(lin: int, text: str = "") -> None:
+    ende, got = time.time() + 3, []
+    while time.time() < ende and not got:
+        time.sleep(0.5)
+        got = ki("GET", "/hoeren")
+    check(len(got) == 1 and nahe(ulaw_lin(got[0]), lin), f"{text}der Agent hört {got}")
+
+
+def ki_stand() -> dict:
+    return ki("GET", "/stand")
+
+
+def ki_sitzung(sekunden: float = 10) -> dict:
+    warten(lambda: ki_stand()["sitzungen"], "keine Sitzung beim Agenten", sekunden)
+    return ki_stand()["sitzungen"][-1]
+
+
+def ki_ergebnis(nr: int, sekunden: float = 30) -> dict:
+    """Ergebnis des nr-ten Werkzeugaufrufs (ab 1) der letzten Sitzung"""
+    def da():
+        s = ki_stand()["sitzungen"]
+        e = s[-1]["ergebnisse"] if s else []
+        return len(e) >= nr and e[nr - 1]["ergebnis"]
+    warten(da, f"kein Ergebnis für Werkzeug {nr}: {ki_stand()['sitzungen'][-1:]}", sekunden)
+    return ki_stand()["sitzungen"][-1]["ergebnisse"][nr - 1]["ergebnis"]
+
+
+def ki_einrichten(**w) -> None:
+    e = {"an": True, "modell": "openai", "schluessel_openai": "sk-test-anlage", "ha_url": f"http://{KI}:8123",
+         "ha_token": "ha-test-token", "rueckfall_person": "Thomas", "gleichzeitig": 2,
+         "personen": [{"name": "Thomas", "anschluss": "21", "entitaet": "person.thomas", "ankuendigen": True},
+                      {"name": "Petra", "anschluss": "22", "entitaet": "person.petra", "ankuendigen": False}],
+         "liste": [{"nummer": "+491701234567", "name": "Mutti", "person": "Thomas", "ziel": "zu_hause", "nachts": False}],
+         "nacht": {"an": False, "werktag": ["22:00", "07:00"], "wochenende": ["23:00", "08:00"]}, **w}
+    r = ruf("PUT", "/api/ki", e)
+    check(r.get("ok"), f"KI-Empfang nicht gespeichert: {r}")
+
+
+def kilauf(f):
+    """Abläufe KE: Leitungen wie in A, NR1 → KI-Empfang, Postfach 21 leer, Attrappe frisch; danach NR1 wieder auf 21"""
+    def lauf(lab):
+        leitungen_anlegen()
+        leeren("21")
+        postfach("21")
+        ki("POST", "/lebt")
+        ki("POST", "/reset")
+        ki("POST", "/ha", {"person.thomas": "home", "person.petra": "home"})
+        ki_einrichten()
+        ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "ki"})
+        try:
+            return f(lab)
+        finally:
+            ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "21"})
+            ki_einrichten(an=False)
+            ki("POST", "/lebt")
+            postfach("21", eingeschaltet=False)
+            leeren("21")
+    lauf.__name__ = f.__name__
+    return scenario(lauf)
+
+
+def ki_anrufen(p: Phone, text: str = ""):
+    """p wählt NR1 (eigene Rufnummer von innen → KI-Empfang): angenommen, sobald der Agent bereit ist"""
+    d = p.call(NR1)
+    check(d.wait_state("up", 10), f"{text}KI-Empfang nimmt nicht an ({d.state}, Status {d.status})")
+    return d
+
+
+def zu_hause_verbinden(lab):
+    """LABc ruft den KI-Empfang, Agent: verfuegbar und zu_hause Thomas → nur das Tischtelefon klingelt, nimmt an"""
+    a, b, c, g = lab.phone("LABa", app=APP), lab.phone("LABb", app=APP), lab.phone("LABc"), lab.phone("LABgig")
+    ki("POST", "/skript", [{"name": "verfuegbar", "args": {"person": "thomas"}, "warten": 3},
+                           {"name": "zu_hause", "args": {"person": "Thomas"}, "warten": 0.5}])
+    dc = ki_anrufen(c)
+    hoert_agent(dc, "vor dem Durchstellen: ")
+    agent_hoert(alaw_lin(c.tone), "vor dem Durchstellen: ")
+    check(ki_ergebnis(1) == {"ok": True, "verfuegbar": True}, f"verfuegbar: {ki_ergebnis(1)}")
+    dg = g.wait_incoming(10)
+    check(dg, "das Tischtelefon klingelt nicht")
+    niemand_klingelt(a, b, sekunden=1)
+    dg.answer()
+    check(ki_ergebnis(2) == {"ok": True, "verbunden": True}, f"zu_hause: {ki_ergebnis(2)}")
+    hoeren_sich(dc, dg, "durchgestellt: ")
+    return dc, dg
+
+
+@kilauf
+def ke1_liste(lab):
+    """Anrufer aus der Liste (Mutti → Thomas zu Hause): nur das Tischtelefon von 21 klingelt, kein Agent"""
+    a, b, g = lab.phone("LABa", app=APP), lab.phone("LABb", app=APP), lab.phone("LABgig")
+    amt_ruft(von="+491701234567")
+    dg = g.wait_incoming(15)
+    check(dg, "das Tischtelefon klingelt nicht")
+    niemand_klingelt(a, b, sekunden=1)
+    dg.answer()
+    echo(dg, "Liste: ")
+    check(ki_stand()["verbindungen"] == 0, f"der Agent wurde gefragt: {ki_stand()}")
+    dg.hangup()
+    warten(lambda: amt_gespraeche() == 0, "das Amt hat das Gespräch noch", 5)
+
+
+@kilauf
+def ke2_nacht(lab):
+    """Nachts (Fenster um jetzt): Sitzung im Modus nacht, Agent nimmt nachricht Thomas → Postfach 21"""
+    import datetime
+    import zoneinfo
+    jetzt = datetime.datetime.now(zoneinfo.ZoneInfo("Europe/Berlin"))
+    fenster = [(jetzt - datetime.timedelta(hours=1)).strftime("%H:%M"), (jetzt + datetime.timedelta(hours=1)).strftime("%H:%M")]
+    ki_einrichten(nacht={"an": True, "werktag": fenster, "wochenende": fenster})
+    ki("POST", "/skript", [{"name": "zu_hause", "args": {"person": "Thomas"}, "warten": 1},
+                           {"name": "nachricht", "args": {"person": "Thomas"}, "warten": 0.5}])
+    c = lab.phone("LABc")
+    dc = ki_anrufen(c)
+    s = ki_sitzung()
+    check(s["parameter"].get("modus") == "nacht", f"Modus {s['parameter']}")
+    check(ki_ergebnis(1) == {"ok": False, "grund": "nacht"}, f"zu_hause nachts: {ki_ergebnis(1)}")
+    check(ki_ergebnis(2) == {"ok": True}, f"nachricht: {ki_ergebnis(2)}")
+    aufsprechen(dc)
+    stand_wird("21", (1, 0))
+
+
+@kilauf
+def ke3_zu_hause(lab):
+    """verfuegbar, zu_hause: nur das Tischtelefon klingelt, Ton beidseitig; ein normaler Anruf an 21 erreicht die App"""
+    a, b, d = lab.phone("LABa", app=APP), lab.phone("LABb", app=APP), lab.phone("LABd")
+    dc, dg = zu_hause_verbinden(lab)
+    dd = d.call("21")
+    da = a.wait_incoming(10)
+    check(da, "ein normaler Anruf an 21 erreicht die App nicht")
+    dd.hangup()
+    check(da.wait_state("ended"), "LABa klingelt weiter")
+    db = b.wait_incoming(1)
+    if db:
+        db.wait_state("ended")
+    dc.hangup()
+    check(dg.wait_state("ended"), "das Tischtelefon spricht weiter")
+    s = ki_stand()["sitzungen"][-1]
+    check(s["konfig"].get("schluessel") is True and s["parameter"].get("modus") == "normal", f"Sitzung {s}")
+
+
+def handy_rufen(lab, taste: bool):
+    """Thomas nicht zu Hause: verfuegbar (nein), handy mit Ankündigung → nur die Apps klingeln"""
+    a, b, c, g = lab.phone("LABa", app=APP), lab.phone("LABb", app=APP), lab.phone("LABc"), lab.phone("LABgig")
+    ki("POST", "/ha", {"person.thomas": "not_home"})
+    schritte = [{"name": "verfuegbar", "args": {"person": "Thomas"}, "warten": 1},
+                {"name": "handy", "args": {"person": "Thomas", "ansage": "Frau Test wegen der Rechnung"}, "warten": 0.5}]
+    if not taste:
+        schritte.append({"name": "nachricht", "args": {"person": "Thomas"}, "warten": 0.5})
+    ki("POST", "/skript", schritte)
+    dc = ki_anrufen(c)
+    check(ki_ergebnis(1) == {"ok": True, "verfuegbar": False}, f"verfuegbar: {ki_ergebnis(1)}")
+    da = a.wait_incoming(15)
+    check(da, "die App klingelt nicht")
+    da.answer()
+    db = b.wait_incoming(2)
+    if db:
+        check(db.wait_state("ended"), "LABb klingelt weiter")
+    niemand_klingelt(g)
+    return dc, da
+
+
+@kilauf
+def ke4_handy_taste(lab):
+    """Handy mit Ankündigung, Taste 1: verbunden, Ton beidseitig, Tischtelefon klingelte nie"""
+    dc, da = handy_rufen(lab, taste=True)
+    time.sleep(1)
+    da.dtmf("1")
+    check(ki_ergebnis(2, 20) == {"ok": True, "verbunden": True}, f"handy: {ki_ergebnis(2)}")
+    hoeren_sich(dc, da, "angekündigt verbunden: ")
+    niemand_klingelt(lab.phone("LABgig"))
+    dc.hangup()
+    check(da.wait_state("ended"), "die App spricht weiter")
+
+
+@kilauf
+def ke5_handy_ohne_taste(lab):
+    """Handy, keine Taste: nach 10 s abgelehnt (App legt auf), Agent nimmt nachricht → Postfach 21"""
+    dc, da = handy_rufen(lab, taste=False)
+    check(da.wait_state("ended", 30), f"die App spricht nach der Ankündigung weiter ({da.state})")
+    check(ki_ergebnis(2, 10) == {"ok": False, "grund": "abgelehnt"}, f"handy: {ki_ergebnis(2)}")
+    hoert_agent(dc, "zurück beim Agenten: ")
+    check(ki_ergebnis(3) == {"ok": True}, f"nachricht: {ki_ergebnis(3)}")
+    aufsprechen(dc)
+    stand_wird("21", (1, 0))
+
+
+@kilauf
+def ke6_agent_tot(lab):
+    """Agent nimmt keine Verbindung an: Rückfall-Ansage und Postfach der Rückfall-Person (21), binnen 5 s"""
+    ki("POST", "/tot")
+    c = lab.phone("LABc")
+    t = time.time()
+    dc = c.call(NR1)
+    check(dc.wait_state("up", 5), f"Rückfall nicht binnen 5 s ({dc.state}, Status {dc.status})")
+    warten(dc.packets_recent, "keine Ansage zu hören", 5 - (time.time() - t) + 1)
+    aufsprechen(dc)
+    stand_wird("21", (1, 0))
+    check(ki_stand()["verbindungen"] == 0, f"Verbindung zum toten Agenten: {ki_stand()}")
+
+
+@kilauf
+def ke7_keine_aufnahme(lab):
+    """Aufgezeichnete Leitung mit Ansage: zum KI-Empfang und durchgestellt weder Ansage noch Aufnahme"""
+    g = lab.phone("LABgig")
+    ruf("POST", "/api/recording/notice/tts", {"text": "Dieses Gespräch wird aufgezeichnet.", "voice": "de_DE-thorsten-medium"})
+    aufzeichnung(notice=True)
+    try:
+        ki("POST", "/skript", [{"name": "zu_hause", "args": {"person": "Thomas"}, "warten": 3}])
+        vorher = aufnahmen()
+        amt_ruft(von=FREMDE_NR)
+        warten(menue_kanal, "der Anruf kommt nicht in der Anlage an", 15)
+        ansage, dg = False, None
+        ende = time.time() + 20
+        while time.time() < ende and dg is None:
+            ansage |= ansage_spielt()
+            check(laufende() == [], f"wird aufgezeichnet: {laufende()}")
+            dg = g.wait_incoming(0.3)
+        check(dg, "das Tischtelefon klingelt nicht")
+        dg.answer()
+        for _ in range(10):
+            ansage |= ansage_spielt()
+            check(laufende() == [], f"durchgestellt wird aufgezeichnet: {laufende()}")
+            time.sleep(0.3)
+        check(not ansage, "die Ansage „wird aufgezeichnet“ lief")
+        echo(dg, "durchgestellt: ")
+        dg.hangup()
+        warten(lambda: amt_gespraeche() == 0, "das Amt hat das Gespräch noch", 5)
+        keine_aufnahme(vorher)
+    finally:
+        ruf("DELETE", "/api/recording/notice")
+        aufzeichnung(enabled=False, leitungen=[])
+
+
+@kilauf
+def ke8_regeln(lab):
+    """Thomas im Termin: zu_hause ohne verfuegbar → nicht_verfuegbar, handy für Klaus → unbekannte_person; nichts
+    klingelt, nichts geht zum Amt"""
+    a, b, g = lab.phone("LABa", app=APP), lab.phone("LABb", app=APP), lab.phone("LABgig")
+    jetzt = time.time()
+
+    def f(t):
+        return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(t))
+    ics = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//\r\nBEGIN:VEVENT\r\nUID:ke8@test\r\n"
+           f"DTSTAMP:{f(jetzt)}\r\nDTSTART:{f(jetzt - 60)}\r\nDTEND:{f(jetzt + 1800)}\r\nSUMMARY:Termin\r\n"
+           "END:VEVENT\r\nEND:VCALENDAR\r\n")
+    server, url = kalender_server(ics)
+    q = None
+    try:
+        q = ruf("POST", "/api/praesenz/mein/21/quellen", {"art": "ics", "url": url})["quelle"]
+        check(q["status"] == "ok", f"Kalender nicht abgerufen: {q}")
+        pz_ist("21", "termin", ext="22")
+        ki("POST", "/skript", [{"name": "zu_hause", "args": {"person": "Thomas"}, "warten": 1},
+                               {"name": "handy", "args": {"person": "Klaus"}, "warten": 0.5}])
+        vorher = len(gesehen())
+        amt_ruft(von=FREMDE_NR)
+        check(ki_ergebnis(1, 20) == {"ok": False, "grund": "nicht_verfuegbar"}, f"zu_hause: {ki_ergebnis(1)}")
+        check(ki_ergebnis(2) == {"ok": False, "grund": "unbekannte_person"}, f"handy: {ki_ergebnis(2)}")
+        niemand_klingelt(a, b, g, sekunden=2)
+        check(len(gesehen()) == vorher, f"beim Amt angekommen: {gesehen()}")
+        amt_legt_auf()
+    finally:
+        try:
+            if q:
+                ruf("DELETE", f"/api/praesenz/mein/21/quellen/{q['id']}")
+        finally:
+            server.shutdown()
+    pz_ist("21", "frei", ext="22")
+
+
+@kilauf
+def ke9_nur_gefaelscht(lab):
+    """Gerät schickt X-CME-Nur: telefone selbst mit: Kamailio entfernt es, die App von 21 klingelt trotzdem"""
+    a, c = lab.phone("LABa", app=APP), lab.phone("LABc")
+    dc = c.call("21", extra=("X-CME-Nur: telefone",))
+    da = a.wait_incoming(10)
+    check(da, "die App klingelt nicht")
+    check(not da.invite.header("x-cme-nur"), f"X-CME-Nur kam am Gerät an: {da.invite.header('x-cme-nur')}")
+    dc.hangup()
+    check(da.wait_state("ended"), "LABa klingelt weiter")
+
+
+@kilauf
+def ke10_halten_holen(lab):
+    """Durchgestelltes Gespräch am Tischtelefon halten, die App holt es mit *8"""
+    a = lab.phone("LABa", app=APP)
+    dc, dg = zu_hause_verbinden(lab)
+    halten(dg)
+    uebernommen(a.call("*8"), dg, dc)
+    dc.hangup()
+
+
 def main(args: list[str]) -> int:
     global KEY
     KEY, geraete = einrichten()

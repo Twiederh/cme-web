@@ -619,7 +619,9 @@ check(any(z.startswith(" same => n(recht),Gosub(abgehend,${ANLAGE_NR},1)") for z
 check(festz("aufzeichnen")[0] == 'exten => s,1,GotoIf($["${KEINE_AUFNAHME}" = "1"]?nein)', "aufzeichnen: Fax nie")
 he = festz("herein")
 i = next(i for i, z in enumerate(he) if "Gosub(aufzeichnen" in z)
-check("faxziel" in he[i - 1] and "__KEINE_AUFNAHME=1" in he[i - 1], "herein: an eine Faxnummer keine Ansage und keine Aufnahme")
+check("faxziel" in he[i - 2] and "__KEINE_AUFNAHME=1" in he[i - 2], "herein: an eine Faxnummer keine Ansage und keine Aufnahme")
+check(he[i - 1] == " same => n,ExecIf(${DIALPLAN_EXISTS(kiziel,${NUMMER},1)}?Set(__KEINE_AUFNAHME=1))",
+      "herein: KI-Empfang ohne Ansage und Aufnahme")
 fs = festz("fax-senden")
 check(any("SendFAX" in z for z in fs) and any(z.startswith("exten => failed,") for z in fs), "fax-senden wie cme-faxout")
 mods = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../asterisk/etc-anlage/modules.conf")).read()
@@ -670,4 +672,81 @@ def test_von_jitsi_nur_anschluesse():
     an_ = festz("anrufer")
     check(an_[1] == ' same => n,GotoIf($["${JITSI}" != ""]?extern)', f"anrufer: Jigasi ohne Rechte eines Anschlusses: {an_}")
 test_von_jitsi_nur_anschluesse()
+# --- KI-Empfang (Ziel „ki“) ---
+def ki_daten(ziel="ki", ki=True):
+    d = Daten(standorte=[{"id": 1, "name": "Zentrale", "vorwahl": "6187", "notruf_leitung": None}],
+              anschluesse=[{"nummer": "21", "name": "Thomas", "standort": 1, "abgehend": "+4961871111"},
+                           {"nummer": "22", "name": "Petra", "standort": 1, "abgehend": None}],
+              gruppen=[{"nummer": "30", "name": "Alle", "mitglieder": ["21", "22"], "sekunden": 25}],
+              rufnummern=[{"e164": "+4961871111", "leitung": 1, "ziel": "21"}, {"e164": "+4961872222", "leitung": 1, "ziel": "30"}],
+              leitungen=[dict(id=1, standort=1, format="e164", gerufen="to", ausland=0, minuten=120, gleichzeitig=2)],
+              faxe=[{"nummer": "8100", "name": "F", "mail": "", "abgehend": None}], ki=ki)
+    if ziel:
+        d.rufnummern.append({"e164": "+4961874191280", "leitung": 1, "ziel": ziel})
+    return d
+
+
+def test_ohne_ki_gleich():
+    vorher = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "daten", "waehlplan-ohne-ki.conf")).read()
+    check(extensions(ki_daten(ziel=None, ki=False)) == vorher, "ohne KI-Ziel: Wählplan Zeichen für Zeichen wie vorher")
+    check(extensions(ki_daten(ziel=None, ki=True)) == vorher, "KI an, aber keine Rufnummer: unverändert")
+
+
+def test_ki_ziel():
+    k = kontexte(extensions(ki_daten()))
+    check("exten => +4961874191280,1,Goto(ki-empfang,s,1)" in k["eigene"], f"Rufnummer → ki-empfang: {k['eigene']}")
+    check(k["kiziel"] == ["exten => +4961874191280,1,Return()"], f"[kiziel]: {k['kiziel']}")
+    check("exten => +4961871111,1,Goto(von-geraet,21,klingeln)" in k["eigene"], "andere Rufnummern unverändert")
+
+
+def test_ki_vorauswahl():
+    e = kontexte(extensions(ki_daten("ki:21")))["eigene"]
+    i = e.index("exten => +4961874191280,1,Set(__KI_PERSON=21)")
+    check(e[i + 1] == " same => n,Goto(ki-empfang,s,1)", f"Vorauswahl: {e[i:i + 2]}")
+
+
+def test_ki_aus_rueckfall():
+    for ziel in ("ki", "ki:21"):
+        k = kontexte(extensions(ki_daten(ziel, ki=False)))
+        check("exten => +4961874191280,1,Goto(ki-empfang,s,rueckfall)" in k["eigene"], f"aus: {ziel} → rueckfall")
+        check(k["kiziel"] == ["exten => +4961874191280,1,Return()"], "aus: trotzdem keine Aufnahme")
+
+
+def test_ki_rueckfall_person():
+    import dataclasses
+    d = dataclasses.replace(ki_daten("ki:22"), ki_rueckfall="21")
+    e = kontexte(extensions(d))["eigene"]
+    i = e.index("exten => +4961874191280,1,Set(KI_RUECKFALL=21)")
+    check(e[i + 1:i + 3] == [" same => n,Set(__KI_PERSON=22)", " same => n,Goto(ki-empfang,s,1)"], f"Rückfall-Person: {e[i:i + 3]}")
+    d = dataclasses.replace(d, ki=False)
+    e = kontexte(extensions(d))["eigene"]
+    i = e.index("exten => +4961874191280,1,Set(KI_RUECKFALL=21)")
+    check(e[i + 1] == " same => n,Goto(ki-empfang,s,rueckfall)", f"aus: Postfach der Rückfall-Person {e[i:i + 2]}")
+
+
+def test_ki_feste_kontexte():
+    ke = festz("ki-empfang")
+    check(ke[2] == " same => n,Stasis(ki-empfang)", f"Stasis {ke[:3]}")
+    for marke in ("rueckfall", "postfach", "weiter", "ende"):
+        check(any(f"(n({marke})" in z or f",n({marke})," in z or f" n({marke})," in z for z in ke), f"Marke {marke}")
+    dial = next(z for z in ke if "Dial(" in z)
+    # nur Anschlüsse einer Person, nie nach draußen: genau ein Gerätekanal über Kamailio
+    check("Dial(PJSIP/${KI_NR}@kamailio,30," in dial and "b(ki-geraet^s^1(${KI_NUR}))" in dial, dial)
+    check(any("VoiceMail(${POSTFACH}@default,u)" in z for z in ke), "Postfach")
+    check(not any("raus" in z or "Goto(von-geraet" in z for z in ke), "kein Weg nach draußen")
+    kg = festz("ki-geraet")
+    check(kg[0] == "exten => s,1,Set(PJSIP_HEADER(add,X-CME-Nur)=${ARG1})" and "Gosub(zum-geraet,s,1())" in kg[1], f"ki-geraet {kg}")
+    ka = festz("ki-ansage")
+    # keine Spracherkennung im Dial-Gosub (Asterisk 20.6: Anrufer bliebe im Autoservice), nur Taste 1
+    check(not any("Speech" in z for z in ka) and any("Read(TASTE,${KI_ANSAGE},1,,1,10)" in z for z in ka)
+          and any('"${TASTE}" != "1"' in z and "GOSUB_RESULT=BUSY" in z for z in ka), f"ki-ansage {ka}")
+    check(any('Set(GOSUB_RESULT=BUSY)' in z and '"${TASTE}" != "1"' in z for z in ka), "abgelehnt → BUSY")
+
+
+test_ki_feste_kontexte()
+test_ohne_ki_gleich()
+test_ki_rueckfall_person()
+test_ki_ziel()
+test_ki_vorauswahl()
+test_ki_aus_rueckfall()
 print("ok")

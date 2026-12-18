@@ -207,7 +207,8 @@ def callbacks(src: Path, dbdir: Path, now=None) -> int:
 
 TRUNK_ZEILE = [re.compile(x) for x in (
     r"(L[0-9]{1,3}) ([a-z0-9.-]{1,253} [0-9]{1,5} (?:udp|tcp) (?:plus|ohneplus|nullnull|national) [0-9]{2,5} "
-    r"(?:ruri|to|fest) (?:from|pai|ppi)(?:,(?:from|pai|ppi)){0,2} (?:\+[0-9]{5,17}|-) \+[0-9]{5,17})",
+    r"(?:ruri|to|fest) (?:from|pai|ppi)(?:,(?:from|pai|ppi)){0,2} (?:\+[0-9]{5,17}|-) \+[0-9]{5,17}"
+    r"(?: (?:[A-Za-z0-9._+-]{1,64}|-))?)",
     r"([NB]\+[0-9]{3,17}) ([0-9]{1,3})",
     r"(A[0-9]{1,3}(?:\.[0-9]{1,3}){3}) ([0-9]{1,3})",
     r"(K[A-Za-z0-9._+-]{1,64}) ([0-9]{1,3})",

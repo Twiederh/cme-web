@@ -306,12 +306,16 @@ async function api(path, opts = {}) {
       <div class="row"><div><label>Klingelt bei</label><select name="ziel">${[["Anschlüsse", D.anschluesse], ["Gruppen", D.gruppen],
           ["Ansagemenüs", D.menues.map(m => ({ nummer: m.number, name: m.name }))],
           ["Konferenzräume", D.konferenzen.map(k => ({ nummer: k.number, name: k.name }))], ["Faxnummern", D.faxe],
-          ["Jitsi-Räume", D.jitsi.map(j => ({ nummer: j.number, name: j.name || j.room }))]].filter(([, l]) => l.length).map(([t, l]) =>
-          `<optgroup label="${t}">${wahl(l.map(z => [z.nummer, `${z.nummer} ${z.name}`]), r && r.ziel)}</optgroup>`).join("")}</select></div>
+          ["Jitsi-Räume", D.jitsi.map(j => ({ nummer: j.number, name: j.name || j.room }))],
+          ["KI-Empfang", D.module.ki === false ? [] : [{ nummer: "ki", name: "" }, ...D.ki_personen.map(p => ({ nummer: "ki:" + p.anschluss, name: p.name }))]]].filter(([, l]) => l.length).map(([t, l]) =>
+          `<optgroup label="${t}">${wahl(l.map(z => [z.nummer, kiName(z.nummer) || `${z.nummer} ${z.name}`]), r && r.ziel)}</optgroup>`).join("")}</select></div>
         <div><label>Kurznummer (intern)</label><input name="kurz" class="mono" maxlength="4" placeholder="${esc(D.kurz_muster || "XXX")}"
           value="${esc(r ? r.kurz || "" : D.kurz_muster || "")}"><div class="hint">Muster wie XXX oder 1XX, oder eine Zahl; leer = keine.
           Intern gewählt klingelt sie wie die Rufnummer.</div></div></div>
       <div class="actions"><button class="primary" type="submit">${r ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
+  // Ziel „ki“ (Assistent fragt nach der Person) oder „ki:<Anschluss>“ (Person vorgewählt)
+  const kiName = (z) => z === "ki" ? "KI-Empfang" : z && z.startsWith("ki:")
+    ? `KI-Empfang (${(D.ki_personen.find(p => "ki:" + p.anschluss === z) || { name: "Anschluss " + z.slice(3) }).name})` : "";
   const e164 = (t) => {
     const n = t.replace(/[\s/().-]/g, "");
     return n.startsWith("+") ? n : n.startsWith("00") ? "+" + n.slice(2) : n.startsWith("0") ? "+49" + n.slice(1) : n;
@@ -373,11 +377,11 @@ async function api(path, opts = {}) {
       ${kurzKarte()}
       <table><thead><tr><th>Rufnummer</th><th>Kurznummer</th><th>Leitung</th><th>Klingelt bei</th><th></th></tr></thead><tbody>
       ${D.rufnummern.map(r => `<tr><td class="mono">${esc(r.e164)}</td><td class="mono">${esc(r.kurz || "")}</td><td>${esc(leitungName(r.leitung))}</td>
-        <td><span class="mono">${esc(r.ziel)}</span> ${esc(name[r.ziel] || (D.gruppen.find(g => g.nummer === r.ziel) || {}).name
+        <td>${kiName(r.ziel) ? esc(kiName(r.ziel)) : `<span class="mono">${esc(r.ziel)}</span> ${esc(name[r.ziel] || (D.gruppen.find(g => g.nummer === r.ziel) || {}).name
           || ((D.menues.find(m => m.number === r.ziel) || {}).name || "") && `Menü ${D.menues.find(m => m.number === r.ziel).name}`
           || ((D.konferenzen.find(k => k.number === r.ziel) || {}).name || "") && `Konferenz ${D.konferenzen.find(k => k.number === r.ziel).name}`
           || (D.faxe.some(x => x.nummer === r.ziel) && `Fax ${D.faxe.find(x => x.nummer === r.ziel).name}`)
-          || (D.jitsi.some(j => j.number === r.ziel) && `Jitsi ${D.jitsi.find(j => j.number === r.ziel).room}`))}</td>
+          || (D.jitsi.some(j => j.number === r.ziel) && `Jitsi ${D.jitsi.find(j => j.number === r.ziel).room}`))}`}</td>
         <td>${knoepfe("rufnummer", r.e164)}</td></tr>
         ${offen === `rufnummer/${r.e164}` ? `<tr><td colspan="5">${formRufnummer(r)}</td></tr>` : ""}`).join("")
         || `<tr><td colspan="5" class="empty">Noch keine Rufnummer.</td></tr>`}</tbody></table>
