@@ -16,7 +16,7 @@ APP = "ki-empfang"
 KONTEXT = "ki-empfang"
 SOUNDS = "/etc/asterisk/cme/sounds"
 ANSAGE_MAX = 200
-ANSAGE_TEXT = "Anruf von {ansage}. Annehmen mit 1 oder ja."
+ANSAGE_TEXT = "Anruf von {ansage}. Annehmen mit der Taste 1."
 GRUENDE = {"BUSY": "abgelehnt"}             # sonst nicht_angenommen (NOANSWER, CHANUNAVAIL, CONGESTION, …)
 RE_STEUER = re.compile(r"[\x00-\x1f\x7f]+")
 
@@ -103,9 +103,11 @@ class KiEmpfang:
             elif art in ("ChannelDestroyed", "ChannelHangupRequest"):
                 if s := self.sitzung(kid):
                     self._aufraeumen(s, "aufgelegt")
-            elif art == "ChannelEnteredBridge":
-                s = self.sitzung(kid)
-                if s and s.draussen and (e.get("bridge") or {}).get("id") != s.bridge:
+            elif art == "ChannelVarset" and e.get("variable") == "BRIDGEPEER":
+                # Verbunden: Für den Kanal außerhalb von Stasis meldet ARI die Bridge von Dial nicht
+                # (kein ChannelEnteredBridge), wohl aber BRIDGEPEER; die eigene Bridge hat UnicastRTP als Gegenüber
+                s, peer = self.sitzung(kid), str(e.get("value") or "")
+                if s and s.draussen and peer and not peer.startswith("UnicastRTP/"):
                     self._verbunden(s)
             elif art == "CMEVerbindungVerloren":
                 with self._lock:
@@ -313,6 +315,7 @@ class KiEmpfang:
             if s.abgelaufen:
                 self._ende(s, "zeit")
                 return
+            self.ari.bridge_add(s.bridge, s.kanal)     # continue hat den Anrufer aus der Bridge genommen
             self._ton_an(s)
             if offen:
                 s.bruecke.senden({"event": "cme.ergebnis", "id": offen["id"], "ok": False, "grund": grund})

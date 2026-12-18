@@ -219,6 +219,22 @@ def test_wählplan_daten_ki():
           f"nutzer: {modul.nutzer('ki', an.daten())}")
 
 
+def test_speichern_schreibt_waehlplan():
+    """an/aus und Rückfall-Person stehen im Wählplan: Speichern schreibt ihn neu"""
+    aufrufe = []
+    alt = an.schreiben
+    an.schreiben = lambda: aufrufe.append(1)
+    try:
+        s, _ = put(an=False)
+        check(s == 200 and aufrufe, "PUT /api/ki schreibt den Wählplan neu")
+        aufrufe.clear()
+        r = c.put("/api/ki", json={**E, "personen": [{**E["personen"][0], "anschluss": "99"}]})
+        check(r.status_code == 400 and not aufrufe, "abgelehnt: Wählplan unverändert")
+    finally:
+        an.schreiben = alt
+        put(an=True)
+
+
 def test_anschluss_loeschen_ki():
     r = c.delete("/api/anlage/anschluss/22")
     check(r.status_code == 400 and "KI-Empfang (Petra)" in r.get_json()["error"], f"Person: {r.get_json()}")

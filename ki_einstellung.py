@@ -183,6 +183,7 @@ def register(app, an) -> KiEinstellung:
             k.schreiben(b if isinstance(b, dict) else None, anschluesse())
         except ValueError as e:
             return jsonify({"ok": False, "error": str(e)}), 400
+        an.schreiben()                   # an/aus und Rückfall-Person stehen im Wählplan ([eigene])
         antwort = {"ok": True, **k.lesen()}
         if fehler := k.ansagen_schreiben(an.sprache):
             antwort["ansage_fehler"] = fehler

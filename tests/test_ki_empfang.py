@@ -288,7 +288,7 @@ def test_handy_ankuendigung_variablen():
     check(v["KI_NUR"] == "apps" and v["KI_OPT"] == "mU(ki-ansage^s^1)", f"Ankündigung {v}")
     check(v["_KI_ANSAGE"] == "/etc/asterisk/cme/sounds/ki-k1", f"Ansage-Datei {v['_KI_ANSAGE']}")
     t = k.texte[-1]
-    check(t.startswith("Anruf von Frau Müller wegen der Rechnung") and t.endswith("Annehmen mit 1 oder ja."), f"Text {t[:60]}")
+    check(t.startswith("Anruf von Frau Müller wegen der Rechnung") and t.endswith("Annehmen mit der Taste 1."), f"Text {t[:60]}")
     check("\x07" not in t and len(t) < 260, "Ansage gekürzt, ohne Steuerzeichen")
     check((k.sounds_dir / "ki-k1.wav").exists(), "WAV liegt")
     wz(k, "verfuegbar", person="Petra")
@@ -311,6 +311,9 @@ def test_zurueck_nicht_angenommen():
     check(e == {"event": "cme.ergebnis", "id": "w-handy", "ok": False, "grund": "abgelehnt"}, f"abgelehnt {e}")
     check(b.ton[-1] == ("an", "172.30.80.10:40203"), f"neue External Media {b.ton}")
     check(ari.letztes("bridge_add")[2] == "em3", "neue External Media in der Bridge")
+    # Der Anrufer verließ die Bridge mit continue: zurück in Stasis muss er wieder hinein (Testanlage KE5)
+    adds = [a for a in ari.aufrufe if a[0] == "bridge_add"]
+    check(adds[-2][2] == "k1" and adds[-2][1] == adds[-1][1], f"Anrufer wieder in der Bridge {adds}")
     wz(k, "verfuegbar", person="Petra")
     pr_frei = wz(k, "zu_hause", person="Petra")
     check(pr_frei is None, "Petra zu Hause versucht")
@@ -418,7 +421,13 @@ def test_angenommen_stoppt_agent():
     b = k.made[0]
     wz(k, "verfuegbar", person="Thomas")
     wz(k, "handy", person="Thomas", ansage="Frau Müller")
-    k.ereignis({"type": "ChannelEnteredBridge", "bridge": {"id": "fremd"}, "channel": {"id": "k1"}})
+    # Asterisk meldet ARI für den Kanal außerhalb von Stasis kein ChannelEnteredBridge der Dial-Bridge (Testanlage
+    # KE3), wohl aber BRIDGEPEER; der Wert der eigenen Bridge (UnicastRTP) und leer zählen nicht
+    for wert in ("", "UnicastRTP/127.0.0.1:41000-0000001"):
+        k.ereignis({"type": "ChannelVarset", "variable": "BRIDGEPEER", "value": wert, "channel": {"id": "k1"}})
+    check(not any(x.get("verbunden") for x in b.gesendet), "noch nicht verbunden")
+    k.ereignis({"type": "ChannelVarset", "variable": "BRIDGEPEER", "value": "PJSIP/kamailio-00000012",
+                "channel": {"id": "k1"}})
     check(b.gesendet[-1] == {"event": "cme.ergebnis", "id": "w-handy", "ok": True, "verbunden": True}, "Ergebnis verbunden")
     check(b.gestoppt, "Agent bekommt stop")
     check(k.aktiv() == 0, "zählt nicht mehr")
