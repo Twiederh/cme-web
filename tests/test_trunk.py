@@ -89,7 +89,7 @@ def test_kamailio_trunk():
                       leitung(id=3, name="Aus", aktiv=False, nummern=["+4930123"])), geheim=GEHEIM)
     t = T.kamailio_trunk(d, {2: ["217.10.68.150", "212.9.44.242"]}, "203.0.113.5")
     zeilen = t.splitlines()
-    check("L1 sip.giganetz.de 5060 udp plus 6187 fest from,pai,ppi +496187999 +496187999" in zeilen, "Leitung 1")
+    check("L1 sip.giganetz.de 5060 udp plus 6187 fest from,pai,ppi +496187999 +496187999 -" in zeilen, "Leitung 1")
     check("A217.10.68.150 2" in zeilen and "A212.9.44.242 2" in zeilen, "Adressen")
     check("N+496187999 1" in zeilen and "B+4961879990 2" in zeilen, "Nummer und Block")
     check("Kkonto1 1" in zeilen and "Ktk1 1" in zeilen, "Kontakt-Benutzer und l_uuid")
@@ -153,6 +153,24 @@ def test_notrufleitung():
         check(f"F {f}" in z, f"Notrufleitung mit Standard {standard}: {[x for x in z if x[0] in 'SF']}")
     check(not any(x.startswith("F") for x in T.kamailio_trunk(T.pruefen(doc(a), geheim=GEHEIM), {}, "").splitlines()),
           "keine aktive Leitung: kein F")
+
+
+
+def test_kennung_im_from():
+    """Ohne „From“ im Absender trägt der From die Kennung (Benutzer) der Leitung, die Nummer nur PAI/PPI"""
+    def l_zeile(**k):
+        d = T.pruefen(doc(leitung(**k)), geheim=GEHEIM)
+        return next(z for z in T.kamailio_trunk(d, {}, "").splitlines() if z.startswith("L1 "))
+    check(l_zeile(absender=["pai"]).endswith(" +496187999 konto1"), f"Kennung am Ende: {l_zeile(absender=['pai'])}")
+    check(l_zeile(absender=["from", "pai"]).endswith(" -"), "mit From: keine Kennung")
+    # sipgate: ohne Anmeldung bei cme-web gibt es auch eine Kennung (Benutzer)
+    check(l_zeile(absender=["ppi"], anmeldung=False, kennwort="", benutzer="1234567e0").endswith(" 1234567e0"),
+          "Kennung ohne Anmeldung")
+    try:
+        T.pruefen(doc(leitung(absender=["ppi"], anmeldung=False, kennwort="", benutzer="")), geheim=GEHEIM)
+        check(False, "ohne From und ohne Benutzer: kein Fehler")
+    except T.TrunkFehler as e:
+        check("Kennung" in str(e), f"Fehlertext: {e}")
 
 
 for name, f in list(globals().items()):

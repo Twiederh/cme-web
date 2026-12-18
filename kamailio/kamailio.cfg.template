@@ -2060,6 +2060,7 @@ route[TRUNK_VON_CME] {
 	$var(fmt) = $(var(ld){s.select,3, });
 	$var(vw) = $(var(ld){s.select,4, });
 	$var(abs) = $(var(ld){s.select,6, });
+	$var(kn) = $(var(ld){s.select,9, });     # Kennung im From (sipgate, Giganetz), sonst "-" oder leer
 	# Ziel: Nummern mit 0 oder + vorn als E.164, Kurzwahlen (110, 112, 115, 116…) unverändert
 	$var(nin) = $rU;
 	if ($rU =~ "^(\+|0)") {
@@ -2082,8 +2083,11 @@ route[TRUNK_VON_CME] {
 	remove_hf("P-Preferred-Identity");
 	remove_hf("Remote-Party-ID");
 	remove_hf_re("^X-CME-");
-	# unterdrückte Rufnummer (From anonymous oder Privacy: id/user): From bleibt anonym, die Nummer steht nur in
-	# PAI/PPI (ohne beide in der Leitung: PAI), Privacy: id geht mit
+	# unterdrückte Rufnummer (From anonymous oder Privacy: id/user): From bleibt anonym (mit Kennung: die Kennung
+	# ohne Namen), die Nummer steht nur in PAI/PPI (ohne beide in der Leitung: PAI), Privacy: id geht mit
+	if ($var(kn) == $null || $var(kn) == "-") {
+		$var(kn) = "";
+	}
 	if ($(fU{s.tolower}) == "anonymous" || $(hdr(Privacy){s.tolower}) =~ "(^|[;, ])(id|user)($|[;, ])") {
 		if (!($var(abs) =~ "p[ap]i")) {
 			$var(abs) = $var(abs) + ",pai";
@@ -2091,7 +2095,18 @@ route[TRUNK_VON_CME] {
 		if (!is_present_hf("Privacy")) {
 			append_hf("Privacy: id\r\n");
 		}
-		uac_replace_from("\"Anonymous\"", "sip:anonymous@anonymous.invalid");
+		if ($var(kn) != "") {
+			uac_replace_from("\"Anonymous\"", "sip:" + $var(kn) + "@" + $var(srv));
+		} else {
+			uac_replace_from("\"Anonymous\"", "sip:anonymous@anonymous.invalid");
+		}
+	} else if ($var(kn) != "") {
+		# Kennung im From, die Nummer steht in PAI/PPI (ohne „From“ beim Absender ist eins davon gewählt)
+		if ($var(eigen) == 1) {
+			uac_replace_from("sip:" + $var(kn) + "@" + $var(srv));
+		} else {
+			uac_replace_from("\"" + $var(an) + "\"", "sip:" + $var(kn) + "@" + $var(srv));
+		}
 	} else if ($var(eigen) == 1) {
 		uac_replace_from("sip:" + $var(af) + "@" + $var(srv));
 	} else {
