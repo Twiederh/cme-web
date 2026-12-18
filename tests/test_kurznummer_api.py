@@ -53,6 +53,7 @@ r = c.put("/api/kurznummern", json={"muster": "0XX"})
 check(r.status_code == 400 and "Muster" in r.get_json()["error"], "ungültiges Muster 400")
 r = c.put("/api/kurznummern", json={"muster": "xxx"})
 check(r.status_code == 200 and c.get("/api/kurznummern").get_json()["muster"] == "XXX", "Muster gespeichert")
+check(c.get("/api/anlage").get_json()["kurz_muster"] == "XXX", "Oberfläche bekommt das Muster")
 
 v = {e["e164"]: e for e in c.post("/api/kurznummern/vorschau", json={}).get_json()["eintraege"]}
 check(v["+4961874191286"] == {"e164": "+4961874191286", "kurz": "286", "fehler": ""}, f"286 frei {v}")
