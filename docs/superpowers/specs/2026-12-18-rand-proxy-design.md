@@ -48,6 +48,8 @@ Dieser Entwurf legt R1 fest und skizziert R2 und R3 so weit, dass R1 ihnen nicht
   Nummer klingeln).
 - Anrufe an Adressen im Notbetrieb.
 - Mehrere Rand-Proxys.
+- Update des Rands ohne Unterbrechung: Ein Neustart von Kamailio/rtpengine am Rand trennt laufende Gespräche
+  über den Rand, Apps melden sich binnen Sekunden neu an (offen, siehe 5).
 
 **Anti-Ziele**
 - Klartext-Kennwörter der Geräte auf dem gemieteten Server. Erlaubt sind die HA1-Werte (wie heute bei Kamailio)
@@ -199,6 +201,23 @@ Adressen ─┘   wg, kamailio(rand),                              wg, kamailio,
   virtuelle IP)“. Die VIP hält nur die aktive (vom Zeugen bestätigt), damit nie beide sie haben.
 - Daten (DB, Voicemail, Anmeldungen) wie im Gesamtentwurf zur Reserve kopiert.
 - Der Provider merkt nichts: Er sieht nur den Rand.
+
+- **Update ohne Ausfall (Ziel, Thomas 18.12.):** Ein Upgrade oder Downgrade läuft ohne Ausfall, als
+  rollierendes Update:
+  1. Reserve B auf die neue Version bringen und prüfen.
+  2. A „abklingen“ lassen: Der Rand schickt neue Anrufe und Anmeldungen an B, laufende Gespräche bleiben auf A bis
+     zum Auflegen (oder bis zu einer Höchstdauer).
+  3. A aktualisieren, danach ist A die Reserve.
+  Laufende Gespräche gehen so nicht verloren, auch ohne R3. Folgen:
+  - **Zwei Versionen gleichzeitig:** A und B (und der Rand) laufen eine Zeit lang mit verschiedenen Versionen.
+    Abruf, Kopfzeilen zwischen Rand und Zentrale und die Daten, die zur Reserve kopiert werden, müssen eine Version
+    vor und zurück vertragen (unbekannte Felder ignorieren, nichts Neues voraussetzen, solange die andere Seite es
+    nicht meldet).
+  - **Datenbank nur „erst erweitern, dann aufräumen“:** Eine neue DB-Version darf nur hinzufügen (Spalten,
+    Tabellen); Entfernen oder Umdeuten erst eine Version später. Sonst geht kein Downgrade ohne Einspielen einer
+    Sicherung (heute: „Zurück“ = Sicherung, Daten seitdem weg).
+  - Abklingen braucht einen Schalter je Zentrale (Agent-Auftrag), und der Rand muss Anrufe nach Zentrale
+    unterscheiden (Folgeanfragen an die Zentrale, die den Dialog hat).
 
 ## 6. R3: Gespräche beim Umschalten (Skizze)
 
