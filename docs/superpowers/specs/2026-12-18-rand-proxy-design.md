@@ -78,9 +78,9 @@ Adressen ─┘   wg, kamailio(rand),                              wg, kamailio,
 ```
 
 - Stack `installation/docker-compose.rand.yml`, Projekt `cme-rand`, Host-Netz wie beim Standort-Proxy.
-- Tunnel: Der Rand ist WireGuard-Server (ListenPort 51820, fester Schlüssel), die Zentrale Peer ohne
-  eingehende Ports, `PersistentKeepalive 25`. Tunnelnetz eigenes /24 (Vorschlag: `WG_RAND_NETZ`, Standard
-  `10.98.0`, Rand `.1`, Zentrale `.2`; in R2 Reserve `.3`).
+- Tunnel: Der Rand lauscht auf UDP 51820 (fester Schlüssel), die Zentrale verbindet sich (`Endpoint`,
+  `PersistentKeepalive 25`) und braucht keine eingehenden Ports. Tunnelnetz = `WG_NETZ` wie bei Standorten (Zentrale
+  `.1`, Rand eine Tunneladresse wie ein Standort) **[Entscheidung Claude im Plan, statt eigenem `WG_RAND_NETZ`]**.
 - Kopplung: wie T2 in umgekehrter Rolle. Karte „Rand-Proxy“ (eigener Tab „Rand-Proxy“, Nutzervorgabe Tabs statt
   Karten) erzeugt Code und Befehl `install.sh --rand <Code> --zentrale-verbindet <Schlüssel der Zentrale>@<Tunneladresse>`.
   Das ist genau das Verfahren „Zentrale verbindet“ (18.12.): Die feste IP gibt der Administrator in der Karte ein,
@@ -180,8 +180,9 @@ Adressen ─┘   wg, kamailio(rand),                              wg, kamailio,
 
 ### 4.5 Zertifikat und Name
 
-- `SIP_GW_NAME` und `SIP_PUBLIC_DOMAIN` zeigen auf den Rand. Das Zertifikat holt der Rand selbst per HTTP-01
-  (Port 80 am Rand). Die Zentrale braucht kein öffentliches Zertifikat mehr; die Karte „Zertifikat“ zeigt mit Rand
+- `SIP_GW_NAME` und `SIP_PUBLIC_DOMAIN` zeigen auf den Rand. Das Zertifikat holt weiter cme-web der Zentrale per
+  HTTP-01; die Anfrage der CA kommt am Rand (Port 80) an und geht durch den Tunnel zu cme-web, Zertifikat und Schlüssel
+  bekommt der Rand im Abruf **[Entscheidung Claude im Plan]**. Die Zentrale braucht kein öffentliches Zertifikat mehr; die Karte „Zertifikat“ zeigt mit Rand
   dessen Zustand.
 
 ### 4.6 Zustand und Statusseite
