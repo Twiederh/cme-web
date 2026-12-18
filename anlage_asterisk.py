@@ -25,6 +25,7 @@ import cisco_dialog
 import db
 import konferenz
 import kurznummer
+import kurznummer_web
 import menue
 import modul
 import praesenz_ami
@@ -519,6 +520,31 @@ class AsteriskAnlage:
         r = next((r for r in d.rufnummern if r.get("kurz") == nummer), None)
         if r:
             raise AnlageError(f"Die Nummer {nummer} gibt es schon (Kurznummer von {r['e164']}).")
+
+    def kurz_setzen(self, neu: dict[str, str]) -> int:
+        """Kurznummern mehrerer Rufnummern auf einmal (kurznummer_web „anlegen“). Unter der Sperre noch einmal geprüft:
+        Rufnummern, die es nicht mehr gibt oder die inzwischen eine Kurznummer haben, und belegte Nummern fallen weg."""
+        with self.lock:
+            d, c = self.daten(), self.db.anlage()
+            belegt, ohne = self.kurz_belegt(d, ohne_e164=""), {r["e164"] for r in d.rufnummern if not r.get("kurz")}
+            werte = []
+            for e164, kurz in neu.items():
+                try:
+                    kurznummer.frei(kurznummer.pruefen(kurz), belegt)
+                except kurznummer.KurzError:
+                    continue
+                if e164 in ohne:
+                    werte.append((kurz, e164))
+                    belegt[kurz] = f"Kurznummer von {e164}"
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                c.executemany("UPDATE rufnummer SET kurz = ? WHERE e164 = ? AND kurz IS NULL", werte)
+                c.execute("COMMIT")
+            except BaseException:
+                if c.in_transaction:
+                    c.execute("ROLLBACK")
+                raise
+            return len(werte)
 
     def kurz_belegt(self, d: waehlplan.Daten, ohne_e164: str | None = None) -> dict[str, str]:
         """Alle internen Nummern der Anlage und die Kurznummern der anderen Rufnummern, Nummer → Beschreibung"""
@@ -1246,6 +1272,20 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         return jsonify(ok=True, warnung=an.meldung, **mehr)
 
     ARTEN = ("standort", "anschluss", "gruppe", "leitung", "rufnummer", "menue", "konferenz", "fax")
+
+    class KurzQuelle:                   # Rufnummern der Anlage für kurznummer_web
+        def liste(self):
+            return [{"e164": r["e164"], "kurz": r.get("kurz") or ""} for r in an.daten().rufnummern]
+
+        def belegt(self):
+            return an.kurz_belegt(an.daten(), ohne_e164="")
+
+        def setzen(self, neu):
+            n = an.kurz_setzen(neu)
+            if n:
+                schreiben()
+            return n
+    kurznummer_web.register(app, an.db, KurzQuelle)
 
     @app.put("/api/anlage/einstellungen")
     def anlage_einstellungen():
