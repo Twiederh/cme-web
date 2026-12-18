@@ -70,6 +70,14 @@ PY
   # Tabellen aus dem Abruf (0600 unter /run), im Datenordner nur Verweise
   python3 "$HILFE" tabellen "$RD" /run/kamailio /run/kamailio/uacdb "$OEFF" "$LOKAL" >/dev/null
   for t in ha1 num ln lauth dom; do ln -sf "/run/kamailio/${t}_r" "$DBDIR/${t}_r"; done
+  # Geheimnis für den Prüfwert cme-a (Teil der App bei einer Haarnadel): einmal erzeugt, bleibt über Neustarts. Kamailio
+  # liest es aus geheim_r (nur unter /run, 0600; im Datenordner nur der Verweis), nie aus einer Befehlszeile
+  if ! grep -qE '^[0-9a-f]{32}$' "$DBDIR/ra_geheim" 2>/dev/null; then
+    (umask 077; od -An -N16 -tx1 /dev/urandom | tr -d ' \n' > "$DBDIR/ra_geheim")
+  fi
+  (umask 077; { printf 'key_name(str) key_type(int) value_type(int) key_value(str) expires(int,null)\nra:0:0:'
+                tr -dc 0-9a-f < "$DBDIR/ra_geheim"; printf ':\n'; } > /run/kamailio/geheim_r)
+  ln -sf /run/kamailio/geheim_r "$DBDIR/geheim_r"
   TLS=""
   if tls_da; then
     TLS=TLS

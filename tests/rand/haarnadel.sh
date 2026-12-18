@@ -6,7 +6,7 @@
 set +e
 ip addr add 203.0.113.5/32 dev lo; ip addr add 10.99.0.3/32 dev lo
 ip route add default dev lo src 203.0.113.5
-ip addr add 10.99.0.1/32 dev lo; ip addr add 198.51.100.50/32 dev lo; ip addr add 198.51.100.51/32 dev lo; ip addr add 203.0.113.9/32 dev lo
+ip addr add 10.99.0.1/32 dev lo; ip addr add 198.51.100.50/32 dev lo; ip addr add 198.51.100.51/32 dev lo; ip addr add 203.0.113.9/32 dev lo; ip addr add 198.51.100.52/32 dev lo
 mkdir -p /data/wg/rand/tls /pki && cd /pki
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=Probe-CA -keyout ca.key -out ca.pem >/dev/null 2>&1
 for n in rand x; do
@@ -26,7 +26,8 @@ sleep 0.5
 F2B=0 KAMAILIO_ROLLE=rand WG_DATA=/data/wg /usr/local/bin/kamailio-entrypoint > /tmp/x.log 2>&1 &
 i=0; until kamcmd -s unix:/run/kamailio/kamailio_ctl core.uptime >/dev/null 2>&1 || [ $i -ge 60 ]; do sleep 1; i=$((i+1)); done
 sleep 2
-python3 /hn/haarnadel.py
+python3 /hn/haarnadel.py; rc=$?
 echo "==== rtpengine-Attrappe ===="; cat /tmp/rtp.log
 echo "==== htable art/artq ===="; kamcmd -s unix:/run/kamailio/kamailio_ctl htable.dump art | grep -E "name|value" | paste - - ; kamcmd -s unix:/run/kamailio/kamailio_ctl htable.dump artq | grep -E "name|value" | paste - -
 echo "==== Protokoll ===="; grep -vE "rtpengine|socket_info|tm.c|tls_" /tmp/x.log | tail -40
+exit $rc

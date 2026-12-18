@@ -108,3 +108,32 @@ Grenzen (für den Bericht):
   (Mobilnetz ↔ WLAN), lehnt der Rand ihre Folgeanfragen mit 404 ab (ohne Haarnadel unverändert ungebunden).
 - rtpengine nur als Attrappe in der Sonde (geprüft: Kamailio schickt `call-id=z-<ci>` wirklich als Call-ID), kein Ton;
   MEDIA_OFFER der Zentrale nur strukturell geprüft.
+
+## Nachbesserung nach Review von 30f4562
+
+1. **Teil der App bei einer Haarnadel ohne IP-Bindung:**
+   - `artq=>a:<ci>` ist ganz weg (VON_APP und ZU_ADRESSE).
+   - VON_APP setzt bei INVITE, SUBSCRIBE und REFER in der Record-Route `;cme-a=<Prüfwert>`, berechnet in `route[A_PRUEFWERT]`: md5(Geheimnis ":" Call-ID), erste 16 Zeichen, wie `cme-nb` am Standort-Proxy.
+   - Das Geheimnis erzeugt entrypoint.sh (Rolle rand) einmal als `db/ra_geheim` (0600, bleibt über Neustarts). Kamailio liest es aus der htable `geheim`; die Tabelle `geheim_r` liegt nur unter `/run/kamailio` (0600), im Datenordner nur der Verweis. Es steht nie in einer Befehlszeile und nie in der Konfiguration.
+   - WITHINDLG von draußen: Gibt es `art=>z:<ci>` (Haarnadel) und fehlt `cme-z`, muss `cme-a` der Route passen, sonst DIALOG_FREMD (404).
+   - Ohne Haarnadel ändert sich nichts: Apps sind weiter an keine Adresse gebunden, die Prüfung greift nur bei `z:<ci>`.
+2. **Kontoname in der R-URI escaped:**
+   - `rand_tabellen.ruri_benutzer()` = `quote(benutzer, safe="")` wie `contact_user` in waehlplan.py, abgelegt als lauth `r:<id>`.
+   - Ist der Name nicht darstellbar (kein Text, leer, mehr als 128 Zeichen nach dem Escapen), gibt es keinen Eintrag, und der Rand nimmt das Kürzel. Kamailio prüft den Wert zusätzlich gegen `^[A-Za-z0-9._~%-]{1,128}$`.
+3. Der Kommentar zu VON_RAND_LEITUNG in kamailio.cfg.template (innerhalb `WITH_RAND`) und der Vertrag in task-3-report.md nennen jetzt: R-URI-Benutzer = escapter Kontoname oder Kürzel.
+4. Sonde `tests/rand/haarnadel.py`:
+   - Neu: Die App wechselt mitten im Gespräch die Adresse (198.51.100.50 → .52); re-INVITE und BYE von dort gehen durch.
+   - Neu: Die Gegenstelle nimmt die Route der App ohne `cme-z` bzw. mit erfundenem `cme-a` → 404. Ein Dritter mit der Route der App ohne `cme-a` → 404. Keine der abgelehnten Anfragen erreicht den Tunnel.
+   - Die Sonde war schon vor dieser Änderung sporadisch rot: 1 von 4 Läufen auf 30f4562, ohne 407 auf das erste INVITE. Ursache war, dass der Lese-Faden der App vor dem ersten Senden auf dem SSL-Socket startete. Er startet jetzt erst danach.
+
+Prüfungen:
+- `test_kamailio_rand`: ok, mit neuen Prüfungen für cme-a, Geheimnis, `kunde@anbieter.de` → `kunde%40anbieter.de`, `+49…` → `%2B49…` und den Rückfall auf das Kürzel.
+- `test_kamailio_cfg`: ok.
+- `kamailio -c`: ok für alle 6 Kombinationen der Zentrale und für den Rand mit und ohne TLS.
+- haarnadel.sh: „ALLE OK“ in 7 von 7 Läufen nach dem Fix.
+- Ende zu Ende (Sonde im Scratchpad): Anbieter → Rand → Attrappe der Zentrale bekam `INVITE sip:kunde%40anbieter.de@10.99.0.1` bzw. `sip:%2B4961871234@10.99.0.1`.
+- `tests/run.sh`: 69/69 ok, rc 0.
+
+Grenzen:
+- Nach einem Neustart des Rands mit neuem Datenordner (Geheimnis neu erzeugt) bekommt der Teil der App in einer laufenden Haarnadel 404. Neustarts mit demselben Volume behalten das Geheimnis.
+- Wer die Route der App mitliest, also ein Mitleser auf dem Weg der App, kennt `cme-a`. TLS schützt das wie bei `cme-nb`.

@@ -1650,7 +1650,9 @@ route[VON_STANDORT_LEITUNG] {
 }
 
 #!ifdef WITH_RAND
-# Leitung am Rand-Proxy -> Asterisk: Der Rand hat den Anbieter erkannt (R-URI sip:<Kürzel>@<Tunneladresse>) und nennt
+# Leitung am Rand-Proxy -> Asterisk: Der Rand hat den Anbieter erkannt (R-URI sip:<Benutzer>@<Tunneladresse>; Benutzer =
+# Kontoname escaped wie contact_user auf dem direkten Weg, sonst das Kürzel, bzw. der vom Anbieter selbst gebildete
+# Benutzer; zählt nur für gerufen=ruri, die Leitung nennt der Rand) und nennt
 # die Leitung in X-CME-Amt-Leitung (GERAET_ADR: nur Leitungen des Rands). Asterisk erkennt den Endpunkt an der
 # Kopfzeile (identify match_header), wie Leitungen ohne Anmeldung an der Zentrale.
 route[VON_RAND_LEITUNG] {

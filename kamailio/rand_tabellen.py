@@ -19,7 +19,8 @@ in der Ausgabe oder einer Befehlszeile. Klartext-Kennwörter der Geräte gibt es
 Tabellen:
   ha1   <gerät klein> -> HA1                   num   <gerät klein> -> Nummer (wie passwd2htable.py an der Zentrale)
   ln    <Kürzel> -> Leitung; i:<Leitung> -> Kürzel; q:<IP> -> Leitung; q:<IP>:<Leitung> -> 1 (Adressen des Anbieters)
-  lauth u:<Leitung> -> Benutzer, p:<Leitung> -> Kennwort, z:<Leitung> -> host:port[;transport=tcp] (Ziel der Leitung)
+  lauth u:<Leitung> -> Benutzer, p:<Leitung> -> Kennwort, z:<Leitung> -> host:port[;transport=tcp] (Ziel der Leitung),
+        r:<Leitung> -> Benutzer escaped für die R-URI zur Zentrale (wie contact_user; fehlt: Kürzel)
   dom   @m -> nur|ausser (fehlt bei „alle“), @x=<Eintrag> -> 1, @d=<eigene Domain> -> 1
   uacreg (uac_reg): je Leitung eine Anmeldung, l_uuid = Kürzel (Contact sip:<Kürzel>@<öffentlich>:5060)
 """
@@ -28,6 +29,7 @@ import json
 import os
 import re
 import socket
+from urllib.parse import quote
 import sys
 import time
 from pathlib import Path
@@ -43,6 +45,7 @@ GERAET_RE = re.compile(r"[A-Za-z0-9._@+-]{1,128}")
 HA1_RE = re.compile(r"[0-9a-fA-F]{32,64}")
 NUMMER_RE = re.compile(r"[0-9+*#]{1,32}")
 KUERZEL_RE = re.compile(r"[0-9a-f]{16}")
+RURI_RE = re.compile(r"[A-Za-z0-9._~%-]{1,128}")   # Benutzer der R-URI zur Zentrale (nur Zeichen von quote(…, safe=""))
 HOST_RE = re.compile(r"[A-Za-z0-9.-]{1,253}")
 DOMAIN_RE = re.compile(r"(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+")
 
@@ -103,6 +106,14 @@ def namen(rd: Path) -> dict:
             "eigene": [d for d in eigene if DOMAIN_RE.fullmatch(d) and not d.startswith("*.")]}
 
 
+def ruri_benutzer(benutzer) -> str:
+    """Kontoname als Benutzer einer R-URI wie waehlplan.py (contact_user = quote(benutzer, safe="")); "" = nicht darstellbar"""
+    if not isinstance(benutzer, str):
+        return ""
+    r = quote(benutzer, safe="")
+    return r if RURI_RE.fullmatch(r) else ""
+
+
 def tabellen(rd: Path, oeff: str, aufloesen=dns, lokal: str = "") -> dict[str, list[tuple[str, str]]]:
     """Inhalt der htables (Name -> [(Schlüssel, Wert)]) und der uacreg-Zeilen (Name uacreg -> [Zeile])"""
     ha1, num = [], []
@@ -124,6 +135,11 @@ def tabellen(rd: Path, oeff: str, aufloesen=dns, lokal: str = "") -> dict[str, l
         ziel = f"{l['server']}:{l['port']}" + (";transport=tcp" if l["transport"] == "tcp" else "")
         # leeres Kennwort: kein Eintrag (db_text erlaubt in key_value keine leeren Werte; ohne p: kein Digest)
         lauth += [(f"u:{lid}", l["benutzer"]), (f"z:{lid}", ziel)] + ([(f"p:{lid}", l["kennwort"])] if l["kennwort"] else [])
+        # r: Benutzer der R-URI zur Zentrale, genau wie contact_user auf dem direkten Weg (waehlplan.py: quote(…, safe=""));
+        # nicht darstellbar (leer, zu lang): kein Eintrag, der Rand nimmt dann das Kürzel
+        r = ruri_benutzer(l["benutzer"])
+        if r:
+            lauth.append((f"r:{lid}", r))
         # Aufgabe 5: Leitungen ohne „mehrfach“ abmelden, solange die Zentrale erreichbar ist bzw. übernommen hat
         # (hier noch jede Leitung angemeldet)
         contact = f"{oeff}:5060" + (";transport=tcp" if l["transport"] == "tcp" else "")

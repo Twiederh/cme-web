@@ -85,8 +85,15 @@ check(ln.get("q:198.51.100.7") == "1" and ln.get("q:198.51.100.7:1") == "1" and 
       "ln: Adressen der Anbieter (aufgelöst bzw. IP)")
 check("198.51.100.9" not in aufgeloest, "IP-Adressen werden nicht aufgelöst")
 la = tabelle("lauth")
-check(la == {"u:1": "konto1", "p:1": PROVIDER_KW, "z:1": "sip.anbieter.test:5060",
-             "u:2": "konto2", "z:2": "198.51.100.9:5070;transport=tcp"}, f"lauth: Zugang und Ziel je Leitung, leeres Kennwort ohne Eintrag ({la})")
+check(la == {"u:1": "konto1", "r:1": "konto1", "p:1": PROVIDER_KW, "z:1": "sip.anbieter.test:5060",
+             "u:2": "konto2", "r:2": "konto2", "z:2": "198.51.100.9:5070;transport=tcp"}, f"lauth: Zugang und Ziel je Leitung, leeres Kennwort ohne Eintrag ({la})")
+# Benutzer der R-URI zur Zentrale wie contact_user auf dem direkten Weg (waehlplan.py: quote(…, safe=""))
+from urllib.parse import quote as _quote
+for konto, erwartet in (("kunde@anbieter.de", "kunde%40anbieter.de"), ("+4961871234", "%2B4961871234"),
+                        ("konto1", "konto1"), ("a b:c;d", "a%20b%3Ac%3Bd")):
+    check(rt.ruri_benutzer(konto) == erwartet == _quote(konto, safe=""), f"R-URI-Benutzer {konto!r} -> {erwartet}")
+check(rt.ruri_benutzer("") == "" and rt.ruri_benutzer(None) == "" and rt.ruri_benutzer("x" * 200) == "",
+      "R-URI-Benutzer: leer, kein Text, zu lang -> Kürzel")
 for name in ("ha1", "num", "ln", "lauth", "dom"):
     check(not any(re.split(r"(?<!\\):", z)[3] == "" for z in (ziel / f"{name}_r").read_text().splitlines()[1:]),
           f"{name}: kein leerer Wert (db_text lehnt die Tabelle sonst ab)")
@@ -248,7 +255,8 @@ for gesetzt in ({"WITH_TLS"}, set()):
     for name in ("route[VON_APP]", "route[VON_LEITUNG]", "route[ZUR_APP]", "route[ZU_LEITUNG]"):
         z = r[name]
         i = next(i for i, x in enumerate(z) if 'is_method("INVITE|SUBSCRIBE|REFER")' in x)
-        check("record_route();" in z[i + 1] and "$sht(art=>$ci) = " in z[i + 2], f"{name}: art auch für SUBSCRIBE/REFER")
+        blk = "\n".join(z[i + 1:i + 8]); blk = blk[:blk.index("}")]
+        check("record_route();" in blk and "$sht(art=>$ci) = " in blk, f"{name}: art auch für SUBSCRIBE/REFER")
     check(any("$sht(art=>$ci) = " in x for x in r["route[VON_ADRESSE]"]), "route[VON_ADRESSE]: art gesetzt")
     check(any("$sht(art=>$var(k)) = " in x for x in r["route[ZU_ADRESSE]"]), "route[ZU_ADRESSE]: art gesetzt")
     # Haarnadel (App über den Rand an eine Adresse, gleiche Call-ID kommt von der Zentrale zurück): Teil nach draußen
@@ -261,14 +269,25 @@ for gesetzt in ({"WITH_TLS"}, set()):
           "Flag 4 nur in BEIN, WITHINDLG, ZU_ADRESSE")
     i_app = next(i for i, x in enumerate(r["route[ZU_ADRESSE]"]) if '$sht(art=>$ci) == "app"' in x)
     blk = "\n".join(r["route[ZU_ADRESSE]"][i_app:i_app + 6])
-    check("setflag(4);" in blk and "$sht(artq=>$ci) = $sht(artq=>a:$ci);" in blk,
-          "ZU_ADRESSE: Haarnadel markiert, Teil der App an ihre Adresse gebunden")
+    check("setflag(4);" in blk and "artq=>a:" not in "\n".join(r["route[ZU_ADRESSE]"]),
+          "ZU_ADRESSE: Haarnadel markiert, Teil der App nicht an eine Adresse gebunden")
     check('record_route(";cme-z=1");' in za, "ZU_ADRESSE: Record-Route mit cme-z=1")
     i_bein = za.index("route(BEIN);")
     check(i_bein < za.index('$sht(art=>$var(k)) = "ziel";') and za.index("setflag(4);") < i_bein,
           "ZU_ADRESSE: BEIN nach dem Flag, vor art")
     va = "\n".join(r["route[VON_APP]"])
-    check("$sht(artq=>a:$ci) = $si;" in va and "$shtex(artq=>a:$ci) = 180;" in va, "VON_APP: Adresse der App gemerkt")
+    check("artq=>a:" not in VORLAGE, "Teil der App nie an ihre Adresse gebunden (Apps wechseln sie)")
+    check(va.index("route(A_PRUEFWERT);") < va.index('add_rr_param(";cme-a=$var(aw)");') < va.index("record_route();"),
+          "VON_APP: Record-Route mit Prüfwert cme-a")
+    ap = "\n".join(r["route[A_PRUEFWERT]"])
+    check('$sht(geheim=>ra) + ":" + $ci' in ap and "{s.md5}" in ap, "A_PRUEFWERT: md5 aus Geheimnis und Call-ID")
+    check('"geheim=>size=1;dbtable=geheim_r;"' in VORLAGE and "ra_geheim" not in VORLAGE,
+          "Geheimnis nur über die Tabelle geheim_r, nie in der Konfiguration")
+    i_fr = vor.index("$sht(art=>$var(k)) == $null")
+    i_a = vor.index("if (!isflagset(4) && $sht(art=>z:$ci) != $null) {")
+    i_c = vor.index("if ($(route_uri{uri.param,cme-a}) != $var(aw)) {")
+    check(i_fr < i_a < vor.index("route(A_PRUEFWERT);", i_a) < i_c < vor.index("route(DIALOG_FREMD);", i_c),
+          "WITHINDLG: Teil der App bei Haarnadel nur mit cme-a")
     check(vor.index("setflag(4)") < vor.index("route(BEIN);") < vor.index("$sht(art=>$var(k)) == $null")
           and "$(route_uri{uri.param,cme-z})" in vor, "WITHINDLG: Teil von draußen an cme-z vor der Prüfung")
     nach = "\n".join(wd[i_lr:])
@@ -285,8 +304,8 @@ for gesetzt in ({"WITH_TLS"}, set()):
     # gerufen=ruri (EXTEN): wie auf dem direkten Weg der Kontoname statt des Kürzels, eigener Benutzer des Anbieters bleibt
     vlt = "\n".join(vl)
     check('$(rU{s.tolower}) != $var(lk)' in vlt and '$ru = "sip:" + $rU + "@${ZENTRALE}";' in vlt
-          and '$ru = "sip:" + $sht(lauth=>u:$var(id)) + "@${ZENTRALE}";' in vlt,
-          "VON_LEITUNG: Kürzel in der R-URI wird zum Kontonamen")
+          and '$ru = "sip:" + $sht(lauth=>r:$var(id)) + "@${ZENTRALE}";' in vlt and "lauth=>u:" not in vlt,
+          "VON_LEITUNG: Kürzel in der R-URI wird zum escapten Kontonamen (fehlt: Kürzel)")
     # Digest der Leitung: realm nur bei Treffer
     la = r["failure_route[LEITUNG_AUTH]"]
     i_re = next(i for i, x in enumerate(la) if "$avp(la_r) =" in x)
@@ -297,6 +316,8 @@ for gesetzt in ({"WITH_TLS"}, set()):
         check(not any("tls:" in z for z in auswerten(VORLAGE, gesetzt) if z.startswith("listen=")), "ohne Zertifikat kein TLS")
 check(not re.search(r"^listen=udp:.*:5061", VORLAGE, re.M), "kein UDP für Apps")
 ep = (ROOT / "kamailio" / "entrypoint.sh").read_text()
+check("ra_geheim" in ep and "/run/kamailio/geheim_r" in ep and "umask 077" in ep[ep.index("ra_geheim") - 200:ep.index("geheim_r\"")],
+      "entrypoint: Geheimnis für cme-a einmal erzeugt, nur unter /run (0600)")
 for v in ("OEFF", "LOKAL", "TLS_NAME"):
     check(f'{v}=$(printf %s "${v}" | tr A-Z a-z)' in ep, f"entrypoint: {v} klein (Vergleich der Route)")
 
