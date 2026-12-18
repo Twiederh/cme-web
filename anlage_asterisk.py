@@ -520,44 +520,6 @@ class AsteriskAnlage:
                            ("Jitsi-Raum", [{"nummer": j["number"]} for j in d.jitsi])):
             if any(x["nummer"] == nummer for x in liste):
                 raise AnlageError(f"Die Nummer {nummer} gibt es schon ({art}).")
-        r = next((r for r in d.rufnummern if r.get("kurz") == nummer), None)
-        if r:
-            raise AnlageError(f"Die Nummer {nummer} gibt es schon (Kurznummer von {r['e164']}).")
-
-    def kurz_setzen(self, neu: dict[str, str]) -> int:
-        """Kurznummern mehrerer Rufnummern auf einmal (kurznummer_web „anlegen“). Unter der Sperre noch einmal geprüft:
-        Rufnummern, die es nicht mehr gibt oder die inzwischen eine Kurznummer haben, und belegte Nummern fallen weg."""
-        with self.lock:
-            d, c = self.daten(), self.db.anlage()
-            belegt, ohne = self.kurz_belegt(d, ohne_e164=""), {r["e164"] for r in d.rufnummern if not r.get("kurz")}
-            werte = []
-            for e164, kurz in neu.items():
-                try:
-                    kurznummer.frei(kurznummer.pruefen(kurz), belegt)
-                except kurznummer.KurzError:
-                    continue
-                if e164 in ohne:
-                    werte.append((kurz, e164))
-                    belegt[kurz] = f"Kurznummer von {e164}"
-            c.execute("BEGIN IMMEDIATE")
-            try:
-                c.executemany("UPDATE rufnummer SET kurz = ? WHERE e164 = ? AND kurz IS NULL", werte)
-                c.execute("COMMIT")
-            except BaseException:
-                if c.in_transaction:
-                    c.execute("ROLLBACK")
-                raise
-            return len(werte)
-
-    def kurz_belegt(self, d: waehlplan.Daten, ohne_e164: str | None = None) -> dict[str, str]:
-        """Alle internen Nummern der Anlage und die Kurznummern der anderen Rufnummern, Nummer → Beschreibung"""
-        belegt = {}
-        for art, liste in (("Anschluss", d.anschluesse), ("Gruppe", d.gruppen), ("Fax", d.faxe)):
-            belegt.update({x["nummer"]: f"{art} {x['name']}" for x in liste})
-        for art, liste in (("Menü", d.menues), ("Konferenzraum", d.konferenzen), ("Jitsi-Raum", d.jitsi)):
-            belegt.update({str(x["number"]): f"{art} {x.get('name') or x['number']}" for x in liste})
-        belegt.update({r["kurz"]: f"Kurznummer von {r['e164']}" for r in d.rufnummern if r.get("kurz") and r["e164"] != ohne_e164})
-        return belegt
 
     def _vorhanden(self, liste: list, feld: str, wert, was: str) -> dict:
         x = next((x for x in liste if x[feld] == wert), None)
@@ -673,17 +635,8 @@ class AsteriskAnlage:
             self._vorhanden(d.anschluesse + d.gruppen + list(d.faxe)
                             + [{"nummer": m["number"]} for m in d.menues + list(d.konferenzen) + list(d.jitsi)],
                             "nummer", ziel, "Das Ziel")
-        try:
-            if "kurz" in b:      # ohne das Feld (ältere Aufrufer, Assistent) bleibt die Kurznummer
-                kurz = kurznummer.eingabe(str(b.get("kurz") or ""), key)
-            else:
-                kurz = next((r.get("kurz") or "" for r in d.rufnummern if r["e164"] == key), "")
-            if kurz:
-                kurznummer.frei(kurz, self.kurz_belegt(d, ohne_e164=key))
-        except kurznummer.KurzError as e:
-            raise AnlageError(str(e)) from None
-        c.execute("INSERT INTO rufnummer (e164, leitung, ziel, kurz) VALUES (?, ?, ?, ?) ON CONFLICT (e164) DO UPDATE "
-                  "SET leitung = excluded.leitung, ziel = excluded.ziel, kurz = excluded.kurz", (key, l["id"], ziel, kurz or None))
+        c.execute("INSERT INTO rufnummer (e164, leitung, ziel) VALUES (?, ?, ?) ON CONFLICT (e164) DO UPDATE "
+                  "SET leitung = excluded.leitung, ziel = excluded.ziel", (key, l["id"], ziel))
 
     def _postfach(self, c, d: waehlplan.Daten, key: str, b: dict) -> None:
         self._vorhanden(d.anschluesse + d.gruppen, "nummer", key, "Die Nummer")
@@ -1333,19 +1286,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
 
     ARTEN = ("standort", "anschluss", "gruppe", "leitung", "rufnummer", "menue", "konferenz", "fax")
 
-    class KurzQuelle:                   # Rufnummern der Anlage für kurznummer_web
-        def liste(self):
-            return [{"e164": r["e164"], "kurz": r.get("kurz") or ""} for r in an.daten().rufnummern]
-
-        def belegt(self):
-            return an.kurz_belegt(an.daten(), ohne_e164="")
-
-        def setzen(self, neu):
-            n = an.kurz_setzen(neu)
-            if n:
-                schreiben()
-            return n
-    kurznummer_web.register(app, an.db, KurzQuelle)
+    kurznummer_web.register(app, an.db)
 
     @app.put("/api/anlage/einstellungen")
     def anlage_einstellungen():
