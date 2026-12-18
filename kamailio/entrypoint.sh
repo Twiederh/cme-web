@@ -55,6 +55,9 @@ PY
   WG_IP=${K%% *}
   ZENTRALE=${K##* }
   OEFF=${RAND_OEFFENTLICH:-$LOKAL}
+  # klein: die Vorlage vergleicht Hosts der Route klein geschrieben
+  OEFF=$(printf %s "$OEFF" | tr A-Z a-z)
+  LOKAL=$(printf %s "$LOKAL" | tr A-Z a-z)
   N=$(python3 "$HILFE" namen "$RD")
   REALM=${N%% *}
   TLS_NAME=${N##* }

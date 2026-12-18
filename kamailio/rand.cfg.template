@@ -128,6 +128,8 @@ modparam("htable", "htable", "dom=>size=4;dbtable=dom_r;")
 modparam("htable", "htable", "lokal=>size=8;autoexpire=604800;dbtable=lokal_r;dbmode=1;")
 # Je Call-ID: art = app | leitung | adresse | ziel (Gegenstelle einer Wahl der Zentrale), q:<ci> = Quelle draußen
 modparam("htable", "htable", "art=>size=8;autoexpire=86400;")
+# Quelle eines Dialogs von draußen ohne Digest (Adresse: IP der Gegenstelle, Leitung: L<ID>, jede Adresse des Anbieters)
+modparam("htable", "htable", "artq=>size=8;autoexpire=86400;")
 # SRTP zur App (1) je Call-ID, für re-INVITEs der Zentrale
 modparam("htable", "htable", "srtp=>size=8;autoexpire=86400;")
 # Erste INVITEs je Call-ID: o:<ci> offene Zweige, a:<ci> angenommen, m:<ci> Sitzung bei rtpengine (wie am Standort)
@@ -280,31 +282,55 @@ route[WITHINDLG] {
 	if ($var(vonz) != 1) {
 		# Von draußen nur Folgeanfragen eines Dialogs, den der Rand selbst weitergeleitet hat (art je Call-ID), und nur
 		# mit der eigenen Record-Route der Außenseite als erster Route. Sonst schickte loose_route() jede Anfrage mit
-		# erfundenem To-Tag und Route ohne Digest durch den Tunnel.
+		# erfundenem To-Tag und Route ohne Digest durch den Tunnel. Dialoge ohne Digest (Adresse, Leitung) nur von
+		# ihrer Quelle (artq).
 		if ($sht(art=>$ci) == $null) {
-			if (is_method("ACK")) {
-				if (t_check_trans()) {
-					t_relay();
+			$var(dgrund) = "Dialog unbekannt";
+			route(DIALOG_FREMD);
+		}
+		if ($sht(artq=>$ci) != $null) {
+			if ($(sht(artq=>$ci){s.substr,0,1}) == "L") {
+				$var(lid) = $(sht(artq=>$ci){s.substr,1,0});
+				if ($sht(ln=>q:$si:$var(lid)) == $null) {
+					$var(dgrund) = "fremde Quelle";
+					route(DIALOG_FREMD);
 				}
-				exit;
+			} else if ($sht(artq=>$ci) != $si) {
+				$var(dgrund) = "fremde Quelle";
+				route(DIALOG_FREMD);
 			}
-			xlog("L_WARN", "$rm im Dialog von $si: Dialog unbekannt\n");
-			$var(f2b) = "Dialog unbekannt";
-			route(F2B);
-			sl_send_reply("404", "Not here");
-			exit;
 		}
 		$var(rh) = $(route_uri{uri.host}{s.tolower});
 		if ($route_uri == $null || !($route_uri =~ ";lr") ||
 				($var(rh) != "${OEFF}" && $var(rh) != "${LOKAL}" && $var(rh) != "${TLS_NAME}")) {
-			if (is_method("ACK")) {
-				exit;
+			$var(dgrund) = "fremde Route";
+			route(DIALOG_FREMD);
+		}
+		# Nach der eigenen Record-Route (eine oder zwei Einträge, zweiter = Tunneladresse) höchstens die zwei der
+		# Zentrale, deren erster auf die Zentrale zeigt. Erfundene weitere Routen kommen nicht in den Tunnel.
+		$var(rs) = $(hdr(Route)[*]);
+		$var(rn) = $(var(rs){s.count,,}) + 1;
+		$var(eigen) = 1;
+		if ($var(rn) > 1) {
+			$var(rh) = $(var(rs){s.select,1,,}{s.trim}{nameaddr.uri}{uri.host}{s.tolower});
+			if ($var(rh) == "${WG_IP}") {
+				$var(eigen) = 2;
 			}
-			xlog("L_WARN", "$rm im Dialog von $si: erste Route nicht vom Rand\n");
-			$var(f2b) = "fremde Route";
-			route(F2B);
-			sl_send_reply("404", "Not here");
-			exit;
+		}
+		if ($var(rn) - $var(eigen) > 2) {
+			$var(dgrund) = "zu viele Routen";
+			route(DIALOG_FREMD);
+		}
+		if ($var(rn) > $var(eigen)) {
+			if ($var(eigen) == 1) {
+				$var(rh) = $(var(rs){s.select,1,,}{s.trim}{nameaddr.uri}{uri.host});
+			} else {
+				$var(rh) = $(var(rs){s.select,2,,}{s.trim}{nameaddr.uri}{uri.host});
+			}
+			if ($var(rh) != "${ZENTRALE}") {
+				$var(dgrund) = "Route nicht zur Zentrale";
+				route(DIALOG_FREMD);
+			}
 		}
 	}
 	if (!loose_route()) {
@@ -344,11 +370,11 @@ route[WITHINDLG] {
 		append_hf("X-CME-Quelle: $si:$sp\r\n");
 		route(ZUR_ZENTRALE);
 	}
-	if (!is_method("BYE|ACK") && $sht(art=>$ci) != $null) {
-		# Abos und lange Gespräche: art läuft sonst nach 24 h ab
-		$sht(art=>$ci) = $sht(art=>$ci);
-	}
 	if (is_method("BYE")) {
+		# Dialog endet (beide Richtungen): art nur noch für Wiederholungen des BYE
+		if ($sht(art=>$ci) != $null) {
+			$shtex(art=>$ci) = 32;
+		}
 		rtpengine_delete();
 		route(RUF_WEG);
 	} else if (is_method("ACK") && has_body("application/sdp")) {
@@ -360,6 +386,25 @@ route[WITHINDLG] {
 	if (!t_relay()) {
 		sl_reply_error();
 	}
+	exit;
+}
+
+# Folgeanfrage von draußen, die nicht zu einem Dialog des Rands passt ($var(dgrund)): 404, ACK ohne Transaktion still. F2B nicht für BYE
+# (nach einem Neustart des Rands kennt er laufende Gespräche nicht mehr)
+route[DIALOG_FREMD] {
+	# ACK auf 3xx–6xx (ohne Route, art schon weg): zur Transaktion, sonst wiederholt tm die Antwort ~32 s
+	if (is_method("ACK")) {
+		if (t_check_trans()) {
+			t_relay();
+		}
+		exit;
+	}
+	xlog("L_WARN", "$rm im Dialog von $si: $var(dgrund)\n");
+	if (!is_method("BYE|CANCEL")) {
+		$var(f2b) = $var(dgrund);
+		route(F2B);
+	}
+	sl_send_reply("404", "Not here");
 	exit;
 }
 
@@ -526,6 +571,11 @@ route[VON_LEITUNG] {
 		sl_send_reply("200", "OK");
 		exit;
 	}
+	# Call-ID eines anderen Dialogs nicht übernehmen (Wiederholungen desselben INVITE schon)
+	if ($sht(art=>$ci) != $null && ($sht(art=>$ci) != "leitung" || $sht(artq=>$ci) != "L" + $var(id))) {
+		sl_send_reply("400", "Call-ID belegt");
+		exit;
+	}
 	remove_hf("Route");
 	remove_hf("P-Preferred-Identity");
 	$ru = "sip:" + $var(lk) + "@${ZENTRALE}";
@@ -535,7 +585,10 @@ route[VON_LEITUNG] {
 	}
 	if (is_method("INVITE|SUBSCRIBE|REFER")) {
 		record_route();
+		# ohne Digest: kurz (Klingeln bis 125 s), erst die 2xx gibt die volle Dauer (onreply ANTWORT)
 		$sht(art=>$ci) = "leitung";
+		$shtex(art=>$ci) = 180;
+		$sht(artq=>$ci) = "L" + $var(id);
 	}
 	if (is_method("INVITE")) {
 		route(MEDIEN);
@@ -573,6 +626,10 @@ route[VON_ADRESSE] {
 		sl_send_reply("488", "Not Acceptable Here");
 		exit;
 	}
+	if ($sht(art=>$ci) != $null && ($sht(art=>$ci) != "adresse" || $sht(artq=>$ci) != $si)) {
+		sl_send_reply("400", "Call-ID belegt");
+		exit;
+	}
 	remove_hf("P-Asserted-Identity");
 	remove_hf("P-Preferred-Identity");
 	remove_hf("Remote-Party-ID");
@@ -586,7 +643,10 @@ route[VON_ADRESSE] {
 		sdp_remove_line_by_prefix("a=crypto:");
 		msg_apply_changes();
 	}
+	# ohne Digest: kurz und an die Quelle gebunden, bis eine 2xx den Dialog bestätigt (onreply ANTWORT)
 	$sht(art=>$ci) = "adresse";
+	$shtex(art=>$ci) = 180;
+	$sht(artq=>$ci) = $si;
 	append_hf("X-CME-Rand: adresse\r\nX-CME-Quelle: $si:$sp\r\n");
 	record_route();
 	route(MEDIEN);
@@ -733,6 +793,7 @@ route[ZU_LEITUNG] {
 	if (is_method("INVITE|SUBSCRIBE|REFER")) {
 		record_route();
 		$sht(art=>$ci) = "leitung";
+		$sht(artq=>$ci) = "L" + $var(ln);
 	}
 	if (is_method("INVITE")) {
 		route(MEDIEN);
@@ -783,6 +844,14 @@ route[ZU_ADRESSE] {
 # X-CME-* nur vom Rand; Antworten von draußen tragen die Quelle (die Zentrale ordnet damit das annehmende Gerät zu)
 onreply_route[ANTWORT] {
 	route(X_CME_WEG);
+	# 2xx auf INVITE/UPDATE/SUBSCRIBE/NOTIFY bestätigt den Dialog: art (und artq) volle Dauer (autoexpire 24 h). Nie
+	# durch OPTIONS/INFO/MESSAGE, nie durch eine Anfrage allein.
+	if ($rs =~ "^2" && $rm =~ "^(INVITE|UPDATE|SUBSCRIBE|NOTIFY)$" && $sht(art=>$ci) != $null) {
+		$sht(art=>$ci) = $sht(art=>$ci);
+		if ($sht(artq=>$ci) != $null) {
+			$sht(artq=>$ci) = $sht(artq=>$ci);
+		}
+	}
 	if ($Ri != "${WG_IP}") {
 		append_hf("X-CME-Quelle: $si:$sp\r\n");
 		if (nat_uac_test("18")) {
@@ -950,6 +1019,9 @@ route[ZWEIG_ENDE] {
 		rtpengine_delete();
 	}
 	route(RUF_WEG);
+	# Niemand angenommen (negative Schlussantwort): Dialog gibt es nicht
+	$sht(art=>$ci) = $null;
+	$sht(artq=>$ci) = $null;
 }
 
 # ---------------- Notbetrieb (Aufgabe 5) ----------------

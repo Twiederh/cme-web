@@ -206,15 +206,39 @@ for gesetzt in ({"WITH_TLS"}, set()):
     i_lr = next(i for i, z in enumerate(wd) if "loose_route()" in z)
     vor = "\n".join(wd[:i_lr])
     check("$var(vonz) != 1" in vor and "$sht(art=>$ci) == $null" in vor, "WITHINDLG: von draußen art vor loose_route")
-    check(vor.count("route(F2B);") == 2 and vor.count('sl_send_reply("404"') == 2, "WITHINDLG: 404 und F2B (Dialog, Route)")
+    check(vor.count("route(DIALOG_FREMD);") >= 6, "WITHINDLG: alle Ablehnungen über DIALOG_FREMD")
     for h in ("${OEFF}", "${LOKAL}", "${TLS_NAME}"):
         check(f'$var(rh) != "{h}"' in vor, f"WITHINDLG: erste Route = eigene Außenadresse {h}")
     check("$route_uri == $null" in vor, "WITHINDLG: ohne Route abgelehnt")
+    check('$sht(artq=>$ci) != $si' in vor and "$sht(ln=>q:$si:$var(lid)) == $null" in vor,
+          "WITHINDLG: Dialoge ohne Digest nur von ihrer Quelle (Adresse, Adressen des Anbieters)")
+    check('$var(rh) != "${ZENTRALE}"' in vor and "$var(rn) - $var(eigen) > 2" in vor,
+          "WITHINDLG: nach der eigenen Route höchstens zwei der Zentrale")
+    check("t_check_trans" not in vor, "WITHINDLG: ACK zur Transaktion nur in DIALOG_FREMD (sonst 2xx-ACK am Tunnel vorbei)")
+    df = r["route[DIALOG_FREMD]"]
+    dft = "\n".join(df)
+    i_ack = next(i for i, z in enumerate(df) if 'is_method("ACK")' in z)
+    check("t_check_trans()" in df[i_ack + 1] and "t_relay();" in df[i_ack + 2], "DIALOG_FREMD: ACK auf 3xx–6xx zur Transaktion")
+    check('if (!is_method("BYE|CANCEL"))' in dft and "route(F2B);" in dft and 'sl_send_reply("404"' in dft,
+          "DIALOG_FREMD: 404, F2B nicht für BYE/CANCEL")
     i_draussen = next(i for i, z in enumerate(wd) if z.startswith("} else {"))
     rest = "\n".join(wd[i_draussen:])
     for h in ("P-Asserted-Identity", "P-Preferred-Identity", "Remote-Party-ID", "Diversion"):
         check(f'remove_hf("{h}")' in rest, f"WITHINDLG: {h} von draußen weg")
     check('append_hf("X-CME-Rand: $sht(art=>$ci)\\r\\n");' in rest, "WITHINDLG: X-CME-Rand immer")
+    wdt = "\n".join(wd)
+    check("$shtex(art=>$ci) = 32;" in wdt, "WITHINDLG: BYE verkürzt art")
+    check("$sht(art=>$ci) = $sht(art=>$ci)" not in wdt, "WITHINDLG: Anfragen allein frischen art nicht auf")
+    # Lebensdauer: ohne Digest kurz und an die Quelle gebunden, 2xx bestätigt, Ablehnung löscht
+    for name, q in (("route[VON_ADRESSE]", "$sht(artq=>$ci) = $si;"), ("route[VON_LEITUNG]", '$sht(artq=>$ci) = "L" + $var(id);')):
+        t = "\n".join(r[name])
+        check("$shtex(art=>$ci) = 180;" in t and q in t, f"{name}: art kurz und an die Quelle gebunden")
+        check('"400", "Call-ID belegt"' in t, f"{name}: fremde Call-ID nicht übernommen")
+    an = "\n".join(r["onreply_route[ANTWORT]"])
+    check('$rm =~ "^(INVITE|UPDATE|SUBSCRIBE|NOTIFY)$"' in an and "$sht(art=>$ci) = $sht(art=>$ci)" in an,
+          "ANTWORT: nur 2xx auf INVITE/UPDATE/SUBSCRIBE/NOTIFY bestätigt art")
+    ze = "\n".join(r["route[ZWEIG_ENDE]"])
+    check("$sht(art=>$ci) = $null;" in ze and "$sht(artq=>$ci) = $null;" in ze, "ZWEIG_ENDE: abgelehnt → art weg")
     # art für alle Dialoge, die der Rand aufbaut (auch SUBSCRIBE/REFER), sonst scheitern deren Folgeanfragen
     for name in ("route[VON_APP]", "route[VON_LEITUNG]", "route[ZUR_APP]", "route[ZU_LEITUNG]"):
         z = r[name]
@@ -231,6 +255,9 @@ for gesetzt in ({"WITH_TLS"}, set()):
     else:
         check(not any("tls:" in z for z in auswerten(VORLAGE, gesetzt) if z.startswith("listen=")), "ohne Zertifikat kein TLS")
 check(not re.search(r"^listen=udp:.*:5061", VORLAGE, re.M), "kein UDP für Apps")
+ep = (ROOT / "kamailio" / "entrypoint.sh").read_text()
+for v in ("OEFF", "LOKAL", "TLS_NAME"):
+    check(f'{v}=$(printf %s "${v}" | tr A-Z a-z)' in ep, f"entrypoint: {v} klein (Vergleich der Route)")
 
 if fehler:
     sys.exit(f"{fehler} Prüfung(en) gescheitert")
