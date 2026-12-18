@@ -51,6 +51,7 @@ Geräte: Gigaset N610 (Pool 1: 286 und 282), 8845 (Pool 4: 286, 990, 158, 190 �
 - Keine automatische Übernahme der CME-Konfiguration als Werkzeug; der Bestand ist klein (16 DNs), die Anlage
   wird einmalig über die Oberfläche bzw. die API angelegt (Skript im Scratch, nicht im Repo).
 - Keine zweite Leitung je Cisco-Telefon.
+- Kein Webex Calling: Der Local Gateway der CME fällt mit dem Umzug weg (Entscheidung Thomas 18.12.).
 
 ## Anti-Ziele
 
@@ -70,6 +71,5 @@ Geräte: Gigaset N610 (Pool 1: 286 und 282), 8845 (Pool 4: 286, 990, 158, 190 �
 
 ## Offen (Thomas)
 
-- Webex Calling: Die CME ist Local Gateway; die Anlage kann das nicht. Wegfallen lassen oder ersetzen?
 - Was hängt an 192.168.11.112:5080?
 - Termin für Schritt 6 (Umschalten von `sip-gw.wiederhol.de`).
