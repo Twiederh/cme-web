@@ -10,7 +10,10 @@ import ipaddress
 import re
 import socket
 import struct
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
+
+from praesenz import normal
 
 RPC_PORT = 5069                         # Kamailios JSON-RPC (HTTP): nie mitschneiden
 TLS_PORT = 5061
@@ -133,3 +136,152 @@ def _hep(daten: bytes) -> Nachricht | None:
     else:
         transport = "tcp"
     return Nachricht(sek + usek / 1e6, _adresse(src, sport), _adresse(dst, dport), transport, text)
+
+
+# ---------------- Zuordnung zum Ziel ----------------
+
+PUFFER_S = 10.0         # so lange hält cme-web alle gespiegelten Nachrichten für verbundene Abschnitte im Speicher
+VERBUND_S = 5.0         # Abstand der INVITEs zweier Abschnitte desselben Anrufs (Asterisk ist B2BUA)
+RE_USERNAME = re.compile(r'\busername\s*=\s*"([^"]*)"', re.I)
+RE_BENUTZER = re.compile(r"sips?:([^@;>\s]+)@", re.I)
+
+
+@dataclass
+class Ziel:
+    art: str                                            # geraet | leitung
+    id: str
+    name: str
+    geraet: str = ""                                    # Anmeldename klein
+    adressen: set[str] = field(default_factory=set)     # IP:Port des Geräts
+    quellen: set[str] = field(default_factory=set)      # X-CME-Quelle des Standort-Proxys: st<id>/ip:port
+    leitung: str = ""
+    anbieter: set[str] = field(default_factory=set)     # IPs des Anbieters
+    kuerzel: set[str] = field(default_factory=set)      # line-Kürzel der Leitung
+    proxys: set[str] = field(default_factory=set)       # Tunneladressen der Standort-Proxys: nie Treffer über Adresse
+
+
+def _ip(adresse: str) -> str:
+    ip = adresse.rsplit(":", 1)[0]
+    return ip[1:-1] if ip.startswith("[") else ip
+
+
+def _nummern(n: Nachricht) -> set[str]:
+    out = set()
+    for wert in [n.erste_zeile] + n.kopf("from") + n.kopf("to"):
+        m = RE_BENUTZER.search(wert)
+        if m and re.fullmatch(r"\+?[0-9]{2,}", m.group(1)):
+            out.add(normal(m.group(1)))
+    return out
+
+
+def _erstes_invite(n: Nachricht) -> bool:
+    """INVITE, das einen Dialog beginnt (To ohne Tag)"""
+    to = n.kopf("to")
+    return n.status is None and n.methode == "INVITE" and not (to and re.search(r";\s*tag=", to[0], re.I))
+
+
+class Zuordnung:
+    """Entscheidet je gespiegelter Nachricht, ob sie zum Trace gehört. Ein Treffer nimmt die ganze Call-ID auf;
+    verbundene Abschnitte desselben Anrufs bei Asterisk kommen über Zeit und gemeinsame Nummer dazu."""
+
+    def __init__(self, ziel: Ziel, eigene: set[str]):
+        self.ziel = ziel
+        self.eigene = set(eigene)
+        self.call_ids: dict[str, str | None] = {}           # Call-ID -> Bezug (Ausgangsgespräch) oder None
+        self.anfaenge: dict[str, tuple[float, set[str]]] = {}   # Ausgangsgespräche: Zeit des INVITE, Nummern
+        self.puffer: deque[Nachricht] = deque()
+        self.gelernt: set[str] = set()
+
+    def ziel_setzen(self, ziel: Ziel) -> None:
+        self.ziel = ziel
+
+    # --- Treffer ---
+    def _adresse_trifft(self, adresse: str) -> bool:
+        ip = _ip(adresse)
+        if ip in self.ziel.proxys:
+            return False
+        if self.ziel.art == "geraet":
+            return adresse in self.ziel.adressen or adresse in self.gelernt
+        return ip in self.ziel.anbieter
+
+    def trifft(self, n: Nachricht) -> bool:
+        z = self.ziel
+        if self._adresse_trifft(n.quelle) or self._adresse_trifft(n.ziel):
+            return True
+        if z.art == "geraet":
+            if any(w.strip().lower() == z.geraet for w in n.kopf("x-cme-geraet")):
+                return True
+            if any(w.strip() in z.quellen for w in n.kopf("x-cme-quelle")):
+                return True
+            for w in n.kopf("authorization") + n.kopf("proxy-authorization"):
+                m = RE_USERNAME.search(w)
+                if m and m.group(1).lower() == z.geraet and z.geraet:
+                    if _ip(n.quelle) not in z.proxys:
+                        self.gelernt.add(n.quelle)
+                    return True
+            return False
+        ln = re.escape(z.leitung)
+        if any(w.strip() == z.leitung for w in n.kopf("x-cme-amt-leitung") + n.kopf("x-cme-leitung")):
+            return True
+        for w in [n.erste_zeile] + n.kopf("route"):
+            if re.search(rf";cme-ln={ln}(?![0-9A-Za-z])", w):
+                return True
+        for w in [n.erste_zeile] + n.kopf("to"):
+            m = re.search(r";line=([^;>\s]+)", w)
+            if m and m.group(1) in z.kuerzel:
+                return True
+        return False
+
+    # --- Ablauf ---
+    def _intern(self, n: Nachricht) -> bool:
+        return _ip(n.quelle) in self.eigene and _ip(n.ziel) in self.eigene
+
+    def _verbunden(self, zeit: float, nummern: set[str], ausser: str) -> str | None:
+        for ci, (t, nr) in self.anfaenge.items():
+            if ci != ausser and abs(t - zeit) <= VERBUND_S and nr & nummern:
+                return ci
+        return None
+
+    def _aufnehmen(self, call_id: str, bezug: str | None) -> list[tuple[Nachricht, str | None]]:
+        self.call_ids[call_id] = bezug
+        return [(x, bezug) for x in self.puffer if x.call_id == call_id]
+
+    def pruefen(self, n: Nachricht) -> list[tuple[Nachricht, str | None]]:
+        self.puffer.append(n)
+        while self.puffer and self.puffer[0].zeit < n.zeit - PUFFER_S:
+            self.puffer.popleft()
+        for ci in [ci for ci, (t, _) in self.anfaenge.items() if t < n.zeit - PUFFER_S - VERBUND_S]:
+            del self.anfaenge[ci]
+        ci = n.call_id
+        if not ci:
+            return []
+        if ci in self.call_ids:
+            bezug = self.call_ids[ci]
+            if bezug is None and _erstes_invite(n) and ci not in self.anfaenge:
+                self.anfaenge[ci] = (n.zeit, _nummern(n))
+            return [(n, bezug)]
+        if self.trifft(n):
+            out = self._aufnehmen(ci, None)
+            invites = [x for x, _ in out if _erstes_invite(x)]
+            if invites:
+                self.anfaenge[ci] = (invites[0].zeit, set().union(*(_nummern(x) for x in invites)))
+                out += self._nachtragen(ci)
+            return sorted(out, key=lambda e: e[0].zeit)
+        if _erstes_invite(n) and self._intern(n):
+            bezug = self._verbunden(n.zeit, _nummern(n), ci)
+            if bezug:
+                return self._aufnehmen(ci, bezug)
+        return []
+
+    def _nachtragen(self, ursprung: str) -> list[tuple[Nachricht, str | None]]:
+        """Abschnitte bei Asterisk, die vor dem Treffer begannen"""
+        t, nummern = self.anfaenge[ursprung]
+        out = []
+        kandidaten = {}
+        for x in self.puffer:
+            if x.call_id not in self.call_ids and x.call_id not in kandidaten and _erstes_invite(x) and self._intern(x):
+                kandidaten[x.call_id] = x
+        for ci, x in kandidaten.items():
+            if abs(x.zeit - t) <= VERBUND_S and _nummern(x) & nummern:
+                out += self._aufnehmen(ci, ursprung)
+        return out
