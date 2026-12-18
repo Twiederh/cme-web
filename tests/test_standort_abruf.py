@@ -326,7 +326,6 @@ abruf.abrufen()
 check(all((rd / n).stat().st_mtime_ns == t for n, t in zeiten.items()), "unverändert: keine Datei neu geschrieben")
 # ohne Zertifikat: tls/ weg, Traefik ohne Zertifikat
 rb2 = dict(rand_block, tls=None, push=None)
-rb2["push"] = None
 antwort.update(status=200, koerper=json.dumps({"ok": True, "notruf": None, "absender": {}, "rand": rb2}).encode())
 abruf.abrufen()
 check(not (rd / "tls" / "cert.pem").exists() and not (rd / "tls" / "key.pem").exists(), "tls null: Zertifikat und Schlüssel entfernt")

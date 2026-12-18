@@ -131,6 +131,39 @@ check(holen(p2, "/api/anlage", {"Host": f"127.0.0.1:{p1}", "X-Forwarded-Port": s
 check(holen(p2, "/client/v1/standort/daten") == 200, "waitress: Tunnelport lässt daten durch")
 srv.close()
 
+# Tunnelport mit eigenem waitress-Server (cme_web.tunnel_server): X-Forwarded-* kommen bei TunnelWeg an, auch ohne
+# Einmal-Modus (hier: CME_WEB_PASS gesetzt, waitress_optionen leer). Der Rand ist hier 127.0.0.1.
+import auth
+check(auth.waitress_optionen(app.config["AUTH"]) == {}, "Testaufbau: nicht im Einmal-Modus")
+gesehen = {}
+
+
+def merk_app(environ, start_response):
+    gesehen.clear()
+    gesehen.update({k: v for k, v in environ.items() if isinstance(v, (str, bool))})
+    return app.wsgi_app.app(environ, start_response)     # innere App (hinter TunnelWeg)
+
+
+p3 = frei()
+t_srv = cme_web.tunnel_server(standort_proxy.TunnelWeg(merk_app, p3, rand_adresse=lambda: "127.0.0.1"), "127.0.0.1", p3)
+threading.Thread(target=t_srv.run, daemon=True).start()
+time.sleep(0.3)
+st = holen(p3, "/client/v1/info?ext=21", {"X-Forwarded-For": "1.2.3.4, 203.0.113.7", "X-Forwarded-Proto": "https"})
+check(st != 404 and gesehen.get("REMOTE_ADDR") == "203.0.113.7" and gesehen.get("wsgi.url_scheme") == "https"
+      and gesehen.get(auth.UEBER_TRAEFIK) is True, f"waitress-Tunnelport: Rand mit XFF erreicht /client/v1/info ({st}, {gesehen.get('REMOTE_ADDR')})")
+t_srv.close()
+p4 = frei()
+t_srv = cme_web.tunnel_server(standort_proxy.TunnelWeg(merk_app, p4, rand_adresse=lambda: "10.99.0.9"), "127.0.0.1", p4)
+threading.Thread(target=t_srv.run, daemon=True).start()
+time.sleep(0.3)
+gesehen.clear()
+check(holen(p4, "/client/v1/info?ext=21", {"X-Forwarded-For": "203.0.113.7", "X-Forwarded-Proto": "https"}) == 404 and not gesehen,
+      "waitress-Tunnelport: andere Tunneladresse mit XFF → 404")
+holen(p4, "/client/v1/standort/daten", {"X-Forwarded-For": "203.0.113.7", "X-Forwarded-Proto": "https", "Forwarded": "for=1.2.3.4"})
+check(gesehen.get("REMOTE_ADDR") == "127.0.0.1" and not any(k.startswith("HTTP_X_FORWARDED") or k == "HTTP_FORWARDED" for k in gesehen)
+      and gesehen.get(standort_proxy.TUNNEL_MERKMAL) is True, "waitress-Tunnelport: andere Tunneladresse, X-Forwarded-* entfernt")
+t_srv.close()
+
 
 # =============================================================================================================
 # Rand-Proxy: von der Tunneladresse des Rands zusätzlich /client/v1/ und /.well-known/acme-challenge/ mit X-Forwarded-*
@@ -248,5 +281,11 @@ check(st.startswith("404"), f"acme-challenge: POST 404 ({st})")
 n = len(lego)
 st, _ = roh("/.well-known/acme-challenge/tok", "10.99.0.2", {"X-Forwarded-For": "203.0.113.7"}, hw=hwa)
 check(st.startswith("404") and len(lego) == n, "acme-challenge von einer Standort-Adresse: 404, lego nicht gefragt")
+# ACME-Pfad mit Leer- und Steuerzeichen (dekodiert in PATH_INFO): kein InvalidURL/500, lego sieht ihn kodiert
+for schlecht in ("/.well-known/acme-challenge/a b", "/.well-known/acme-challenge/a\r\nX: y", "/.well-known/acme-challenge/a\x00"):
+    n = len(lego)
+    st, _ = roh(schlecht, "10.99.0.9", {"X-Forwarded-For": "203.0.113.7"}, hw=hwa)
+    check(not st.startswith("5") and (len(lego) == n or not any(c in lego[-1][0] for c in " \r\n\x00")),
+          f"acme-challenge {schlecht!r}: kein Fehler 500, Pfad kodiert ({st}, {lego[-1:]})")
 lsrv.shutdown()
 print("alle Prüfungen bestanden")

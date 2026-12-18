@@ -567,20 +567,21 @@ def _acme_weiter(environ, start_response, port: int):
     """HTTP-01 der CA (über Traefik am Rand und den Tunnel) an lego in cme-web; Host-Kopf bleibt (lego prüft ihn).
     Nur GET/HEAD, kleine Antwort; läuft lego nicht, 404."""
     import http.client
+    from urllib.parse import quote
     methode = environ.get("REQUEST_METHOD", "")
     if methode not in ("GET", "HEAD"):
         return _nicht_gefunden(start_response)
     try:
         v = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         try:
-            v.request(methode, environ["PATH_INFO"], headers={"Host": environ.get("HTTP_HOST", ""),
+            v.request(methode, quote(environ["PATH_INFO"], safe="/"), headers={"Host": environ.get("HTTP_HOST", ""),
                                                              "User-Agent": environ.get("HTTP_USER_AGENT", "")})
             a = v.getresponse()
             koerper = a.read(65536)
             status, art = a.status, a.getheader("Content-Type", "text/plain")
         finally:
             v.close()
-    except (OSError, http.client.HTTPException):
+    except (OSError, ValueError, http.client.HTTPException):    # ValueError: z. B. InvalidURL
         return _nicht_gefunden(start_response)
     start_response(f"{status} {http.client.responses.get(status, 'Unbekannt')}",
                    [("Content-Type", art), ("Content-Length", str(len(koerper)))])

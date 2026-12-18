@@ -890,6 +890,18 @@ def listen_adressen(host: str, port: int, tunnel: bool) -> str:
     return " ".join(f"{host}:{p}" for p in ports)
 
 
+def tunnel_server(app, host: str, port: int | None = None):
+    """Eigener waitress-Server für den Tunnelport (ohne CME). X-Forwarded-* bleiben dort stehen
+    (clear_untrusted_proxy_headers=False): standort_proxy.TunnelWeg entfernt sie selbst und glaubt sie nur von der
+    Tunneladresse des Rand-Proxys. WEB_PORT läuft weiter mit den Optionen aus auth.waitress_optionen."""
+    from waitress.server import create_server
+    from standort_proxy import TUNNEL_WEB_PORT
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return create_server(app, listen=f"{host}:{port or TUNNEL_WEB_PORT}", threads=4,
+                         clear_untrusted_proxy_headers=False)
+
+
 def create_app(router, web_user: str = "", web_pass: str = "") -> Flask:
     app = Flask(__name__, static_folder=None)
     state = {"cache": None, "cache_ts": 0.0, "dirty": False}
@@ -1771,9 +1783,11 @@ def main():
     try:
         from waitress import serve
         from auth import waitress_optionen
-        # ohne CME zusätzlich der Tunnelport (nur koppeln und daten der Standort-Proxys)
-        tunnel = not args.demo and anlage.betrieb() == "asterisk"
-        serve(app, listen=listen_adressen(args.listen, args.web_port, tunnel), threads=16,   # + Long-Polls der Mac-Apps
+        # ohne CME zusätzlich der Tunnelport (koppeln und daten der Standort-Proxys, /client/v1/ vom Rand-Proxy) mit
+        # eigenem Server: dort bleiben X-Forwarded-* stehen, TunnelWeg prüft sie selbst
+        if not args.demo and anlage.betrieb() == "asterisk":
+            threading.Thread(target=tunnel_server(app, args.listen).run, name="tunnelport", daemon=True).start()
+        serve(app, listen=listen_adressen(args.listen, args.web_port, False), threads=16,   # + Long-Polls der Mac-Apps
               **waitress_optionen(auth))
     except ImportError:
         app.run(host=args.listen, port=args.web_port, threaded=True, debug=False)

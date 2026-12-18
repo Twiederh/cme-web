@@ -1075,8 +1075,11 @@ standort_bereit() {
 standort_main() {
     protokoll_starten
     # karte: wie die Meldungen vor dem Rand (Karte Standorte ohne Anführungszeichen, Tests prüfen den Wortlaut)
-    local was="des Standort-Proxys" art="Standort-Proxy" karte="Karte Standorte" schalter=--standort
-    if [ "$RAND_MODUS" = 1 ]; then was="des Rand-Proxys"; art="Rand-Proxy"; karte="Tab Rand-Proxy"; schalter=--rand; fi
+    # in_karte: mit Präposition („in der Karte Standorte“ / „im Tab Rand-Proxy“)
+    local was="des Standort-Proxys" art="Standort-Proxy" karte="Karte Standorte" in_karte="in der Karte Standorte" schalter=--standort
+    if [ "$RAND_MODUS" = 1 ]; then
+        was="des Rand-Proxys"; art="Rand-Proxy"; karte="Tab Rand-Proxy"; in_karte="im Tab Rand-Proxy"; schalter=--rand
+    fi
     meldung "== Installation $was, $(date -Iseconds) =="
     local code="" zentrale="" hat_code=0 tag="" name rc pub start ende lan domain zentrale_ip
     local verbindet="" v_pub="" v_ip="" v_zentrale="" v_eigen="" boot hinweis bilder
@@ -1187,7 +1190,7 @@ standort_main() {
         ende=$((SECONDS + HANDSHAKE_WARTEN))
         until handshake_da "$v_pub" "$start" "$v_eigen"; do
             if [ "$SECONDS" -ge "$ende" ]; then
-                fehler "Die Zentrale hat den Tunnel nicht aufgebaut: Adresse in der $karte und UDP 51820 zum Proxy prüfen. Der Code gilt weiter, solange die Karte ihn anzeigt; dann install.sh mit demselben Befehl erneut starten. Protokoll: docker compose -p $PROJEKT logs wg"
+                fehler "Die Zentrale hat den Tunnel nicht aufgebaut: Adresse $in_karte und UDP 51820 zum Proxy prüfen. Der Code gilt weiter, solange die Karte ihn anzeigt; dann install.sh mit demselben Befehl erneut starten. Protokoll: docker compose -p $PROJEKT logs wg"
             fi
             sleep "$HANDSHAKE_PAUSE"
         done
@@ -1232,7 +1235,7 @@ standort_main() {
     compose up -d --remove-orphans || fehler "Der $art lässt sich nicht starten ('docker compose -p $PROJEKT ps' zeigt den Stand)."
     zentrale_ip=$(standort_wert zentrale_wg_ip)
     if [ -z "$(standort_wert endpunkt)" ]; then
-        hinweis="Die Zentrale baut den Tunnel auf: Adresse in der $karte und UDP 51820 zum Proxy prüfen."
+        hinweis="Die Zentrale baut den Tunnel auf: Adresse $in_karte und UDP 51820 zum Proxy prüfen."
     else
         hinweis="An der Zentrale muss UDP 51820 von außen erreichbar sein."
     fi
