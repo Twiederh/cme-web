@@ -879,15 +879,15 @@ def _einmal_dir(web_pass: str, demo: bool = False) -> Path | None:
     return Path(os.environ.get("VM_CONFIG_DIR", "/data/asterisk"))
 
 
-def listen_adressen(host: str, port: int, tunnel: bool) -> str:
-    """listen für waitress: WEB_PORT, ohne CME dazu der Tunnelport für Standort-Proxys (standort_proxy.TunnelWeg)"""
+# Threads je waitress-Server (WEB_PORT und Tunnelport gleich): Long-Polls der Apps (/client/v1/events) halten je einen
+WAITRESS_THREADS = 16
+
+
+def listen_adressen(host: str, port: int) -> str:
+    """listen für waitress: <host>:<port>, IPv6 in Klammern"""
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
-    ports = [port]
-    if tunnel:
-        from standort_proxy import TUNNEL_WEB_PORT
-        ports.append(TUNNEL_WEB_PORT)
-    return " ".join(f"{host}:{p}" for p in ports)
+    return f"{host}:{port}"
 
 
 def tunnel_server(app, host: str, port: int | None = None):
@@ -896,9 +896,8 @@ def tunnel_server(app, host: str, port: int | None = None):
     Tunneladresse des Rand-Proxys. WEB_PORT läuft weiter mit den Optionen aus auth.waitress_optionen."""
     from waitress.server import create_server
     from standort_proxy import TUNNEL_WEB_PORT
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    return create_server(app, listen=f"{host}:{port or TUNNEL_WEB_PORT}", threads=4,
+    # über den Rand-Proxy auch /client/v1/ mit Long-Polls der Apps: so viele Threads wie WEB_PORT
+    return create_server(app, listen=listen_adressen(host, port or TUNNEL_WEB_PORT), threads=WAITRESS_THREADS,
                          clear_untrusted_proxy_headers=False)
 
 
@@ -1787,7 +1786,7 @@ def main():
         # eigenem Server: dort bleiben X-Forwarded-* stehen, TunnelWeg prüft sie selbst
         if not args.demo and anlage.betrieb() == "asterisk":
             threading.Thread(target=tunnel_server(app, args.listen).run, name="tunnelport", daemon=True).start()
-        serve(app, listen=listen_adressen(args.listen, args.web_port, False), threads=16,   # + Long-Polls der Mac-Apps
+        serve(app, listen=listen_adressen(args.listen, args.web_port), threads=WAITRESS_THREADS,   # + Long-Polls der Mac-Apps
               **waitress_optionen(auth))
     except ImportError:
         app.run(host=args.listen, port=args.web_port, threaded=True, debug=False)

@@ -89,9 +89,9 @@ check(r.status_code == 403 and r.get_json()["error"] == zugriff.NUR_HTTPS, f"WEB
 del os.environ["VERWALTUNG_NETZE"]
 
 # --- waitress: zwei Ports, SERVER_PORT kommt vom Socket ---
-check(cme_web.listen_adressen("0.0.0.0", 8080, True) == "0.0.0.0:8080 0.0.0.0:8091", "listen mit Tunnelport (ohne CME)")
-check(cme_web.listen_adressen("0.0.0.0", 8080, False) == "0.0.0.0:8080", "listen ohne Tunnelport (mit CME)")
-check(cme_web.listen_adressen("::", 8080, True) == "[::]:8080 [::]:8091", "listen IPv6 in Klammern")
+check(cme_web.listen_adressen("0.0.0.0", 8080) == "0.0.0.0:8080", "listen: nur WEB_PORT (Tunnelport hat eigenen Server)")
+check(cme_web.listen_adressen("::", 8080) == "[::]:8080", "listen IPv6 in Klammern")
+check(cme_web.WAITRESS_THREADS == 16, "waitress: 16 Threads wie bisher")
 
 
 def frei():
@@ -146,6 +146,7 @@ def merk_app(environ, start_response):
 
 p3 = frei()
 t_srv = cme_web.tunnel_server(standort_proxy.TunnelWeg(merk_app, p3, rand_adresse=lambda: "127.0.0.1"), "127.0.0.1", p3)
+check(t_srv.adj.threads == cme_web.WAITRESS_THREADS, f"Tunnelport: so viele Threads wie WEB_PORT ({t_srv.adj.threads})")
 threading.Thread(target=t_srv.run, daemon=True).start()
 time.sleep(0.3)
 st = holen(p3, "/client/v1/info?ext=21", {"X-Forwarded-For": "1.2.3.4, 203.0.113.7", "X-Forwarded-Proto": "https"})
