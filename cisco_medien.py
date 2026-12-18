@@ -1,0 +1,522 @@
+"""Tab „Cisco-Telefone“ ohne CME: Hintergrundbilder, Klingeltöne, Telefon-Firmware je Telefontyp, Sprache der
+Telefone und Anpassungen der Telefondateien (wie die Karten der alten Oberfläche mit CME).
+
+Alles liegt im Volume `cisco` (CISCO_DIR), der Dienst `cisco` liefert es per TFTP/HTTP aus. Umrechnen von Bildern
+und Tönen wie mit CME (media.py), Anpassungen als Regeln wie phonecfg.py (Dokument `cisco`, Feld `anpassungen`).
+Wird aus cisco_web.register eingehängt; Oberfläche: static/cisco_dateien.js."""
+from __future__ import annotations
+
+import io
+import os
+import re
+import shutil
+import tarfile
+import tempfile
+import threading
+from pathlib import Path
+
+from flask import Response, jsonify, request
+
+import cisco_geraete
+import cisco_web
+import media
+import phonecfg
+from phoneapp import AppError
+
+WALL_DIR = "Desktops/800x480x24"
+WALL_KOPF = "<CiscoIPPhoneImageList>"
+RE_DATEI = re.compile(r"^[A-Za-z0-9_.\-]{1,80}$")
+RE_LOCALE = re.compile(r"^CME-locale-([a-z]{2})_([A-Z]{2})-([A-Za-z_]{2,40})-[A-Za-z0-9_.\-]+\.tar$")
+RE_JAR = re.compile(r"^[A-Za-z0-9_.\-]{1,64}\.jar$")
+MAX_LOCALE = 100 * 1024 * 1024
+TYP_NAME = {"ata": "ATA 191/192", **{t: f"Cisco {t}" for t in cisco_geraete.TYPEN_88XX}, "6901": "Cisco 6901"}
+
+
+def _datei(name: str) -> str:
+    if not RE_DATEI.match(name or "") or name.startswith("."):
+        raise AppError("Ungültiger Dateiname.")
+    return name
+
+
+def _lesen(p: Path) -> str:
+    try:
+        return p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _schreiben(p: Path, daten, modus=0o644) -> None:
+    cisco_geraete._atomar(p, daten, modus)
+
+
+def load_dateien(ordner: Path, load: str) -> set[str]:
+    """Dateien einer Firmware im Ordner: die .loads, die darin genannten Dateien und alle `<load>.*`"""
+    namen = {f"{load}.loads"}
+    try:
+        text = (ordner / f"{load}.loads").read_bytes().decode("latin-1")
+    except OSError:
+        text = ""
+    namen |= set(re.findall(r"[A-Za-z0-9_.\-]+\.(?:sbn|sgn|zz|bin|loads)(?![A-Za-z0-9_.\-])", text))
+    try:
+        namen |= {p.name for p in ordner.iterdir() if p.name.startswith(load + ".")}
+    except OSError:
+        pass
+    return {n for n in namen if RE_DATEI.match(n) and (ordner / n).is_file()}
+
+
+def loads(ordner: Path) -> list[str]:
+    try:
+        return sorted(p.name[:-len(".loads")] for p in ordner.glob("*.loads") if p.is_file())
+    except OSError:
+        return []
+
+
+def register(app, ctx: dict) -> None:
+    db, sperre, dateien_neu = ctx["db"], ctx["sperre"], ctx["dateien_neu"]
+    ordner = cisco_web.cisco_dir
+
+    def doc() -> dict:
+        return db.get("cisco", {})
+
+    def geraete() -> dict:
+        return ctx["mobil"]()["mobiles"]()
+
+    def neustart(namen) -> None:
+        namen = list(namen)
+        if not namen:
+            return
+        if cisco_web.ASYNC:
+            threading.Thread(target=ctx["neustarten"], args=(namen,), daemon=True, name="cisco-neustart").start()
+        else:
+            ctx["neustarten"](namen)
+
+    def hochgeladen(feld="file", grenze=media.MAX_UPLOAD) -> tuple[str, bytes]:
+        f = request.files.get(feld)
+        if f is None or not f.filename:
+            raise AppError("Keine Datei gewählt.")
+        daten = f.read(grenze + 1)
+        if len(daten) > grenze:
+            raise AppError(f"Datei zu groß (höchstens {grenze // 1048576} MB).")
+        return f.filename, daten
+
+    # ---------------- Hintergrundbilder ----------------
+
+    def wall_liste() -> list[dict]:
+        return media.parse_wall_list(_lesen(ordner() / WALL_DIR / "List.xml"))
+
+    def wall_schreiben(liste: list[dict]) -> None:
+        _schreiben(ordner() / WALL_DIR / "List.xml", media.build_wall_list(liste))
+
+    # ---------------- Klingeltöne ----------------
+
+    def ring_listen() -> dict[str, list[dict]]:
+        """Vorhandene Listen; RingList.xml gibt es immer"""
+        aus = {}
+        for n in media.RING_LISTS:
+            p = ordner() / n
+            if p.is_file() or n == "RingList.xml":
+                aus[n] = media.parse_ring_list(_lesen(p))
+        return aus
+
+    @app.get("/api/cisco/medien")
+    def cisco_medien():
+        o = ordner()
+        walls = [{"name": Path(w["file"]).stem, "datei": w["file"], "thumb": w["thumb"],
+                  "da": (o / WALL_DIR / w["file"]).is_file()} for w in wall_liste()]
+        rings = [{"name": r["display"], "datei": r["file"], "da": (o / r["file"]).is_file()}
+                 for r in ring_listen()["RingList.xml"]]
+        return jsonify(ok=True, hintergruende=walls, klingeltoene=rings)
+
+    @app.get("/api/cisco/medien/bild/<name>")
+    def cisco_bild(name):
+        name = _datei(name)
+        if not any(name in (w["file"], w["thumb"]) for w in wall_liste()):
+            raise AppError("Unbekanntes Bild.")
+        try:
+            daten = (ordner() / WALL_DIR / name).read_bytes()
+        except OSError:
+            raise AppError("Bild fehlt.") from None
+        return Response(daten, mimetype="image/png", headers={"Cache-Control": "no-cache"})
+
+    @app.post("/api/cisco/hintergrund")
+    def cisco_hintergrund_neu():
+        dateiname, daten = hochgeladen()
+        slug = media.slugify(request.form.get("name") or Path(dateiname).stem)
+        if not media.RE_SLUG.match(slug):
+            raise AppError("Name: Buchstaben, Ziffern, _ und -, höchstens 40 Zeichen.")
+        try:
+            voll, klein = media.convert_image(daten)
+        except media.MediaError as e:
+            raise AppError(str(e)) from None
+        with sperre:
+            liste = wall_liste()
+            if any(Path(w["file"]).stem.lower() == slug.lower() for w in liste):
+                raise AppError(f"Ein Hintergrundbild „{slug}“ gibt es schon.")
+            _schreiben(ordner() / WALL_DIR / f"{slug}.png", voll)
+            _schreiben(ordner() / WALL_DIR / f"{slug}_thumb.png", klein)
+            liste.append({"image": f"TFTP:{WALL_DIR}/{slug}_thumb.png", "url": f"TFTP:{WALL_DIR}/{slug}.png"})
+            wall_schreiben(liste)
+        print(f"Cisco: Hintergrundbild {slug} abgelegt", flush=True)
+        return jsonify(ok=True, name=slug, size=len(voll))
+
+    @app.delete("/api/cisco/hintergrund/<datei>")
+    def cisco_hintergrund_weg(datei):
+        datei = _datei(datei)
+        with sperre:
+            liste = wall_liste()
+            treffer = [w for w in liste if w["file"] == datei]
+            if not treffer:
+                raise AppError("Unbekanntes Hintergrundbild.")
+            wall_schreiben([w for w in liste if w["file"] != datei])
+            for w in treffer:
+                for n in (w["file"], w["thumb"]):
+                    if RE_DATEI.match(n) and not any(n in (x["file"], x["thumb"]) for x in liste if x not in treffer):
+                        (ordner() / WALL_DIR / n).unlink(missing_ok=True)
+        return jsonify(ok=True)
+
+    @app.post("/api/cisco/klingelton")
+    def cisco_klingelton_neu():
+        dateiname, daten = hochgeladen()
+        anzeige = (request.form.get("name") or "").strip() or Path(dateiname).stem.replace("_", " ")[:40]
+        if not media.RE_DISPLAY.match(anzeige):
+            raise AppError("Name am Telefon: Buchstaben, Ziffern, Leerzeichen und _.,()/+-, höchstens 40 Zeichen.")
+        try:
+            start = max(0.0, min(600.0, float(request.form.get("start") or 0)))
+        except ValueError:
+            raise AppError("Start: Sekunden als Zahl.") from None
+        datei = (media.slugify(anzeige) or "Ton") + ".raw"
+        try:
+            roh = media.convert_ringtone(daten, dateiname, start)
+        except media.MediaError as e:
+            raise AppError(str(e)) from None
+        with sperre:
+            listen = ring_listen()
+            if (ordner() / datei).exists() or any(r["file"].lower() == datei.lower() for r in listen["RingList.xml"]):
+                raise AppError(f"Einen Klingelton {datei} gibt es schon.")
+            _schreiben(ordner() / datei, roh)
+            for n, liste in listen.items():
+                _schreiben(ordner() / n, media.build_ring_list(liste + [{"display": anzeige, "file": datei}]))
+        print(f"Cisco: Klingelton {datei} abgelegt", flush=True)
+        return jsonify(ok=True, file=datei, seconds=round(len(roh) / media.RING_RATE, 1))
+
+    @app.get("/api/cisco/klingelton/<datei>")
+    def cisco_klingelton_hoeren(datei):
+        datei = _datei(datei)
+        if not datei.lower().endswith(".raw") or not any(r["file"] == datei for r in ring_listen()["RingList.xml"]):
+            raise AppError("Unbekannter Klingelton.")
+        try:
+            roh = (ordner() / datei).read_bytes()
+        except OSError:
+            raise AppError("Klingelton fehlt.") from None
+        return Response(media.ulaw_to_wav(roh), mimetype="audio/wav")
+
+    @app.delete("/api/cisco/klingelton/<datei>")
+    def cisco_klingelton_weg(datei):
+        datei = _datei(datei)
+        with sperre:
+            listen = ring_listen()
+            if not any(r["file"] == datei for liste in listen.values() for r in liste):
+                raise AppError("Unbekannter Klingelton.")
+            for n, liste in listen.items():
+                if (ordner() / n).is_file():
+                    _schreiben(ordner() / n, media.build_ring_list([r for r in liste if r["file"] != datei]))
+            if datei.lower().endswith(".raw"):
+                (ordner() / datei).unlink(missing_ok=True)
+        return jsonify(ok=True)
+
+    # ---------------- Telefon-Firmware ----------------
+
+    def firmware_stand() -> dict:
+        o = ordner()
+        zug = ctx["firmware"]()
+        roh = doc().get("firmware", {})
+        vorhanden = loads(o)
+        geraete_je = {}
+        for name, g in sorted(geraete().items()):
+            c = g.get("cisco")
+            if c:
+                geraete_je.setdefault(cisco_geraete.typ(c), []).append(name)
+        typen = []
+        for ty in cisco_web.TYPEN:
+            if not geraete_je.get(ty) and not roh.get(ty):
+                continue
+            auswahl = [l for l in vorhanden if ty in cisco_web.firmware_typen(l + ".loads")]
+            typen.append({"typ": ty, "name": TYP_NAME.get(ty, ty), "geraete": geraete_je.get(ty, []),
+                          "load": roh.get(ty) or None, "load_ok": bool(zug.get(ty)), "auswahl": auswahl})
+        fw = []
+        for l in vorhanden:
+            dateien = load_dateien(o, l)
+            groesse = 0
+            for n in dateien:
+                try:
+                    groesse += (o / n).stat().st_size
+                except OSError:
+                    pass
+            fw.append({"load": l, "typen": list(cisco_web.firmware_typen(l + ".loads")), "dateien": len(dateien),
+                       "groesse": groesse, "zugewiesen": [t for t, v in roh.items() if v == l]})
+        try:
+            frei = shutil.disk_usage(o).free
+        except OSError:
+            frei = None
+        return {"typen": typen, "firmware": fw, "frei": frei, "namen": TYP_NAME}
+
+    @app.get("/api/cisco/firmware")
+    def cisco_firmware():
+        return jsonify(ok=True, **firmware_stand())
+
+    @app.put("/api/cisco/firmware/<typ>")
+    def cisco_firmware_zuweisen(typ):
+        if typ not in cisco_web.TYPEN:
+            raise AppError("Telefontyp unbekannt.")
+        d = request.get_json(force=True) or {}
+        load = str(d.get("load") or "").strip()
+        if load and (not RE_DATEI.match(load) or not (ordner() / f"{load}.loads").is_file()):
+            raise AppError("Diese Firmware gibt es nicht.")
+        with sperre:
+            x = doc()
+            fw = x.get("firmware", {})
+            if load:
+                fw[typ] = load
+            else:
+                fw.pop(typ, None)
+            x["firmware"] = fw
+            db.put("cisco", x)
+        dateien_neu()
+        if d.get("neustart"):
+            neustart(n for n, g in geraete().items() if g.get("cisco") and cisco_geraete.typ(g["cisco"]) == typ)
+        return jsonify(ok=True, **firmware_stand())
+
+    @app.delete("/api/cisco/firmware-datei/<load>")
+    def cisco_firmware_loeschen(load):
+        load = _datei(load)
+        with sperre:
+            o = ordner()
+            if not (o / f"{load}.loads").is_file():
+                raise AppError("Diese Firmware gibt es nicht.")
+            if load in doc().get("firmware", {}).values():
+                raise AppError("Die Firmware ist noch zugewiesen.")
+            andere = set()
+            for l in loads(o):
+                if l != load:
+                    andere |= load_dateien(o, l)
+            weg = load_dateien(o, load) - andere
+            for n in weg:
+                (o / n).unlink(missing_ok=True)
+        print(f"Cisco: Firmware {load} gelöscht ({len(weg)} Dateien)", flush=True)
+        return jsonify(ok=True, **firmware_stand())
+
+    # ---------------- Sprache der Telefone ----------------
+
+    def sprache_stand() -> dict:
+        x = doc()
+        ordnername, code = ctx["umgebung"](regeln=False)["sprache"]
+        installiert = {s["code"]: s for s in x.get("sprachen", [])}
+        auswahl = [{"code": cisco_geraete.SPRACHE_STANDARD, "name": "German_Germany",
+                    # von Hand abgelegtes Paket (ohne Eintrag) zaehlt auch
+                    "installiert": cisco_geraete.SPRACHE_STANDARD in installiert
+                    or any((ordner() / "SIP_German_Germany").glob("*.jar"))}]
+        auswahl += [{"code": c, "name": n, "eingebaut": True} for c, n in cisco_geraete.SPRACHE_EINGEBAUT.items()]
+        for c, s in sorted(installiert.items()):
+            if c not in (a["code"] for a in auswahl):
+                auswahl.append({"code": c, "name": s["name"], "installiert": True})
+        for a in auswahl:
+            if a["code"] in installiert:
+                a["paket"], a["dateien"] = installiert[a["code"]].get("paket", ""), installiert[a["code"]].get("dateien", 0)
+        return {"sprache": code, "ordner": ordnername, "auswahl": auswahl}
+
+    def alle_neu_starten() -> None:
+        neustart(n for n, g in geraete().items() if g.get("cisco"))
+
+    @app.get("/api/cisco/sprache")
+    def cisco_sprache():
+        return jsonify(ok=True, **sprache_stand())
+
+    @app.put("/api/cisco/sprache")
+    def cisco_sprache_setzen():
+        d = request.get_json(force=True) or {}
+        code = str(d.get("sprache") or "")
+        if code not in (a["code"] for a in sprache_stand()["auswahl"]):
+            raise AppError("Diese Sprache ist nicht installiert.")
+        with sperre:
+            x = doc()
+            x["sprache"] = code
+            db.put("cisco", x)
+        dateien_neu()
+        if d.get("neustart"):
+            alle_neu_starten()
+        return jsonify(ok=True, **sprache_stand())
+
+    @app.post("/api/cisco/sprache")
+    def cisco_sprache_hochladen():
+        f = request.files.get("file")
+        if f is None or not f.filename:
+            raise AppError("Keine Datei gewählt.")
+        name = Path(f.filename).name
+        m = RE_LOCALE.match(name)
+        if not m:
+            raise AppError("Ein Sprachpaket von Cisco für CME, z. B. CME-locale-de_DE-German_Germany-14.1.14.1.tar.")
+        code, ordnername = f"{m.group(1)}_{m.group(2)}", m.group(3)
+        o = ordner()
+        o.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=".sprache-", dir=str(o)))
+        try:
+            paket = stage / "paket.tar"
+            with open(paket, "wb") as aus:
+                kopiert = 0
+                while True:
+                    block = f.stream.read(1 << 20)
+                    if not block:
+                        break
+                    kopiert += len(block)
+                    if kopiert > MAX_LOCALE:
+                        raise AppError("Sprachpaket zu groß (höchstens 100 MB).")
+                    aus.write(block)
+            ziel = stage / "neu"
+            ziel.mkdir()
+            n = 0
+            try:
+                with tarfile.open(paket, "r:") as tar:
+                    for t in tar.getmembers():
+                        base = t.name.rsplit("/", 1)[-1]
+                        if not t.isfile() or not RE_JAR.match(base) or (ziel / base).exists():
+                            continue
+                        quelle = tar.extractfile(t)
+                        if quelle is None:
+                            continue
+                        with quelle, open(ziel / base, "wb") as aus:
+                            shutil.copyfileobj(quelle, aus, 1 << 20)
+                        os.chmod(ziel / base, 0o644)
+                        n += 1
+            except (tarfile.TarError, OSError):
+                raise AppError("Kein gültiges TAR-Paket.") from None
+            if not n:
+                raise AppError("Im Paket sind keine Sprachdateien (.jar).")
+            os.chmod(ziel, 0o755)
+            dir_name = "SIP_" + ordnername
+            with sperre:
+                endziel = o / dir_name
+                if endziel.is_symlink() or (endziel.exists() and not endziel.is_dir()):
+                    raise AppError("Unzulässiger Ordner.")
+                alt = stage / "alt"
+                if endziel.exists():
+                    os.replace(endziel, alt)
+                os.replace(ziel, endziel)
+                x = doc()
+                x["sprachen"] = [s for s in x.get("sprachen", []) if s["code"] != code] + \
+                    [{"code": code, "name": ordnername, "paket": name, "dateien": n}]
+                if request.form.get("setzen") in ("1", "on", "true"):
+                    x["sprache"] = code
+                db.put("cisco", x)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+        print(f"Cisco: Sprachpaket {code} installiert ({n} Dateien)", flush=True)
+        dateien_neu()
+        if request.form.get("neustart") in ("1", "on", "true"):
+            alle_neu_starten()
+        return jsonify(ok=True, dateien=n, **sprache_stand())
+
+    @app.delete("/api/cisco/sprache/<code>")
+    def cisco_sprache_weg(code):
+        with sperre:
+            x = doc()
+            s = next((s for s in x.get("sprachen", []) if s["code"] == code), None)
+            if s is None:
+                raise AppError("Dieses Sprachpaket ist nicht installiert.")
+            if x.get("sprache", cisco_geraete.SPRACHE_STANDARD) == code:
+                raise AppError("Die Sprache ist eingestellt. Erst eine andere wählen.")
+            x["sprachen"] = [y for y in x["sprachen"] if y["code"] != code]
+            db.put("cisco", x)
+            p = ordner() / ("SIP_" + s["name"])
+            if re.match(r"^[A-Za-z_]{2,40}$", s["name"]) and p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p, ignore_errors=True)
+        dateien_neu()
+        return jsonify(ok=True, **sprache_stand())
+
+    # ---------------- Telefon-Konfiguration ----------------
+
+    def fassungen(regeln=True) -> dict[str, dict]:
+        u = ctx["umgebung"](regeln=regeln)
+        return {d["datei"]: d for d in cisco_geraete.dateien(geraete(), ctx["anzeige_fn"](), u)}
+
+    def regeln_von(datei: str) -> list[dict]:
+        return doc().get("anpassungen", {}).get(datei, [])
+
+    @app.get("/api/cisco/konfig")
+    def cisco_konfig():
+        aus = []
+        for datei, d in sorted(fassungen(regeln=False).items()):
+            r = regeln_von(datei)
+            aus.append({"datei": datei, "geraet": d["geraet"], "typ": d["typ"], "nummern": d["nummern"],
+                        "regeln": [phonecfg.describe(x) for x in r]})
+        return jsonify(ok=True, dateien=aus)
+
+    def konfig_eine(datei: str) -> dict:
+        f, o = fassungen().get(datei), fassungen(regeln=False).get(datei)
+        if f is None or o is None:
+            raise AppError("Unbekannte Telefondatei.")
+        return {"datei": datei, "geraet": f["geraet"], "text": f["text"], "original": o["text"],
+                "regeln": [phonecfg.describe(x) for x in regeln_von(datei)]}
+
+    @app.get("/api/cisco/konfig/<datei>")
+    def cisco_konfig_lesen(datei):
+        return jsonify(ok=True, **konfig_eine(_datei(datei)))
+
+    @app.put("/api/cisco/konfig/<datei>")
+    def cisco_konfig_speichern(datei):
+        datei = _datei(datei)
+        d = request.get_json(force=True) or {}
+        text = str(d.get("text") or "")
+        orig = fassungen(regeln=False).get(datei)
+        if orig is None:
+            raise AppError("Unbekannte Telefondatei.")
+        try:
+            regeln = [r for r in phonecfg.diff(phonecfg.parse(orig["text"]), phonecfg.parse(text))
+                      if not cisco_geraete.ohne_stand(r)]
+            phonecfg.patch(orig["text"], regeln)
+        except phonecfg.CfgError as e:
+            raise AppError(str(e)) from None
+        with sperre:
+            x = doc()
+            anp = x.get("anpassungen", {})
+            if regeln:
+                anp[datei] = regeln
+            else:
+                anp.pop(datei, None)
+            x["anpassungen"] = anp
+            db.put("cisco", x)
+        dateien_neu()
+        if d.get("neustart"):
+            neustart([orig["geraet"]])
+        print(f"Cisco: Telefondatei {datei} angepasst ({len(regeln)} Regeln)", flush=True)
+        return jsonify(ok=True, **konfig_eine(datei))
+
+    @app.delete("/api/cisco/konfig/<datei>")
+    def cisco_konfig_zuruecksetzen(datei):
+        datei = _datei(datei)
+        with sperre:
+            x = doc()
+            x.get("anpassungen", {}).pop(datei, None)
+            db.put("cisco", x)
+        dateien_neu()
+        return jsonify(ok=True, **konfig_eine(datei))
+
+    # ---------------- Typ eines 88xx ----------------
+
+    @app.put("/api/cisco/typ/<name>")
+    def cisco_typ(name):
+        d = request.get_json(force=True) or {}
+        ty = str(d.get("typ") or "")
+
+        def aendern(e: dict, alle: dict) -> None:
+            c = e.get("cisco")
+            if not c or c.get("modell") != "8845":
+                raise AppError("Nur Cisco 88xx haben einen Typ.")
+            if ty not in cisco_geraete.TYPEN_88XX:
+                raise AppError("Typ: " + ", ".join(cisco_geraete.TYPEN_88XX) + ".")
+            if ty == "8845":
+                c.pop("typ", None)
+            else:
+                c["typ"] = ty
+
+        ctx["mobil"]()["aendern"](name, aendern, neustart=bool(d.get("neustart")))
+        return jsonify(ok=True)

@@ -31,7 +31,10 @@ MAX_EINTRAEGE = 5000
 ENDUNGEN = (".loads", ".sgn", ".sbn", ".zz", ".raw", ".xml", ".png", ".jpg", ".tar")
 # diese Dateien schreibt cme-web selbst oder der Dienst: nie durch Hochladen ersetzen
 GESCHUETZT = ("dialplan.xml", "softkey_cme.xml", "sip_germany/g3-tones.xml")
-FIRMWARE_MODELL = (("sip88xx", "8845"), ("sip8845", "8845"), ("sip6901", "6901"), ("ata192", "ata"))
+# Firmware (Anfang des Namens der .loads) -> Telefontypen, wie im alten Tab „Telefon-Firmware“ (firmware.py)
+FIRMWARE_TYPEN = (("sip8845_65", ("8845", "8865")), ("sip88xx", ("8811", "8841", "8851", "8861")),
+                  ("sip6901", ("6901",)), ("ata192", ("ata",)), ("ata191", ("ata",)))
+TYPEN = cisco_geraete.TYPEN_88XX + ("6901", "ata")
 
 
 def pfad_pruefen(name: str) -> tuple[str, ...]:
@@ -130,12 +133,13 @@ def hochladen(ordner: Path, name: str, stream, sperre=None, fertig_fn=None) -> l
         shutil.rmtree(stage, ignore_errors=True)
 
 
-def firmware_modell(datei: str) -> str | None:
+def firmware_typen(datei: str) -> tuple[str, ...]:
+    """Telefontypen, für die eine Firmware (Name der .loads) gedacht ist; () = unbekannt (z. B. ATA 190)"""
     low = datei.lower()
-    for anfang, modell in FIRMWARE_MODELL:
+    for anfang, typen in FIRMWARE_TYPEN:
         if low.startswith(anfang):
-            return modell
-    return None
+            return typen
+    return ()
 
 
 def cisco_dir() -> Path:
@@ -154,6 +158,11 @@ def pruefen(m: dict, name: str, number: str, cisco) -> dict:
     except ValueError as e:
         raise AppError(str(e)) from None
     neu = {"modell": modell, "mac": mac}
+    t = str(cisco.get("typ") or "").strip()
+    if modell == "8845" and t and t != "8845":
+        if t not in cisco_geraete.TYPEN_88XX:
+            raise AppError("Typ: " + ", ".join(cisco_geraete.TYPEN_88XX) + ".")
+        neu["typ"] = t
     if modell == "ata":
         try:
             port = int(cisco.get("port") or 1)
@@ -186,11 +195,20 @@ def register(app, an) -> dict:
         return lambda nr: namen.get(str(nr), "")
 
     def firmware() -> dict:
-        """{modell: Name ohne .loads oder None}; nur, was als Datei noch da ist"""
+        """{telefontyp: Name ohne .loads oder None}; nur, was als Datei noch da ist"""
         doc = db.get("cisco", {}).get("firmware", {})
         ordner = cisco_dir()
         return {k: (doc.get(k) if doc.get(k) and (ordner / f"{doc[k]}.loads").is_file() else None)
-                for k in cisco_geraete.MODELLE}
+                for k in TYPEN}
+
+    def sprache():
+        doc = db.get("cisco", {})
+        return cisco_geraete.sprache(doc.get("sprache"), {s["code"]: s["name"] for s in doc.get("sprachen", [])})
+
+    def umgebung(regeln=True) -> dict:
+        return {"host": os.environ.get("VM_HOST_IP", "").strip(), "tz": os.environ.get("TZ", ""),
+                "firmware": firmware(), "sprache": sprache(),
+                "regeln": db.get("cisco", {}).get("anpassungen", {}) if regeln else None}
 
     def intern() -> list[str]:
         """Alle internen Nummern der Anlage (Wählplan der Telefone: eine Nummer, die Anfang einer anderen ist, wartet)"""
@@ -208,10 +226,7 @@ def register(app, an) -> dict:
             if not any(v.get("cisco") for v in m.values()) and not ordner.exists():
                 return
             try:
-                cisco_geraete.schreiben(
-                    ordner, m, anzeige_fn(),
-                    {"host": os.environ.get("VM_HOST_IP", "").strip(), "tz": os.environ.get("TZ", ""),
-                     "firmware": firmware()}, intern())
+                cisco_geraete.schreiben(ordner, m, anzeige_fn(), umgebung(), intern())
                 zustand["letzter_fehler"] = ""
             except (OSError, KeyError, ValueError) as e:
                 meldung = type(e).__name__
@@ -275,7 +290,7 @@ def register(app, an) -> dict:
         def aendern(e: dict, alle: dict) -> None:
             if e.get("art") != "telefon":
                 raise AppError("Nur Tischtelefone können Cisco-Telefone sein.")
-            e["cisco"] = pruefen(alle, name, e["number"], {k: d.get(k) for k in ("modell", "mac", "port")})
+            e["cisco"] = pruefen(alle, name, e["number"], {k: d.get(k) for k in ("modell", "mac", "port", "typ")})
 
         key = mobil()["aendern"](name, aendern, neustart=True)
         return jsonify(ok=True, name=key)
@@ -352,7 +367,7 @@ def register(app, an) -> dict:
             ton = sum(1 for p in ordner.glob("*.raw") if p.is_file())
             bild = sum(1 for p in (ordner / "Desktops").rglob("*")
                        if p.is_file() and p.suffix.lower() in (".png", ".jpg")
-                       and not p.stem.lower().endswith("-tn"))
+                       and not p.stem.lower().endswith(("-tn", "_thumb")) and "_thumb_" not in p.stem.lower())
         except OSError:
             ton = bild = 0
         return {"klingeltoene": ton, "hintergruende": bild}
@@ -372,12 +387,13 @@ def register(app, an) -> dict:
         name = f.filename
 
         def firmware_merken(fertig: list[str]) -> None:      # unter der Sperre, gleich nach dem Ablegen
+            jetzt = firmware()                                 # zugewiesen und noch da
             neu_fw = {}
-            for p in fertig:
+            for p in fertig:                                   # nur Typen ohne Firmware bekommen die neue
                 if p.lower().endswith(".loads") and "/" not in p:
-                    mo = firmware_modell(p)
-                    if mo:
-                        neu_fw[mo] = p[:-len(".loads")]
+                    for ty in firmware_typen(p):
+                        if not jetzt.get(ty):
+                            neu_fw[ty] = p[:-len(".loads")]
             if neu_fw:
                 doc = db.get("cisco", {})
                 doc["firmware"] = {**doc.get("firmware", {}), **neu_fw}
@@ -393,8 +409,8 @@ def register(app, an) -> dict:
 
     @app.delete("/api/cisco/firmware/<modell>")
     def cisco_firmware_weg(modell):
-        if modell not in cisco_geraete.MODELLE:
-            raise AppError("Modell: 8845, 6901 oder ata.")
+        if modell not in TYPEN:
+            raise AppError("Telefontyp unbekannt.")
         with sperre:
             doc = db.get("cisco", {})
             name = doc.get("firmware", {}).pop(modell, None)
@@ -408,6 +424,11 @@ def register(app, an) -> dict:
                         p.unlink()
         dateien_neu()
         return jsonify(ok=True, **uebersicht())
+
+    import cisco_medien             # Hintergründe, Klingeltöne, Firmware je Telefontyp, Sprache, Anpassungen
+    cisco_medien.register(app, {"db": db, "sperre": sperre, "dateien_neu": dateien_neu, "firmware": firmware,
+                                "umgebung": umgebung, "anzeige_fn": anzeige_fn, "neustarten": neustarten,
+                                "uebersicht": uebersicht, "mobil": mobil})
 
     def schleife() -> None:
         while True:

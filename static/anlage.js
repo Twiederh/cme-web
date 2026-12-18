@@ -37,6 +37,11 @@ async function api(path, opts = {}) {
   nav.innerHTML = panels.map(p => `<button type="button" data-tab="${p.id.slice(4)}">${esc(p.dataset.label)}</button>`).join("");
   const weg = new Set();       // Tabs ausgeschalteter Module (data-modul), nicht erreichbar und nicht in der Reiterleiste
   const frei = (x) => !weg.has(x.id);
+  // alte Tabs: Fax und KI-Empfang stehen jetzt unter „Zusätzliche Leistungsmerkmale“, Softphone unter Einstellungen
+  const ALT = { "#fax": "#merkmale", "#ki": "#merkmale", "#softphone": "#einstellungen" };
+  const umleiten = () => { if (ALT[location.hash]) history.replaceState(null, "", ALT[location.hash]); };
+  umleiten();
+  addEventListener("hashchange", umleiten);
   const show = () => {
     const p = panels.find(p => p.id === "tab-" + location.hash.slice(1) && frei(p)) || panels.find(frei);
     panels.forEach(x => { x.hidden = x !== p; });
@@ -168,9 +173,15 @@ async function api(path, opts = {}) {
     return badge("bad", `abgelaufen seit ${zeit(a.until)}`);
   };
 
+  const alleGeraete = () => D.anschluesse.flatMap(a => a.geraete.map(g => ({ ...g, nummer: a.nummer })));
+  // Nummer eines Geräts wechseln (App, Tischtelefon, Cisco): Auswahl aller Anschlüsse
+  const nummerWahl = (g, nummer) => `<select class="geraet-nummer" data-name="${esc(g.name)}" data-alt="${esc(nummer)}" title="Nummer des Geräts ändern">${
+    wahl(D.anschluesse.map(a => [a.nummer, `${a.nummer} ${a.name}`]), nummer)}</select>`;
+
   const geraet = (g) => `<div class="geraet"><span class="mono">${esc(g.name)}</span>
       <span class="muted">${g.cisco ? `Cisco ${g.cisco.modell === "ata" ? "ATA" : esc(g.cisco.modell)}` : g.art === "telefon" ? "Telefon" : "App"}</span> ${zustand(g.name)}
       ${g.art === "telefon" ? "" : `<button class="small" data-act="qr" data-name="${esc(g.name)}">QR-Code</button>`}
+      ${offen === `nummer/${g.name}` ? nummerWahl(g, g.nummer || "") : `<button class="small" data-act="auf" data-id="nummer/${esc(g.name)}">Nummer ändern</button>`}
       <button class="small" data-act="kennwort" data-art="${esc(g.art)}" data-name="${esc(g.name)}">Neues Kennwort</button>
       <button class="small danger" data-act="geraet-weg" data-name="${esc(g.name)}">Entfernen</button></div>`;
 
@@ -339,7 +350,7 @@ async function api(path, opts = {}) {
       <table><thead><tr><th>Rufnummer</th><th>Intern</th><th>Name</th>${mehrere ? "<th>Standort</th>" : ""}<th>Geräte</th><th></th></tr></thead><tbody>
       ${D.anschluesse.map(a => `<tr><td class="mono">${esc(a.rufnummer || "")}</td><td class="mono">${esc(a.nummer)}</td><td>${esc(a.name)}</td>
         ${mehrere ? `<td>${esc(ort[a.standort])}</td>` : ""}
-        <td>${a.geraete.map(geraet).join("") || '<span class="muted">noch keins</span>'}
+        <td>${a.geraete.map(g => geraet({ ...g, nummer: a.nummer })).join("") || '<span class="muted">noch keins</span>'}
           <div><button class="small" data-act="auf" data-id="geraet/${esc(a.nummer)}">${offen === `geraet/${a.nummer}` ? "Abbrechen" : "+ Gerät"}</button></div>
           ${offen === `geraet/${a.nummer}` ? formGeraet(a) : ""}</td>
         <td>${knoepfe("anschluss", a.nummer)}</td></tr>
@@ -404,7 +415,6 @@ async function api(path, opts = {}) {
   }
 
   // Karte „Cisco-Telefone“: Geräte, gesehene Geräte, Dateien (Server: cisco_web.py)
-  const FW = [["8845", "8845"], ["6901", "6901"], ["ata", "ATA 192"]];
   function renderCisco() {
     const k = $("#cisco-card");
     if (!CISCO) { k.innerHTML = `<h2>Cisco-Telefone</h2><div class="body muted">Wird geladen …</div>`; return; }
@@ -414,7 +424,7 @@ async function api(path, opts = {}) {
     }
     const geraete = D.anschluesse.flatMap(a => a.geraete.filter(g => g.cisco).map(g => ({ ...g, nummer: a.nummer })));
     const telefone = D.anschluesse.flatMap(a => a.geraete.filter(g => g.art === "telefon" && !g.cisco).map(g => g.name));
-    const modellName = (m) => m === "ata" ? "Cisco ATA" : `Cisco ${m}`;
+    const modellName = (c) => c.modell === "ata" ? "Cisco ATA" : `Cisco ${c.typ || c.modell}`;
     const gesehen = (g) => {
       const id = esc(g.mac), vor = g.datei.startsWith("ATA") ? "ata" : "8845";
       // Port 2 eines ATA fragt ATA<MAC ohne die ersten zwei Ziffern>01 an: echte MAC aus Port 1 (angelegt oder gesehen)
@@ -440,20 +450,13 @@ async function api(path, opts = {}) {
     };
     k.innerHTML = `<h2>Cisco-Telefone <span class="count">(${geraete.length})</span></h2>
       <table><thead><tr><th>Name</th><th>Modell</th><th>MAC</th><th>Nummer</th><th>Zustand</th><th></th></tr></thead><tbody>
-      ${geraete.map(g => `<tr><td class="mono">${esc(g.name)}</td><td>${esc(modellName(g.cisco.modell))}${g.cisco.port ? ` Port ${esc(g.cisco.port)}` : ""}</td>
-        <td class="mono">${esc(g.cisco.mac)}</td><td class="mono">${esc(g.nummer)}</td><td>${zustand(g.name)}</td>
+      ${geraete.map(g => `<tr><td class="mono">${esc(g.name)}</td><td>${esc(modellName(g.cisco))}${g.cisco.port ? ` Port ${esc(g.cisco.port)}` : ""}</td>
+        <td class="mono">${esc(g.cisco.mac)}</td><td>${nummerWahl(g, g.nummer)}</td><td>${zustand(g.name)}</td>
         <td><button class="small" data-act="cisco-neustart" data-name="${esc(g.name)}" title="Das Telefon lädt seine Einstellungen neu">Neu starten</button></td></tr>`).join("")
         || `<tr><td colspan="6" class="empty">Noch kein Cisco-Telefon. Unter Anschlüsse mit „+ Gerät“ anlegen.</td></tr>`}</tbody></table>
       ${GESEHEN.length ? `<div class="body">${GESEHEN.map(gesehen).join("")}</div>` : ""}
-      <div class="body" style="border-top:1px solid var(--line)"><h3>Cisco-Dateien</h3>
-        <div class="hint">DHCP-Option 150 = Adresse dieses Servers setzen.</div>
-        ${FW.map(([m, t]) => `<div class="geraet">Firmware ${esc(t)}: ${CISCO.firmware[m] ? `<span class="mono">${esc(CISCO.firmware[m])}</span>
-          <button class="small danger" data-act="cisco-fw-weg" data-key="${m}">Entfernen</button>` : '<span class="muted">keine hochgeladen</span>'}</div>`).join("")}
-        <div class="geraet">Klingeltöne: ${esc(CISCO.klingeltoene)} Dateien, Hintergründe: ${esc(CISCO.hintergruende)} Dateien</div>
-        <form data-form="cisco-hochladen" class="geraet"><input type="file" name="datei" required accept=".zip,.loads,.sgn,.zz,.raw,.xml,.png,.jpg,.tar">
-          <button class="primary" type="submit">Hochladen</button>
-          <span class="hint" style="margin:0">ZIP oder einzelne Datei (Firmware: <span class="mono">.loads</span> und <span class="mono">.zz.sgn</span>), entpackt höchstens 300 MB.</span>
-          <div class="msg"></div></form></div>`;
+      <div class="body hint" style="border-top:1px solid var(--line)">DHCP-Option 150 = Adresse dieses Servers setzen. Firmware, Sprache, Klingeltöne,
+        Hintergründe und Anpassungen der Telefondateien stehen in den Karten darunter.</div>`;
   }
 
   // Karte „Ansagemenüs“; der Editor (static/menue.js) lebt in #menue-editor und wird mit jedem Zeichnen wieder geöffnet, solange offen = "menue/…"
@@ -610,10 +613,13 @@ async function api(path, opts = {}) {
   }
 
   // Karten von anlage.js stehen in den Tabs Anlage, Einstellungen (Standorte), Cisco-Telefone und Fax (Faxnummern)
-  const beide = (typ, f) => ["#tab-anlage", "#tab-einstellungen", "#tab-cisco", "#tab-fax"].forEach(t => $(t).addEventListener(typ, f));
+  const beide = (typ, f) => ["#tab-anlage", "#tab-einstellungen", "#tab-cisco", "#tab-merkmale"].forEach(t => $(t).addEventListener(typ, f));
+  const EIGENE_AKTE = new Set(["auf", "kopie", "menue-hoeren", "weg", "geraet-weg", "kennwort", "menue-ansage",
+    "cisco-neustart", "cisco-ausblenden", "cisco-fw-weg", "qr"]);
   beide("click", async (e) => {
     const b = e.target.closest("button[data-act]");
-    if (!b) return;
+    // nur eigene Knöpfe: im Tab Einstellungen liegen auch Karten anderer Skripte (Softphone, Zertifikat) mit data-act
+    if (!b || !EIGENE_AKTE.has(b.dataset.act)) return;
     const { act, name, art, key } = b.dataset;
     if (act === "auf") { offen = offen === b.dataset.id ? "" : b.dataset.id; kopie = null; return render(); }
     if (act === "kopie") {       // neue Leitung mit den Einstellungen dieser, z. B. weiteres Konto beim selben Provider
@@ -664,6 +670,19 @@ async function api(path, opts = {}) {
 
   beide("change", async (e) => {
     const f = e.target.form;
+    if (e.target.classList.contains("geraet-nummer")) {        // Nummer eines Geräts ändern
+      const s = e.target, name = s.dataset.name, neu = s.value;
+      const g = alleGeraete().find(x => x.name === name);
+      const hinweis = g && g.cisco ? "Das Telefon startet dafür neu und meldet sich mit der neuen Nummer an."
+        : g && g.art === "telefon" ? "Am Telefon muss die Nummer (Benutzername) danach ebenfalls geändert werden."
+        : "Die App übernimmt die Nummer beim nächsten Abruf (iPhone/Mac: sonst in der App ändern).";
+      if (!confirm(`${name} von ${s.dataset.alt} auf ${neu} umstellen? ${hinweis}`)) { s.value = s.dataset.alt; return; }
+      s.disabled = true;
+      const r = await api(geraetUrl(name, "/number"), { method: "POST", body: JSON.stringify({ dn: neu }) });
+      if (!r.ok) { alert(r.error || "Fehler"); s.value = s.dataset.alt; s.disabled = false; return; }
+      offen = "";
+      return load();
+    }
     if (e.target.name === "art" && f && f.dataset.form === "leitung") {      // Vorgaben der Art einsetzen, Eingetipptes bleibt
       const l = D.leitungen.find(x => String(x.id) === f.dataset.key), w = leitungWerte(f);
       const { benutzer, ausland, minuten, gleichzeitig, ...technik } = D.vorgaben[w.art];
@@ -772,7 +791,7 @@ async function api(path, opts = {}) {
   addEventListener("load", load);   // umgebung.js ist erst danach da (Agent erkennen)
   addEventListener("hashchange", () => {
     if (location.hash === "#cisco" && !CISCO) load();         // Tab wird erst jetzt sichtbar: laden, auch wenn anderswo ein Formular offen ist
-    else if (["#anlage", "#einstellungen", "#cisco", "#fax"].includes(location.hash) && !offen) load();
+    else if (["#anlage", "#einstellungen", "#cisco", "#merkmale"].includes(location.hash) && !offen) load();
   });
   load();
   if (window.domainKarte) window.domainKarte(document.getElementById("domain-card"));
@@ -784,6 +803,6 @@ async function api(path, opts = {}) {
     if (++takt % 5 && !bald) return;
     const muster = $("#anschluss-card input[name=muster]");      // getipptes Muster nicht überschreiben
     const kurzOffen = muster && (muster === document.activeElement || muster.value.trim() !== (D.kurz_muster || ""));
-    if (!document.hidden && !offen && !hochladend && !kurzOffen && !(($("#cisco-card input[type=file]") || {}).value) && !($("#tab-anlage").hidden && $("#tab-einstellungen").hidden && $("#tab-cisco").hidden && $("#tab-fax").hidden)) load();
+    if (!document.hidden && !offen && !hochladend && !kurzOffen && !(($("#cisco-card input[type=file]") || {}).value) && !($("#tab-anlage").hidden && $("#tab-einstellungen").hidden && $("#tab-cisco").hidden && $("#tab-merkmale").hidden)) load();
   }, 3000);
 })();

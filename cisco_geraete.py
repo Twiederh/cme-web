@@ -9,6 +9,11 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 MODELLE = ("8845", "6901", "ata")
+# Telefontypen der Vorlage 8845 (gleiche Telefondatei, aber eigene Firmware: 8845/8865 sip8845_65, sonst sip88xx)
+TYPEN_88XX = ("8811", "8841", "8845", "8851", "8861", "8865")
+# Sprache der Menues: Code -> Name des Ordners (SIP_<Name>/); de_DE ist der Standard
+SPRACHE_STANDARD = "de_DE"
+SPRACHE_EINGEBAUT = {"en_US": "English_United_States"}
 _HIER = Path(__file__).resolve().parent
 VORLAGEN = _HIER / "cisco" / "vorlagen"
 TOENE = _HIER / "tools" / "cisco" / "SIP_Germany" / "g3-tones.xml"
@@ -116,6 +121,19 @@ def softkeys():
     return "\n".join(o)
 
 
+def typ(cisco):
+    """Telefontyp eines Geräts (für die Firmware): beim 8845 der gewählte 88xx-Typ, sonst das Modell"""
+    t = str(cisco.get("typ") or "")
+    return t if cisco.get("modell") == "8845" and t in TYPEN_88XX else cisco.get("modell")
+
+
+def sprache(code, sprachen=None):
+    """(Ordnername, langCode) der Menüsprache: installierte Sprachpakete {code: name}, eingebautes Englisch, sonst Deutsch"""
+    namen = {SPRACHE_STANDARD: "German_Germany", **SPRACHE_EINGEBAUT, **(sprachen or {})}
+    code = code if code in namen else SPRACHE_STANDARD
+    return "SIP_" + namen[code], code
+
+
 def _vorlage(modell):
     if modell not in MODELLE:
         raise ValueError("Modell unbekannt")
@@ -126,22 +144,33 @@ def telefondatei(modell, geraet, leitungen, umgebung):
     """Telefondatei eines Geräts als Text.
 
     geraet = {"name", "password", "mac", "port"}; leitungen = [{"nummer", "anzeige"}];
-    umgebung = {"host", "tz", "firmware"}: `firmware` ist hier der Name (str) der Firmware dieses
-    Modells oder None (dann bleibt loadInformation leer)."""
+    umgebung = {"host", "tz", "firmware", "sprache", "regeln"}: `firmware` ist hier der Name (str) der Firmware
+    dieses Geräts oder None (dann bleibt loadInformation leer); `sprache` = (Ordnername, langCode) oder None
+    (Deutsch); `regeln` = Anpassungen aus dem Tab (phonecfg-Regeln), angewandt vor der Prüfsumme."""
     x = _vorlage(modell)
     a, b = x.index("<sipLines>") + len("<sipLines>"), x.index("</sipLines>")
     block = x[a:b].strip("\n")
     # Ein Durchgang je Teil: eingesetzte Werte werden nie erneut als Platzhalter gelesen (Name "{{KENNWORT}}")
     werte = {"HOST": umgebung["host"], "TRANSPORT": _TRANSPORT[modell], "CODEC": _CODEC[modell],
              "ZEITZONE": zeitzone(umgebung.get("tz")), "LOAD": umgebung.get("firmware") or "", "STAMP": _STAMP}
+    werte["LOCALE"], werte["LANGCODE"] = umgebung.get("sprache") or sprache(SPRACHE_STANDARD)
     zeilen = []
     for i, ln in enumerate(leitungen, 1):
         zeilen.append(_einsetzen(block, {"INDEX": str(i), "NAME": ln["nummer"], "LABEL": ln["nummer"],
                                          "ANZEIGE": ln.get("anzeige", ""), "AUTHNAME": geraet["name"],
                                          "KENNWORT": geraet["password"]}))
     x = _einsetzen(x[:a], werte) + "\n" + "\n".join(zeilen) + "\n" + _einsetzen(x[b:], werte)
+    if umgebung.get("regeln"):
+        import phonecfg                  # erst hier: Flask und db nur, wenn es Anpassungen gibt
+        x, _ = phonecfg.patch(x.replace(_STAMP, "0"), [r for r in umgebung["regeln"] if not ohne_stand(r)])
+        x = x.replace("<versionStamp>0</versionStamp>", "<versionStamp>" + _STAMP + "</versionStamp>", 1)
     # Stand der Datei: ändert sich mit dem Inhalt
     return x.replace(_STAMP, str(zlib.crc32(x.replace(_STAMP, "{{STAMP}}").encode("utf-8"))))
+
+
+def ohne_stand(regel):
+    """Regeln auf versionStamp gelten nie: die Prüfsumme setzt der Erzeuger"""
+    return str(regel.get("path", "")).rstrip("]").split("/")[-1].split("[")[0] == "versionStamp"
 
 
 _STAMP = "\0STAMP\0"        # Platzhalter bis zur Prüfsumme; NUL entfernt _einsetzen aus allen Werten
@@ -172,17 +201,14 @@ def _atomar(pfad, text, modus):
             tmp.unlink()
 
 
-def schreiben(ordner, geraete, anzeige, umgebung, intern=()):
-    """Schreibt alle Telefondateien plus dialplan.xml, softkey_cme.xml und SIP_Germany/g3-tones.xml.
+def dateien(geraete, anzeige, umgebung):
+    """Telefondateien aller Cisco-Geräte: Liste von dict(datei, geraet, modell, typ, nummern, text).
 
-    geraete = Dokument cme-phoneapp-mobile ({name: {"number", "password", "cisco": {...}}}, nur
-    Einträge mit `cisco` zählen); anzeige(nummer) -> Name des Anschlusses;
-    umgebung = {"host", "tz", "firmware": {modell: Name oder None}}; intern = alle internen Nummern der Anlage
-    (Anschlüsse, Gruppen, Menüs, Konferenzräume) für den Wählplan, zusätzlich zu den Leitungen der Geräte.
-    Löscht SEP*/ATA*.cnf.xml ohne Gerät; fremde Dateien bleiben. Gibt die geschriebenen Namen zurück."""
-    ordner = Path(ordner)
+    umgebung wie bei schreiben(); `regeln` ist dort {datei: [Regeln]}. Mit umgebung["regeln"] = None entsteht die
+    Fassung ohne Anpassungen (für den Editor)."""
     firm = umgebung.get("firmware") or {}
-    fertig, nummern = set(), []
+    regeln = umgebung.get("regeln") or {}
+    aus = []
     for name, g in sorted(geraete.items()):
         c = g.get("cisco")
         if not c:
@@ -190,13 +216,31 @@ def schreiben(ordner, geraete, anzeige, umgebung, intern=()):
         modell = c["modell"]
         leit = [{"nummer": str(l["nummer"]), "anzeige": anzeige(str(l["nummer"]))}
                 for l in (c.get("leitungen") or [{"nummer": g["number"]}])]
-        nummern += [l["nummer"] for l in leit]
         datei = dateiname(modell, c["mac"], c.get("port") or 1)
         text = telefondatei(modell, {"name": name, "password": g["password"], "mac": c["mac"],
                                      "port": c.get("port") or 1}, leit,
-                            {"host": umgebung["host"], "tz": umgebung.get("tz"), "firmware": firm.get(modell)})
-        _atomar(ordner / datei, text, 0o640)
-        fertig.add(datei)
+                            {"host": umgebung["host"], "tz": umgebung.get("tz"), "firmware": firm.get(typ(c)),
+                             "sprache": umgebung.get("sprache"), "regeln": regeln.get(datei)})
+        aus.append({"datei": datei, "geraet": name, "modell": modell, "typ": typ(c),
+                    "nummern": [l["nummer"] for l in leit], "text": text})
+    return aus
+
+
+def schreiben(ordner, geraete, anzeige, umgebung, intern=()):
+    """Schreibt alle Telefondateien plus dialplan.xml, softkey_cme.xml und SIP_Germany/g3-tones.xml.
+
+    geraete = Dokument cme-phoneapp-mobile ({name: {"number", "password", "cisco": {...}}}, nur
+    Einträge mit `cisco` zählen); anzeige(nummer) -> Name des Anschlusses;
+    umgebung = {"host", "tz", "firmware": {telefontyp: Name oder None}, "sprache": (Ordner, langCode) oder None,
+    "regeln": {datei: [Regeln]}}; intern = alle internen Nummern der Anlage
+    (Anschlüsse, Gruppen, Menüs, Konferenzräume) für den Wählplan, zusätzlich zu den Leitungen der Geräte.
+    Löscht SEP*/ATA*.cnf.xml ohne Gerät; fremde Dateien bleiben. Gibt die geschriebenen Namen zurück."""
+    ordner = Path(ordner)
+    fertig, nummern = set(), []
+    for d in dateien(geraete, anzeige, umgebung):
+        nummern += d["nummern"]
+        _atomar(ordner / d["datei"], d["text"], 0o640)
+        fertig.add(d["datei"])
     _atomar(ordner / "dialplan.xml", dialplan(nummern + [str(n) for n in intern]), 0o644)
     _atomar(ordner / "softkey_cme.xml", softkeys(), 0o644)
     _atomar(ordner / "SIP_Germany" / "g3-tones.xml", TOENE.read_bytes(), 0o644)

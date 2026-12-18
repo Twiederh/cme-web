@@ -82,9 +82,9 @@
   });
 
   // erst laden, wenn der Tab offen ist; solange ein Fax gesendet wird, alle 5 s nachsehen
-  const offen = () => location.hash === "#fax";
+  const offen = () => location.hash === "#merkmale";
   addEventListener("hashchange", () => { if (offen()) load(); });
-  document.addEventListener("click", (e) => { if (e.target.closest("button[data-tab='fax']")) setTimeout(() => offen() && load(), 0); });
+  document.addEventListener("click", (e) => { if (e.target.closest("button[data-tab='merkmale']")) setTimeout(() => offen() && load(), 0); });
   setInterval(() => { if (offen() && !document.hidden && F && F.ok && F.sent.some(j => j.status === "calling")) load(); }, 5000);
   window.faxAblageLaden = () => { if (offen()) load(); };
   if (offen()) load();

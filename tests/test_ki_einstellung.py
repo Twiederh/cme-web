@@ -254,7 +254,7 @@ def test_tab_skript():
     a = c.get("/api/anlage").get_json()
     check(a["ki_personen"] == [{"name": "Thomas", "anschluss": "21"}, {"name": "Petra", "anschluss": "22"}],
           f"Personen für die Zielauswahl {a.get('ki_personen')}")
-    check('id="tab-ki"' in html and 'data-modul="ki"' in html and "/static/ki.js" in html, "Tab KI-Empfang in anlage.html")
+    check('id="ki-card" data-modul="ki"' in html and 'id="tab-merkmale"' in html and "/static/ki.js" in html, "KI-Empfang im Tab Zusätzliche Leistungsmerkmale")
 
 
 if __name__ == "__main__":

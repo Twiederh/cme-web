@@ -412,7 +412,7 @@ telephony-service
     const inKarte = (k) => k && k.contains(document.activeElement) && document.activeElement.matches("input, select");
     const busy = inKarte(card) || inKarte(zKarte)
       || [...card.querySelectorAll("input[type=file]")].some(i => i.files.length);
-    if (!document.getElementById("tab-softphone")?.hidden && !busy) { load(); ladeZentrale(); }
+    if (!document.getElementById("phoneapp-card")?.closest(".tab-panel")?.hidden && !busy) { load(); ladeZentrale(); }
   }, 15000);
 })();
 

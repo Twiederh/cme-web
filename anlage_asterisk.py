@@ -1208,6 +1208,10 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     def anlage_js():
         return send_file(BASE / "static" / "anlage.js", mimetype="text/javascript", max_age=0)
 
+    @app.get("/static/cisco_dateien.js")
+    def cisco_dateien_js():
+        return send_file(BASE / "static" / "cisco_dateien.js", mimetype="text/javascript", max_age=0)
+
     import dienste
     agent_url = os.environ.get("AGENT_URL", "").strip()
     abgleichen = modul.register(app, an, dienste.Client(agent_url, os.environ.get("AGENT_TOKEN", "")) if agent_url else None)

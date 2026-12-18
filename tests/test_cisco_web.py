@@ -267,7 +267,11 @@ def alle_dateien():
 
 
 s, j = api("get", "/api/cisco")
-check(s == 200 and j["modul_an"] is True and j["firmware"] == {"8845": None, "6901": None, "ata": None}
+def fw3(j):
+    return {k: j["firmware"][k] for k in ("8845", "6901", "ata")}
+
+
+check(s == 200 and j["modul_an"] is True and set(j["firmware"].values()) == {None} and "8851" in j["firmware"]
       and j["klingeltoene"] == 0 and j["hintergruende"] == 0, f"GET /api/cisco leer {j}")
 api("post", "/api/phoneapp/mobiles", json={"name": "LAB8845", "dn": "22", "art": "telefon",
                                              "cisco": {"modell": "8845", "mac": "009E1EAC45AF"}})
@@ -319,7 +323,8 @@ check((CD / "sip8845_65.14-4-1-0401-1.loads").exists() and (CD / "sip8845_65.14-
 check("sip8845_65.14-4-1-0401-1" in d8845.read_text(), "Telefondatei des 8845 nennt sie")
 check("sip8845" not in (CD / "SEPE840400D4BEE.cnf.xml").read_text(), "die des 6901 nicht")
 s, j = api("get", "/api/cisco")
-check(j["firmware"] == {"8845": "sip8845_65.14-4-1-0401-1", "6901": None, "ata": None}, f"Liste zeigt Firmware {j}")
+check(fw3(j) == {"8845": "sip8845_65.14-4-1-0401-1", "6901": None, "ata": None}
+      and j["firmware"]["8865"] == "sip8845_65.14-4-1-0401-1" and j["firmware"]["8851"] is None, f"Liste zeigt Firmware {j}")
 # Firmware 14.x besteht aus .sbn-Dateien (CME 18.12.: kern/rootfs/sb2/vc4/fbi …)
 s, j = hoch("fw14.zip", zipbytes([("kern8845_65.14-4-1-0401-1.sbn", "K"), ("rootfs8845_65.14-4-1-0401-1.sbn", "R")]))
 check(s == 200 and (CD / "kern8845_65.14-4-1-0401-1.sbn").exists(), f"Firmware 14.x (.sbn) angenommen {j}")
@@ -342,6 +347,8 @@ check(j["firmware"]["ata"] == "ata192.11-0-1", "ata aus Namen")
 s, j = api("delete", "/api/cisco/firmware/8845")
 check(s == 200 and j["firmware"]["8845"] is None, f"Firmware entfernt {j}")
 check("sip8845" not in d8845.read_text(), "loadInformation wieder leer")
+check((CD / "sip8845_65.14-4-1-0401-1.loads").exists(), "Firmware-Datei bleibt, solange 8865 sie nutzt")
+s, j = api("delete", "/api/cisco/firmware/8865")
 check(not (CD / "sip8845_65.14-4-1-0401-1.loads").exists(), "Firmware-Datei weg")
 s, j = api("delete", "/api/cisco/firmware/9999")
 check(s == 400, "unbekanntes Modell beim Entfernen")
