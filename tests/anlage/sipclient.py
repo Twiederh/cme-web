@@ -12,6 +12,7 @@ import math
 import re
 import secrets
 import socket
+import ssl
 import struct
 import threading
 import time
@@ -43,6 +44,64 @@ def alaw(x: int) -> int:
 def hoerbar(hz: int) -> bytes:
     """20 ms Ton; hz muss ein Vielfaches von 50 sein, dann schließt jedes Paket ohne Sprung an"""
     return bytes(alaw(int(6000 * math.sin(2 * math.pi * hz * i / 8000))) for i in range(160))
+
+
+class TlsSock:
+    """Ersatz für den UDP-Socket eines Telefons: eine TLS-Verbindung zu einem Server (Apps am Rand-Proxy). sendto
+    schreibt in die Verbindung (Adresse egal), recvfrom liefert je SIP-Nachricht (Content-Length) mit der Adresse des
+    Servers. Zertifikat ungeprüft (selbstsigniert in der Testanlage)."""
+
+    def __init__(self, local_ip: str, server: tuple[str, int]):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+        roh = socket.create_connection(server, 10, source_address=(local_ip, 0))
+        self.s = ctx.wrap_socket(roh, server_hostname="sip.anlage.test")
+        self.s.settimeout(0.1)        # Lesen und Schreiben teilen sich die Sperre (ein SSL-Objekt, zwei Fäden)
+        self.server, self.puffer, self.sperre = server, b"", threading.Lock()
+        self.zu = False
+
+    def getsockname(self):
+        return self.s.getsockname()
+
+    def sendto(self, daten: bytes, _addr=None) -> int:
+        if self.zu:
+            raise OSError("TLS-Verbindung geschlossen")
+        with self.sperre:
+            self.s.sendall(daten)
+        return len(daten)
+
+    def recvfrom(self, _n: int = 65535):
+        while True:
+            self.puffer = self.puffer.lstrip(b"\r\n")         # Keepalive (CRLF)
+            kopf, trenner, rest = self.puffer.partition(b"\r\n\r\n")
+            if trenner:
+                m = re.search(rb"(?im)^(?:content-length|l)\s*:\s*(\d+)", kopf)
+                laenge = int(m.group(1)) if m else 0
+                if len(rest) >= laenge:
+                    self.puffer = rest[laenge:]
+                    return kopf + trenner + rest[:laenge], self.server
+            if self.zu:
+                raise OSError("TLS-Verbindung geschlossen")
+            with self.sperre:
+                try:
+                    teil = self.s.recv(65535)
+                except (TimeoutError, ssl.SSLWantReadError):
+                    teil = None
+            if teil is None:
+                time.sleep(0.01)
+                continue
+            if not teil:
+                self.zu = True
+                raise OSError("TLS-Verbindung zu")
+            self.puffer += teil
+
+    def close(self) -> None:
+        self.zu = True
+        try:
+            self.s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.s.close()
 
 
 class Message:
@@ -279,7 +338,7 @@ class Dialog:
 class Phone:
     def __init__(self, device: str, number: str, password: str, server: tuple[str, int], domain: str, local_ip: str,
                  port: int, tone: int, nur_von: str = "", teilen: bool = False, verbinden: tuple[str, int] | None = None,
-                 ohne_klammern: bool = False):
+                 ohne_klammern: bool = False, tls: bool = False):
         """nur_von: Anfragen und Antworten nur von dieser Adresse erwartet (Telefone hinter dem Standort-Proxy), andere
         landen in fremd. teilen/verbinden: Port mit einem zweiten Telefon teilen (SO_REUSEADDR), Pakete nur von
         verbinden annehmen (connect)."""
@@ -302,12 +361,16 @@ class Phone:
         self.pending: dict[str, queue.Queue] = {}
         self.answered: dict[str, bytes] = {}       # Branch -> letzte Antwort (Wiederholungen)
         self.reg_call_id, self.reg_cseq = secrets.token_hex(8), 0
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        if teilen:
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind((local_ip, port))
-        if verbinden:
-            self.sock.connect(verbinden)
+        self.tls = tls
+        if tls:
+            self.sock = TlsSock(local_ip, server)
+        else:
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            if teilen:
+                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.sock.bind((local_ip, port))
+            if verbinden:
+                self.sock.connect(verbinden)
         self.port = self.sock.getsockname()[1]
         self.running = True
         threading.Thread(target=self._receive, daemon=True).start()
@@ -317,12 +380,13 @@ class Phone:
     def contact(self) -> str:
         if self.ohne_klammern:
             return f"sip:{self.number}@{self.local_ip}:{self.port};transport=udp"
-        return f"<sip:{self.number}@{self.local_ip}:{self.port}{self.app}>{self.kontakt_extra}"
+        tp = ";transport=tls" if self.tls else ""
+        return f"<sip:{self.number}@{self.local_ip}:{self.port}{tp}{self.app}>{self.kontakt_extra}"
 
     def _build(self, method, uri, frm, to, call_id, cseq, extra=(), body="", branch=None,
                ctype: str = "application/sdp") -> tuple[bytes, str]:
         branch = branch or "z9hG4bK" + secrets.token_hex(8)
-        h = [f"{method} {uri} SIP/2.0", f"Via: SIP/2.0/UDP {self.local_ip}:{self.port};branch={branch};rport",
+        h = [f"{method} {uri} SIP/2.0", f"Via: SIP/2.0/{'TLS' if self.tls else 'UDP'} {self.local_ip}:{self.port};branch={branch};rport",
              "Max-Forwards: 70", f"From: {frm}", f"To: {to}", f"Call-ID: {call_id}", f"CSeq: {cseq} {method}",
              f"Contact: {self.contact}", "User-Agent: versuch-telefon", *extra]
         if body:

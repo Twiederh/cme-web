@@ -11,7 +11,7 @@ sed -i 's/^\[options\]$/[options]\nlive_dangerously = yes/' /etc/asterisk/asteri
 mkdir -p /tmp/tls
 openssl req -x509 -newkey rsa:2048 -nodes -days 3 -subj /CN=fremd.test -keyout /tmp/tls/key.pem -out /tmp/tls/cert.pem 2>/dev/null
 for f in pjsip extensions manager; do
-  sed -e "s|@KENNWORT@|$AMI_SECRET|g" -e "s|@ANLAGE@|$ANLAGE_IP|g" "/gegenstelle/$f.conf" > "/etc/asterisk/$f.conf"
+  sed -e "s|@KENNWORT@|$AMI_SECRET|g" -e "s|@ANLAGE@|$ANLAGE_IP|g" -e "s|@RAND@|${RAND_IP:-127.0.0.1}|g" "/gegenstelle/$f.conf" > "/etc/asterisk/$f.conf"
 done
 python3 /gegenstelle/dns.py &
 exec asterisk -f -vv

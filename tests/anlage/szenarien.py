@@ -28,11 +28,16 @@ KEY = ""
 AMT, FREMD = os.environ.get("AMT", ""), os.environ.get("FREMD", "")
 TON_AMT = 0x77                  # Ansage des simulierten Amts (amt/start.sh)
 TONES = {"LABa": 0x11, "LABb": 0x22, "LABc": 0x33, "LABd": 0x44, "LABgig": 0x66, "LABs1": 0x1A, "LABs2": 0x2A,
-         "LABs3": 0x3A, "LABcis": 0x5A}
+         "LABs3": 0x3A, "LABcis": 0x5A, "LABr": 0x1B, "LABr2": 0x2B}
 # Telefone am zweiten Standort (LABs…): binden im LAN des Standorts und melden sich am Proxy an (.2:5060)
 STANDORT_NETZ = os.environ.get("STANDORT_NETZ", "")
 PROXY = (f"{STANDORT_NETZ}.2", 5060)
 PROXY_DA: list = []             # schon einmal über den Proxy angemeldet
+# Apps draußen am Rand-Proxy (LABr…): binden im Netz draussen (.21, .22 im Netzwerkraum netz) und melden sich über
+# TLS am Rand an (.5:5061)
+RAND_NETZ = os.environ.get("RAND_NETZ", "")
+RAND = (f"{RAND_NETZ}.5", 5061)
+RAND_IP = {"LABr": f"{RAND_NETZ}.21", "LABr2": f"{RAND_NETZ}.22"}
 SCENARIOS = {}
 
 
@@ -60,6 +65,8 @@ class Lab:
         if name.startswith("LABs"):              # jede Anfrage an sie muss vom Proxy kommen
             p = Phone(name, number, password, PROXY, DOMAIN, f"{STANDORT_NETZ}.20", w.pop("port", 0), TONES[name],
                       nur_von=PROXY[0], **w)
+        elif name.startswith("LABr"):            # App draußen: TLS zum Rand
+            p = Phone(name, number, password, RAND, DOMAIN, w.pop("local_ip", RAND_IP[name]), 0, TONES[name], tls=True, **w)
         else:
             p = Phone(name, number, password, (HOST_IP, 5062), DOMAIN, w.pop("local_ip", HOST_IP), w.pop("port", 0),
                       TONES[name], **w)
@@ -4884,6 +4891,663 @@ def z7_neustart(lab):
         check(": 400 " in str(e), str(e))
 
 
+
+# --- Rand-Proxy (Abläufe RP): nur mit RAND_PUB (los.sh koppelt den Rand). Draußen im Netz RAND_NETZ: Amt (amt.test),
+# Gegenstelle, Push-Attrappe und die Apps LABr (21) und LABr2 (22) über TLS am Rand. Die Zentrale erreicht draußen nur
+# durch den Tunnel (los.sh). Leitungen am Rand: Rand 3 (konto3, nur eine Anmeldung, Ersatz Zentrale, Notrufleitung des
+# Rands) mit NR3 -> 21, Rand 4 (konto4, Mehrfachanmeldung) mit NR4 -> Gruppe 30, im Notbetrieb an 22.
+RAND_WG = Path("/rand-wg")
+NR3, NR4 = "+4961823333", "+4961824444"
+KLINGELT = "06187996"           # Amt: klingelt 40 s, nimmt dann an (Echo)
+RAND_DA: list = []
+
+
+def rand_sh(befehl: str, datei: str, sekunden: float = 60) -> str:
+    """Befehl an los.sh, das das Ergebnis als datei im Volume von rand-wg ablegt"""
+    pfad = RAND_WG / datei
+    pfad.unlink(missing_ok=True)
+    print(befehl, flush=True)
+    warten(pfad.exists, f"los.sh beantwortet {befehl} nicht", sekunden)
+    return pfad.read_text(errors="replace")
+
+
+def rand_log(teil: str, muster: str) -> list[str]:
+    """Zeilen mit muster aus dem Protokoll von teil (rand, zentrale, web, asterisk, amt, relay)"""
+    abschnitte, aktuell = {}, None
+    for z in rand_sh("RANDLOG", "randlog").splitlines():
+        if z.startswith("== "):
+            aktuell = z[3:].strip()
+            abschnitte[aktuell] = []
+        elif aktuell:
+            abschnitte[aktuell].append(z)
+    return [z for z in abschnitte.get(teil, []) if muster in z]
+
+
+def app_draussen(lab, name: str, app: str = "") -> Phone:
+    """App draußen am Rand anmelden; beim ersten Mal bis 120 s warten (Rand, TLS-Zertifikat und HA1 kommen per Abruf)"""
+    ende = time.time() + (5 if RAND_DA else 120)
+    while True:
+        try:
+            p = lab.phone(name, app)
+            RAND_DA.append(True)
+            return p
+        except (Fehler, OSError) as e:
+            if time.time() > ende:
+                raise Fehler(f"{name} am Rand nicht angemeldet: {e}") from None
+            for x in [x for x in lab.phones if x.device == name]:
+                lab.phones.remove(x)
+                x.running = False
+                try:
+                    x.sock.close()
+                except OSError:
+                    pass
+            time.sleep(3)
+
+
+def rand_id() -> int:
+    return next(x["id"] for x in ruf("GET", "/api/anlage")["standorte"] if x["name"] == einr.RAND_NAME)
+
+
+def rand_leitung(name: str) -> int | None:
+    return next((x["id"] for x in ruf("GET", "/api/anlage")["leitungen"] if x["name"] == name), None)
+
+
+def rand_tunnel(an: bool, warten_auf: bool = True) -> None:
+    """Tunnel zum Rand an/aus; wartet, bis der Rand den Notbetrieb beginnt/beendet"""
+    muster = "Notbetrieb beendet" if an else "Zentrale nicht erreichbar"
+    vorher = len(rand_log("rand", muster))
+    print("RANDTUNNELAN" if an else "RANDTUNNELAUS", flush=True)
+    if warten_auf:
+        warten(lambda: len(rand_log("rand", muster)) > vorher, f"Rand meldet nicht „{muster}“", 40)
+
+
+def amt_aor(konto: str) -> list[str]:
+    """Anmeldungen beim Amt: Adressen der Contacts von konto3/konto4"""
+    return re.findall(r"Contact:\s+\S+/sip:[^@\s]*@([0-9.]+)", rand_sh("AMTAOR" + konto[-1], "amtaor" + konto[-1]))
+
+
+def amt_ruft_rand(konto: str, von: str = "+491701234567") -> None:
+    """Das Amt ruft die Anmeldung von konto (Request-URI = Contact, wie ein Anbieter mit „nur Kontoname“)"""
+    amt(f"Action: Originate\r\nChannel: PJSIP/{konto}\r\nApplication: Echo\r\nAsync: true\r\nTimeout: 30000\r\n"
+        f"CallerID: <{von}>")
+
+
+def rand_einrichten() -> int:
+    """Leitungen und Rufnummern am Rand (mehrfach aufrufbar); 21 wählt über Rand 3. Rückgabe: ID des Rands"""
+    rid = rand_id()
+    kw = os.environ["AMT_KENNWORT"]
+    for name, konto, nr, ziel, nb, w in (("Rand 3", "konto3", NR3, "21", None, {"ersatz": 1, "mehrfach": 0}),
+                                         ("Rand 4", "konto4", NR4, "30", "22", {"ersatz": 0, "mehrfach": 1})):
+        werte = {"name": name, "art": "provider", "standort": rid, "host": "amt.test", "benutzer": konto, "gerufen": "fest",
+                 "ausland": 0, "minuten": 120, "gleichzeitig": 2, **w}
+        lid = rand_leitung(name)
+        if lid is None:
+            ruf("PUT", "/api/anlage/leitung/neu", {**werte, "kennwort": kw})
+            lid = rand_leitung(name)
+        else:
+            leitung(lid, **werte)
+        ruf("PUT", f"/api/anlage/rufnummer/{nr}", {"neu": nr not in {x["e164"] for x in ruf("GET", "/api/anlage")["rufnummern"]},
+                                                  "leitung": lid, "ziel": ziel, "notbetrieb_an": nb})
+    l3 = rand_leitung("Rand 3")
+    ruf("PUT", f"/api/anlage/standort/{rid}", {"name": einr.RAND_NAME, "vorwahl": "6182", "notruf_leitung": l3,
+                                               "art": "rand", "proxy_adresse": os.environ["RAND_ADRESSE"]})
+    ruf("PUT", "/api/anlage/anschluss/21", {"name": "Thomas", "standort": 1, "abgehend": NR3})
+    # Anmeldungen: konto3 nur über den Rand, konto4 über den Rand und direkt von der Zentrale
+    # Nach einem Ersatz der Zentrale (RP9, RP10) gibt die Zentrale erst ab, dann meldet der Rand wieder an (bis ~4 min)
+    ende = time.time() + 240
+    while (stand := amt_aor("konto3")) != [f"{RAND_NETZ}.5"]:
+        check(time.time() < ende, f"konto3 nicht (nur) vom Rand angemeldet: {stand}")
+        time.sleep(2)
+    warten(lambda: sorted(amt_aor("konto4")) == sorted([f"{RAND_NETZ}.5", HOST_IP]),
+           f"konto4 nicht vom Rand und von der Zentrale angemeldet: {amt_aor('konto4')}", 120)
+    return rid
+
+
+def randlauf(f):
+    """Abläufe RP: Grundzustand wie A, dazu die Leitungen am Rand; Tunnel danach immer wieder an"""
+    def lauf(lab):
+        leitungen_anlegen()
+        rand_einrichten()
+        amt_befehl("database deltree amt")
+        try:
+            return f(lab)
+        finally:
+            print("RANDTUNNELAN", flush=True)
+            # Notbetrieb erst beenden lassen: sonst meldet der Rand im nächsten Ablauf beim Trennen nichts Neues
+            warten(rand_tunnel_steht, "Rand bleibt im Notbetrieb", 75)
+    lauf.__name__ = f.__name__
+    return scenario(lauf)
+
+
+def amt_neu(vorher: int) -> list[list[str]]:
+    return gesehen()[vorher:]
+
+
+@randlauf
+def rp1_amt_an_anschluss(lab):
+    """Amt ruft NR3 über den Rand: Tischtelefon innen (LABa) und App draußen (LABr) klingeln, die App nimmt an, Ton in
+    beide Richtungen (Echo des Amts); gerufen fest: Anbieter -> Nummer -> App über den Rand"""
+    r, a = app_draussen(lab, "LABr"), lab.phone("LABa")
+    amt_ruft_rand("konto3")
+    rr, ra = r.wait_incoming(10), a.wait_incoming(10)
+    check(rr and ra, f"es klingelt nicht überall: App draußen {bool(rr)}, Tischtelefon {bool(ra)}")
+    check("+491701234567" in rr.invite.header("from"), f"Anrufer an der App: {rr.invite.header('from')}")
+    rr.answer()
+    check(ra.wait_state("ended", 5), "Tischtelefon klingelt nach dem Annehmen weiter")
+    echo(rr, "App draußen: ")
+    check(rr.remote_rtp and rr.remote_rtp[0] == RAND[0], f"Medien der App nicht vom Rand: {rr.remote_rtp}")
+    rr.hangup()
+    warten(lambda: amt_gespraeche() == 0, "Amt hat das Gespräch noch", 5)
+    return "ok, App draußen und Tischtelefon klingeln, Echo über den Rand"
+
+
+@randlauf
+def rp2_app_draussen_hinaus(lab):
+    """App draußen (21) wählt das Amt: über Zentrale und Leitung Rand 3, Absender wie [raus] (NR3); Echo. Dazu: 21 innen
+    über Rand 4 (mehrfach) an eine Nummer, die 40 s klingelt: genau ein Anruf beim Anbieter, dann Echo (fr_inv des Rands
+    bleibt bei 180 s trotz t_set_fr); nochmal mit Auflegen nach 40 s"""
+    r, a = app_draussen(lab, "LABr"), lab.phone("LABa")
+    vorher = len(gesehen())
+    d = waehlen(r, ECHO)
+    g = amt_neu(vorher)
+    check(len(g) == 1 and g[0][0] == "+496187999" and g[0][3] == "konto3" and f"sip:{NR3}@" in g[0][2],
+          f"Amt sieht {g} (erwartet +496187999, PAI {NR3}, Konto konto3)")
+    echo(d, "App draußen hinaus: ")
+    d.hangup()
+    warten(lambda: amt_gespraeche() == 0, "Amt hat das Gespräch noch", 5)
+    ruf("PUT", "/api/anlage/anschluss/21", {"name": "Thomas", "standort": 1, "abgehend": NR4})
+    for auflegen in (False, True):
+        vorher = len(gesehen())
+        t0 = time.time()
+        d = a.call(KLINGELT)
+        if auflegen:
+            time.sleep(40)
+            check(d.state == "ringing", f"nach 40 s Klingeln: {d.state} {d.status}")
+            d.hangup()
+            time.sleep(2)
+        else:
+            check(d.wait_state("up", 60), f"nach 60 s nicht verbunden: {d.state} {d.status}")
+            check(time.time() - t0 > 35, f"schon nach {time.time() - t0:.0f} s verbunden")
+            echo(d, "nach 40 s Klingeln: ")
+            d.hangup()
+        warten(lambda: amt_gespraeche() == 0, "Amt hat das Gespräch noch", 8)
+        g = amt_neu(vorher)
+        check(len(g) == 1 and g[0][3] == "konto4", f"{'Auflegen' if auflegen else 'Annehmen'} nach 40 s: Anbieter sah {g}")
+    return "ok, Absender NR3, Echo; 40 s Klingeln: je genau ein Anruf beim Anbieter"
+
+
+@randlauf
+def rp3_adressen(lab):
+    """Gegenstelle ruft anna@anlage.test über den Rand: App draußen und Tischtelefon klingeln, Echo; zurück: Tischtelefon
+    innen und App draußen (Haarnadel über den Rand) wählen bob@fremd.test, Echo"""
+    r, a = app_draussen(lab, "LABr"), lab.phone("LABa")
+    warten(lambda: gegen_gespraeche() == 0, "bei der Gegenstelle läuft noch ein Gespräch")
+    gegen_befehl("database deltree gegen")
+    gegen_befehl("database deltree ruf")
+    # sip.anlage.test für die Gegenstelle selbst = Rand (wie in Wirklichkeit), sonst gingen ACK und BYE an die Zentrale
+    rand_sh("GEGENRAND", "gegenrand")
+    try:
+        return _rp3(r, a)
+    finally:
+        rand_sh("GEGENZENTRALE", "gegenzentrale")
+        time.sleep(2)   # TTL 1 s: danach gelten wieder die Namen der Zentrale (D-Abläufe)
+
+
+def _rp3(r, a) -> str:
+    time.sleep(2)
+    vorher = len(rand_log("rand", "an die Zentrale"))
+    gegen_ruft("anna", von="rand")
+    rr, ra = r.wait_incoming(10), a.wait_incoming(10)
+    check(rr and ra, f"Adressanruf klingelt nicht überall: App {bool(rr)}, Tischtelefon {bool(ra)}")
+    check("<sip:bob@fremd.test>" in rr.invite.header("from"), f"Absender: {rr.invite.header('from')}")
+    rr.answer()
+    echo(rr, "Adressanruf von draußen: ")
+    rr.hangup()
+    check(len(rand_log("rand", "an die Zentrale")) > vorher, "Adressanruf lief nicht über den Rand")
+    warten(lambda: gegen_gespraeche() == 0, "Gegenstelle hängt noch", 8)
+    for p in (a, r):
+        vorher = len(rand_log("rand", "Wahl der Zentrale an"))
+        hinaus(p, "bob@fremd.test")
+        check(len(rand_log("rand", "Wahl der Zentrale an")) > vorher, f"{p.device}: Adressanruf nicht über den Rand")
+    return "ok, beide Richtungen über den Rand, Haarnadel der App mit Echo"
+
+
+def https_rand(pfad: str, kopf: dict | None = None, quelle: str = "") -> tuple[int, dict]:
+    """GET https://<Rand>/<pfad> über Traefik des Rands, von der Adresse quelle (App draußen)"""
+    import http.client
+    import ssl
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    c = http.client.HTTPSConnection(RAND[0], 443, timeout=10, context=ctx, source_address=(quelle or RAND_IP["LABr"], 0))
+    c.request("GET", pfad, headers={"Host": "sip.anlage.test", **(kopf or {})})
+    a = c.getresponse()
+    text = a.read().decode(errors="replace")
+    try:
+        return a.status, json.loads(text)
+    except ValueError:
+        return a.status, {"text": text[:200]}
+
+
+def rand_koppeln_versuch(quelle: str, xff: str = "") -> int:
+    """POST /client/v1/standort/koppeln mit falschem Code über Traefik des Rands von quelle (draußen); Status"""
+    import http.client
+    import ssl
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    c = http.client.HTTPSConnection(RAND[0], 443, timeout=10, context=ctx, source_address=(quelle, 0))
+    c.request("POST", "/client/v1/standort/koppeln", body=json.dumps({"code": "falschFALSCHfalsch1234", "wg_pub": "A" * 43 + "="}),
+              headers={"Host": "sip.anlage.test", "Content-Type": "application/json", **({"X-Forwarded-For": xff} if xff else {})})
+    a = c.getresponse()
+    text = a.read().decode(errors="replace")
+    return a.status if a.status != 429 or "Fehlversuche" in text else -429      # -429: Traefik, nicht cme-web
+
+
+@randlauf
+def rp4_client_ueber_traefik(lab):
+    """/client/v1/… über Traefik des Rands: push_key nur über https; cme-web sieht die Adresse der App (Sperre je
+    Adresse nach 10 Fehlversuchen trifft nur sie), ein gefälschtes X-Forwarded-For ändert daran nichts"""
+    q1, q2 = f"{RAND_NETZ}.23", f"{RAND_NETZ}.24"
+    pfad = "/client/v1/info?device=LABr&ext=21&tls=1&instance=00000000-0000-4000-8000-000000000001"
+    schl = {"Authorization": f"Bearer {KEY}"}
+    ende = time.time() + 90
+    while True:
+        try:
+            st, info = https_rand(pfad, schl, quelle=q1)
+        except OSError as e:
+            st, info = 0, {"fehler": str(e)}
+        if st == 200:
+            break
+        check(time.time() < ende, f"/client/v1/info über den Rand: {st} {info}")
+        time.sleep(3)
+    check(info.get("push_key"), f"kein push_key über https: {sorted(info)}")
+    # über http am Rand (Port 80): kein push_key
+    try:
+        import http.client
+        c = http.client.HTTPConnection(RAND[0], 80, timeout=10, source_address=(q1, 0))
+        c.request("GET", pfad, headers={"Host": "sip.anlage.test", **schl})
+        a = c.getresponse()
+        roh = a.read().decode(errors="replace")
+        check(a.status != 200 or "push_key" not in roh, f"über http: {a.status} mit push_key")
+        http_st = a.status
+    except OSError as e:
+        http_st = f"keine Verbindung ({type(e).__name__})"
+    st = [rand_koppeln_versuch(q1, xff=f"{RAND_NETZ}.99") for _ in range(12)]
+    check(-429 not in st, f"Traefik des Rands begrenzt: {st}")
+    check(st[-1] == 429, f"nach 12 Fehlversuchen von {q1} keine Sperre: {st}")
+    st2 = rand_koppeln_versuch(q2)
+    check(st2 == 403, f"{q2} mit gesperrt: {st2}")
+    st3 = rand_koppeln_versuch(q2, xff=q1)
+    check(st3 == 403, f"{q2} mit X-Forwarded-For {q1}: {st3} (cme-web hält die Anfrage für {q1})")
+    return f"ok, push_key über https, http: {http_st}, Sperre nur für {q1}, XFF wirkungslos"
+
+
+@randlauf
+def rp5_notbetrieb_hinaus(lab):
+    """Tunnel weg: App draußen (21) wählt das Amt über Leitung Rand 3 direkt am Rand (Absender NR3), Echo; Ausland ohne
+    Freigabe 403"""
+    r = app_draussen(lab, "LABr")
+    rand_tunnel(False)
+    t0 = time.time()
+    r.register()                     # im Notbetrieb am Registrar des Rands
+    vorher = len(gesehen())
+    d = waehlen(r, ECHO)
+    g = amt_neu(vorher)
+    check(len(g) == 1 and g[0][0] == "+496187999" and g[0][3] == "konto3" and f"sip:{NR3}@" in (g[0][2] + g[0][1]),
+          f"Amt sieht {g} im Notbetrieb")
+    echo(d, "Notbetrieb hinaus: ")
+    d.hangup()
+    warten(lambda: amt_gespraeche() == 0, "Amt hat das Gespräch noch", 5)
+    vorher = len(gesehen())
+    d = r.call("004330123456")
+    check(d.wait_state("ended", 8) and d.status == 403, f"Ausland im Notbetrieb: {d.state} {d.status} {d.antwort}")
+    check(len(gesehen()) == vorher, "Ausland kam beim Amt an")
+    check(time.time() - t0 < RAND_ERSATZ, "zu langsam, Ersatz der Zentrale hätte schon greifen können")
+    return f"ok, Absender NR3, Echo, Ausland: {d.antwort}"
+
+
+RAND_ERSATZ = 20                # RAND_ERSATZ_NACH der Testanlage (anlage-web)
+
+
+def rand_nb_warten(lid: int, ziel: str | None) -> None:
+    """bis der Rand im Abruf rf:<lid> = ziel (None: kein Eintrag) hat"""
+    def da():
+        m = re.search(rf"rf:{lid}\b.*?value:\s*(\S+)", rand_sh("RANDNB", "randnb"), re.S)
+        return (m[1] if m else None) == ziel
+    warten(da, f"Rand hat rf:{lid} = {ziel} nicht", 100)
+
+
+def pushes() -> list:
+    with urllib.request.urlopen(f"http://{os.environ['PUSH']}/pushes", timeout=5) as a:
+        return json.loads(a.read())
+
+
+def push_leeren() -> None:
+    urllib.request.urlopen(urllib.request.Request(f"http://{os.environ['PUSH']}/pushes", method="DELETE"), timeout=5).read()
+
+
+@randlauf
+def rp6_notbetrieb_herein(lab):
+    """Tunnel weg, Amt ruft über Rand 4: Ziel Anschluss 21 (App mit Push: Push über die Attrappe, die App klingelt),
+    Ziel Gruppe 30 mit Ersatz 22 (LABr2 klingelt), ohne Ersatz 480"""
+    l4 = rand_leitung("Rand 4")
+    ergebnis = []
+    for ziel, nb, geraet in (("21", "21", "LABr"), ("30", "22", "LABr2"), ("30", None, None)):
+        ruf("PUT", f"/api/anlage/rufnummer/{NR4}", {"leitung": l4, "ziel": ziel, "notbetrieb_an": nb})
+        rand_nb_warten(l4, nb)
+        app = None
+        if geraet:
+            prid = secrets_hex(32)
+            app = app_draussen(lab, geraet, f";cme-srtp=1;pn-provider=apns;pn-prid={prid}:voip;pn-param=TEAM.app.voip")
+        push_leeren()
+        rand_tunnel(False)
+        vorher = len(rand_log("rand", "keine App für"))
+        amt_ruft_rand("konto4")
+        if app:
+            rr = app.wait_incoming(15)
+            check(rr, f"Notbetrieb: {geraet} klingelt nicht (Ziel {ziel}, Ersatz {nb})")
+            if geraet == "LABr":
+                warten(lambda: any(prid in json.dumps(x) for x in pushes()), f"kein Push an {geraet}: {pushes()}", 10)
+            rr.answer()
+            echo(rr, f"Notbetrieb herein {geraet}: ")
+            rr.hangup()
+            ergebnis.append(f"{ziel}->{geraet}")
+        else:
+            warten(lambda: len(rand_log("rand", "ohne Ziel")) + len(rand_log("rand", "keine App für")) > vorher,
+                   "Rand meldet keinen abgewiesenen Anruf", 20)
+            ergebnis.append("480")
+        warten(lambda: amt_gespraeche() == 0, "Amt hat das Gespräch noch", 30)
+        rand_tunnel(True)
+        for p in [x for x in lab.phones if x.device.startswith("LABr")]:
+            lab.phones.remove(p)
+            p.close()
+    return "ok, " + ", ".join(ergebnis)
+
+
+def secrets_hex(n: int) -> str:
+    import secrets
+    return secrets.token_hex(n)
+
+
+@randlauf
+def rp7_notbetrieb_notruf(lab):
+    """Tunnel weg: App draußen wählt NOTRUF_TEST über die Notrufleitung des Rands (Rand 3); Absender NR3"""
+    r = app_draussen(lab, "LABr")
+    rand_tunnel(False)
+    r.register()
+    vorher = len(gesehen())
+    d = waehlen(r, NOTRUF_TEST)
+    g = amt_neu(vorher)
+    check(len(g) == 1 and g[0][0] == NOTRUF_TEST and g[0][3] == "konto3", f"Notruf: Amt sieht {g}")
+    echo(d, "Notruf im Notbetrieb: ")
+    d.hangup()
+    return f"ok, {g[0]}"
+
+
+@randlauf
+def rp8_zentrale_zurueck(lab):
+    """Zentrale wieder da: Rand beendet den Notbetrieb binnen 70 s, Amt -> NR3 -> 21 klingelt über die Zentrale bei App
+    und Tischtelefon, je genau einmal"""
+    r, a = app_draussen(lab, "LABr"), lab.phone("LABa")
+    rand_tunnel(False)
+    r.register()                       # Anmeldung im Notbetrieb (Registrar des Rands)
+    t0 = time.time()
+    rand_tunnel(True)
+    dauer = time.time() - t0
+    check(dauer < 70, f"Notbetrieb endet erst nach {dauer:.0f} s")
+    r.register()
+    vorher = len(rand_log("zentrale", "am Rand-Proxy an Asterisk"))
+    amt_ruft_rand("konto3")
+    rr, ra = r.wait_incoming(10), a.wait_incoming(10)
+    check(rr and ra, f"nach dem Notbetrieb: App {bool(rr)}, Tischtelefon {bool(ra)}")
+    check(r.wait_incoming(4) is None, "App klingelt doppelt")
+    check(len(rand_log("zentrale", "am Rand-Proxy an Asterisk")) > vorher, "Anruf lief nicht über die Zentrale")
+    ra.answer()
+    echo(ra, "nach dem Notbetrieb: ")
+    ra.hangup()
+    return f"ok, Notbetrieb beendet nach {dauer:.0f} s, ein Klingeln"
+
+
+@randlauf
+def rp9_tunnel_stirbt_im_gespraech(lab):
+    """Gespräch Amt -> NR3 -> Tischtelefon über den Rand; Tunnel weg: beide Seiten bekommen BYE (Amt und Gerät),
+    rtpengine des Rands hat danach keine offene Sitzung"""
+    a = lab.phone("LABa")
+    amt_ruft_rand("konto3")
+    ra = a.wait_incoming(10)
+    check(ra, "Tischtelefon klingelt nicht")
+    ra.answer()
+    echo(ra, "vor dem Abbruch: ")
+    print("RANDTUNNELAUS", flush=True)
+    t0 = time.time()
+    check(ra.wait_state("ended", 150), "Gerät bekommt kein BYE")
+    t_geraet = time.time() - t0
+    warten(lambda: amt_gespraeche() == 0, "Amt hat das Gespräch noch", 150)
+    t_amt = time.time() - t0
+    warten(lambda: "offen=0" in rand_sh("RANDRTP", "randrtp"), "rtpengine des Rands hat noch Sitzungen", 150)
+    return f"ok, BYE am Gerät nach {t_geraet:.0f} s, Amt nach {t_amt:.0f} s, rtpengine leer nach {time.time() - t0:.0f} s"
+
+
+@randlauf
+def rp10_ersatz_zentrale(lab):
+    """Leitung Rand 3 (Ersatz, nur eine Anmeldung): Tunnel weg -> Rand meldet nach RAND_ERSATZ_NACH ab, erst danach
+    meldet die Zentrale selbst an (nie beide); Anruf vom Amt kommt direkt an; Neustart von cme-web im Ersatz lässt die
+    Anmeldung stehen; Tunnel zurück -> Zentrale gibt ab, Rand meldet wieder an"""
+    a = lab.phone("LABa")
+    rand_tunnel(False)
+    t0, folge = time.time(), []
+    while time.time() - t0 < 420:
+        jetzt = tuple(sorted(amt_aor("konto3")))
+        if not folge or folge[-1] != jetzt:
+            folge.append(jetzt)
+        if jetzt == (HOST_IP,):
+            break
+        time.sleep(2)
+    dauer = time.time() - t0
+    check(folge[-1] == (HOST_IP,), f"Zentrale meldet nicht an: {folge}")
+    check(() in folge and folge.index(()) < folge.index((HOST_IP,)), f"Reihenfolge der Anmeldungen: {folge}")
+    check(all(len(x) <= 1 for x in folge), f"beide angemeldet: {folge}")
+    check(rand_log("web", "Ersatz Zentrale"), "cme-web meldet den Ersatz nicht")
+    amt_ruft_rand("konto3")
+    ra = a.wait_incoming(10)
+    check(ra, "Ersatz: Tischtelefon klingelt nicht")
+    ra.answer()
+    echo(ra, "Ersatz herein: ")
+    ra.hangup()
+    vorher = len(gesehen())
+    d = waehlen(a, ECHO)
+    g = amt_neu(vorher)
+    check(len(g) == 1 and g[0][3] == "konto3", f"Ersatz hinaus: {g}")
+    echo(d, "Ersatz hinaus: ")
+    d.hangup()
+    print("WEBNEU", flush=True)
+    time.sleep(5)
+    warten(lambda: ruf_ok(), "cme-web kommt nicht wieder", 90)
+    time.sleep(30)
+    check(amt_aor("konto3") == [HOST_IP], f"nach Neustart von cme-web: {amt_aor('konto3')}")
+    t1 = time.time()
+    rand_tunnel(True)
+    zurueck = []
+    while time.time() - t1 < 240:
+        jetzt = tuple(sorted(amt_aor("konto3")))
+        if not zurueck or zurueck[-1] != jetzt:
+            zurueck.append(jetzt)
+        if jetzt == (f"{RAND_NETZ}.5",) and rand_log("rand", "wieder angemeldet"):
+            break
+        time.sleep(2)
+    check(zurueck[-1] == (f"{RAND_NETZ}.5",), f"Rand meldet nicht wieder an: {zurueck}")
+    check(all(len(x) <= 1 for x in zurueck), f"beim Zurückgeben beide angemeldet: {zurueck}")
+    return (f"ok, Ersatz nach {dauer:.0f} s ({' -> '.join(map(str, folge))}), zurück nach {time.time() - t1:.0f} s "
+            f"({' -> '.join(map(str, zurueck))})")
+
+
+def ruf_ok() -> bool:
+    try:
+        ruf("GET", "/api/anlage")
+        return True
+    except Exception:
+        return False
+
+
+@randlauf
+def rp11_mehrfach_gabel(lab):
+    """Rand 4 (Mehrfachanmeldung): das Amt gabelt mit derselben Call-ID an Rand und Zentrale -> ein Klingeln am Gerät,
+    die zweite Kopie bekommt 482; Ton in beide Richtungen"""
+    a, b = lab.phone("LABa"), lab.phone("LABb")
+    erg: list = []
+    th = threading.Thread(target=lambda: erg.append(rand_sh("GABEL", "gabel", 90)), daemon=True)
+    th.start()
+    ra = a.wait_incoming(15)
+    check(ra, "Gabel: Tischtelefon klingelt nicht")
+    ra.answer()
+    gehoert = ra.hears()
+    check(a.wait_incoming(3) is None, "Tischtelefon klingelt doppelt")
+    th.join(60)
+    check(erg, "gabel.py liefert nichts")
+    out = json.loads(erg[0].strip().splitlines()[-1])
+    check(not out["fehler"], f"Gabel: {out}")
+    codes = [c for x in out["antworten"].values() for c in x if c >= 200]
+    check(sorted(codes) == [200, 482], f"Gabel: Antworten {out['antworten']}")
+    check(gehoert == {0x5B} and out["gehoert"] == [a.tone], f"Ton: Gerät {sorted(gehoert)}, Amt {out['gehoert']}")
+    return f"ok, {out['antworten']}"
+
+
+def kuerzel_rand(konto: str) -> str:
+    m = re.search(rf"Contact:\s+\S+/sip:([^@\s]+)@{re.escape(RAND_NETZ)}\.5", rand_sh("AMTAOR" + konto[-1], "amtaor" + konto[-1]))
+    check(m, f"keine Anmeldung von {konto} vom Rand")
+    return m[1]
+
+
+def sip_roh(quelle: str, ziel: tuple[str, int], text: str, warten_s: float = 5) -> str:
+    """eine SIP-Anfrage per UDP von quelle; erste Antwort ab 180 (oder 4xx/5xx), sonst \"\" """
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind((quelle, 0))
+    s.settimeout(0.5)
+    text = text.replace("@PORT@", str(s.getsockname()[1]))
+    s.sendto(text.encode(), ziel)
+    ende, letzte = time.time() + warten_s, ""
+    while time.time() < ende:
+        try:
+            a = s.recv(65535).decode(errors="replace").split("\r\n", 1)[0]
+        except socket.timeout:
+            continue
+        letzte = a
+        if not a.startswith("SIP/2.0 1"):
+            break
+    s.close()
+    return letzte
+
+
+@randlauf
+def rp12_faelschungen(lab):
+    """Fälschungen: INVITE mit Kürzel und X-CME-Quelle/X-CME-Amt-Leitung von einer fremden Adresse draußen (kein
+    Anbieter) -> abgelehnt, nichts klingelt; App mit gefälschten Kopfzeilen -> wie ohne; aus dem Tunnel von einer
+    Standortadresse mit X-CME-Rand -> 403"""
+    a, r = lab.phone("LABa"), app_draussen(lab, "LABr")
+    l3 = rand_leitung("Rand 3")
+    k = kuerzel_rand("konto3")
+    q = f"{RAND_NETZ}.25"
+    sdp = f"v=0\r\no=x 1 1 IN IP4 {q}\r\ns=-\r\nc=IN IP4 {q}\r\nt=0 0\r\nm=audio 4000 RTP/AVP 8\r\n"
+    inv = (f"INVITE sip:{k}@{RAND_NETZ}.5:5060 SIP/2.0\r\nVia: SIP/2.0/UDP {q}:@PORT@;branch=z9hG4bK{secrets_hex(6)};rport\r\n"
+           f"Max-Forwards: 70\r\nFrom: <sip:+491701234567@amt.test>;tag=f1\r\nTo: <sip:{k}@amt.test>\r\n"
+           f"Call-ID: {secrets_hex(8)}@x\r\nCSeq: 1 INVITE\r\nContact: <sip:x@{q}:@PORT@>\r\n"
+           f"X-CME-Quelle: {RAND_NETZ}.30:5060\r\nX-CME-Amt-Leitung: {l3}\r\nX-CME-Rand: leitung\r\n"
+           f"Content-Type: application/sdp\r\nContent-Length: {len(sdp)}\r\n\r\n{sdp}")
+    st1 = sip_roh(q, (f"{RAND_NETZ}.5", 5060), inv)
+    check(not st1 or re.match(r"SIP/2.0 4", st1), f"fremde Adresse mit Kürzel: {st1}")
+    check(a.wait_incoming(4) is None, "fremde Adresse mit Kürzel: Tischtelefon klingelt")
+    vorher = len(gesehen())
+    d = r.call(ECHO, extra=(f"X-CME-Quelle: {RAND_NETZ}.30:5060", f"X-CME-Amt-Leitung: {rand_leitung('Rand 4')}",
+                            "X-CME-Rand: leitung"))
+    check(d.wait_state("up", 10), f"App mit gefälschten Kopfzeilen: {d.state} {d.status}")
+    g = amt_neu(vorher)
+    check(len(g) == 1 and g[0][3] == "konto3", f"App mit Fälschung: Amt sieht {g}")
+    d.hangup()
+    tunnel = "nicht geprüft (ohne Standort)"
+    if os.environ.get("STANDORT"):
+        aus = rand_sh(f"RANDFAELSCHUNG {l3}", "randfaelschung")
+        # X-CME-Rand gilt nur von der Tunneladresse des Rands; von einem Standort entfernt die Zentrale die Kopfzeilen,
+        # die Anfrage ist dann eine gewöhnliche des Standort-Proxys ohne Anmeldung (407) - wirkungslos wie 403
+        check(re.search(r"SIP/2.0 40[37]", aus), f"aus dem Tunnel von einer Standortadresse: {aus.strip()}")
+        check(a.wait_incoming(3) is None, "Fälschung aus dem Tunnel: Tischtelefon klingelt")
+        tunnel = aus.strip().splitlines()[-1] if aus.strip() else ""
+    return f"ok, draußen: {st1 or 'keine Antwort'}, Tunnel: {tunnel}"
+
+
+@randlauf
+def rp13_toter_tunnel_mehrfach(lab):
+    """Rand 4 (mehrfach), Tunnel tot: Kamailio der Zentrale antwortet 503, Asterisk wählt direkt (konto4 von der
+    Zentrale), auch 9110; CANCEL vor jeder Antwort des Rands: kein 503, kein Ausweichen; Tunnel stirbt nach dem Klingeln:
+    kein Ausweichen"""
+    a = lab.phone("LABa")
+    ruf("PUT", "/api/anlage/anschluss/21", {"name": "Thomas", "standort": 1, "abgehend": NR4})
+    # erst wählen, wenn der Tunnel sicher weg ist (los.sh trennt asynchron; sonst erreicht das INVITE den Rand noch)
+    rand_tunnel(False)
+    vorher = len(gesehen())
+    t0 = time.time()
+    d = a.call(ECHO)
+    check(d.wait_state("up", 30), f"toter Tunnel: {d.state} {d.status}")
+    bis = time.time() - t0
+    g = amt_neu(vorher)
+    check(len(g) == 1 and g[0][3] == "konto4",
+          f"toter Tunnel: Amt sieht {g}, Kanäle {amt_befehl('database show amtx').strip().splitlines()[-3:]}")
+    echo(d, "Ausweichen direkt: ")
+    d.hangup()
+    z503 = rand_log("zentrale", "Rand antwortet nicht")
+    check(z503, "Kamailio der Zentrale meldet kein „Rand antwortet nicht“")
+    vorher = len(gesehen())
+    # Notruf an der Zentrale: 110 an das simulierte Amt (wie A8/A9; NOTRUF_TEST gilt nur im Notbetrieb vor Ort).
+    # Standort 1 hat keine Notrufleitung (leitungen_anlegen), also die eigene Leitung Rand 4
+    d = waehlen(a, "110")
+    g = amt_neu(vorher)
+    check(len(g) == 1 and g[0][0] == "110" and g[0][3] == "konto4", f"Notruf bei totem Tunnel: {g}")
+    d.hangup()
+    # CANCEL vor der ersten Antwort des Rands
+    n503 = len(rand_log("zentrale", "Rand antwortet nicht"))
+    vorher = len(gesehen())
+    d = a.call(ECHO)
+    time.sleep(1)
+    d.hangup()
+    time.sleep(8)
+    check(len(gesehen()) == vorher, f"CANCEL vor der Antwort: Amt sah {amt_neu(vorher)}")
+    check(len(rand_log("zentrale", "Rand antwortet nicht")) == n503, "CANCEL vor der Antwort: trotzdem 503")
+    print("RANDTUNNELAN", flush=True)
+    warten(lambda: rand_tunnel_steht(), "Tunnel kommt nicht wieder", 60)
+    # Tunnel stirbt nach dem Klingeln
+    vorher = len(gesehen())
+    d = a.call(KLINGELT)
+    warten(lambda: 180 in d.provisional or 183 in d.provisional, f"kein Klingeln: {d.provisional} {d.state}", 15)
+    print("RANDTUNNELAUS", flush=True)
+    d.wait_state("ended", 60)
+    nach = (d.state, d.status, d.antwort)
+    if d.state != "ended":
+        d.hangup()
+    time.sleep(3)
+    g = amt_neu(vorher)
+    check(len(g) == 1, f"Tunnel stirbt nach dem Klingeln: Anbieter sah {g}")
+    print("RANDTUNNELAN", flush=True)
+    warten(lambda: rand_tunnel_steht(), "Tunnel kommt nicht wieder", 60)
+    # Tunnel stirbt sofort nach dem Wählen (nach 100 Trying, vor jeder Antwort des Anbieters): nur festhalten
+    vorher = len(gesehen())
+    d = a.call(ECHO)
+    print("RANDTUNNELAUS", flush=True)
+    d.wait_state("up", 30)
+    frueh = (d.state, d.status, len(amt_neu(vorher)))
+    if d.state == "up":
+        d.hangup()
+    time.sleep(3)
+    frueh = (*frueh, len(amt_neu(vorher)))
+    print("RANDTUNNELAN", flush=True)
+    return (f"ok, Ausweichen nach {bis:.1f} s (Kamailio: Rand antwortet nicht, 503; direkt über konto4, auch 110), "
+            f"Tunnel stirbt nach Klingeln: {nach}, ein Anruf beim Anbieter; Tunnel stirbt nach 100: Zustand {frueh[0]} "
+            f"{frueh[1]}, Anrufe beim Anbieter {frueh[3]}")
+
+
+def rand_tunnel_steht() -> bool:
+    """Zentrale erreicht den Rand: OPTIONS des dispatchers am Rand beantwortet (kein Notbetrieb)"""
+    z = [x for x in rand_log("rand", "Notbetrieb") if "Zentrale nicht erreichbar" in x or "Notbetrieb beendet" in x]
+    return not z or "beendet" in z[-1]
+
+
 def anrufen(number: str, dauer: float = 600) -> None:
     lab = Lab()
     try:
@@ -4936,7 +5600,7 @@ def bereit() -> None:
         for versuch in range(45):
             try:
                 for name in DEVICES:
-                    if not name.startswith("LABs"):
+                    if not name.startswith(("LABs", "LABr")):
                         lab.phone(name)
                 return
             except Fehler:
@@ -4965,6 +5629,9 @@ def main(args: list[str]) -> int:
             continue
         if os.environ.get("OHNE_STANDORTE") and name[0] == "P":
             print(f"{name} übersprungen (ohne Standorte)", flush=True)
+            continue
+        if name.startswith("RP") and (os.environ.get("OHNE_RAND") or not os.environ.get("RAND_PUB")):
+            print(f"{name} übersprungen (ohne Rand-Proxy)", flush=True)
             continue
         if not os.environ.get("STANDORT") and name[0] == "P":
             print(f"{name} übersprungen (ohne zweiten Standort, STANDORT nicht gesetzt)", flush=True)

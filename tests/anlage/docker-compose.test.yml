@@ -3,6 +3,10 @@
 # dort laufen auch cme-web (Kamailio erreicht es unter HOST_IP) und die Test-Telefone.
 # Zweiter Standort (Standort-Proxy): Netz standort (${STANDORT_NETZ}.0/24, das LAN des Standorts), Netzwerkraum
 # standort-netz (.2 im LAN, ${NETZ}.40 im Netz anlage als „Internet“) mit dem Tunnel standort-wg, Fritz!Box-Attrappe .30.
+# Rand-Proxy (Abläufe RP): Netz draussen (${RAND_NETZ}.0/24, „Internet“ des Rands) mit dem Netzwerkraum rand-netz
+# (.5 draußen, ${NETZ}.45 im Netz anlage nur für den Tunnel), Amt (.30), Gegenstelle (.32), Push-Attrappe (.34) und
+# den Test-Apps draußen (Adressen .21–.29 im Netzwerkraum netz; los.sh sperrt dort alles andere nach draußen: die
+# Zentrale erreicht draussen nur durch den Tunnel).
 # Images heißen nach dem Projekt (PROJEKT, Standard anlagetest): parallele Läufe bauen sich nichts gegenseitig um.
 name: anlagetest
 
@@ -18,6 +22,8 @@ services:
         ipv4_address: ${NETZ:-172.30.77}.20
       standort:                 # hier binden die Test-Telefone des Standorts (hinter dem Proxy)
         ipv4_address: ${STANDORT_NETZ:-172.30.81}.20
+      draussen:                 # hier binden die Test-Apps draußen am Rand (.21–.29, los.sh: nur diese dürfen hinaus)
+        ipv4_address: ${RAND_NETZ:-172.30.84}.20
 
   anlage-web:
     build: .
@@ -35,12 +41,15 @@ services:
                                   # während der Ansage bricht sie hörbar früher ab (Ablauf M10)
       NOTRUF_TEST: "9110"         # Notrufziel für den Notbetrieb am Standort (Abläufe P7): nie echte 110/112 wählen
       LEITUNG_MEDIEN_IP: ${NETZ:-172.30.77}.10   # keine veröffentlichten Ports: Medien der Leitungen direkt an Asterisk
+      RAND_ERSATZ_NACH: "20"      # Ersatz Zentrale nach 20 s (+ 30 s Puffer) ohne Tunnel zum Rand (Ablauf RP10)
+      PUSH_ZENTRALE_URL: http://push.test:8093   # Push-Attrappe (Abläufe RP: Push im Notbetrieb des Rands)
   anlage-asterisk:
     build: ./asterisk
     image: ${PROJEKT:-anlagetest}-asterisk
     container_name: !reset null
     ports: !reset []
     cpuset: "0"                 # ein Kern: Wettläufe in Asterisk fallen auf (Ablauf A14)
+    dns: ["${NETZ:-172.30.77}.32"]     # amt.test (Leitungen am Rand im Ersatz Zentrale, Ablauf RP10)
   anlage-kamailio:
     build: ./kamailio
     image: ${PROJEKT:-anlagetest}-kamailio
@@ -98,14 +107,20 @@ services:
     networks:
       anlage:
         ipv4_address: ${NETZ:-172.30.77}.30
+      draussen:                 # Leitungen am Rand-Proxy (amt.test aus Sicht des Rands)
+        ipv4_address: ${RAND_NETZ:-172.30.84}.30
   gegenstelle:                  # Gegenstelle draußen per TLS (Abläufe D): fremd.test, gesperrt.test, a.gesperrt.test, badgesperrt.test
     image: ${PROJEKT:-anlagetest}-asterisk
     entrypoint: ["sh", "/gegenstelle/start.sh"]
     environment:
       AMI_SECRET: ${AMI_SECRET}
-      ANLAGE_IP: ${HOST_IP}
+      ANLAGE_IP: ${HOST_IP},${RAND_NETZ:-172.30.84}.5     # Zentrale und Rand-Proxy (Adressanrufe der Anlage mit Rand kommen vom Rand)
+      RAND_IP: ${RAND_NETZ:-172.30.84}.5                     # Endpunkt rand: Anrufe an Adressen der Anlage über den Rand (Ablauf RP3)
       TZ: Europe/Berlin
-      DNS_NAMEN: "anlage.test=${HOST_IP},sip.anlage.test=${HOST_IP},fremd.test=${NETZ:-172.30.77}.32,gesperrt.test=${NETZ:-172.30.77}.32,a.gesperrt.test=${NETZ:-172.30.77}.32,badgesperrt.test=${NETZ:-172.30.77}.32"
+      DNS_NAMEN: "anlage.test=${HOST_IP},sip.anlage.test=${HOST_IP},fremd.test=${NETZ:-172.30.77}.32,gesperrt.test=${NETZ:-172.30.77}.32,a.gesperrt.test=${NETZ:-172.30.77}.32,badgesperrt.test=${NETZ:-172.30.77}.32,amt.test=${NETZ:-172.30.77}.30,push.test=${NETZ:-172.30.77}.34"
+      # Aus dem Netz draußen (Rand-Proxy) heißen Amt, Gegenstelle und Push-Attrappe nach ihren Adressen dort
+      DNS_RAND_NETZ: "${RAND_NETZ:-172.30.84}."
+      DNS_NAMEN_RAND: "anlage.test=${RAND_NETZ:-172.30.84}.5,sip.anlage.test=${RAND_NETZ:-172.30.84}.5,fremd.test=${RAND_NETZ:-172.30.84}.32,gesperrt.test=${RAND_NETZ:-172.30.84}.32,a.gesperrt.test=${RAND_NETZ:-172.30.84}.32,badgesperrt.test=${RAND_NETZ:-172.30.84}.32,amt.test=${RAND_NETZ:-172.30.84}.30,push.test=${RAND_NETZ:-172.30.84}.34"
     dns: ["${NETZ:-172.30.77}.32"]
     volumes:
       - ./tests/anlage/gegenstelle:/gegenstelle:ro
@@ -113,6 +128,93 @@ services:
     networks:
       anlage:
         ipv4_address: ${NETZ:-172.30.77}.32
+      draussen:
+        ipv4_address: ${RAND_NETZ:-172.30.84}.32
+  push:                         # Attrappe des zentralen Push-Dienstes (push.test:8093), für Zentrale und Rand
+    image: python:3.12-slim
+    init: true
+    command: python -u /push/push.py
+    volumes:
+      - ./tests/anlage/push:/push:ro
+    networks:
+      anlage:
+        ipv4_address: ${NETZ:-172.30.77}.34
+      draussen:
+        ipv4_address: ${RAND_NETZ:-172.30.84}.34
+  rand-netz:                    # Netzwerkraum des Rand-Proxys: draußen .5, im Netz anlage .45 (nur UDP 51820, los.sh)
+    image: python:3.12-slim
+    command: sleep infinity
+    init: true
+    cap_add: [NET_ADMIN]
+    dns: ["${RAND_NETZ:-172.30.84}.32"]
+    networks:
+      anlage:
+        ipv4_address: ${NETZ:-172.30.77}.45
+      draussen:
+        ipv4_address: ${RAND_NETZ:-172.30.84}.5
+  rand-wg:                      # Tunnel des Rands (wg.sh rand) und Abruf, wartet auf standort.json von einrichten.py
+    image: ${PROJEKT:-anlagetest}-kamailio
+    restart: unless-stopped       # wie installation/docker-compose.rand.yml (Neustart bei neuer Kopplung)
+    entrypoint: ["/usr/local/bin/wg.sh", "rand"]
+    network_mode: service:rand-netz
+    cap_add: [NET_ADMIN]
+    environment:
+      WG_DATA: /data/wg
+      TZ: Europe/Berlin
+    volumes:
+      - rand-wg:/data/wg
+      - rand-zustand:/data/wg/zustand   # schreibt Kamailio des Rands, liest der Abruf (wie ./wg/zustand)
+    depends_on: [anlage-kamailio, rand-netz]
+  rand-kamailio:                # Rand-Proxy (KAMAILIO_ROLLE=rand)
+    image: ${PROJEKT:-anlagetest}-kamailio
+    restart: unless-stopped       # wie installation/docker-compose.rand.yml (Neustart bei neuer Kopplung)
+    network_mode: service:rand-netz
+    cap_add: [NET_ADMIN]
+    environment:
+      KAMAILIO_ROLLE: rand
+      WG_DATA: /data/wg
+      RAND_TEST_DRAUSSEN: ${RAND_NETZ:-172.30.84}.0/24   # nur Testanlage: das private Netz draussen gilt als draußen
+      TZ: Europe/Berlin
+    volumes:
+      - rand-wg:/data/wg:ro
+      - rand-zustand:/data/zustand
+      - rand-kamailio:/data/kamailio
+    depends_on: [rand-wg, rand-rtpengine]
+  rand-rtpengine:
+    image: ${PROJEKT:-anlagetest}-rtpengine
+    restart: unless-stopped       # wie installation/docker-compose.rand.yml (Neustart bei neuer Kopplung)
+    network_mode: service:rand-netz
+    environment:
+      RTPENGINE_ROLLE: rand
+      WG_DATA: /data/wg
+      TZ: Europe/Berlin
+    volumes:
+      - rand-wg:/data/wg:ro
+    depends_on: [rand-wg]
+  rand-traefik:                 # wie installation/traefik/rand.yml, die dynamische Datei schreibt der Abruf
+    image: traefik:v3.3.5
+    network_mode: service:rand-netz
+    entrypoint: ["sh", "-c", "sed 's|/etc/traefik/dyn|/data/wg/rand/traefik|' /rand.yml > /tmp/t.yml && until [ -d /data/wg/rand/traefik ]; do sleep 1; done && exec traefik --configFile=/tmp/t.yml"]
+    volumes:
+      - ./installation/traefik/rand.yml:/rand.yml:ro
+      - rand-wg:/data/wg:ro
+    depends_on: [rand-wg]
+  rand-relay:                   # Push im Notbetrieb des Rands (RELAY_ROLLE=rand)
+    image: ${PROJEKT:-anlagetest}-relay
+    restart: unless-stopped       # wie installation/docker-compose.rand.yml (Neustart bei neuer Kopplung)
+    network_mode: service:rand-netz
+    user: "0"
+    environment:
+      RELAY_ROLLE: rand
+      RELAY_HTTP_HOST: 127.0.0.1
+      RELAY_LOCALPUSH_HOST: 127.0.0.1
+      RELAY_DATA_DIR: /data
+      RELAY_RAND_DIR: /data/wg/rand
+      TZ: Europe/Berlin
+    volumes:
+      - rand-relay:/data
+      - rand-wg:/data/wg:ro
+    depends_on: [rand-wg]
   standort-netz:                # Netzwerkraum des Standort-Proxys
     image: python:3.12-slim
     command: sleep infinity
@@ -210,12 +312,15 @@ services:
       AMT_KENNWORT: ${AMI_SECRET}
       STANDORT_NETZ: ${STANDORT_NETZ:-172.30.81}
       FRITZ: ${STANDORT_NETZ:-172.30.81}.30
+      RAND_NETZ: ${RAND_NETZ:-172.30.84}
+      PUSH: ${NETZ:-172.30.77}.34:8093
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
       - ./tests/anlage:/anlage:ro
       - recordings:/recordings:ro   # fertige Aufnahmen
       - aufnahmen:/eingang:ro       # Eingang des Recorders: bleibt nach jedem Gespräch leer
       - standort-wg:/standort-wg    # Kopplung: einrichten.py schreibt standort.json, P0 liest notruf.json
+      - rand-wg:/rand-wg            # Kopplung des Rands (standort.json), Ergebnisse von los.sh für die Abläufe RP
 
 networks:
   standort:                     # LAN des zweiten Standorts
@@ -223,7 +328,16 @@ networks:
       config:
         - subnet: ${STANDORT_NETZ:-172.30.81}.0/24
           ip_range: ${STANDORT_NETZ:-172.30.81}.128/25
+  draussen:                     # „Internet“ des Rand-Proxys
+    ipam:
+      config:
+        - subnet: ${RAND_NETZ:-172.30.84}.0/24
+          ip_range: ${RAND_NETZ:-172.30.84}.128/25
 
 volumes:
   standort-wg:
   standort-kamailio:
+  rand-wg:
+  rand-zustand:
+  rand-kamailio:
+  rand-relay:

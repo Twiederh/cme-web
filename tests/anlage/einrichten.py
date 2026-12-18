@@ -1,6 +1,7 @@
 """Testanlage über die Schnittstelle von cme-web einrichten, wie es die Oberfläche macht. Mehrfach aufrufbar."""
 import json
 import os
+import secrets
 import time
 from pathlib import Path
 import urllib.error
@@ -23,6 +24,13 @@ STANDORT_ID = 0
 # Am zweiten Standort (hinter dem Proxy): Anschluss 41 mit zwei Telefonen, ein Telefon der 21 (Abläufe P)
 STANDORT_ANSCHLUESSE = {"41": "Außenstelle"}
 STANDORT_TELEFONE = {"LABs1": "41", "LABs2": "41", "LABs3": "21"}
+# Rand-Proxy (Abläufe RP): los.sh gibt seinen öffentlichen Schlüssel als RAND_PUB, standort.json landet im Volume
+# rand-wg (/rand-wg). Die Zentrale verbindet sich zu RAND_ADRESSE:51820 (Netzwerkraum rand-netz im Netz anlage).
+RAND_NAME = "Rand"
+RAND_WG = Path("/rand-wg")
+RAND_ID = 0
+# App draußen am Rand (Abläufe RP): eine App der 21, meldet sich über TLS am Rand an
+RAND_GERAETE = {"LABr": "21", "LABr2": "22"}
 # Fritz!Box-Leitung am zweiten Standort (Attrappe fritz/, Konto fritz1): Rufnummer und Ziel von draußen
 FRITZ_LEITUNG, FRITZ_NR = "Fritz Außenstelle", "+496181900"
 
@@ -79,9 +87,20 @@ def einrichten() -> tuple[str, dict[str, tuple[str, str]]]:
             if name not in haben:
                 ruf("POST", "/api/phoneapp/mobiles", {"name": name, "dn": nr, "art": "telefon"})
         telefone.update(STANDORT_TELEFONE)
+    geraete = dict(GERAETE)
+    if os.environ.get("RAND_PUB"):
+        global RAND_ID
+        RAND_ID = rand_koppeln()
+        # Push im Notbetrieb des Rands über die Attrappe des zentralen Push-Dienstes (Schlüssel nur in der Testanlage)
+        if not ruf("GET", "/api/push-zentrale").get("gesetzt"):
+            ruf("PUT", "/api/push-zentrale", {"schluessel": "cpz1." + secrets.token_hex(4) + "." + secrets.token_urlsafe(32)[:43]})
+        for name, nr in RAND_GERAETE.items():
+            if name not in haben:
+                ruf("POST", "/api/phoneapp/mobiles", {"name": name, "dn": nr, "art": "app"})
+        geraete.update(RAND_GERAETE)
     key = ruf("GET", "/api/phoneapp")["token"]
     kennwort = {}
-    for name, nr in GERAETE.items():
+    for name, nr in geraete.items():
         i = ruf("GET", f"/client/v1/info?ext={nr}&device={name}", schluessel=key)
         kennwort[name] = (nr, i["mobile_auth"]["password"])
     for name, nr in telefone.items():
@@ -114,6 +133,44 @@ def standort_koppeln() -> int:
     with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
         json.dump(kopplung, f)
     tmp.replace(STANDORT_WG / "standort.json")
+    return sid
+
+
+def rand_koppeln() -> int:
+    """Standort „Rand“ (Art rand, Adresse des Proxys RAND_ADRESSE) anlegen und koppeln wie „Zentrale verbindet“:
+    standort.json für rand-wg mit dem Abruf durch den Tunnel (http://<zentrale_wg_ip>:8091). Gibt die ID zurück."""
+    da = ruf("GET", "/api/anlage")
+    sid = next((x["id"] for x in da["standorte"] if x["name"] == RAND_NAME), None)
+    if sid is None:
+        sid = ruf("PUT", "/api/anlage/standort/neu", {"name": RAND_NAME, "vorwahl": "6182", "notruf_leitung": None,
+                                                      "art": "rand", "proxy_adresse": os.environ["RAND_ADRESSE"]})["id"]
+    for _ in range(60):
+        try:
+            k = ruf("POST", f"/api/anlage/standort/{sid}/proxy", {"wg_pub": os.environ["RAND_PUB"]})
+            break
+        except RuntimeError as e:
+            if ": 503 " not in str(e):
+                raise
+            time.sleep(1)
+    else:
+        raise RuntimeError("Tunnel der Zentrale nicht bereit (zentrale.pub fehlt)")
+    kopplung = {"zentrale_url": f"http://{k['zentrale_wg_ip']}:8091", "token": k["token"], "wg_ip": k["wg_ip"],
+                "zentrale_pub": k["zentrale_pub"], "zentrale_wg_ip": k["zentrale_wg_ip"], "endpunkt": "",
+                "sip_domain": k["sip_domain"]}
+    tmp = RAND_WG / ".standort.json.tmp"
+    tmp.unlink(missing_ok=True)
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+        json.dump(kopplung, f)
+    tmp.replace(RAND_WG / "standort.json")
+    # Kamailio der Zentrale startet mit WITH_RAND neu (binnen 20 s): los.sh wartet auf die Meldung im Protokoll
+    (RAND_WG / "gekoppelt").unlink(missing_ok=True)
+    print("RANDWARTEN", flush=True)
+    for _ in range(120):
+        if (RAND_WG / "gekoppelt").exists():
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError("Kamailio der Zentrale meldet den Rand-Proxy nicht")
     return sid
 
 
