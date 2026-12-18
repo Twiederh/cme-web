@@ -56,7 +56,7 @@ RE_MINUTEN = re.compile(r"/minuten/(\d+)/(\d{8})\s*:\s*(\d+)")
 NEULADEN = {"mailboxes.conf": "module reload app_voicemail.so", "confbridge_anlage.conf": "module reload app_confbridge.so", "extensions_anlage.conf": "dialplan reload", "pjsip_anlage.conf": "module reload res_pjsip.so"}
 
 _PROVIDER = {"port": 5060, "transport": "udp", "anmelden": 1, "format": "e164", "gerufen": "to", "absender": "pai",
-             "ausland": 0, "minuten": 120, "gleichzeitig": 2, "benutzer": ""}
+             "ausland": 0, "minuten": 120, "gleichzeitig": 2, "benutzer": "", "t38": 0}
 LEITUNG_ARTEN = {      # Vorgaben je Art, alles änderbar
     "provider": _PROVIDER,
     "sip": _PROVIDER,
@@ -248,7 +248,8 @@ class AsteriskAnlage:
             gruppen=[{**g, "mitglieder": json.loads(g["mitglieder"])} for g in alle("SELECT * FROM gruppe ORDER BY nummer")],
             rufnummern=alle("SELECT * FROM rufnummer ORDER BY e164"),
             leitungen=leitungen,
-            postfaecher=alle("SELECT * FROM postfach ORDER BY nummer"))
+            postfaecher=alle("SELECT * FROM postfach ORDER BY nummer"),
+            faxe=alle("SELECT * FROM fax ORDER BY nummer"))
         namen = waehlplan.namen(d)
         raeume = [{**json.loads(z["inhalt"]), "id": z["id"], "name": z["name"], "number": z["nummer"]}
                   for z in alle("SELECT * FROM konferenz ORDER BY id")]
@@ -500,7 +501,7 @@ class AsteriskAnlage:
             raise AnlageError("Nummer: 2 bis 5 Ziffern, nicht mit 0 am Anfang und keine Notrufnummer (11x).")
         for art, liste in (("Anschluss", d.anschluesse), ("Gruppe", d.gruppen),
                            ("Menü", [{"nummer": m["number"]} for m in d.menues]),
-                           ("Konferenzraum", [{"nummer": r["number"]} for r in d.konferenzen])):
+                           ("Konferenzraum", [{"nummer": r["number"]} for r in d.konferenzen]), ("Fax", d.faxe)):
             if any(x["nummer"] == nummer for x in liste):
                 raise AnlageError(f"Die Nummer {nummer} gibt es schon ({art}).")
 
@@ -534,7 +535,7 @@ class AsteriskAnlage:
             if not re.fullmatch(r"[0-9]{1,5}", str(roh[feld])) or not von <= int(roh[feld]) <= bis:
                 raise AnlageError(f"{was}: {von} bis {bis}.")
             w[feld] = int(roh[feld])
-        for feld, was in (("anmelden", "Anmelden"), ("ausland", "Ausland")):
+        for feld, was in (("anmelden", "Anmelden"), ("ausland", "Ausland"), ("t38", "Fax mit T.38")):
             if roh[feld] not in (0, 1):          # auch True und False
                 raise AnlageError(f"{was}: ja oder nein.")
             w[feld] = int(roh[feld])
@@ -576,7 +577,7 @@ class AsteriskAnlage:
             raise AnlageError(f"Die Rufnummer {key} gibt es schon.")
         l = self._vorhanden(d.leitungen, "id", self._id(b.get("leitung")), "Die Leitung")
         ziel = str(b.get("ziel") or "")
-        self._vorhanden(d.anschluesse + d.gruppen + [{"nummer": m["number"]} for m in d.menues + list(d.konferenzen)],
+        self._vorhanden(d.anschluesse + d.gruppen + list(d.faxe) + [{"nummer": m["number"]} for m in d.menues + list(d.konferenzen)],
                         "nummer", ziel, "Das Ziel")
         if l["gerufen"] == "fest" and any(r["leitung"] == l["id"] and r["e164"] != key for r in d.rufnummern):
             raise AnlageError(f"Die Leitung {l['name']} meldet die gerufene Nummer nicht, sie kann nur eine Rufnummer haben.")
@@ -804,6 +805,20 @@ class AsteriskAnlage:
                                             {**werte, "notruf": notruf}).lastrowid}
                 c.execute("UPDATE standort SET name = :name, vorwahl = :vorwahl, notruf_leitung = :notruf WHERE id = :id",
                           {**werte, "notruf": notruf, "id": alt["id"]})
+            elif art == "fax":
+                if neu:
+                    self._frei(d, key)
+                else:
+                    self._vorhanden(d.faxe, "nummer", key, "Die Faxnummer")
+                abgehend = str(b.get("abgehend") or "").strip() or None
+                if abgehend and not any(r["e164"] == abgehend for r in d.rufnummern):
+                    raise AnlageError(f"Die Rufnummer {abgehend} gibt es nicht.")
+                mail = str(b.get("mail") or "").strip()
+                if mail and not RE_EMAIL.fullmatch(mail):
+                    raise AnlageError("E-Mail-Adresse ungültig.")
+                c.execute("INSERT INTO fax (nummer, name, mail, abgehend) VALUES (?, ?, ?, ?) "
+                          "ON CONFLICT (nummer) DO UPDATE SET name = excluded.name, mail = excluded.mail, "
+                          "abgehend = excluded.abgehend", (key, _name(b), mail, abgehend))
             elif art == "anschluss":
                 if neu:
                     self._frei(d, key)
@@ -866,8 +881,13 @@ class AsteriskAnlage:
                 sql, wert = "DELETE FROM konferenz WHERE id = ?", r["id"]
             elif art == "rufnummer":
                 self._vorhanden(d.rufnummern, "e164", key, "Die Rufnummer")
-                stoert = [f"Anschluss {a['nummer']}" for a in d.anschluesse if a["abgehend"] == key]
+                stoert = ([f"Anschluss {a['nummer']}" for a in d.anschluesse if a["abgehend"] == key]
+                          + [f"Fax {f['nummer']}" for f in d.faxe if f["abgehend"] == key])
                 sql, wert = "DELETE FROM rufnummer WHERE e164 = ?", key
+            elif art == "fax":
+                self._vorhanden(d.faxe, "nummer", key, "Die Faxnummer")
+                stoert = [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == key]
+                sql, wert = "DELETE FROM fax WHERE nummer = ?", key
             else:
                 liste, was = (d.anschluesse, "Den Anschluss") if art == "anschluss" else (d.gruppen, "Die Gruppe")
                 self._vorhanden(liste, "nummer", key, was)
@@ -1128,7 +1148,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                        einstellungen=an.einstellungen(), module={k: k not in weg for k in modul.MODULE}, aufzeichnung={"immer": waehlplan.aufnahme_modus(d) == "always"}, meldung=" ".join([an.meldung, *db.problems()]).strip(),
                        postfaecher=an.postfaecher(d), konferenzen=an.konferenzen_aussen(d), menues=[menue_aussen(m, unbekannt.get(m["id"], [])) for m in d.menues],
                        sprache={**an.sprache.info(), "erkennung": erkennung}, mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),
-                       anschluesse=[{**a, "geraete": an.geraete(a["nummer"])} for a in d.anschluesse])
+                       anschluesse=[{**a, "geraete": an.geraete(a["nummer"])} for a in d.anschluesse], faxe=d.faxe)
 
     def menue_aussen(m: dict, unbekannt: list[str]) -> dict:
         """Menü für die Oberfläche: ohne die internen Felder, mit den Wörtern, die die Erkennung nicht kennt"""
@@ -1145,7 +1165,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         schreiben()
         return jsonify(ok=True, warnung=an.meldung, **mehr)
 
-    ARTEN = ("standort", "anschluss", "gruppe", "leitung", "rufnummer", "menue", "konferenz")
+    ARTEN = ("standort", "anschluss", "gruppe", "leitung", "rufnummer", "menue", "konferenz", "fax")
 
     @app.put("/api/anlage/einstellungen")
     def anlage_einstellungen():

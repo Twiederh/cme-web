@@ -1,0 +1,119 @@
+"""Betrieb ohne CME: Faxnummern (anlage_asterisk.py, fax_anlage.py)"""
+import os, sqlite3, sys, tempfile
+d = tempfile.mkdtemp()
+os.environ.update(ANLAGE="asterisk", CME_ANMELDUNG="offen", CME_DEMO="", VM_CONFIG_DIR=d + "/cfg", PHONEAPP_DATA_DIR=d + "/push",
+                  VM_SPOOL_DIR=d + "/spool", VM_HOST_IP="192.168.1.110", SIP_DOMAIN="anlage.test", VM_AMI_SECRET="probe", SIP_GW_NAME="")
+os.environ.pop("CME_HOST", None)
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, ROOT)
+import anlage_asterisk
+import cme_web
+import db
+
+
+def check(cond, msg):
+    print("✓" if cond else "✗", msg)
+    assert cond, msg
+
+
+class Ami:
+    """Asterisk-Attrappe: merkt sich Befehle und Aktionen"""
+    def __init__(self):
+        self.befehle, self.aktionen = [], []
+
+    def command(self, cmd):
+        if " show " in cmd or cmd == "confbridge list":
+            return ""
+        self.befehle.append(cmd)
+        return ""
+
+    def run(self, aktion):
+        self.aktionen.append(aktion)
+        return [{"Response": "Success"}]
+
+
+ami = Ami()
+anlage_asterisk.ami_verbindung = lambda: ami
+anlage_asterisk.Halten.start = lambda self: None
+
+app = cme_web.create_app(anlage_asterisk.KeineCme())
+c = app.test_client()
+an = app.config["ANLAGE"]
+
+
+def put(art, key, /, **w):
+    r = c.put(f"/api/anlage/{art}/{key}", json=w)
+    return r.status_code, r.get_json()
+
+
+def ok(art, key, /, **w):
+    s, j = put(art, key, **w)
+    check(s == 200 and j["ok"], f"{art} {key} gespeichert {j.get('error', '')}")
+    return j
+
+
+def nein(art, key, teil, /, **w):
+    s, j = put(art, key, **w)
+    check(s == 400 and teil in j["error"], f"abgelehnt: {art} {key} {w} -> {j.get('error')}")
+
+
+# --- Datenbank Stand 9 ---
+con = an.db.anlage()
+check(con.execute("PRAGMA user_version").fetchone()[0] == db.VERSION == 9, "Datenbank auf Stand 9")
+check("t38" in [r[1] for r in con.execute("PRAGMA table_info(leitung)")], "Spalte leitung.t38")
+check([r[1] for r in con.execute("PRAGMA table_info(fax)")] == ["nummer", "name", "mail", "abgehend"], "Tabelle fax")
+
+# Stand 8 wird ergänzt
+alt = tempfile.mkdtemp()
+from pathlib import Path
+dbalt = db.Db(Path(alt))
+if dbalt is not None:
+    ca = dbalt.connect()
+    ca.execute("BEGIN IMMEDIATE")
+    for schritt in db.SCHEMA[:8]:
+        for sql in schritt:
+            ca.execute(sql)
+    ca.execute("PRAGMA user_version = 8")
+    ca.execute("COMMIT")
+    ca = dbalt.anlage()
+    check(ca.execute("PRAGMA user_version").fetchone()[0] == 9
+          and "t38" in [r[1] for r in ca.execute("PRAGMA table_info(leitung)")], "Stand 8 auf 9 ergänzt")
+
+# --- Faxnummern ---
+ok("anschluss", "21", neu=True, name="Thomas", standort=1)
+ok("fax", "8100", neu=True, name="Fax Büro", mail="fax@example.invalid")
+f = an.daten().faxe
+check([dict(x) for x in f] == [{"nummer": "8100", "name": "Fax Büro", "mail": "fax@example.invalid", "abgehend": None}],
+      "Faxnummer angelegt")
+check(c.get("/api/anlage").get_json()["faxe"][0]["nummer"] == "8100", "/api/anlage liefert faxe")
+nein("fax", "21", "Die Nummer 21 gibt es schon (Anschluss)", neu=True, name="x")
+nein("anschluss", "8100", "Die Nummer 8100 gibt es schon (Fax)", neu=True, name="x", standort=1)
+nein("fax", "8100", "schon", neu=True, name="x")
+nein("fax", "8101", "E-Mail-Adresse ungültig", neu=True, name="x", mail="kein-at")
+ok("fax", "8101", neu=True, name="Fax ohne Mail", mail="")
+nein("fax", "8101", "Die Rufnummer +499999 gibt es nicht", name="x", abgehend="+499999")
+nein("fax", "8102", "gibt es nicht", name="x")
+nein("fax", "110", "Nummer", neu=True, name="x")
+nein("fax", "8102", "Name", neu=True, name="")
+
+# --- Leitung mit T.38, Rufnummer auf Fax ---
+s, j = put("leitung", "neu", name="Amt", art="trunk", standort=1, host="10.0.0.5")
+check(s == 200, f"Leitung angelegt {j}")
+lid = j["id"]
+check(an.daten().leitungen[0]["t38"] == 0, "T.38 ab Werk aus")
+ok("leitung", str(lid), t38=True)
+check(an.daten().leitungen[0]["t38"] == 1, "T.38 eingeschaltet")
+ok("leitung", str(lid), name="Amt neu")
+check(an.daten().leitungen[0]["t38"] == 1, "ohne Feld bleibt T.38")
+nein("leitung", str(lid), "T.38", t38="vielleicht")
+ok("rufnummer", "+4961874191296", neu=True, leitung=lid, ziel="8100")
+ok("fax", "8100", name="Fax Büro", mail="fax@example.invalid", abgehend="+4961874191296")
+check(an.daten().faxe[0]["abgehend"] == "+4961874191296", "Faxnummer mit Rufnummer nach draußen")
+r = c.delete("/api/anlage/fax/8100")
+check(r.status_code == 400 and "Wird noch benutzt: Rufnummer +4961874191296" in r.get_json()["error"], "benutzte Faxnummer bleibt")
+check(c.delete("/api/anlage/fax/8101").get_json()["ok"], "unbenutzte Faxnummer gelöscht")
+check([x["nummer"] for x in an.daten().faxe] == ["8100"], "nur noch 8100")
+r = c.delete("/api/anlage/rufnummer/+4961874191296")
+check(r.status_code == 400 and "Fax 8100" in r.get_json()["error"], "Rufnummer, die eine Faxnummer nach draußen nutzt, bleibt")
+
+print("Task 1 ok")

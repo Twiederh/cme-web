@@ -41,6 +41,7 @@ class Daten:
                                     # dazu ohne CME aufzeichnen (bool)
     aufnahme: dict = field(default_factory=dict)    # Aufzeichnung: enabled, mode, notice, leitungen (IDs), ansage (WAV vorhanden)
     voicemail: bool = True          # Modul Voicemail (modul.py); aus: keine Abfrage *98
+    faxe: list | tuple = ()         # Faxnummern (Tabelle fax): nummer, name, mail, abgehend
 
 
 def namen(d: Daten) -> dict[str, str]:

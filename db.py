@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 DATEI = "cme-web.db"
-VERSION = 8                 # höchster Stand, den diese Fassung kennt
+VERSION = 9                 # höchster Stand, den diese Fassung kennt
 VERSION_CME = 1             # reicht für den Betrieb mit der CME, siehe Db.anlage
 NAMEN = ("cme-acme", "cme-apps", "cme-conf", "cme-jitsi", "cme-phoneapp", "cme-phoneapp-creds",
          "cme-phoneapp-mobile", "cme-queues", "cme-recording", "cme-sharedline", "cme-sharedline-apps",
@@ -110,6 +110,14 @@ SCHEMA = [
     # Kopplung eines Standort-Proxys mit Einmalcode (standort_proxy.kopplung_erzeugen, T2)
     ["ALTER TABLE standort ADD COLUMN kopplung_hash TEXT",      # sha256 des Codes, der Code selbst nirgends
      "ALTER TABLE standort ADD COLUMN kopplung_bis REAL"],      # Epoche, danach ungültig
+    # Fax ohne CME (fax_anlage.py): Faxnummern im Nummernraum der Anlage, T.38 je Leitung
+    ["""CREATE TABLE IF NOT EXISTS fax (
+        nummer   TEXT PRIMARY KEY,
+        name     TEXT NOT NULL,
+        mail     TEXT NOT NULL DEFAULT '',             -- Empfangene Faxe gehen als PDF dorthin
+        abgehend TEXT                                  -- Rufnummer (e164), unter der gesendet wird; leer: kein Versand
+    )""",
+     "ALTER TABLE leitung ADD COLUMN t38 INTEGER NOT NULL DEFAULT 0"],
 ]
 
 
