@@ -48,14 +48,15 @@ class KiEmpfang:
     def __init__(self, ari, einstellung, praesenz, postfach: Callable[[str], str | None], bruecke: Callable[[], object],
                  uhr: Callable[[], datetime], *, name: Callable[[str], str] | None = None,
                  ha: Callable[[str], bool | None] | None = None, ansage: Callable[[str, str], str] | None = None,
-                 sounds: Path | None = None, bereit_s: float = 3.0, hoechstdauer: float = 300.0):
+                 sounds: Path | None = None, bereit_s: float = 3.0, hoechstdauer: float = 300.0,
+                 liste_frist: float = 30.0):
         self.ari, self.einstellung, self.praesenz, self.postfach = ari, einstellung, praesenz, postfach
         self.bruecke, self.uhr = bruecke, uhr
         self.name = name or (lambda nr: "")
         self.ha = ha or (lambda ent: None)
         self.ansage = ansage
         self.sounds = Path(sounds) if sounds else None
-        self.bereit_s, self.hoechstdauer = bereit_s, hoechstdauer
+        self.bereit_s, self.hoechstdauer, self.liste_frist = bereit_s, hoechstdauer, liste_frist
         self._lock = threading.Lock()
         self._sitzungen: dict[str, Sitzung] = {}
         self._wiedergaben: dict[str, tuple[str, dict]] = {}     # Playback-ID → (Kanal, Variablen) der Liste
@@ -93,9 +94,7 @@ class KiEmpfang:
                 elif not args:
                     self._neu(kid, str((kanal.get("caller") or {}).get("number") or ""))
             elif art == "PlaybackFinished":
-                w = self._wiedergaben.pop((e.get("playback") or {}).get("id", ""), None)
-                if w:
-                    self.ari.continue_(w[0], KONTEXT, "weiter", w[1])
+                self._liste_weiter((e.get("playback") or {}).get("id", ""))
             elif art == "StasisEnd":
                 s = self.sitzung(kid)
                 if s and not s.draussen:
@@ -113,7 +112,14 @@ class KiEmpfang:
                 with self._lock:
                     alle = list(self._sitzungen.values())
                 for s in alle:
-                    self._aufraeumen(s, "ARI weg")
+                    if s.draussen:              # klingelt: kommt über zurueck bzw. legt auf
+                        self._aufraeumen(s, "ARI weg")
+                    else:
+                        try:
+                            with s.lock:
+                                self._ende(s, "ARI weg")
+                        except Exception:  # noqa: BLE001 – REST auch weg: wenigstens aufräumen
+                            self._aufraeumen(s, "ARI weg")
         except Exception as x:  # noqa: BLE001 – ein Fehler darf den Ereignisfaden nicht beenden
             log(f"{kid}: Fehler bei {art} ({type(x).__name__})")
 
@@ -155,8 +161,26 @@ class KiEmpfang:
         v = {"KI_NR": p["anschluss"], "KI_NUR": "apps" if handy else "telefone", "KI_OPT": "m" if handy else "",
              "_KI_ANSAGE": "", "POSTFACH": self.postfach(p["anschluss"]) or ""}
         self.ari.answer(kid)
-        pb = self.ari.play(kid, f"sound:{SOUNDS}/ki-verbinde-{p['anschluss']}")
-        self._wiedergaben[pb] = (kid, v)
+        if self.sounds and not (self.sounds / f"ki-verbinde-{p['anschluss']}.wav").exists():
+            log(f"{kid}: Ansage ki-verbinde-{p['anschluss']} fehlt")
+            self.ari.continue_(kid, KONTEXT, "weiter", v)
+            return
+        pb = f"ki-{kid}"
+        with self._lock:                        # vor play: PlaybackFinished kann sofort kommen
+            self._wiedergaben[pb] = (kid, v)
+        t = threading.Timer(self.liste_frist, self._liste_weiter, args=(pb,))   # kein PlaybackFinished (ARI weg)
+        t.daemon = True
+        t.start()
+        try:
+            self.ari.play(kid, f"sound:{SOUNDS}/ki-verbinde-{p['anschluss']}", pb)
+        except Exception:  # noqa: BLE001 – ohne Ansage weiter
+            self._liste_weiter(pb)
+
+    def _liste_weiter(self, pb: str) -> None:
+        with self._lock:
+            w = self._wiedergaben.pop(pb, None)
+        if w:
+            self.ari.continue_(w[0], KONTEXT, "weiter", w[1])
 
     def _agent(self, s: Sitzung, e: dict, von: str) -> None:
         b = self.bruecke()
@@ -166,7 +190,8 @@ class KiEmpfang:
         personen = [p["name"] for p in e.get("personen", ())]
         vorwahl = ""
         try:
-            vorwahl = self.ari.lesen(s.kanal, "KI_PERSON") or ""
+            nr = self.ari.lesen(s.kanal, "KI_PERSON") or ""      # ki:<nr> im Wählplan: Anschluss der Person
+            vorwahl = next((p["name"] for p in e.get("personen", ()) if nr and p.get("anschluss") == nr), "")
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -181,12 +206,15 @@ class KiEmpfang:
             raise TimeoutError("Agent nicht bereit")
         self.ari.answer(s.kanal)
         self.ari.abonnieren(s.kanal)
-        s.bridge = self.ari.bridge()
-        self.ari.bridge_add(s.bridge, s.kanal)
-        self._ton_an(s)
-        s.timer = threading.Timer(self.hoechstdauer, self._zeit_um, args=(s,))
-        s.timer.daemon = True
-        s.timer.start()
+        with s.lock:                            # aufgelegt, während der Agent startete: nichts mehr anlegen
+            if s.zu:
+                return
+            s.bridge = self.ari.bridge()
+            self.ari.bridge_add(s.bridge, s.kanal)
+            self._ton_an(s)
+            s.timer = threading.Timer(self.hoechstdauer, self._zeit_um, args=(s,))
+            s.timer.daemon = True
+            s.timer.start()
 
     def _ton_an(self, s: Sitzung) -> None:
         em = self.ari.external_media(s.bruecke.adresse)
@@ -206,9 +234,12 @@ class KiEmpfang:
     # --- Werkzeuge
 
     def _werkzeug_faden(self, s: Sitzung, d: dict) -> None:
-        r = self.werkzeug(s, d)
-        if r is not None and not s.zu:
-            s.bruecke.senden(r)
+        try:
+            r = self.werkzeug(s, d)
+            if r is not None and not s.zu:
+                s.bruecke.senden(r)
+        except Exception as x:  # noqa: BLE001 – Faden endet nie still
+            log(f"{s.kanal}: Fehler im Werkzeug ({type(x).__name__})")
 
     def werkzeug(self, s: Sitzung, nachricht: dict) -> dict | None:
         """Ergebnis sofort, oder None: kommt nach der Rückkehr aus dem Wählplan bzw. beim Verbinden"""
@@ -246,9 +277,8 @@ class KiEmpfang:
                     s.nicht_verfuegbar.add(p["name"])
                     log(f"{s.kanal}: zu_hause {p['name']} nicht_verfuegbar")
                     return antwort(False, grund="nicht_verfuegbar")
-                self._waehlen(s, wid, "zu_hause", p, {"KI_NR": p["anschluss"], "KI_NUR": "telefone", "KI_OPT": "",
+                return self._waehlen(s, wid, "zu_hause", p, {"KI_NR": p["anschluss"], "KI_NUR": "telefone", "KI_OPT": "",
                                                       "_KI_ANSAGE": ""})
-                return None
             if p["name"] not in s.nicht_verfuegbar:
                 return antwort(False, grund="erst_verfuegbar")
             datei = ""
@@ -260,9 +290,8 @@ class KiEmpfang:
                         s.wav = self.sounds / f"ki-{s.kanal}.wav"
                 except Exception as x:  # noqa: BLE001 – dann ohne Ankündigung
                     log(f"{s.kanal}: Ankündigung nicht erzeugt ({type(x).__name__})")
-            self._waehlen(s, wid, "handy", p, {"KI_NR": p["anschluss"], "KI_NUR": "apps",
+            return self._waehlen(s, wid, "handy", p, {"KI_NR": p["anschluss"], "KI_NUR": "apps",
                                                "KI_OPT": "mU(ki-ansage^s^1)" if datei else "m", "_KI_ANSAGE": datei})
-            return None
         finally:
             s.lock.release()
 
@@ -279,12 +308,19 @@ class KiEmpfang:
             zu = None
         return ki_regeln.verfuegbar(zustand, zu)
 
-    def _waehlen(self, s: Sitzung, wid: str, name: str, p: dict, v: dict) -> None:
+    def _waehlen(self, s: Sitzung, wid: str, name: str, p: dict, v: dict) -> dict | None:
         v["POSTFACH"] = self.postfach(p["anschluss"]) or ""
         s.offen = {"id": wid, "name": name, "person": p}
         s.draussen = True
-        self._ton_aus(s)
-        self.ari.continue_(s.kanal, KONTEXT, "weiter", v)
+        try:
+            self._ton_aus(s)
+            self.ari.continue_(s.kanal, KONTEXT, "weiter", v)
+        except Exception as x:  # noqa: BLE001 – sonst säße der Anrufer still in der Bridge
+            log(f"{s.kanal}: {name} gescheitert ({type(x).__name__})")
+            s.offen, s.draussen = None, False
+            self._ende(s, "fehler")
+            return {"event": "cme.ergebnis", "id": wid, "ok": False, "grund": "fehler"}
+        return None
 
     def _nachricht(self, s: Sitzung, p: dict, antwort) -> dict:
         box = self.postfach(p["anschluss"])
@@ -315,8 +351,13 @@ class KiEmpfang:
             if s.abgelaufen:
                 self._ende(s, "zeit")
                 return
-            self.ari.bridge_add(s.bridge, s.kanal)     # continue hat den Anrufer aus der Bridge genommen
-            self._ton_an(s)
+            try:
+                self.ari.bridge_add(s.bridge, s.kanal)     # continue hat den Anrufer aus der Bridge genommen
+                self._ton_an(s)
+            except Exception as x:  # noqa: BLE001 – Postfach statt Stille
+                log(f"{kid}: zurück gescheitert ({type(x).__name__})")
+                self._ende(s, "fehler")
+                return
             if offen:
                 s.bruecke.senden({"event": "cme.ergebnis", "id": offen["id"], "ok": False, "grund": grund})
 

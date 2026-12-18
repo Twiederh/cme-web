@@ -92,8 +92,10 @@ class Ari:
         """Ereignisse des Kanals auch außerhalb von Stasis (Auflegen beim Klingeln, Betreten einer Bridge)"""
         self.post(f"/applications/{self.app}/subscription", eventSource=f"channel:{kanal}")
 
-    def play(self, kanal: str, medium: str) -> str:
-        return self.post(f"/channels/{kanal}/play", media=medium)["id"]
+    def play(self, kanal: str, medium: str, pid: str | None = None) -> str:
+        """Wiedergabe; mit eigener ID ist sie bekannt, bevor PlaybackFinished kommen kann"""
+        pfad = f"/channels/{kanal}/play/{pid}" if pid else f"/channels/{kanal}/play"
+        return self.post(pfad, media=medium)["id"]
 
     def bridge_loeschen(self, bridge: str) -> None:
         self.delete(f"/bridges/{bridge}")

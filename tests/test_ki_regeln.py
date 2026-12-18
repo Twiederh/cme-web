@@ -49,6 +49,15 @@ def test_nacht():
     check(not ist_nacht({**n, "an": False}, t("2026-12-17 23:00")), "Nacht aus")
 
 
+def test_nacht_ohne_mitternacht():
+    n = {"an": True, "werktag": ["00:00", "07:00"], "wochenende": ["13:00", "15:00"]}
+    check(ist_nacht(n, t("2026-12-17 03:00")), "Do 03:00 Nacht (00:00–07:00)")
+    check(not ist_nacht(n, t("2026-12-17 12:00")), "Do 12:00 Tag, nicht den ganzen Tag Nacht")
+    check(not ist_nacht(n, t("2026-12-17 07:00")), "Do 07:00 Tag")
+    check(ist_nacht(n, t("2026-12-19 14:00")) and not ist_nacht(n, t("2026-12-19 15:00")), "Sa 13–15 Uhr")
+    check(not ist_nacht(n, t("2026-12-19 12:59")), "Sa 12:59 Tag")
+
+
 def test_liste():
     check(entscheiden(E, "01701234567", t("2026-12-17 12:00")) == Entscheidung("liste", "Thomas", "handy"),
           "Listennummer national tags: liste")
@@ -90,6 +99,7 @@ def test_pruefen_fehler():
     fehler({**E, "liste": [{**E["liste"][0], "ziel": "draussen"}]}, "Ziel")
     fehler({**E, "liste": [{**E["liste"][0], "nummer": "abc"}]}, "Nummer")
     fehler({**E, "nacht": {**E["nacht"], "werktag": ["25:00", "07:00"]}}, "Uhrzeit")
+    fehler({**E, "nacht": {**E["nacht"], "werktag": ["07:00", "07:00"]}}, "gleich")
     fehler({**E, "gleichzeitig": 9}, "1 bis 5")
     fehler({**E, "personen": E["personen"] * 2}, "doppelt")
     fehler({**E, "modell": "llama"}, "Modell")

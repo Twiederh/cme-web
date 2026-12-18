@@ -76,3 +76,12 @@ Stand 18.12.2026, Branch `ki-empfang`. Entwurf `2026-12-18-ki-empfang-design.md`
   `.env` (nur `install.sh` erzeugt es): ein Reparaturlauf von `install.sh` legt es an, bis dahin nimmt jeder Anruf
   auf ein KI-Ziel den Rückfall.
 - Latenz des Tons über External Media und WebSocket unter Last; mehrere Gespräche gleichzeitig nur per Unit-Test.
+
+## Nach der Gesamtprüfung (18.12.)
+
+- Vorauswahl `ki:<nr>`: Der Agent bekommt den Namen der Person, nicht die Anschlussnummer.
+- Nachtfenster ohne Mitternacht (z. B. 00:00–07:00) gilt nur in dem Fenster; Beginn = Ende wird abgelehnt.
+- Liste: Wiedergabe mit eigener ID vor `play`, fehlende Ansage `ki-verbinde-<nr>` → gleich weiter, nach 30 s ohne Ende trotzdem weiter.
+- ARI-Verbindung weg: Anrufer beim Agenten bekommen Postfach bzw. Rückfall statt Stille.
+- Scheitert `continue` beim Durchstellen oder das Zurückholen in die Bridge: Postfach statt Stille.
+- Auflegen während des Agent-Starts lässt keine Bridge und kein External Media mehr liegen.

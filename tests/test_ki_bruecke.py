@@ -348,6 +348,8 @@ class FakeAri(BaseHTTPRequestHandler):
                                                                      "UNICASTRTP_LOCAL_PORT": "40210"}})
         if "/play?" in self.path:
             return self._antwort(201, {"id": "pb1"})
+        if "/play/" in self.path:
+            return self._antwort(201, {"id": self.path.split("/play/")[1].split("?")[0]})
         if "/weg/" in self.path:
             return self._antwort(404, {"message": "Channel not found"})
         self._antwort(204)
@@ -393,6 +395,8 @@ def test_ari_rest():
     check(ari.play("k1", "sound:/x/ki-verbinde-21") == "pb1", "play liefert die ID")
     q = parse_qs(urlsplit(FakeAri.anfragen[-1][1]).query)
     check(FakeAri.anfragen[-1][1].startswith("/ari/channels/k1/play?") and q["media"] == ["sound:/x/ki-verbinde-21"], "play")
+    check(ari.play("k1", "sound:/x/a", "ki-pb-1") == "ki-pb-1", "play mit eigener ID")
+    check(FakeAri.anfragen[-1][1].startswith("/ari/channels/k1/play/ki-pb-1?"), f"eigene Playback-ID {FakeAri.anfragen[-1]}")
     check(ari.lesen("k1", "KI_PERSON") == "Thomas", "Variable lesen")
     check(FakeAri.anfragen[-1][:2] == ("GET", "/ari/channels/k1/variable?variable=KI_PERSON"), "GET variable")
     check(ari.lesen("weg", "KI_PERSON") == "", "fehlende Variable leer")

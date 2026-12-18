@@ -39,8 +39,10 @@ def ist_nacht(nacht: dict, jetzt: datetime) -> bool:
         return False
     t = jetzt.astimezone(ZONE)
     beginn, ende = nacht["wochenende" if t.weekday() >= 5 else "werktag"]
-    jetzt_min = t.hour * 60 + t.minute
-    return jetzt_min >= _minuten(beginn) or jetzt_min < _minuten(ende)
+    jetzt_min, b, e = t.hour * 60 + t.minute, _minuten(beginn), _minuten(ende)
+    if b < e:                                   # Fenster innerhalb des Tages (z. B. 00:00–07:00)
+        return b <= jetzt_min < e
+    return jetzt_min >= b or jetzt_min < e      # über Mitternacht
 
 
 def _nummer(nr) -> str:
@@ -126,6 +128,8 @@ def pruefen(b: dict, anschluesse: set[str]) -> dict:
         z = n.get(typ) or STANDARD["nacht"][typ]
         if not (isinstance(z, list) and len(z) == 2 and all(isinstance(s, str) and RE_ZEIT.fullmatch(s) for s in z)):
             raise ValueError(f"Nacht {typ}: Uhrzeit von und bis als HH:MM.")
+        if z[0] == z[1]:
+            raise ValueError(f"Nacht {typ}: Beginn und Ende sind gleich.")
         nacht[typ] = list(z)
     r["nacht"] = nacht
 

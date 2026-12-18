@@ -41,6 +41,7 @@ def warte(bed, s=2.0):
 class FakeAri:
     def __init__(self):
         self.aufrufe, self.n, self.vars = [], 0, {}
+        self.bei_play, self.fehler = None, set()     # Haken nach play; Aufrufe ("continue:weiter", "bridge_add"), die scheitern
 
     def _neu(self, art):
         self.n += 1
@@ -50,6 +51,8 @@ class FakeAri:
     def hangup(self, k): self.aufrufe.append(("hangup", k))
 
     def continue_(self, k, kontext, marke, variablen=None):
+        if f"continue:{marke}" in self.fehler:
+            raise OSError("ARI weg")
         self.aufrufe.append(("continue", k, kontext, marke, dict(variablen or {})))
 
     def bridge(self):
@@ -57,7 +60,10 @@ class FakeAri:
         self.aufrufe.append(("bridge", b))
         return b
 
-    def bridge_add(self, b, k): self.aufrufe.append(("bridge_add", b, k))
+    def bridge_add(self, b, k):
+        if "bridge_add" in self.fehler:
+            raise OSError("ARI weg")
+        self.aufrufe.append(("bridge_add", b, k))
     def bridge_loeschen(self, b): self.aufrufe.append(("bridge_loeschen", b))
 
     def external_media(self, hp):
@@ -68,9 +74,11 @@ class FakeAri:
 
     def abonnieren(self, k): self.aufrufe.append(("abonnieren", k))
 
-    def play(self, k, medium):
-        p = self._neu("pb")
+    def play(self, k, medium, pid=None):
+        p = pid or self._neu("pb")
         self.aufrufe.append(("play", k, medium, p))
+        if self.bei_play:
+            self.bei_play(p)
         return p
 
     def lesen(self, k, name):
@@ -135,6 +143,8 @@ def bauen(e=None, uhr=TAG, praesenz=None, ha=None, bruecken=None, **kw):
                   name=lambda nr: "Frau Müller" if nr == "+4961871111" else "", ha=ha or (lambda ent: True),
                   ansage=ansage, sounds=sounds, bereit_s=kw.pop("bereit_s", 0.2), **kw)
     k.texte, k.made, k.sounds_dir = texte, made, sounds
+    for nr in ("21", "22"):                      # Ansagen ki-verbinde-<nr> wie nach dem Speichern
+        (sounds / f"ki-verbinde-{nr}.wav").write_bytes(b"RIFF")
     return k, ari
 
 
@@ -474,6 +484,106 @@ def test_register_nur_mit_ari():
     check(k is not None and App.config["KI_EMPFANG"] is k, "mit ARI gestartet")
     check(k.postfach("22") == "22" and k.postfach("21") is None, "Postfach der Person")
     k.ari.schliessen()
+
+
+def test_vorwahl_als_name():
+    """ki:<nr> setzt KI_PERSON auf den Anschluss: der Agent bekommt den Namen der Person, unbekannt leer"""
+    k, ari = bauen()
+    ari.vars[("k1", "KI_PERSON")] = "21"
+    anruf(k)
+    check(k.made[0].start[0]["person"] == "Thomas", f"Person aus Anschluss {k.made[0].start[0]}")
+    k2, ari2 = bauen()
+    ari2.vars[("k1", "KI_PERSON")] = "99"
+    anruf(k2)
+    check(k2.made[0].start[0]["person"] == "", f"unbekannter Anschluss leer {k2.made[0].start[0]}")
+
+
+def test_liste_wiedergabe_schon_fertig():
+    """PlaybackFinished kommt, bevor play zurückkehrt: der Anrufer läuft trotzdem weiter"""
+    k, ari = bauen()
+    (k.sounds_dir / "ki-verbinde-21.wav").write_bytes(b"RIFF")
+    ari.bei_play = lambda pid: k.ereignis({"type": "PlaybackFinished", "playback": {"id": pid, "state": "done"}})
+    anruf(k, von="+491701234567")
+    c = ari.letztes("continue")
+    check(c and c[3] == "weiter", f"weiter trotz frühem Ende {ari.aufrufe}")
+
+
+def test_liste_ohne_ansage_datei():
+    """Ansage ki-verbinde fehlt (Piper gescheitert): kein play, gleich weiter"""
+    k, ari = bauen()
+    (k.sounds_dir / "ki-verbinde-21.wav").unlink()
+    anruf(k, von="+491701234567")
+    check(ari.arten("play") == [], f"kein play ohne Datei {ari.aufrufe}")
+    c = ari.letztes("continue")
+    check(c and c[3] == "weiter", f"weiter {c}")
+
+
+def test_liste_wiedergabe_haengt():
+    """Kein PlaybackFinished (ARI weg): nach der Frist trotzdem weiter"""
+    k, ari = bauen(liste_frist=0.1)
+    (k.sounds_dir / "ki-verbinde-21.wav").write_bytes(b"RIFF")
+    anruf(k, von="+491701234567")
+    check(warte(lambda: ari.letztes("continue")), "Frist: weiter")
+    check(ari.letztes("continue")[3] == "weiter", f"weiter {ari.letztes('continue')}")
+
+
+def test_ari_weg_rueckfall():
+    """ARI-Verbindung verloren: Anrufer beim Agenten bekommt den Rückfall, nicht Stille"""
+    k, ari = bauen()
+    anruf(k)
+    k.ereignis({"type": "CMEVerbindungVerloren"})
+    c = ari.letztes("continue")
+    check(c and c[1] == "k1" and c[3] in ("rueckfall", "postfach"), f"Rückfall {c}")
+    check(k.aktiv() == 0 and k.sitzung("k1") is None, "Sitzung zu")
+
+
+def test_waehlen_fehler():
+    """continue nach weiter scheitert: Sitzung endet mit Rückfall, Werkzeug meldet fehler"""
+    k, ari = bauen()
+    anruf(k)
+    ari.fehler.add("continue:weiter")
+    r = wz(k, "zu_hause", person="Thomas")
+    check(r and r["ok"] is False and r["grund"] == "fehler", f"Ergebnis {r}")
+    c = ari.letztes("continue")
+    check(c and c[3] in ("rueckfall", "postfach"), f"Rückfall {c}")
+    check(k.sitzung("k1") is None, "Sitzung zu")
+
+
+def test_zurueck_fehler():
+    """Rückkehr, aber bridge_add scheitert: Postfach statt 300 s Stille"""
+    k, ari = bauen()
+    anruf(k)
+    wz(k, "zu_hause", person="Thomas")
+    ari.fehler.add("bridge_add")
+    zurueck(k, "k1", "NOANSWER")
+    c = ari.letztes("continue")
+    check(c and c[3] == "postfach", f"Postfach {c}")
+    check(k.sitzung("k1") is None, "Sitzung zu")
+
+
+def test_auflegen_waehrend_start():
+    """Anrufer legt auf, während der Agent startet: keine Bridge, kein External Media bleiben übrig"""
+    class Spaet(FakeBruecke):
+        def __init__(self):
+            super().__init__(bereit=False)
+            ev = self.bereit
+
+            class E:
+                def wait(_, t=None):
+                    weg(k, "k1")
+                    ev.set()
+                    return True
+
+                def set(_): ev.set()
+                def is_set(_): return ev.is_set()
+            self.bereit = E()
+    k, ari = bauen(bruecken=[None])
+    k.bruecke = lambda: (k.made.append(b := Spaet()), b)[1]
+    anruf(k)
+    gebaut = {a[1] for a in ari.arten("bridge")} | {a[1] for a in ari.arten("external_media")}
+    weg_ = {a[1] for a in ari.arten("bridge_loeschen")} | {a[1] for a in ari.arten("hangup")}
+    check(gebaut <= weg_, f"alles wieder weg: gebaut {gebaut}, entfernt {weg_}")
+    check(k.aktiv() == 0, "zählt nicht")
 
 
 if __name__ == "__main__":
