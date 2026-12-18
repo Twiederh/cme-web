@@ -162,7 +162,8 @@ class Ziel:
     leitung: str = ""
     anbieter: set[str] = field(default_factory=set)     # IPs des Anbieters
     kuerzel: set[str] = field(default_factory=set)      # line-Kürzel der Leitung
-    proxys: set[str] = field(default_factory=set)       # Tunneladressen der Standort-Proxys: nie Treffer über Adresse
+    proxys: dict[str, str] = field(default_factory=dict)    # Tunneladresse des Standort-Proxys -> Standort-ID: nie
+                                                            # Treffer über diese Adresse, sie trägt alle Geräte dort
 
 
 def _ip(adresse: str) -> str:
@@ -216,7 +217,8 @@ class Zuordnung:
         if z.art == "geraet":
             if any(w.strip().lower() == z.geraet for w in n.kopf("x-cme-geraet")):
                 return True
-            if any(w.strip() in z.quellen for w in n.kopf("x-cme-quelle")):
+            sid = z.proxys.get(_ip(n.quelle))
+            if sid and any(f"st{sid}/{w.strip()}" in z.quellen for w in n.kopf("x-cme-quelle")):
                 return True
             for w in n.kopf("authorization") + n.kopf("proxy-authorization"):
                 m = RE_USERNAME.search(w)

@@ -164,18 +164,22 @@ def test_geraet_kopfzeile():
 
 
 def test_standort_proxy_trifft_nicht():
-    z = T.Zuordnung(geraet(adressen=set(), proxys={"10.99.0.2"}, quellen={"st1/172.30.83.21:5060"}), EIGENE)
+    z = T.Zuordnung(geraet(adressen=set(), proxys={"10.99.0.2": "1", "10.99.0.3": "2"},
+                           quellen={"st1/172.30.83.21:5060"}), EIGENE)
     r = gespeichert(z, nachricht("10.99.0.2:5060", "10.99.0.1:5060", req("REGISTER", "sip:anlage", "s1")))
     check(r == [], f"Proxy ohne Merkmal: {r}")
     r = gespeichert(z, nachricht("10.99.0.2:5060", "10.99.0.1:5060",
-                                 req("REGISTER", "sip:anlage", "s2", extra="X-CME-Quelle: st1/172.30.83.21:5060\r\n")))
+                                 req("REGISTER", "sip:anlage", "s2", extra="X-CME-Quelle: 172.30.83.21:5060\r\n")))
     check(r == [("s2", None)], f"X-CME-Quelle: {r}")
+    r = gespeichert(z, nachricht("10.99.0.3:5060", "10.99.0.1:5060",
+                                 req("REGISTER", "sip:anlage", "s2b", extra="X-CME-Quelle: 172.30.83.21:5060\r\n")))
+    check(r == [], f"gleiche LAN-Adresse an einem anderen Standort: {r}")
     auth = 'Authorization: Digest username="laba", response="x"\r\n'
     r = gespeichert(z, nachricht("10.99.0.2:5060", "10.99.0.1:5060", req("REGISTER", "sip:anlage", "s3", extra=auth)))
     check(r == [("s3", None)], f"Anmeldename über den Proxy: {r}")
     r = gespeichert(z, nachricht("10.99.0.2:5060", "10.99.0.1:5060", req("REGISTER", "sip:anlage", "s4")))
     check(r == [], f"Proxy-Adresse nicht gelernt: {r}")
-    z2 = T.Zuordnung(geraet(adressen={"10.99.0.2:5060"}, proxys={"10.99.0.2"}), EIGENE)
+    z2 = T.Zuordnung(geraet(adressen={"10.99.0.2:5060"}, proxys={"10.99.0.2": "1"}), EIGENE)
     r = gespeichert(z2, nachricht("10.99.0.2:5060", "10.99.0.1:5060", req("REGISTER", "sip:anlage", "s5")))
     check(r == [], f"Proxy-Adresse in adressen trifft trotzdem nicht: {r}")
 
