@@ -4,6 +4,7 @@
 #include <iphlpapi.h>
 #include <netioapi.h>
 #include "app.h"
+#include "features.h"
 #include "settings.h"
 #include "sip.h"
 #include "kollegen.h"
@@ -186,7 +187,8 @@ void TrayBalloon(const std::wstring &title, const std::wstring &text, bool leise
 }
 
 enum {
-	ID_STATUS = 100, ID_DIALPAD, ID_HISTORY, ID_SETTINGS, ID_LOG, ID_REREGISTER, ID_AUTOSTART, ID_QUIT, ID_KOLLEGEN, ID_CHAT,
+	ID_STATUS = 100, ID_DIALPAD, ID_HISTORY, ID_MEDIA, ID_SETTINGS, ID_LOG, ID_REREGISTER, ID_AUTOSTART, ID_QUIT,
+	ID_KOLLEGEN, ID_CHAT,
 	ID_HELD_BASE = 200,
 };
 
@@ -201,6 +203,9 @@ static void TrayMenu()
 	AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
 	AppendMenuW(m, MF_STRING, ID_DIALPAD, L"Wähltastatur\tStrg+D");
 	AppendMenuW(m, MF_STRING, ID_HISTORY, L"Anrufliste");
+	int vmNew = MediaNewVoicemails();
+	// „Nachrichten“ ist der Chat (wie am Mac); Voicemail und Aufnahmen heißen deshalb nach ihrem Inhalt
+	AppendMenuW(m, MF_STRING, ID_MEDIA, vmNew ? (L"Voicemail (" + std::to_wstring(vmNew) + L" neu) und Aufnahmen").c_str() : L"Voicemail und Aufnahmen");
 	AppendMenuW(m, MF_STRING, ID_KOLLEGEN, L"Kollegen");
 	if (ChatAn()) {   // Modul bei cme-web eingeschaltet (info.chat), sonst kein Eintrag
 		int offen = ChatUngelesen();
@@ -234,6 +239,7 @@ static void TrayMenu()
 	switch (cmd) {
 	case ID_DIALPAD: ShowDialpad(); break;
 	case ID_HISTORY: ShowHistory(); break;
+	case ID_MEDIA: ShowMedia(); break;
 	case ID_KOLLEGEN: ShowKollegen(); break;
 	case ID_CHAT: ShowChat(); break;
 	case ID_SETTINGS: ShowSettings(); break;

@@ -303,7 +303,7 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		switch (LOWORD(wp)) {
 		case ID_CALL:
 		case IDOK: Anrufen(SelectedIndex()); return 0;
-		case IDCANCEL: ShowWindow(h, SW_HIDE); return 0;
+		case IDCANCEL: ReiterZurueck(); return 0;
 		case ID_UNSICHTBAR:
 			if (HIWORD(wp) == BN_CLICKED)
 				SetUnsichtbarAnfordern(IsDlgButtonChecked(h, ID_UNSICHTBAR) == BST_CHECKED);
@@ -351,8 +351,8 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		}
 		break;
 	}
-	case WM_CLOSE:
-		ShowWindow(h, SW_HIDE);
+	case WM_CLOSE:   // Bereich im Hauptfenster: nie zerstören
+		ReiterZurueck();
 		return 0;
 	}
 	return DefWindowProcW(h, msg, wp, lp);
@@ -376,17 +376,7 @@ void KollegenLaden()
 void ShowKollegen()
 {
 	if (!g_win) {
-		WNDCLASSEXW wc{ sizeof(wc) };
-		wc.lpfnWndProc = Proc;
-		wc.hInstance = g_app.inst;
-		wc.lpszClassName = L"CMEPhoneKollegen";
-		wc.hIcon = g_app.icon;
-		wc.hIconSm = g_app.iconSmall;
-		wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-		wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-		RegisterClassExW(&wc);
-		g_win = CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, L"CME Phone – Kollegen", WS_OVERLAPPEDWINDOW,
-		                        CW_USEDEFAULT, CW_USEDEFAULT, S(520), S(480), nullptr, nullptr, g_app.inst, nullptr);
+		g_win = ReiterBereichErzeugen(L"CMEPhoneKollegen", Proc);   // Reiter „Kollegen“ im Hauptfenster
 		g_list = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL |
 		                         LVS_SHOWSELALWAYS, 0, 0, 10, 10, g_win, (HMENU)(INT_PTR)ID_LIST, g_app.inst, nullptr);
 		ListView_SetExtendedListViewStyle(g_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
@@ -411,7 +401,5 @@ void ShowKollegen()
 		LayoutWin();
 		Fill();
 	}
-	ShowWindow(g_win, SW_SHOWNORMAL);   // WM_SHOWWINDOW setzt „aktiv“ und lädt die Liste
-	SetForegroundWindow(g_win);
-	SetFocus(g_list);
+	ReiterZeigen(Reiter::Kollegen, g_win);   // WM_SHOWWINDOW setzt „aktiv“ und lädt die Liste
 }

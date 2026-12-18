@@ -92,7 +92,7 @@ std::string EingabeText()
 	return Zuschneiden(Zeilenenden(U(w)));
 }
 
-bool FensterVorn() { return g_win && IsWindowVisible(g_win) && !IsIconic(g_win) && GetForegroundWindow() == g_win; }
+bool FensterVorn() { return g_win && IsWindowVisible(g_win) && ReiterVorn(Reiter::Nachrichten); }
 
 // --- Anzeige ---
 
@@ -214,6 +214,7 @@ void FuelleVerlauf()
 
 void Anzeigen()
 {
+	DialpadOnCallsChanged();   // Reiter „Nachrichten“ im Hauptfenster (Zahl ungelesen)
 	if (!g_win)
 		return;
 	FuelleListe();
@@ -531,15 +532,14 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 			ZieleLaden();
 		}
 		break;
-	case WM_ACTIVATE:
-		if (LOWORD(wp) != WA_INACTIVE)
-			MarkiereGelesen();
-		break;
+	case WM_REITER_AKTIV:   // Hauptfenster aktiviert bzw. Reiter gewählt
+		MarkiereGelesen();
+		return 0;
 	case WM_COMMAND:
 		switch (LOWORD(wp)) {
 		case ID_SENDEN:
 		case IDOK: SendenAnfordern(); return 0;
-		case IDCANCEL: ShowWindow(h, SW_HIDE); return 0;
+		case IDCANCEL: ReiterZurueck(); return 0;
 		case ID_NEU: NeueNachricht(); return 0;
 		case ID_EINGABE:
 			if (HIWORD(wp) == EN_CHANGE) {
@@ -566,8 +566,8 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		}
 		break;
 	}
-	case WM_CLOSE:
-		ShowWindow(h, SW_HIDE);
+	case WM_CLOSE:   // Esc im mehrzeiligen Feld schickt WM_CLOSE ans Elternfenster; nie zerstören
+		ReiterZurueck();
 		return 0;
 	}
 	return DefWindowProcW(h, msg, wp, lp);
@@ -587,10 +587,11 @@ void ChatAnAus(bool an)
 		return;
 	}
 	g_an = an;
+	DialpadOnCallsChanged();   // Reiter „Nachrichten“ ein- oder ausblenden
 	if (!an) {
 		Zuruecksetzen();
-		if (g_win)
-			ShowWindow(g_win, SW_HIDE);
+		if (g_win && IsWindowVisible(g_win))
+			ReiterZurueck();   // Reiter „Nachrichten“ gibt es nicht mehr
 		return;
 	}
 	ChatLaden();
@@ -629,17 +630,7 @@ void ShowChat()
 	if (!g_an)
 		return;
 	if (!g_win) {
-		WNDCLASSEXW wc{ sizeof(wc) };
-		wc.lpfnWndProc = Proc;
-		wc.hInstance = g_app.inst;
-		wc.lpszClassName = L"CMEPhoneChat";
-		wc.hIcon = g_app.icon;
-		wc.hIconSm = g_app.iconSmall;
-		wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-		wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-		RegisterClassExW(&wc);
-		g_win = CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, L"CME Phone – Nachrichten", WS_OVERLAPPEDWINDOW,
-		                        CW_USEDEFAULT, CW_USEDEFAULT, S(800), S(520), nullptr, nullptr, g_app.inst, nullptr);
+		g_win = ReiterBereichErzeugen(L"CMEPhoneChat", Proc);   // Reiter „Nachrichten“ im Hauptfenster
 		g_list = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL |
 		                         LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER, 0, 0, 10, 10, g_win, (HMENU)(INT_PTR)ID_LIST,
 		                         g_app.inst, nullptr);
@@ -675,7 +666,6 @@ void ShowChat()
 		LayoutWin();
 		Anzeigen();
 	}
-	ShowWindow(g_win, SW_SHOWNORMAL);   // WM_SHOWWINDOW lädt Nachrichten und Anschlussliste
-	SetForegroundWindow(g_win);
+	ReiterZeigen(Reiter::Nachrichten, g_win);   // WM_SHOWWINDOW lädt Nachrichten und Anschlussliste
 	SetFocus(g_offen.empty() ? g_list : g_eingabe);
 }
