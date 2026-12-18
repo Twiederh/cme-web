@@ -215,9 +215,12 @@ TRUNK_ZEILE = [re.compile(x) for x in (
     r"(S) ([0-9]{1,3})",
     r"(R) (1)",
     r"(P) ([0-9]{1,3}(?:\.[0-9]{1,3}){3})")]
+# Wie /usr/share/kamailio/dbtext/kamailio/uacreg, aber realm, auth_ha1 und auth_proxy dürfen leer sein (sonst lehnt
+# db_text die ganze Tabelle ab: "null value not allowed")
 UACREG_HEADER = ("id(int,auto) l_uuid(string) l_username(string) l_domain(string) r_username(string) "
-                 "r_domain(string) realm(string) auth_username(string) auth_password(string) auth_ha1(string) "
-                 "auth_proxy(string) expires(int) flags(int) reg_delay(int) contact_addr(string) socket(string) \n")
+                 "r_domain(string) realm(string,null) auth_username(string) auth_password(string) "
+                 "auth_ha1(string,null) auth_proxy(string,null) expires(int) flags(int) reg_delay(int) "
+                 "contact_addr(string) socket(string) \n")
 
 
 def _esc(v: str) -> str:

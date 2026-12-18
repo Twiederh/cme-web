@@ -37,7 +37,9 @@ check("L1:0:0:sip.giganetz.de 5060 udp plus 6187 fest from,pai,ppi +496187999 +4
 check("kaputt" not in t and "X" not in t.replace("X-", "") and "drop" not in t, "ungültige Zeilen weg")
 check(lauf("--trunk", src, db) == "unchanged", "zweiter Lauf unverändert")
 
-# --uacreg: Tabelle uacreg mit der Kopfzeile von Kamailio 6, trunk_auth mit Kennwörtern, beide 0600
+# --uacreg: Tabelle uacreg mit der Kopfzeile von Kamailio 6, trunk_auth mit Kennwörtern, beide 0600. realm, auth_ha1
+# und auth_proxy sind oft leer: ohne ",null" lehnt db_text die ganze Tabelle ab ("null value not allowed - field 6"),
+# dann meldet sich keine Leitung an (Ablauf TK1)
 src = tmp / "trunk-uacreg"
 src.write_text("tk1\tkonto1\tsip.giganetz.de\t\tkonto1\tge:h ei\\m\tsip:sip.giganetz.de:5060;transport=udp\t600\t0\t0"
                "\tudp:${HOST_IP}:5080\t203.0.113.5:5080\n"
@@ -47,9 +49,10 @@ src.write_text("tk1\tkonto1\tsip.giganetz.de\t\tkonto1\tge:h ei\\m\tsip:sip.giga
 check(lauf("--uacreg", src, db, "192.168.1.110") == "changed", "uacreg geschrieben")
 u = (db / "uacreg").read_text().splitlines()
 kopf = ("id(int,auto) l_uuid(string) l_username(string) l_domain(string) r_username(string) r_domain(string) "
-        "realm(string) auth_username(string) auth_password(string) auth_ha1(string) auth_proxy(string) expires(int) "
+        "realm(string,null) auth_username(string) auth_password(string) auth_ha1(string,null) auth_proxy(string,null) "
+        "expires(int) "
         "flags(int) reg_delay(int) contact_addr(string) socket(string) ")
-check(u[0] == kopf, "Kopfzeile wie /usr/share/kamailio/dbtext/kamailio/uacreg")
+check(u[0] == kopf, "Kopfzeile wie /usr/share/kamailio/dbtext/kamailio/uacreg, leere Spalten mit null")
 check(len(u) == 2, "nur Leitungen mit Anmeldung (expires > 0)")
 check(u[1] == "1:tk1:konto1:sip.giganetz.de:konto1:sip.giganetz.de::konto1:ge\\:h ei\\\\m::"
               "sip\\:sip.giganetz.de\\:5060;transport=udp:600:0:0:203.0.113.5\\:5080:udp\\:192.168.1.110\\:5080",

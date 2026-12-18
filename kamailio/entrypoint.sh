@@ -410,6 +410,10 @@ sed -e "s|\${HOST_IP}|${HOST_IP}|g" -e "s|\${HOST_IP_RE}|${HOST_IP_RE}|g" -e "s|
   -e "1a listen=udp:${HOST_IP}:${LEITUNG_PORT} advertise ${TRUNK_PUB}:${LEITUNG_PORT}" \
   -e "1a listen=tcp:${HOST_IP}:${LEITUNG_PORT} advertise ${TRUNK_PUB}:${LEITUNG_PORT}" \
   -e "1a listen=udp:${HOST_IP}:${TRUNK_PORT}" /run/kamailio/kamailio.cfg
+# Mit Leitungen auch mit CME server_id je Start neu (siehe oben): Kamailio startet beim Ein-/Ausschalten der Leitungen
+# von selbst neu, rtpengine hielt "answer" danach für die Wiederholung eines alten Befehls (Ablauf TK4)
+[ "$TRUNK" = 1 ] && [ "$ANLAGE" != asterisk ] && \
+  sed -i "1a server_id=$(( $(od -An -N4 -tu4 /dev/urandom) % 2000000000 + 1 ))" /run/kamailio/kamailio.cfg
 if grep -n '\${' /run/kamailio/kamailio.cfg; then
   echo "kamailio: Platzhalter nicht ersetzt (siehe oben)" >&2
   exit 1

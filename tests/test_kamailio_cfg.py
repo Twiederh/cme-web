@@ -592,12 +592,19 @@ def test_trunk_entrypoint():
     assert "listen=tcp:172.30.78.20:5080 advertise 203.0.113.5:5080" in mit
     assert "listen=udp:172.30.78.20:5065" in mit
     assert '"reg_contact_addr", "203.0.113.5:5080"' in mit
+    # server_id je Start zufällig: Kamailio startet beim Ein-/Ausschalten der Leitungen neu, rtpengine hielt sonst
+    # "answer" für eine Wiederholung eines alten Befehls (Ablauf TK4: Medien an rtpengine vorbei)
+    ids = [re.search(r"^server_id=([0-9]+)$", erzeugen(ANLAGE="cme", TRUNK_FILE=str(leit), SIP_PUBLIC_IP="203.0.113.5"),
+                     re.M) for _ in range(2)]
+    assert all(ids) and ids[0].group(1) != ids[1].group(1), ids
     # ohne öffentliche Adresse, ohne Leitung, ohne CME: nie
     for env in ({"ANLAGE": "cme", "TRUNK_FILE": str(leit)},
                 {"ANLAGE": "cme", "TRUNK_FILE": str(TMP / "fehlt"), "SIP_PUBLIC_IP": "203.0.113.5"},
                 {"ANLAGE": "asterisk", "ADRESSE_DA": "1", "TRUNK_FILE": str(leit), "SIP_PUBLIC_IP": "203.0.113.5"}):
         aus = erzeugen(**env)
         assert "#!define WITH_TRUNK" not in aus and "listen=udp:172.30.78.20:5065" not in aus, env
+        if env["ANLAGE"] == "cme":
+            assert "server_id" not in aus, env
     # eine leere Datei (nur S/R/P) schaltet nicht ein
     leit.write_text("R 1\nP 203.0.113.5\n")
     assert "#!define WITH_TRUNK" not in erzeugen(ANLAGE="cme", TRUNK_FILE=str(leit), SIP_PUBLIC_IP="203.0.113.5")
