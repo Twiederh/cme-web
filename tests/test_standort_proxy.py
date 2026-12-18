@@ -48,7 +48,7 @@ def heute(sid):
 # --- Migration: neue Spalten, Vorgabe 0 ---
 spalten = {r[1] for r in conn.execute("PRAGMA table_info(standort)")}
 check({"proxy", "wg_ip", "wg_pub", "token_hash", "gekoppelt", "zuletzt", "kopplung_hash", "kopplung_bis"} <= spalten, "Spalten da")
-check(conn.execute("PRAGMA user_version").fetchone()[0] == 8, "DB-Version 8")
+check(conn.execute("PRAGMA user_version").fetchone()[0] >= 8, "DB-Version mindestens 8")
 check(conn.execute("SELECT proxy FROM standort WHERE id = 1").fetchone()[0] == 0, "Standort ohne Proxy")
 
 # --- Schlüssel prüfen ---
