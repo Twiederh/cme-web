@@ -5300,6 +5300,39 @@ def rp7_notbetrieb_notruf(lab):
 
 
 @randlauf
+def rp15_notruf_tunnel_eben_tot(lab):
+    """Notruf einer App draußen geht erst an die Zentrale. Tunnel steht: deren Antwort gilt (NOTRUF_TEST ist an der
+    Zentrale kein Notruf, 404), kein Ausweichen auf die Leitung des Rands. Tunnel eben gestorben, der Rand hält die
+    Zentrale noch für erreichbar (dispatcher erst nach 10-12 s): NOTRUF_TEST geht nach 3 s ohne Antwort der Zentrale
+    über die Notrufleitung des Rands (Rand 3, konto3) hinaus, Ton, Auflegen am Rand zu Ende geführt"""
+    r = app_draussen(lab, "LABr")
+    r.register()
+    vorher_z, vorher_n = len(rand_log("rand", f"Notruf {NOTRUF_TEST} von")), len(rand_log("rand", "Zentrale antwortet nicht"))
+    vorher = len(gesehen())
+    d = r.call(NOTRUF_TEST)
+    check(d.wait_state("ended", 8) and d.status == 404, f"Notruf mit Tunnel: {d.state}, Status {d.status} statt 404")
+    check(amt_neu(vorher) == [], f"Notruf mit Tunnel kam beim Amt an: {amt_neu(vorher)}")
+    check(len(rand_log("rand", f"Notruf {NOTRUF_TEST} von")) > vorher_z, "Notruf ging nicht an die Zentrale")
+    check(len(rand_log("rand", "Zentrale antwortet nicht")) == vorher_n, "Notruf mit Tunnel über die Leitung des Rands")
+    rand_tunnel(False, warten_auf=False)
+    t0 = time.time()
+    vorher = len(gesehen())
+    d = waehlen(r, NOTRUF_TEST)
+    dauer = time.time() - t0
+    nb = [x for x in rand_log("rand", "Notbetrieb") if "Zentrale nicht erreichbar" in x]
+    g = amt_neu(vorher)
+    check(len(g) == 1 and g[0][0] == NOTRUF_TEST and g[0][3] == "konto3", f"Notruf bei totem Tunnel: Amt sieht {g}")
+    check(len(rand_log("rand", "Zentrale antwortet nicht")) > vorher_n, "Rand nahm die Notrufleitung nicht wegen der Zentrale")
+    echo(d, "Notruf bei eben totem Tunnel: ")
+    d.hangup()
+    check(d.wait_state("ended", 5), "Auflegen bei totem Tunnel")
+    warten(lambda: amt_gespraeche() == 0, "Amt hat nach dem Auflegen noch ein Gespräch", 10)
+    # Notbetrieb erst beginnen lassen, sonst sieht der Abschluss (Tunnel wieder an) einen veralteten Zustand
+    warten(lambda: not rand_tunnel_steht(), "Rand merkt den toten Tunnel nicht", 40)
+    return f"ok, angenommen nach {dauer:.1f} s, Notbetrieb des Rands {'schon' if nb else 'noch nicht'} gemeldet"
+
+
+@randlauf
 def rp8_zentrale_zurueck(lab):
     """Zentrale wieder da: Rand beendet den Notbetrieb binnen 70 s, Amt -> NR3 -> 21 klingelt über die Zentrale bei App
     und Tischtelefon, je genau einmal"""

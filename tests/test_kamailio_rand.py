@@ -439,9 +439,38 @@ for gesetzt in ({"WITH_TLS"}, set()):
         for m in re.finditer(r'rtpengine_(manage|answer|offer|delete)\(("[^"]*")?\)', t):
             check("$var(rz)" in (m.group(2) or ""), f"{name}: rtpengine mit $var(rz) ({m.group(0)[:60]})")
         check(not re.search(r"(art|artq|srtp|ruf)=>(o:|a:|m:)?\$ci\)", t), f"{name}: Schlüssel nur über $var(k)")
-    for name in ("route[RUF_OFFEN]", "route[RUF_WEG]", "failure_route[FEHLER]"):
+    for name in ("route[RUF_OFFEN]", "route[RUF_WEG]", "route[FEHLER_ENDE]"):
         t = "\n".join(r[name])
         check("route(BEIN);" in t and not re.search(r"(art|ruf)=>(o:|a:|m:)?\$ci\)", t), f"{name}: Schlüssel über BEIN")
+    check([z for z in r["failure_route[FEHLER]"] if z != "}"] == ["route(FEHLER_ENDE);"], "failure_route[FEHLER] nur über FEHLER_ENDE")
+    # Notruf einer App bei eben totem Tunnel (Gesamtprüfung, Important 1): erst die Zentrale mit 3 s, dann die
+    # Notrufleitung am Rand; alles nur für die Zentrale im Zweig (sonst trüge es auch der Zweig zum Anbieter)
+    va = "\n".join(r["route[VON_APP]"])
+    check(va.index("route(NB_APP);") < va.index("route(NOTRUF_ZENTRALE);") < va.index('append_hf("X-CME-Rand: app'),
+          "VON_APP: Notruf nach dem Notbetrieb, vor den Kopfzeilen für die Zentrale")
+    nz = "\n".join(r["route[NOTRUF_ZENTRALE]"])
+    check('t_on_branch("NOTRUF_ZENTRALE");' in nz and "t_set_fr(0, 3000);" in nz
+          and nz.index("route(ZUR_ZENTRALE);") < nz.index("t_set_fr(0, 3000);")
+          and "append_hf" not in nz and "record_route" not in nz and "rtpengine_offer" not in nz,
+          "NOTRUF_ZENTRALE: 3 s, Kopfzeilen, Route und Medien nur im Zweig")
+    bz = "\n".join(r["branch_route[NOTRUF_ZENTRALE]"])
+    check('X-CME-Rand: app' in bz and "record_route();" in bz and "direction=ext direction=tunnel" in bz,
+          "Zweig zur Zentrale: Kopfzeilen, Record-Route mit cme-a, Medien zum Tunnel")
+    fz = "\n".join(r["failure_route[NOTRUF_ZENTRALE]"])
+    check('t_check_status("408|503")' in fz and "t_is_canceled()" in fz and 't_on_branch("NOTRUF_LEITUNG");' in fz
+          and "route(NACH_DRAUSSEN);" in fz and "$sht(nbd=>n:$ci) = 1;" in fz and "rtpengine_delete();" in fz,
+          "failure_route[NOTRUF_ZENTRALE]: nur ohne Antwort/408/503, nicht nach CANCEL, über die Notrufleitung")
+    bl = "\n".join(r["branch_route[NOTRUF_LEITUNG]"])
+    check(";cme-nb=$avp(nbw)" in bl and "uac_replace_from" in bl and "direction=ext direction=ext" in bl
+          and "X-CME" not in bl, "Zweig zur Notrufleitung wie NB_HINAUS, ohne Kopfzeilen der Zentrale")
+    la = "\n".join(r["failure_route[LEITUNG_AUTH]"])
+    check(la.index('$ru = $avp(nru);') < la.index('route(NACH_DRAUSSEN);') < la.index('uac_auth()') < la.index('t_on_branch("NOTRUF_LEITUNG");') < la.index('t_relay()'),
+          "Digest der Notrufleitung: Ziel und Socket der Leitung, Zweig bleibt")
+    # Notruf im Notbetrieb auch ohne Geheimnis
+    nba = "\n".join(r["route[NB_APP]"])
+    check(nba.index("$sht(nbd=>n:$ci) = 1;") < nba.index("route(NB_PRUEFWERT);"), "NB_APP: Notruf vor der Prüfung markiert")
+    pw = "\n".join(r["route[NB_PRUEFWERT]"])
+    check("$sht(nbd=>n:$ci) == $null" in pw and '"nb-notruf|"' in pw, "NB_PRUEFWERT: Notruf ohne Geheimnis")
     # gerufen=ruri (EXTEN): wie auf dem direkten Weg der Kontoname statt des Kürzels, eigener Benutzer des Anbieters bleibt
     vlt = "\n".join(vl)
     check('$(rU{s.tolower}) != $var(lk)' in vlt and '$ru = "sip:" + $rU + "@${ZENTRALE}";' in vlt

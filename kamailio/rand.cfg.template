@@ -686,6 +686,11 @@ route[VON_APP] {
 	if ($var(nb) == 1) {
 		route(NB_APP);
 	}
+	# Notruf: Antwortet die Zentrale nicht (Tunnel eben gestorben, der dispatcher merkt es erst nach 10-12 s), geht er
+	# über die Notrufleitung am Rand hinaus wie im Notbetrieb (route NOTRUF_ZENTRALE)
+	if (is_method("INVITE") && !has_totag() && !is_present_hf("Replaces") && $rU != $null && $sht(nb=>nz:$rU) != $null) {
+		route(NOTRUF_ZENTRALE);
+	}
 	if (nat_uac_test("18")) {
 		set_contact_alias();
 	}
@@ -1186,10 +1191,26 @@ failure_route[LEITUNG_AUTH] {
 		$avp(la_r) = $(var(ch){re.subst,/^.*realm="([^"]*)".*$/\1/});
 		$avp(la_u) = $sht(lauth=>u:$avp(ln));
 		$avp(la_p) = $sht(lauth=>p:$avp(ln));
+		if ($avp(nbz) == 1) {
+			# Notruf nach Ausfall der Zentrale: die Anfrage dieser failure_route ist die ursprüngliche (Ziel und Socket
+			# zur Zentrale), Ziel und Socket der Notrufleitung neu setzen, bevor uac_auth die R-URI liest
+			$ru = $avp(nru);
+			$du = $null;
+			route(NACH_DRAUSSEN);
+			if ($var(draussen) == 0) {
+				route(ZWEIG_ENDE);
+				exit;
+			}
+		}
 		if (uac_auth()) {
 			setflag(3);
 			xlog("L_INFO", "Leitung $avp(ln): $rm mit Digest wiederholt (Aufforderung $T_reply_code)\n");
 			t_on_failure("LEITUNG_AUTH");
+			if ($avp(nbz) == 1) {
+				# Notruf über die Notrufleitung nach Ausfall der Zentrale: Absender, Route und Medien setzt der Zweig
+				t_on_branch("NOTRUF_LEITUNG");
+				t_on_reply("NB_ANTWORT");
+			}
 			if (t_relay()) {
 				exit;
 			}
@@ -1218,6 +1239,10 @@ route[RUF_WEG] {
 
 # Zweig ohne Annahme beendet. Anruf an eine Adresse, die die Zentrale nicht kennt (404): Fehlversuch der Gegenstelle.
 failure_route[FEHLER] {
+	route(FEHLER_ENDE);
+}
+
+route[FEHLER_ENDE] {
 	route(BEIN);
 	if ($sht(art=>$var(k)) == "adresse" && t_check_status("404")) {
 		$var(vonz) = 0;
@@ -1225,6 +1250,120 @@ failure_route[FEHLER] {
 		route(F2B);
 	}
 	route(ZWEIG_ENDE);
+}
+
+# ---------------- Notruf einer App, solange die Zentrale als erreichbar gilt ----------------
+# Erst an die Zentrale (wie jeder Anruf, sie kennt alle Leitungen), aber 3 s ohne vorläufige Antwort reichen
+# (die Zentrale schickt 100 sofort). Keine Antwort, 408 oder 503: neuer Zweig über die Notrufleitung am Rand (nb nl,
+# Absender nb ns) wie NB_NOTRUF. Alles, was nur zur Zentrale gehört (X-CME-*, Record-Route mit cme-a, Medien zum
+# Tunnel), setzt der Zweig selbst (branch_route), sonst trüge es auch der Zweig zum Anbieter. Grenze: Stirbt der Tunnel
+# erst nach der 100 der Zentrale, kommt der neue Zweig erst nach fr_inv_timer (180 s).
+route[NOTRUF_ZENTRALE] {
+	$avp(ng) = $var(g);
+	route(A_PRUEFWERT);
+	$avp(aw) = $var(aw);
+	if ($var(aw) == "") {
+		xlog("L_ERR", "Geheimnis für cme-a fehlt: Record-Route ohne Prüfwert\n");
+	}
+	$sht(art=>$ci) = "app";
+	route(BEIN);
+	if (has_body("application/sdp")) {
+		if (search_body("m=audio [0-9]+ RTP/SAVP")) {
+			$sht(srtp=>$ci) = 1;
+		}
+		$sht(ruf=>m:$var(k)) = 1;
+		route(FIX_PT);
+	} else {
+		setflag(1);
+	}
+	route(RUF_OFFEN);
+	t_on_failure("NOTRUF_ZENTRALE");
+	t_on_branch("NOTRUF_ZENTRALE");
+	route(ZUR_ZENTRALE);
+	t_set_fr(0, 3000);
+	t_on_reply("ANTWORT");
+	xlog("L_INFO", "Notruf $rU von $fU an die Zentrale\n");
+	if (!t_relay()) {
+		route(RUF_ZURUECK);
+		sl_reply_error();
+	}
+	exit;
+}
+
+branch_route[NOTRUF_ZENTRALE] {
+	if (nat_uac_test("18")) {
+		set_contact_alias();
+	}
+	append_hf("X-CME-Rand: app\r\nX-CME-Rand-Geraet: $avp(ng)\r\nX-CME-Quelle: $si:$sp\r\n");
+	if ($avp(aw) != "") {
+		add_rr_param(";cme-a=$avp(aw)");
+	}
+	record_route();
+	if (has_body("application/sdp")) {
+		rtpengine_offer("RTP/AVP replace-origin replace-session-connection ICE=remove direction=ext direction=tunnel");
+	}
+}
+
+failure_route[NOTRUF_ZENTRALE] {
+	route(BEIN);
+	if (t_is_canceled() || !t_check_status("408|503")) {
+		route(FEHLER_ENDE);
+		exit;
+	}
+	$var(wahl) = $rU;
+	$var(lid) = $sht(nb=>nl);
+	if ($var(lid) == $null || $sht(nb=>ns) == $null || $sht(lauth=>z:$var(lid)) == $null) {
+		xlog("L_ERR", "Notruf $var(wahl) von $fU: Zentrale antwortet nicht ($T_reply_code), keine Notrufleitung am Rand\n");
+		route(FEHLER_ENDE);
+		exit;
+	}
+	$ru = "sip:" + $var(wahl) + "@" + $sht(lauth=>z:$var(lid));
+	$du = $null;
+	route(NACH_DRAUSSEN);
+	if ($var(draussen) == 0) {
+		route(FEHLER_ENDE);
+		exit;
+	}
+	xlog("L_WARN", "Notruf $var(wahl) von $fU: Zentrale antwortet nicht ($T_reply_code), über die Notrufleitung $var(lid) am Rand\n");
+	$sht(nbd=>n:$ci) = 1;
+	route(NB_PRUEFWERT);
+	$avp(nbw) = $var(nbw);
+	$avp(nabs) = $sht(nb=>ns);
+	$avp(ln) = $var(lid);
+	$avp(nbz) = 1;
+	$avp(nru) = $ru;
+	$sht(nbd=>t:$ci) = $ft;
+	if (search_body("m=audio [0-9]+ RTP/SAVP")) {
+		$sht(nbd=>a:$ci) = 1;
+	}
+	$sht(nbd=>l:$ci) = $var(lid);
+	$sht(nbd=>ls:$ci) = "b";
+	# Medien der Zentrale freigeben, der neue Zweig bietet neu an (draußen zu draußen); Zweige bleiben gezählt (einer
+	# ging, einer kommt)
+	if ($sht(ruf=>m:$var(k)) == 1) {
+		rtpengine_delete();
+	}
+	t_on_branch("NOTRUF_LEITUNG");
+	t_on_failure("LEITUNG_AUTH");
+	t_on_reply("NB_ANTWORT");
+	if (!t_relay()) {
+		xlog("L_ERR", "Notruf $var(wahl): Notrufleitung $var(lid) nicht erreichbar\n");
+		route(FEHLER_ENDE);
+	}
+	exit;
+}
+
+# Zweig über die Notrufleitung (failure_route NOTRUF_ZENTRALE, auch die Wiederholung mit Digest): wie NB_HINAUS
+branch_route[NOTRUF_LEITUNG] {
+	$var(lh) = $(sht(lauth=>z:$avp(ln)){s.select,0,:});
+	add_rr_param(";cme-nb=$avp(nbw)");
+	record_route();
+	uac_replace_from("sip:$avp(nabs)@$var(lh)");
+	append_hf("P-Asserted-Identity: <sip:$avp(nabs)@$var(lh)>\r\n");
+	route(NB_CONTACT_ZUR_LEITUNG);
+	if (has_body("application/sdp")) {
+		rtpengine_offer("RTP/AVP replace-origin replace-session-connection ICE=remove direction=ext direction=ext");
+	}
 }
 
 # Weiterleiten eines gezählten ersten INVITEs gescheitert (t_relay): Zweig wieder abziehen
@@ -1255,11 +1394,18 @@ route[ZWEIG_ENDE] {
 # lokal (Contact|Nummer|Quelle|Instanz, gemerkt bei jeder 200 der Zentrale) und dem Registrar (nur Anmeldungen im
 # Notbetrieb, höchstens 60 s). Gespräche des Notbetriebs: Record-Route mit cme-nb (Prüfwert), Medien draußen zu draußen,
 # SRTP nur zu Apps, die es können (Merker in nbd).
-# Prüfwert cme-nb ($var(nbw)) aus Call-ID und Geheimnis des Rands; ohne Geheimnis "" (dann kein Gespräch im Notbetrieb)
+# Prüfwert cme-nb ($var(nbw)) aus Call-ID und Geheimnis des Rands; ohne Geheimnis "" (dann kein Gespräch im Notbetrieb).
+# Notrufe (nbd n:<ci>) gehen immer hinaus: Fehlt das Geheimnis, gilt für sie ein Prüfwert nur aus der Call-ID (schwächer,
+# aber nur für ein laufendes Notrufgespräch, das der Rand selbst kennt; NB_DIALOG prüft dazu nbd t:<ci> und die Quelle
+# der Leitung).
 route[NB_PRUEFWERT] {
 	$var(nbw) = "";
-	if ($sht(geheim=>ra) == $null) return;
-	if (!($sht(geheim=>ra) =~ "^[0-9a-f]{32}$")) return;
+	if ($sht(geheim=>ra) == $null || !($sht(geheim=>ra) =~ "^[0-9a-f]{32}$")) {
+		if ($sht(nbd=>n:$ci) == $null) return;
+		$var(nbx) = "nb-notruf|" + $ci;
+		$var(nbw) = $(var(nbx){s.md5}{s.substr,0,16});
+		return;
+	}
 	$var(nbx) = "nb|" + $sht(geheim=>ra) + "|" + $ci;
 	$var(nbw) = $(var(nbx){s.md5}{s.substr,0,16});
 }
@@ -1319,14 +1465,16 @@ route[NB_APP] {
 		sl_send_reply("503", "Zentrale nicht erreichbar");
 		exit;
 	}
+	if ($rU == $null || $rU == "") {
+		sl_send_reply("404", "Not Found");
+		exit;
+	}
+	# Notruf: vor der Prüfung des Geheimnisses markiert (NB_PRUEFWERT), er geht auch ohne hinaus
+	if ($sht(nb=>nz:$rU) != $null) $sht(nbd=>n:$ci) = 1;
 	route(NB_PRUEFWERT);
 	if ($var(nbw) == "") {
 		xlog("L_ERR", "Notbetrieb: Geheimnis fehlt, Anruf abgelehnt\n");
 		sl_send_reply("500", "Notbetrieb nicht möglich");
-		exit;
-	}
-	if ($rU == $null || $rU == "") {
-		sl_send_reply("404", "Not Found");
 		exit;
 	}
 	$var(nr) = $fU;

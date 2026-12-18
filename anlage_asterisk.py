@@ -127,12 +127,16 @@ def _name(d: dict) -> str:
 def leitungen_kaputt(d: waehlplan.Daten, zustand: dict) -> dict:
     """Leitung -> warum sie nicht geht"""
     kaputt = {}
+    rand = {s["id"] for s in getattr(d, "standorte", ()) if s.get("art") == "rand"}
     for l in d.leitungen:
         i = l["id"]
         if not l["kennwort_lesbar"]:
             kaputt[i] = "Das gespeicherte Kennwort ist nicht mehr lesbar. Bitte das Kennwort neu eingeben."
         elif zustand.get(i) == "abgelehnt":
             kaputt[i] = "abgelehnt. Die Gegenstelle nimmt die Anmeldung nicht an, bitte Benutzername und Kennwort prüfen."
+        elif zustand.get(i) == "nicht erreichbar" and l.get("standort") in rand:
+            kaputt[i] = ("nicht erreichbar. Der Tunnel zum Rand-Proxy steht nicht, der Rand ist im Notbetrieb oder meldet die"
+                         " Leitung nicht beim Anbieter angemeldet (Zustand im Tab Rand-Proxy).")
         elif zustand.get(i) == "nicht erreichbar":
             kaputt[i] = "nicht erreichbar. Bitte Server, Port und Transport prüfen." + (
                 " Eine TK-Anlage muss diese Anlage außerdem als Gegenstelle eintragen (bei der Cisco CME: Dial-Peer mit"
@@ -141,6 +145,28 @@ def leitungen_kaputt(d: waehlplan.Daten, zustand: dict) -> dict:
                 " Telefoniegerät in der Fritz!Box „Anmeldung aus dem Internet erlauben“ einschalten (verlangt ein sicheres Kennwort)."
                 if l.get("art") == "fritzbox" else "")
     return kaputt
+
+
+def rand_leitung_zustand(l: dict, asterisk: str, tunnel: str, meldung: dict | None, ersatz_aktiv: bool,
+                         jetzt: float) -> str:
+    """Zustand einer Leitung am Rand-Proxy. Asterisk meldet sie dort nicht selbst an (außer Mehrfach und Ersatz), also
+    zählen die Meldung des Rands (standort_proxy.meldung, gilt ABRUF_GESUND s) und der Tunnel (standort_status.tunnel).
+    Ersatz aktiv: die Zentrale hält die Leitung selbst, nur Asterisk zählt. Asterisk angemeldet (Mehrfach): geht auch
+    ohne Tunnel (direkt). Tunnel weg oder Rand im Notbetrieb: nicht erreichbar. Sonst unbekannt ("") wie bei Asterisk."""
+    import standort_status
+    if ersatz_aktiv or asterisk == "angemeldet":
+        return asterisk
+    if tunnel == "weg":
+        return "nicht erreichbar"
+    frisch = meldung if meldung and jetzt - float(meldung.get("zeit") or 0) < standort_status.ABRUF_GESUND else None
+    if frisch is None:
+        return asterisk
+    if frisch.get("notbetrieb"):
+        return "nicht erreichbar"
+    an = (frisch.get("leitungen") or {}).get(l["id"])
+    if an is None:
+        return "ohne Anmeldung" if not l.get("anmelden", 1) else asterisk
+    return "angemeldet" if an else "nicht erreichbar"
 
 
 def notruf_pruefung(d: waehlplan.Daten, zustand: dict) -> list[tuple[str, str]]:
@@ -483,7 +509,28 @@ class AsteriskAnlage:
                           # Nach Start und Änderung wartet Asterisk kurz mit dem ersten Versuch. Das ist kein Ausfall.
                           else "meldet sich an" if status == "Unregistered" and (not vorbei or int(rest) <= 4)
                           else "nicht erreichbar")
+        self._rand_zustand(leitungen, out)
         return out
+
+    def _rand_zustand(self, leitungen: list, out: dict) -> None:
+        """Leitungen am Rand-Proxy: Zustand aus der Meldung des Rands und dem Tunnel (rand_leitung_zustand). Ohne Rand
+        oder ohne Leitung dort bleibt out unverändert."""
+        try:
+            rand = next((s for s in self.daten().standorte if s.get("art") == "rand"), None)
+        except (sqlite3.Error, OSError):
+            return
+        if rand is None or not any(l.get("standort") == rand["id"] for l in leitungen):
+            return
+        import standort_proxy
+        import standort_status
+        jetzt = time.time()
+        tunnel = standort_status.tunnel(rand, standort_status.wg_status(self.datadir, jetzt), jetzt)
+        meldung = standort_proxy.meldung(rand["id"])
+        ersatz = getattr(self, "ersatz", None)
+        im_ersatz = ersatz.angemeldet() if ersatz else set()
+        for l in leitungen:
+            if l.get("standort") == rand["id"]:
+                out[l["id"]] = rand_leitung_zustand(l, out.get(l["id"], ""), tunnel, meldung, l["id"] in im_ersatz, jetzt)
 
     def einstellungen(self) -> dict:
         return {"hinweis_ruf": self.db.get("cme-anlage", {}).get("hinweis_ruf", True) is not False}

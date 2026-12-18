@@ -503,6 +503,56 @@ m = SP.meldung(rid)
 check(m["leitungen"] == {rl: True, 7: False} and m["notbetrieb"] is True, f"Meldung gelesen {m}")
 SP.meldung_merken(rid, None, None, T0)
 check(SP.meldung(rid) is None, "ältere Fassung ohne Angaben: keine Meldung")
+# Zustand der Leitungen am Rand (Asterisk meldet sie nicht selbst an): Meldung des Rands und Tunnel
+RZ = E.rand_leitung_zustand
+_l = {"id": 9, "anmelden": 1}
+_m = lambda an_, nb=False, alt=0: {"zeit": T0 - alt, "leitungen": {} if an_ is None else {9: an_}, "notbetrieb": nb}
+check(RZ(_l, "", "ok", _m(True), False, T0) == "angemeldet", "Rand meldet angemeldet")
+check(RZ(_l, "", "ok", _m(False), False, T0) == "nicht erreichbar", "Rand meldet nicht angemeldet")
+check(RZ(_l, "", "weg", _m(True), False, T0) == "nicht erreichbar", "Tunnel weg: nicht erreichbar, auch mit alter Meldung")
+check(RZ(_l, "", "unbekannt", _m(True), False, T0) == "angemeldet", "wg unbekannt: Meldung zählt")
+check(RZ(_l, "", "ok", _m(True, nb=True), False, T0) == "nicht erreichbar", "Rand im Notbetrieb")
+check(RZ(_l, "", "ok", _m(True, alt=200), False, T0) == "", "alte Meldung: unbekannt (nie tot nur wegen eines Neustarts)")
+check(RZ(_l, "", "ok", None, False, T0) == "", "ohne Meldung: unbekannt")
+check(RZ(_l, "", "ok", _m(None), False, T0) == "", "Leitung fehlt in der Meldung: unbekannt")
+check(RZ(_l, "angemeldet", "weg", None, False, T0) == "angemeldet", "Mehrfach: Zentrale selbst angemeldet, geht direkt")
+check(RZ(_l, "meldet sich an", "weg", _m(True), True, T0) == "meldet sich an", "Ersatz aktiv: nur Asterisk zählt")
+(Path(d + "/push/wg")).mkdir(parents=True, exist_ok=True)
+def _wg(hs):
+    jetzt = time.time()
+    (Path(d + "/push/wg/status.json")).write_text(json.dumps({"zeit": jetzt, "peers": {"PUBRAND": jetzt - hs}}))
+def _rz():
+    return an.zustand(an.daten().leitungen, lambda b: "").get(rl)
+_wg(10)
+check(_rz() == "", "Rand ohne Meldung: unbekannt")
+SP.meldung_merken(rid, f"{rl}:1", "0", time.time())
+check(_rz() == "angemeldet", "Rand meldet die Leitung angemeldet")
+_np = E.notruf_pruefung(E.waehlplan.Daten([{"id": 1, "name": "Z", "notruf_leitung": rl}], [], [], [], an.daten().leitungen),
+                        {rl: _rz()})
+check(_np == [], f"Notrufleitung am Rand angemeldet: keine Warnung „unbekannt“ {_np}")
+SP.meldung_merken(rid, f"{rl}:0", "0", time.time())
+check(_rz() == "nicht erreichbar", "Rand meldet die Leitung nicht angemeldet")
+SP.meldung_merken(rid, f"{rl}:1", "0", time.time())
+_wg(500)
+check(_rz() == "nicht erreichbar", "Tunnel weg: Leitung am Rand nicht erreichbar")
+_gem = []
+class _Melder:
+    def action(self, name, Command): return {"Output": ""}
+    def dbput(self, *x): _gem.append(x)
+alt_ami, an.halten.ami = an.halten.ami, _Melder()
+an.stand_melden()
+an.halten.ami = alt_ami
+check(("leitung-weg", str(rl), "1") in _gem, f"Tunnel weg: Notruf versucht die Leitung am Rand zuletzt {_gem}")
+_kp = E.leitungen_kaputt(an.daten(), {rl: "nicht erreichbar"})
+check("Rand-Proxy" in _kp.get(rl, ""), f"Hinweis nennt den Rand {_kp}")
+_wg(10)
+_gem.clear()
+an.halten.ami = _Melder()
+an.stand_melden()
+an.halten.ami = alt_ami
+check(("leitung-weg", str(rl), "0") in _gem, f"Tunnel wieder da: Leitung am Rand wieder vorn {_gem}")
+SP.meldung_merken(rid, None, None, T0)
+(Path(d + "/push/wg/status.json")).unlink()
 with an.lock:
     an.db.anlage().execute("UPDATE standort SET proxy = 0, wg_pub = NULL, wg_ip = NULL WHERE id = ?", (rid,))
 an.ersatz_pruefen(T0 + 900, None)

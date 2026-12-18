@@ -138,7 +138,7 @@ Entscheidung Thomas (18.12.): Update des Rands mit kurzer Unterbrechung reicht, 
 - Tunnel weg (UDP 51820 im Rand verworfen): App nach 16 s im Notbetrieb am Rand angemeldet, 62 der Zentrale nicht
   erreichbar (480), App → Amt direkt am Rand, Amt → App (Ziel im Notbetrieb), Echo. Tunnel wieder da: App erreicht
   ZT62 nach 17 s; die Zentrale zählt RA61 als Gerät über den Rand und sieht in einem neuen Abruf keinen Notbetrieb.
-- Der Rand-Server hat die Zentrale nie außerhalb des Tunnels angefragt (Zähler der Sperre unverändert).
+- Der Rand-Server hat die Zentrale außer über WireGuard nicht angefragt (Zähler der Sperre unverändert). Eigene WireGuard-Handshakes (UDP 51820) zählt die Sperre bewusst nicht (wie I16); gemeint sind alle anderen neuen Verbindungen.
 - Entkoppeln: Schlüssel weder in `peers.conf` noch in `wg` der Zentrale, keine Zustandszeile; am Rand scheitert der
   Ping zur Zentrale, 75 s kein erfolgreicher Abruf. Anders als bei T2 gibt es keine 401: Der Abruf läuft durch den
   Tunnel, und den gibt es ohne Peer nicht mehr.
@@ -159,6 +159,24 @@ Voller Lauf `tests/installation/los.sh` (I1–I17): alle grün nach 1222 s, rc 0
 - **Notbetrieb:** Abmeldung einer App im Notbetrieb ungetestet; wirkt nur, wenn die App sie später an der Zentrale
   wiederholt. `nbd` (Dialoge des Notbetriebs) nur im Speicher. Die private Adresse der App kann im Contact zum Anbieter
   stehen. Der SBC-Host des Anbieters gilt nur als Ziel, nicht als Quelle. `uac_reg` prüft alle 3 s.
+- **Notruf vom Rand bei eben totem Tunnel (Fix-Runde nach der Gesamtprüfung):** 110/112 einer App gehen erst an die
+  Zentrale; ohne vorläufige Antwort binnen 3 s, mit 408 oder 503 nimmt der Rand selbst die Notrufleitung (nb `nl`,
+  Absender `ns`, wie im Notbetrieb; route `NOTRUF_ZENTRALE`, Ablauf RP15). Das deckt die 10–12 s, bis der dispatcher
+  den toten Tunnel merkt. **Grenze:** Stirbt der Tunnel erst nach der `100 Trying` der Zentrale, kommt der Notruf erst
+  nach `fr_inv_timer` (180 s) beim Rand-Zweig an (T6). Scheitert `t_relay` zur Zentrale sofort (Schnittstelle weg,
+  nicht nur Pakete verworfen), gibt es keinen zweiten Zweig (500). **Der Standort-Proxy hat dieselbe Lücke** (Notruf
+  innerhalb der 10–12 s bis zum Notbetrieb geht an die tote Zentrale); bewusst nicht geändert (Entscheidung nach der
+  Gesamtprüfung), gemeinsamer Folgepunkt. Antwortet die Zentrale endgültig (auch 404), gilt ihre Antwort, kein
+  Ausweichen. Fordert die Notrufleitung Digest an, setzt `failure_route[LEITUNG_AUTH]` Ziel und Socket der Leitung
+  neu (`$avp(nru)`): Die Anfrage einer failure_route ist die ursprüngliche mit Ziel Zentrale, ohne das ging die
+  Wiederholung mit Digest an die tote Zentrale (im ersten Lauf von RP15 gefunden).
+- **Notruf ohne Geheimnis des Rands:** Fehlt das Geheimnis (`cme-nb`), lehnt der Notbetrieb normale Anrufe ab (500),
+  Notrufe gehen trotzdem hinaus (Prüfwert dann nur aus der Call-ID, gilt nur für ein Notrufgespräch, das der Rand
+  selbst kennt).
+- **Zustand der Leitungen am Rand:** Asterisk meldet sie nicht selbst an (außer Mehrfach oder Ersatz Zentrale). Ihr
+  Zustand kommt aus der Meldung des Rands (`standort_proxy.meldung`, frisch < 180 s) und dem Tunnel: Tunnel weg oder
+  Rand im Notbetrieb = „nicht erreichbar“ (`leitung-weg` gesetzt, der Notruf der Zentrale versucht sie zuletzt), ohne
+  frische Meldung „unbekannt“, nie tot nur wegen eines Neustarts von cme-web (`anlage_asterisk.rand_leitung_zustand`).
 - **Tunnel:** Stirbt der Tunnel nach `100 Trying`, weicht nichts aus (408 nach 125 s, Asterisk `Dial` 120 s). Ist er nur
   in einer Richtung tot, sind zwei Anrufe beim Anbieter möglich (503 nach 5 s, dann direkt). Ein kurzer Aussetzer
   (unter 10–12 s) ist für die Zentrale unsichtbar. Leitungen an der Zentrale und am Standort-Proxy klingeln abgehend
@@ -172,6 +190,20 @@ Voller Lauf `tests/installation/los.sh` (I1–I17): alle grün nach 1222 s, rc 0
   trifft Anbieter, die in Stille kein RTP schicken. Ein Anrufer kann während des Klingelns im eigenen Dialog senden.
 - **Tests:** DIALSTATUS des toten Tunnels nur über den Wählplanzweig belegt (nicht aus dem Protokoll); Tunnelteil von
   RP12 nur mit `STANDORT`; Keepalive in RP14 nur indirekt (kein BYE nach 95 s, RP9 zeigt das Ende nach 60–75 s).
+- **Vor dem Betrieb an einer echten Leitung:** Prüfen, ob der Anbieter in Stille RTP oder Comfort Noise schickt;
+  sonst beendet `rtp_timeout=60` echte Gespräche nach 60 s Stille. `send_bye` beendet jedes Gespräch über den Rand
+  nach 12 h.
+- **Kamailio-Speicher:** `-M ${KAMAILIO_PKG_MB:-32}` (pkg 32 MB je Prozess) gilt jetzt für jedes Kamailio mit
+  `ANLAGE=asterisk`, mit und ohne Rand (`kamailio/entrypoint.sh`). Die Vorlage ändert sich dadurch nicht; der Speicher
+  wird erst bei Bedarf belegt, aber es ist eine Änderung im Betrieb bestehender Installationen.
+- **Versionen von Rand und Zentrale:** Der Rand wird nicht automatisch aktualisiert; seine Version (`IMAGE_TAG`) ändert
+  sich nur mit einem Reparaturlauf `install.sh --rand` am VPS. Die Zentrale lehnt unbekannte Werte von `X-CME-Rand`
+  mit 403 ab. R10 („Unbekanntes ignorieren“) gilt deshalb nur in einer Richtung: Ein neuerer Rand vor einer älteren
+  (zurückgespielten) Zentrale bekommt für neue `art`-Werte 403. Nach einem Update der Zentrale den Rand per
+  Reparaturlauf nachziehen.
+- **Vertrauen in den VPS:** Der APNs-Schlüssel (bzw. der Schlüssel des zentralen Push-Dienstes) und der private
+  TLS-Schlüssel der Zentrale werden auf den VPS kopiert (Abruf, `rand_block`). Wer den VPS übernimmt, kann Pushes an
+  die Apps schicken und sich als Gateway (`SIP_GW_NAME`) ausgeben.
 - **Sonstiges:** Ausland im Notbetrieb aus der Leitung (R7); fail2ban `ignoreip` der Anbieteradressen nur beim Start
   des Rands; DNAT an der Zentrale ohne SNAT: Anfragen aus dem Tunnel kommen bei web mit der Tunneladresse des Rands
   an, `TunnelWeg` erkennt den Rand am Tunnelport plus dieser Adresse (bis 20 s gemerkt) und übernimmt erst dann den

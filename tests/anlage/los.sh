@@ -19,6 +19,7 @@
 #   RP8 zurück, RP9 Tunnel weg im Gespräch, RP10 Ersatz Zentrale, RP11 Mehrfachanmeldung, RP12 Fälschungen,
 #   RP13 toter Tunnel an der Mehrfach-Leitung (503, direkt, 110, CANCEL, Tunnel stirbt nach Klingeln/nach 100)
 #   RP14 lange Gespräche über eine Leitung am Rand (je 95 s herein und hinaus, Keepalive des Rands beendet nichts)
+#   RP15 Notruf einer App, Tunnel eben gestorben (Rand noch nicht im Notbetrieb): nach 3 s über die Notrufleitung des Rands
 # Abläufe C (Chat intern): C1 Nachricht und Ereignis, C2 gelesen, C3 Grenzen, C4 Modul aus/an und kein Text im Protokoll
 # Abläufe Z (Cisco-Telefone, Dienst cisco im Netzwerkraum der Anlage): Z1 Telefondatei per TFTP 69/HTTP 6970 und
 #   gesehene MAC, Z2 Alarm-REFER, Z3 Leitungsanzeige, Z4 fremdes Abo/ohne Anmeldung, Z5 „Forts.“ ohne neuen Anruf beim Amt,

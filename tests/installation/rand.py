@@ -6,7 +6,8 @@ Im Rand-Server (Umgebung von los.sh: ALT, NEU, KAPUTT, REGISTRY, ZENTRALE_IP, TR
 {"code", "verbindet", "image_tag"}):
   rand.py installieren   install.sh --rand: gekoppelt, fünf Dienste laufen, Abruf durch den Tunnel, Zertifikat und
                          Router für Traefik, Leitung beim Amt angemeldet, kein Code/Token im Protokoll
-  rand.py sperre         Zähler der Sperre unverändert: der Rand fragte die Zentrale nie außerhalb des Tunnels an
+  rand.py sperre         Zähler der Sperre unverändert: außer WireGuard (UDP 51820, zählt die Sperre bewusst nicht)
+                         keine neue Verbindung des Rands zur Zentrale
   rand.py entkoppelt     nach dem Entkoppeln bekommt der Abruf des Rands HTTP 401
 
 Im Telefon-Container cmeinst-telefon (.11, äußeres Netz = „draußen“; stdin JSON aus ablaeufe.py i17):
@@ -186,8 +187,8 @@ def i17_sperre():
     vorher, jetzt = int(ZAEHLER.read_text()), sperre_zaehler()
     pruefe(jetzt == vorher, f"der Rand hat {jetzt - vorher} neue Verbindungen zur Zentrale außerhalb des Tunnels "
                             "versucht")
-    schritt("der Rand-Server hat die Zentrale seit dem Start von install.sh nie außerhalb des Tunnels angefragt "
-            "(Zähler der Sperre unverändert)")
+    schritt("der Rand-Server hat die Zentrale seit dem Start von install.sh außer über WireGuard nicht angefragt "
+            "(Zähler der Sperre unverändert; eigene Handshakes auf UDP 51820 zählt sie bewusst nicht)")
 
 
 def i17_entkoppelt():
@@ -407,6 +408,7 @@ def i17_telefone():
     finally:
         print("TUNNELAN", flush=True)
         # Die App bleibt angemeldet (i17_nach zählt sie an der Zentrale als Gerät über den Rand): nur die Verbindung zu
+        # Telefon-Attrappe und Steuerung schließen, ohne Abmeldung
         try:
             tel.close()
         except OSError:

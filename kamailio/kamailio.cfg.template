@@ -1343,6 +1343,10 @@ route[VON_LEITUNG] {
 	remove_hf("X-CME-Geraet");
 	remove_hf("X-CME-Ziel");
 	remove_hf("X-CME-Adresse");
+#!ifdef WITH_RAND
+	# Hinweise des Rands gelten nur aus dem Tunnel (GERAET_ADR); von einem Anbieter gehen sie weg, bevor Asterisk sie sieht
+	remove_hf_re("^[Xx]-[Cc][Mm][Ee]-([Rr][Aa][Nn][Dd]|[Zz][Ii][Ee][Ll]-[Uu][Rr][Ii]|[Qq][Uu][Ee][Ll][Ll][Ee])");
+#!endif
 	if (is_method("CANCEL") || (is_method("ACK") && !is_present_hf("Route"))) {
 		if (t_check_trans()) {
 			route(RELAY);

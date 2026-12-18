@@ -560,6 +560,9 @@ for gesetzt in ({"WITH_ASTERISK", "WITH_STANDORTE", "WITH_RAND"}, {"WITH_ASTERIS
     for h in ("X-CME-Rand", "X-CME-Rand-Geraet", "X-CME-Ziel-Uri"):
         assert f'remove_hf("{h}");' in ga, h
     gat = "\n".join(ga)
+    # Anbieter direkt an der Zentrale (VON_LEITUNG): Hinweise des Rands weg, bevor Asterisk sie sieht
+    vl = "\n".join(r["route[VON_LEITUNG]"])
+    assert 'remove_hf_re("^[Xx]-[Cc][Mm][Ee]-([Rr][Aa][Nn][Dd]|[Zz][Ii][Ee][Ll]-[Uu][Rr][Ii]|[Qq][Uu][Ee][Ll][Ll][Ee])");' in vl
     assert '$var(rand) = 1;' in gat and '$si == $sht(standort=>rand)' in gat
     assert '$var(standort) == $sht(standort=>rid)' in gat
     # X-CME-Amt-Leitung (wird am Anfang für alle entfernt) vorher nur gemerkt, gelesen nur vom Rand
