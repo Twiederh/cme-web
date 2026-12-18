@@ -18,6 +18,7 @@
 #   RP3 Adressen, RP4 /client/v1 über Traefik des Rands, RP5–RP7 Notbetrieb (hinaus, herein mit Push, Notruf),
 #   RP8 zurück, RP9 Tunnel weg im Gespräch, RP10 Ersatz Zentrale, RP11 Mehrfachanmeldung, RP12 Fälschungen,
 #   RP13 toter Tunnel an der Mehrfach-Leitung (503, direkt, 110, CANCEL, Tunnel stirbt nach Klingeln/nach 100)
+#   RP14 lange Gespräche über eine Leitung am Rand (je 95 s herein und hinaus, Keepalive des Rands beendet nichts)
 # Abläufe C (Chat intern): C1 Nachricht und Ereignis, C2 gelesen, C3 Grenzen, C4 Modul aus/an und kein Text im Protokoll
 # Abläufe Z (Cisco-Telefone, Dienst cisco im Netzwerkraum der Anlage): Z1 Telefondatei per TFTP 69/HTTP 6970 und
 #   gesehene MAC, Z2 Alarm-REFER, Z3 Leitungsanzeige, Z4 fremdes Abo/ohne Anmeldung, Z5 „Forts.“ ohne neuen Anruf beim Amt,
@@ -299,6 +300,9 @@ rand_log() {
     echo "== asterisk"; dc logs --no-color --no-log-prefix anlage-asterisk 2>&1 | grep -a -E "DIALSTATUS|HANGUPCAUSE|RANDTEST|Registration|registration|Unregist" | tail -200
     echo "== amt"; dc logs --no-color --no-log-prefix amt 2>&1 | grep -a -E "konto3|konto4|Registration|registration|Unregist|Contact" | tail -200
     echo "== relay"; dc logs --no-color --no-log-prefix rand-relay 2>&1 | tail -50
+    # alle F2B-Zeilen ohne tail (RP11 zählt sie; mit tail -400 bliebe die Zahl bei vielen Zeilen stehen)
+    echo "== f2b-zentrale"; dc logs --no-color --no-log-prefix anlage-kamailio 2>&1 | grep -a "F2B:"
+    echo "== f2b-rand"; dc logs --no-color --no-log-prefix rand-kamailio 2>&1 | grep -a "F2B:"
   } | rand_ablegen randlog
 }
 # Ablauf RP12: SIP aus dem Tunnel von der Adresse des Standort-Proxys mit X-CME-Rand (als wäre es der Rand)

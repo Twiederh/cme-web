@@ -5411,6 +5411,7 @@ def rp11_mehrfach_gabel(lab):
     """Rand 4 (Mehrfachanmeldung): das Amt gabelt mit derselben Call-ID an Rand und Zentrale -> ein Klingeln am Gerät,
     die zweite Kopie bekommt 482; Ton in beide Richtungen"""
     a, b = lab.phone("LABa"), lab.phone("LABb")
+    f2b = {t: len(rand_log(t, "F2B:")) for t in ("f2b-zentrale", "f2b-rand")}
     erg: list = []
     th = threading.Thread(target=lambda: erg.append(rand_sh("GABEL", "gabel", 90)), daemon=True)
     th.start()
@@ -5426,7 +5427,44 @@ def rp11_mehrfach_gabel(lab):
     codes = [c for x in out["antworten"].values() for c in x if c >= 200]
     check(sorted(codes) == [200, 482], f"Gabel: Antworten {out['antworten']}")
     check(gehoert == {0x5B} and out["gehoert"] == [a.tone], f"Ton: Gerät {sorted(gehoert)}, Amt {out['gehoert']}")
-    return f"ok, {out['antworten']}"
+    # die zweite Kopie ist ein legitimer Anruf des Anbieters: 482 ohne F2B an der Zentrale
+    for t, n in f2b.items():
+        neu = rand_log(t, "F2B:")
+        check(len(neu) == n, f"Gabel: {t} {n} -> {len(neu)}: {neu[n:]}")
+    return f"ok, {out['antworten']}, kein neues F2B ({f2b})"
+
+
+@randlauf
+def rp14_lange_gespraeche(lab):
+    """Gespräche über eine Leitung am Rand bei stehendem Tunnel dauern länger als die Keepalive-Fragen des Rands
+    (ka_interval 30, ka_failed_limit 2: scheiterten die OPTIONS über Zentrale/topos/Asterisk, käme nach 60–75 s BYE):
+    Amt -> Rand 3 -> Tischtelefon innen und App draußen -> Amt über Rand 3, je 95 s, kein BYE, Echo am Ende"""
+    r, a = app_draussen(lab, "LABr"), lab.phone("LABa")
+
+    def halten(d, text: str) -> None:
+        t0 = time.time()
+        echo(d, f"{text} am Anfang: ")
+        while time.time() - t0 < 95:
+            time.sleep(5)
+            check(d.state == "up" and d.bye is None,
+                  f"{text}: nach {time.time() - t0:.0f} s beendet ({d.state}, BYE {bool(d.bye)})")
+            check(amt_gespraeche() == 1, f"{text}: Amt hat nach {time.time() - t0:.0f} s {amt_gespraeche()} Gespräche")
+        echo(d, f"{text} nach 95 s: ")
+        d.hangup()
+        warten(lambda: amt_gespraeche() == 0, f"{text}: Amt hat das Gespräch noch", 5)
+
+    amt_ruft_rand("konto3")
+    ra, rr = a.wait_incoming(10), r.wait_incoming(10)
+    check(ra and rr, f"es klingelt nicht überall: Tischtelefon {bool(ra)}, App draußen {bool(rr)}")
+    ra.answer()
+    check(rr.wait_state("ended", 5), "App klingelt nach dem Annehmen weiter")
+    halten(ra, "herein")
+    vorher = len(gesehen())
+    d = waehlen(r, ECHO)
+    g = amt_neu(vorher)
+    check(len(g) == 1 and g[0][3] == "konto3", f"hinaus: Amt sieht {g} (erwartet Konto konto3)")
+    halten(d, "hinaus")
+    return "ok, herein und hinaus über Rand 3 je 95 s ohne BYE, Echo am Ende"
 
 
 def kuerzel_rand(konto: str) -> str:
