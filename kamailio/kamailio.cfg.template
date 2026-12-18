@@ -166,6 +166,11 @@ modparam("htable", "htable", "lip=>size=6;dbtable=leitung_ip;")
 modparam("htable", "htable", "standort=>size=4;dbtable=standort_wg;")
 # Anmeldename klein -> Standort, über den das Gerät zuletzt angemeldet ist
 modparam("htable", "htable", "geraet_st=>size=8;autoexpire=700000;")
+#!ifdef WITH_RAND
+# Mehrfachanmeldung einer Leitung (Rand und Zentrale beim Anbieter angemeldet): Call-ID -> "<Weg>:<Leitung>" des
+# ersten INVITE (Weg r = über den Rand, d = direkt), die zweite Kopie über den anderen Weg bekommt 482
+modparam("htable", "htable", "mehr=>size=8;autoexpire=32;")
+#!endif
 #!endif
 #!endif
 
@@ -238,6 +243,11 @@ request_route {
 		exit;
 	}
 #!ifdef WITH_ASTERISK
+#!ifdef WITH_RAND
+	# Leitung am Rand-Proxy: gilt nur von seiner Tunneladresse (GERAET_ADR prüft), hier nur gemerkt
+	$var(amtln) = "";
+	if ($hdrc(X-CME-Amt-Leitung) == 1) $var(amtln) = $(hdr(X-CME-Amt-Leitung){s.trim});
+#!endif
 	remove_hf("X-CME-Amt-Leitung");    # nennt Asterisk die Leitung ohne Anmeldung, setzt nur VON_LEITUNG
 	route(ZU_LEITUNG);
 	route(VON_LEITUNG);
@@ -313,6 +323,11 @@ request_route {
 # Anfragen im Gespräch (Halten/Fortsetzen, UPDATE, BYE, Replaces-Folgeanfragen ...)
 route[WITHINDLG] {
 	if (!has_totag()) return;
+#!ifdef WITH_RAND
+	if ($var(rand) == 1) {
+		route(RAND_ROUTE);
+	}
+#!endif
 #!ifdef WITH_EXT
 	# SDP vom Anrufer draußen: vor loose_route (msg_apply_changes verträgt keine Route-Änderungen davor)
 #!ifdef WITH_ASTERISK
@@ -511,6 +526,11 @@ route[RELAY] {
 
 # Anmeldung einer App: Digest mit dem Anmeldenamen des Geräts, die Nummer im To muss dazu passen
 route[REGISTER] {
+#!ifdef WITH_RAND
+	if ($var(randapp) == 1) {
+		route(REGISTER_RAND);
+	}
+#!endif
 	if (!is_present_hf("Authorization")) {
 		www_challenge("${SIP_DOMAIN}", "0");
 		exit;
@@ -843,6 +863,13 @@ branch_route[TO_APP] {
 		$var(rtpdir) = " direction=int direction=tunnel";
 	}
 #!endif
+#!ifdef WITH_RAND
+	# App hinter dem Rand-Proxy: zum Rand immer RTP/AVP, SRTP zur App macht der Rand (ZUR_APP)
+	if ($var(tziel) == 1 && $var(tph) == $sht(standort=>rand)) {
+		rtpengine_offer("RTP/AVP replace-origin replace-session-connection ICE=remove via-branch=1$var(rtpdir)");
+		return;
+	}
+#!endif
 	# SRTP für Apps, die es können: Contact mit cme-srtp=1 (Mac und iOS ab Build 353) oder pn-provider (ältere iOS-Builds)
 	if ($ru =~ "pn-provider=|cme-srtp=1") {
 		setbflag(1);
@@ -998,6 +1025,22 @@ route[FIX_PT] {
 
 # Neue Anfragen der Apps (Anrufe, Übernehmen per Replaces ...): Digest, dann zur CME über den Pool-Socket
 route[FROM_APP] {
+#!ifdef WITH_RAND
+	if ($var(randapp) == 1) {
+		# App über den Rand-Proxy: den Digest hat der Rand geprüft (Gerät in X-CME-Rand-Geraet, GERAET_ADR), die
+		# Nummer prüft die Zentrale wie bei jeder App
+		if ($sht(num=>$var(randgeraet)) != $fU) {
+			xlog("L_WARN", "$rm über den Rand: $var(randgeraet) gehört nicht zu $fU\n");
+			sl_send_reply("403", "Forbidden");
+			exit;
+		}
+		$var(geraet) = $var(randgeraet);
+		if ($sht(adr=>$var(geraet)) == $null) {
+			$sht(adr=>$var(geraet)) = $var(gadr);
+			$sht(adr=>@$var(gadr)) = $var(geraet);
+		}
+	} else {
+#!endif
 	if (!is_present_hf("Proxy-Authorization")) {
 		proxy_challenge("${SIP_DOMAIN}", "0");
 		exit;
@@ -1023,6 +1066,9 @@ route[FROM_APP] {
 	}
 #!endif
 	consume_credentials();
+#!ifdef WITH_RAND
+	}
+#!endif
 #!ifdef WITH_ASTERISK
 	# Cisco-Tischtelefone melden beim Start Alarme (DeviceTLInfo, LastOutOfServiceInformation) als REFER außerhalb
 	# eines Dialogs: nur Information, bestätigen und nicht weitergeben (NUR_EIGENE lehnte jedes REFER ohne Dialog ab)
@@ -1339,6 +1385,11 @@ route[VON_LEITUNG] {
 		$var(lf2b) = 1;
 		route(LEITUNG_ABLEHNEN);
 	}
+#!ifdef WITH_RAND
+	$var(mweg) = "d";
+	$var(mln) = $var(ln);
+	route(MEHRFACH);
+#!endif
 	record_route();                  # topos braucht es für jede neue Anfrage
 	xlog("L_INFO", "$rm von Leitung $var(ln) ($si) an Asterisk\n");
 	$du = "sip:${CME_IP}:5082;transport=udp";
@@ -1415,6 +1466,63 @@ route[GERAET_ADR] {
 	}
 	remove_hf("X-CME-Quelle");
 	remove_hf("X-CME-Leitung");
+#!ifdef WITH_RAND
+	# Rand-Proxy (R1): Seine Hinweise gelten nur von seiner Tunneladresse (htable standort: rand, rid). Von allen
+	# anderen (Geräte, Anbieter, andere Standorte, draußen) werden sie entfernt, bevor irgendetwas sie liest; sonst
+	# wäre z. B. X-CME-Ziel-Uri ein offenes Relais über den Rand. Folgeanfragen macht keine Kopfzeile angemeldet.
+	$var(rand) = 0;
+	$var(randart) = "";
+	$var(randapp) = 0;
+	$var(randgeraet) = "";
+	$var(randln) = "";
+	if ($var(tunnel) == 1 && $si == $sht(standort=>rand) && $var(standort) == $sht(standort=>rid)) {
+		$var(rand) = 1;
+		if (is_present_hf("X-CME-Rand")) $var(randart) = $(hdr(X-CME-Rand){s.trim}{s.tolower});
+		# Unbekannte Art (andere Fassung des Rands): nicht vertrauen, 403 ohne F2B. Ohne Art nur ACK, CANCEL (tm des
+		# Rands) und seine Prüfung per OPTIONS; ziel nur im Dialog (Gegenstelle eines Anrufs an eine Adresse)
+		if ($hdrc(X-CME-Rand) > 1 || ($var(randart) != "" && !($var(randart) =~ "^(app|leitung|adresse|ziel)$"))
+		    || ($var(randart) == "" && !is_method("ACK|CANCEL")
+		        && !(is_method("OPTIONS") && !has_totag() && ($rU == $null || $rU == "")))
+		    || ($var(randart) == "ziel" && !has_totag())) {
+			xlog("L_WARN", "$rm vom Rand-Proxy: Art unbekannt\n");
+			sl_send_reply("403", "Art unbekannt");
+			exit;
+		}
+		if (!has_totag() && $var(randart) == "app") {
+			if (is_present_hf("X-CME-Rand-Geraet")) $var(randgeraet) = $(hdr(X-CME-Rand-Geraet){s.trim}{s.tolower});
+			if ($hdrc(X-CME-Rand-Geraet) != 1 || !($var(randgeraet) =~ "^[a-z0-9._+-]{1,64}$")
+			    || $sht(ha1=>$var(randgeraet)) == $null) {
+				xlog("L_WARN", "$rm vom Rand-Proxy: Gerät unbekannt\n");
+				sl_send_reply("403", "Geraet unbekannt");
+				exit;
+			}
+			$var(randapp) = 1;
+		}
+		if (!has_totag() && $var(randart) == "leitung") {
+			$var(rlk) = "ln=" + $var(amtln);
+			if (!($var(amtln) =~ "^[0-9]{1,9}$") || $sht(standort=>$var(rlk)) == $null
+			    || $sht(standort=>$var(rlk)) != $var(standort)) {
+				xlog("L_WARN", "$rm vom Rand-Proxy: Leitung $var(amtln) gehört nicht zu Standort $var(standort)\n");
+				sl_send_reply("403", "Leitung gehört nicht zu diesem Standort");
+				exit;
+			}
+			$var(randln) = $var(amtln);
+		}
+#!ifndef WITH_EXT
+		# Adressen gibt es nur mit Zugang von außen (WITH_EXT: FROM_OUTSIDE)
+		if (!has_totag() && $var(randart) == "adresse") {
+			sl_send_reply("404", "Not Found");
+			exit;
+		}
+#!endif
+	}
+	remove_hf("X-CME-Rand");
+	remove_hf("X-CME-Rand-Geraet");
+	remove_hf("X-CME-Ziel-Uri");
+	if ($var(randln) != "") {
+		route(VON_RAND_LEITUNG);
+	}
+#!endif
 #!endif
 	if ($var(leitung) == "" && $(ru{s.unescape.param}{s.tolower}) =~ ";line(=|;|[?]|$)") {
 		$ru = $(ru{re.subst,/;line(=[^;?]*)?(;|[?]|$)/\2/gi});
@@ -1533,6 +1641,161 @@ route[VON_STANDORT_LEITUNG] {
 	t_on_failure("FROM_APP");
 	route(RELAY);
 }
+
+#!ifdef WITH_RAND
+# Leitung am Rand-Proxy -> Asterisk: Der Rand hat den Anbieter erkannt (R-URI sip:<Kürzel>@<Tunneladresse>) und nennt
+# die Leitung in X-CME-Amt-Leitung (GERAET_ADR: nur Leitungen des Rands). Asterisk erkennt den Endpunkt an der
+# Kopfzeile (identify match_header), wie Leitungen ohne Anmeldung an der Zentrale.
+route[VON_RAND_LEITUNG] {
+	if (is_method("ACK|CANCEL")) return;   # gehören zu einer Transaktion (request_route)
+	if (is_method("REGISTER")) {
+		sl_send_reply("403", "Anmeldung macht der Rand");
+		exit;
+	}
+	if (is_method("INVITE")) {
+		$var(mweg) = "r";
+		$var(mln) = $var(randln);
+		route(MEHRFACH);
+	}
+	remove_hf("X-CME-Geraet");
+	remove_hf("X-CME-Ziel");
+	remove_hf("X-CME-Adresse");
+	append_hf("X-CME-Amt-Leitung: $var(randln)\r\n");
+	if (is_method("INVITE|SUBSCRIBE|REFER")) {
+		record_route();
+	}
+	if (has_body("application/sdp")) {
+		rtpengine_manage("RTP/AVP replace-origin replace-session-connection ICE=remove direction=tunnel direction=int");
+	}
+	xlog("L_INFO", "$rm von Leitung $var(randln) am Rand-Proxy an Asterisk\n");
+	$du = "sip:${CME_IP}:${CME_PORT};transport=udp";
+	force_send_socket(udp:${HOST_IP}:${CME_SIDE_PORT});
+	t_on_reply("MANAGE");
+	t_on_failure("FROM_APP");
+	route(RELAY);
+}
+
+# Mehrfachanmeldung: Der Anbieter ruft Rand und Zentrale an (beide angemeldet, Leitung $var(mln), Weg $var(mweg)
+# r = Rand, d = direkt). Nur die erste Kopie je Call-ID kommt durch, die über den anderen Weg bekommt 482 (kein F2B);
+# Wiederholungen über denselben Weg bleiben. Nur für Leitungen des Rands (welche Mehrfachanmeldung erlauben, weiß
+# Kamailio nicht; bei den anderen kommt ohnehin nur ein Weg vor).
+route[MEHRFACH] {
+	if (has_totag() || !is_method("INVITE")) return;
+	$var(mk) = "ln=" + $var(mln);
+	if ($sht(standort=>$var(mk)) == $null || $sht(standort=>$var(mk)) != $sht(standort=>rid)) return;
+	$var(mw) = $var(mweg) + ":" + $var(mln);
+	if ($sht(mehr=>$ci) == $null) {
+		$sht(mehr=>$ci) = $var(mw);
+		return;
+	}
+	if ($sht(mehr=>$ci) == $var(mw)) return;
+	xlog("L_INFO", "Anruf über Leitung $var(mln) kam schon über den anderen Weg (Mehrfachanmeldung): 482\n");
+	sl_send_reply("482", "Merged");
+	exit;
+}
+
+# Folgeanfrage vom Rand-Proxy: Die erste Route muss die Tunneladresse der Zentrale sein, alle weiteren eigene
+# (Zentrale) oder der Rand selbst, höchstens vier. Der Rand prüft das schon (WITHINDLG dort), hier gegen einen
+# übernommenen Rand: nie an ein Ziel, das die Zentrale nicht selbst eingetragen hat.
+route[RAND_ROUTE] {
+	if (!is_present_hf("Route")) return;      # ACK auf eine Fehlerantwort (t_check_trans)
+	$var(rs) = $(hdr(Route)[*]);
+	$var(rn) = $(var(rs){s.count,,}) + 1;
+	if ($var(rn) > 4) {
+		xlog("L_WARN", "$rm vom Rand-Proxy mit $var(rn) Routen\n");
+		sl_send_reply("403", "Route nicht erlaubt");
+		exit;
+	}
+	$var(i) = 0;
+	while ($var(i) < $var(rn)) {
+		$var(rh) = $(var(rs){s.select,0,,}{s.trim}{nameaddr.uri}{uri.host}{s.tolower});
+		$var(rs) = $(var(rs){re.subst,/^[^,]*,?//});
+		if (($var(i) == 0 && $var(rh) != "${WG_IP}")
+		    || ($var(rh) != "${WG_IP}" && $var(rh) != "${HOST_IP}" && $var(rh) != $sht(standort=>rand)
+		        && $var(rh) != "${EXT_NAME}")) {
+			xlog("L_WARN", "$rm vom Rand-Proxy: Route $var(rh) nicht erlaubt\n");
+			sl_send_reply("403", "Route nicht erlaubt");
+			exit;
+		}
+		$var(i) = $var(i) + 1;
+	}
+}
+
+# Anmeldung einer App über den Rand-Proxy: den Digest hat der Rand geprüft (HA1), X-CME-Rand-Geraet nennt das Gerät
+# (GERAET_ADR: nur von seiner Tunneladresse, nur neue Anfragen). Hier wie bei Apps: Nummer im To, erreicht über Path
+# (Tunneladresse des Rands), received = Adresse der App draußen (X-CME-Quelle). Push weiter von der Zentrale.
+route[REGISTER_RAND] {
+	if ($sht(num=>$var(randgeraet)) != $tU) {
+		xlog("L_WARN", "REGISTER über den Rand: $var(randgeraet) gehört nicht zu $tU\n");
+		sl_send_reply("403", "Forbidden");
+		exit;
+	}
+	if ($hdrc(Path) != 1 || $hdr(Path) =~ "," || $(hdr(Path){nameaddr.uri}{uri.host}) != $sht(standort=>rand)) {
+		xlog("L_WARN", "REGISTER über den Rand ohne passenden Path: $var(randgeraet)\n");
+		sl_send_reply("403", "Path nicht erlaubt");
+		exit;
+	}
+	$avp(RECEIVED) = "sip:" + $var(qadr);
+	$sht(geraet_st=>$var(randgeraet)) = $var(standort);
+	$sht(adr=>$var(randgeraet)) = $var(gadr);
+	$sht(adr=>@$var(gadr)) = $var(randgeraet);
+	# verspätete Abmeldung übergehen und frühere Anmeldungen desselben Geräts entfernen wie in REGISTER
+	$var(inst) = "";
+	if ($ct =~ "sip\.instance=\"<urn:uuid:[0-9a-fA-F-]+>") {
+		$var(inst) = $(ct{re.subst,/^.*sip\.instance="<urn:uuid:([0-9a-fA-F-]+)>.*$/\1/});
+	}
+	if ($ct =~ ";expires=0([^0-9]|$)" || $hdr(Expires) == "0") {
+		if ($var(inst) != "" && $sht(reg=>$var(inst)) != $null && $sht(reg=>$var(inst)) != $ci) {
+			xlog("L_INFO", "verspätete Abmeldung übergangen: $var(randgeraet) über den Rand\n");
+			sl_send_reply("200", "OK");
+			exit;
+		}
+		$var(keep) = "";
+	} else {
+		$var(keep) = $ci;
+		if ($var(inst) != "") {
+			$sht(reg=>$var(inst)) = $ci;
+		}
+	}
+	if (!save("location")) {
+		sl_reply_error();
+		exit;
+	}
+	if ($var(inst) != "" && reg_fetch_contacts("location", "sip:$tU@${SIP_DOMAIN}", "r")) {
+		$var(i) = 0;
+		while ($var(i) < $(ulc(r=>count))) {
+			if ($(ulc(r=>instance)[$var(i)]) =~ "$var(inst)" && $(ulc(r=>callid)[$var(i)]) != $var(keep)) {
+				$var(ruid) = $(ulc(r=>ruid)[$var(i)]);
+				unregister("location", "sip:$tU@${SIP_DOMAIN}", "$var(ruid)");
+				xlog("L_INFO", "alte Anmeldung entfernt: $var(randgeraet) $(ulc(r=>received)[$var(i)])\n");
+			}
+			$var(i) = $var(i) + 1;
+		}
+	}
+	xlog("L_INFO", "angemeldet über den Rand: $var(randgeraet) ($tU) von $var(qadr), Expires $hdr(Expires)\n");
+	$var(exp) = "";
+	if (is_present_hf("Expires")) {
+		$var(exp) = $hdr(Expires);
+	} else if ($ct =~ ">[^<]*;expires=[0-9]+") {
+		$var(exp) = $(ct{re.subst,/^.*>[^<]*;expires=([0-9]+).*$/\1/});
+	}
+	if (!($var(exp) =~ "^[0-9]+$")) {
+		$var(exp) = "3600";
+	}
+	$uac_req(method) = "NOTIFY";
+	$uac_req(ruri) = "sip:cme-web@${HOST_IP}:${SHARED_LINE_PORT}";
+	$uac_req(furi) = "sip:kamailio@${HOST_IP}";
+	$uac_req(turi) = "sip:cme-web@${HOST_IP}";
+	$uac_req(hdrs) = "Event: x-cme-app\r\nX-CME-Device: " + $var(randgeraet) + "\r\nX-CME-Number: " + $tU
+		+ "\r\nX-CME-Expires: " + $var(exp) + "\r\nX-CME-Source: " + $var(qadr) + "\r\nX-CME-UA: " + $ua
+		+ "\r\nX-CME-Standort: " + $var(standort) + "\r\n";
+	uac_req_send();
+	$var(aor) = $tU;                     # für TUNNEL_ZIEL im Zweig, den ts_append anlegt
+	$var(tsa) = ts_append("location", "sip:$tU@${SIP_DOMAIN}");
+	xlog("L_INFO", "ts_append $tU nach Anmeldung über den Rand: $var(tsa)\n");
+	exit;
+}
+#!endif
 #!endif
 
 # Neue Anfrage eines Geräts: ein Gespräch übernehmen darf nur ein Gerät derselben Nummer. Ohne diese Prüfung bekäme
@@ -1884,6 +2147,35 @@ route[TO_EXT_OUT] {
 	$sht(xo=>$ci) = $si;
 #!endif
 	$sht(xnr=>$ci) = $fU;     # Besetztanzeige: Beginn meldet onreply_route[MANAGE] beim 200 OK
+#!ifdef WITH_RAND
+	# Mit Rand-Proxy geht nichts direkt hinaus: an den Rand mit dem Ziel in X-CME-Ziel-Uri, er wählt über TLS
+	# (ZU_ADRESSE). Regeln (eigene Domain, Adresse im Tab Benutzer, Domain-Regel) gelten oben wie ohne Rand.
+	if ($sht(standort=>rand) != $null) {
+		$var(zu) = "sip:" + $rU + "@" + $(rd{s.tolower});
+		if (!($var(zu) =~ "^sips?:[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$")) {
+			xlog("L_INFO", "Wahl nach draußen über den Rand: Ziel nicht unterstützt\n");
+			sl_send_reply("400", "Ziel ungueltig");
+			exit;
+		}
+		remove_hf("X-CME-Leitung");
+		remove_hf("X-CME-Ziel-Uri");
+		append_hf("X-CME-Ziel-Uri: $var(zu)\r\n");
+		$du = "sip:" + $sht(standort=>rand) + ":5060;transport=tcp";
+		$var(rtpdir) = " direction=int direction=tunnel";
+		if ($var(pubsrc)) {
+			$var(rtpdir) = " direction=ext direction=tunnel";
+		}
+		if ($var(tunnel) == 1) {
+			$var(rtpdir) = " direction=tunnel direction=tunnel";
+		}
+		rtpengine_manage("RTP/AVP rtcp-mux-demux replace-origin replace-session-connection ICE=remove$var(rtpdir)");
+		xlog("L_INFO", "Wahl nach draußen über den Rand: $fU als $var(id) an $var(zu)\n");
+		force_send_socket(tcp:${WG_IP}:5060);
+		t_on_reply("MANAGE");
+		t_on_failure("FROM_APP");
+		route(RELAY);
+	}
+#!endif
 	$ru = "sip:" + $rU + "@" + $(rd{s.tolower}) + ";transport=tls";
 	$du = $null;
 	if ($var(pubsrc)) {
@@ -2037,6 +2329,14 @@ failure_route[FROM_APP] {
 route[EXT_CHECK] {
 	$var(extsock) = 0;
 	$var(pubsrc) = 0;
+#!ifdef WITH_RAND
+	# Anruf an eine Adresse über den Rand-Proxy (und Gegenstellen draußen im Dialog): wie von draußen, aber ohne
+	# pubsrc (Sperren und F2B macht der Rand, er nennt die Adresse in X-CME-Quelle)
+	if ($var(rand) == 1 && ($var(randart) == "adresse" || $var(randart) == "ziel")) {
+		$var(extsock) = 1;
+		return;
+	}
+#!endif
 #!ifdef WITH_STANDORTE
 	if ($Ri == "${WG_IP}") return;        # TCP 5060 im Tunnel: Standorte, nicht draußen
 #!endif
@@ -2225,6 +2525,11 @@ route[FROM_EXT] {
 	$ru = "sip:" + $var(num) + "@${CME_IP}:${CME_PORT}";
 #!endif
 	$du = "sip:${CME_IP}:${CME_PORT};transport=udp";
+#!ifdef WITH_RAND
+	if ($var(rand) == 1) {
+		rtpengine_offer("RTP/AVP rtcp-mux-demux replace-origin replace-session-connection ICE=remove direction=tunnel direction=int");
+	} else
+#!endif
 	if ($var(pubsrc)) {
 		rtpengine_offer("RTP/AVP rtcp-mux-demux replace-origin replace-session-connection ICE=remove direction=ext direction=int");
 	} else {

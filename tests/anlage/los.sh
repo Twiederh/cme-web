@@ -41,13 +41,15 @@ OHNE_ST_KURZ="S1 S3 S4 S8 S12 S27 A1 A16 A17 E1 D1"
 dc() { docker compose --project-directory . -p "$PROJEKT" -f docker-compose.anlage.yml -f tests/anlage/docker-compose.test.yml \
   ${OHNE_EXT:+-f tests/anlage/docker-compose.ohne-ext.yml} ${OHNE_STANDORTE:+-f tests/anlage/docker-compose.ohne-standorte.yml} "$@"; }
 # Kamailio-Vorlage ohne CME mit und ohne WITH_EXT, mit und ohne Standorte (WITH_STANDORTE, Tunneladresse 10.99.0.1
-# im Prüfcontainer an lo): kamailio -c (Syntax, Module, Routen). Nicht in tests/run.sh, dessen Image hat kein
+# im Prüfcontainer an lo), mit Standorten auch mit Rand-Proxy (WITH_RAND): kamailio -c (Syntax, Module, Routen). Nicht in tests/run.sh, dessen Image hat kein
 # Kamailio; hier ist das Image der Testanlage schon gebaut.
 kamailio_pruefen() {
   for st in 0 1; do
   for ext in 0 1; do
+  for rand in 0 1; do
+    [ "$st" = 0 ] && [ "$rand" = 1 ] && continue
     if aus=$(docker run --rm --network none --cap-add NET_ADMIN --entrypoint sh -e ANLAGE=asterisk -e HOST_IP="$HOST_IP" \
-        -e CME_IP="$NETZ.10" -e SIP_DOMAIN="$SIP_DOMAIN" -e EXT="$ext" -e ST="$st" "$PROJEKT-kamailio" -c '
+        -e CME_IP="$NETZ.10" -e SIP_DOMAIN="$SIP_DOMAIN" -e EXT="$ext" -e ST="$st" -e RAND="$rand" "$PROJEKT-kamailio" -c '
         if [ "$EXT" = 1 ]; then
           mkdir -p /tls && openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=sip.anlage.test \
             -keyout /tls/key.pem -out /tls/cert.pem 2>/dev/null || exit 1
@@ -57,17 +59,23 @@ kamailio_pruefen() {
           ip addr add 10.99.0.1/32 dev lo || exit 1
           export STANDORTE=1 WG_NETZ=10.99.0
         fi
+        # Rand-Proxy gekoppelt: Zeile "R <id>" in der Datei standorte von cme-web (WITH_RAND)
+        mkdir -p /data/push && printf "2 10.99.0.2\n" > /data/push/standorte
+        [ "$RAND" = 1 ] && printf "R 2\n" >> /data/push/standorte
         /usr/local/bin/kamailio-entrypoint check >/tmp/k.log 2>&1 || { cat /tmp/k.log; exit 1; }
         if grep -q "kamailio: von außen" /tmp/k.log; then ist=1; else ist=0; fi
         [ "$ist" = "$EXT" ] || { echo "WITH_EXT ist $ist, erwartet $EXT"; exit 1; }
         if grep -q "^#!define WITH_STANDORTE" /run/kamailio/kamailio.cfg; then ist=1; else ist=0; fi
-        [ "$ist" = "$ST" ] || { echo "WITH_STANDORTE ist $ist, erwartet $ST"; exit 1; }' 2>&1); then
-      echo "Kamailio-Vorlage WITH_ASTERISK, WITH_EXT=$ext, WITH_STANDORTE=$st: kamailio -c ok"
+        [ "$ist" = "$ST" ] || { echo "WITH_STANDORTE ist $ist, erwartet $ST"; exit 1; }
+        if grep -q "^#!define WITH_RAND" /run/kamailio/kamailio.cfg; then ist=1; else ist=0; fi
+        [ "$ist" = "$RAND" ] || { echo "WITH_RAND ist $ist, erwartet $RAND"; exit 1; }' 2>&1); then
+      echo "Kamailio-Vorlage WITH_ASTERISK, WITH_EXT=$ext, WITH_STANDORTE=$st, WITH_RAND=$rand: kamailio -c ok"
     else
-      printf '%s\n' "$aus" | grep -E "ERROR|CRITICAL|WITH_EXT|WITH_STANDORTE|error" | head -5
-      echo "Kamailio-Vorlage WITH_ASTERISK, WITH_EXT=$ext, WITH_STANDORTE=$st: kamailio -c FEHLER"
+      printf '%s\n' "$aus" | grep -E "ERROR|CRITICAL|WITH_EXT|WITH_STANDORTE|WITH_RAND|error" | head -5
+      echo "Kamailio-Vorlage WITH_ASTERISK, WITH_EXT=$ext, WITH_STANDORTE=$st, WITH_RAND=$rand: kamailio -c FEHLER"
       return 1
     fi
+  done
   done
   done
   # Vorlage des Standort-Proxys (KAMAILIO_ROLLE=standort): LAN- und Tunneladresse an lo, Kopplung als Attrappe

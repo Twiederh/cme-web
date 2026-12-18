@@ -453,6 +453,14 @@ if [ "$ANLAGE" = asterisk ] && [ "${STANDORTE:-}" = 1 ]; then
     echo "kamailio: WARNUNG Tunneladresse $WG_IP fehlt (Dienst wg?) - zunächst ohne Standorte" >&2
   fi
 fi
+# Rand-Proxy (R1): Zeile "R <id>" in der Datei standorte (cme-web, Rand gekoppelt) und dazu "<id> <wg_ip>". Nur mit
+# Standorten; der Zweig WITH_RAND gilt ab dem Start, kommt oder geht der Rand, startet Kamailio neu (wie WG_WARTET).
+rand_da() {
+  r=$(grep -E '^R [0-9]{1,9}$' "$STANDORTE_DATEI" 2>/dev/null | head -n 1 | cut -d' ' -f2)
+  [ -n "$r" ] && grep -Eq "^$r [0-9]{1,3}(\.[0-9]{1,3}){3}\$" "$STANDORTE_DATEI" 2>/dev/null
+}
+RAND=0
+if [ "$STANDORT" = 1 ] && rand_da; then RAND=1; fi
 
 mkdir -p /run/kamailio "$DBDIR"
 # db_text-Tabellen (usrloc, topos) beim ersten Start aus dem Paket
@@ -559,15 +567,24 @@ sed -e "s|\${HOST_IP}|${HOST_IP}|g" -e "s|\${HOST_IP_RE}|${HOST_IP_RE}|g" -e "s|
 [ "$ANLAGE" = asterisk ] && sed -i "1a server_id=$(( $(od -An -N4 -tu4 /dev/urandom) % 2000000000 + 1 ))" /run/kamailio/kamailio.cfg
 # Standorte (Präprozessor: #!ifdef WITH_STANDORTE, nur zusammen mit WITH_ASTERISK) und Socket im Tunnel
 [ "$STANDORT" = 1 ] && sed -i -e '1a #!define WITH_STANDORTE' -e "1a listen=tcp:${WG_IP}:5060" /run/kamailio/kamailio.cfg
+# Rand-Proxy (Präprozessor: #!ifdef WITH_RAND, nur zusammen mit WITH_STANDORTE)
+[ "$RAND" = 1 ] && sed -i '1a #!define WITH_RAND' /run/kamailio/kamailio.cfg
 if grep -n '\${' /run/kamailio/kamailio.cfg; then
   echo "kamailio: Platzhalter nicht ersetzt (siehe oben)" >&2
   exit 1
 fi
 [ "$EXT" = 1 ] && echo "kamailio: von außen ${EXT_NAME} TCP ${EXT_TCP_PORT}/TLS ${EXT_TLS_PORT}/UDP ${EXT_UDP_PORT} (hier ${HOST_IP}), Adressen @${PUBLIC_DOMAIN}, zur CME über ${HOST_IP}:${CME_EXT_PORT}"
 [ "$STANDORT" = 1 ] && echo "kamailio: Standorte über den Tunnel ${WG_IP} TCP 5060"
+[ "$RAND" = 1 ] && echo "kamailio: Rand-Proxy gekoppelt (Apps, Leitungen und Adressen über den Tunnel)"
 echo "kamailio: Apps ${HOST_IP}:${APP_PORT}, CME ${CME_IP}:${CME_PORT} über ${HOST_IP}:${CME_SIDE_PORT}, Konferenzen (Jitsi) über ${HOST_IP}:${CONF_PORT}, Medien zu den Apps: ${APP_MEDIA%% *}, Anmeldungen ${USRLOC_DB_MODE:+gespeichert (db_mode $USRLOC_DB_MODE)}"
 
-[ "${1:-}" = "check" ] && exec kamailio -c -f /run/kamailio/kamailio.cfg
+# Privater Speicher je Prozess (pkg): Der Standard von 8 MB reicht ohne CME kaum noch für die Konfiguration (mit
+# WITH_EXT und WITH_STANDORTE scheiterte das Einlesen schon bei 7 MB, mit WITH_RAND bei 8 MB). Mit CME unverändert.
+PKG_M=""
+PKG_MB="${KAMAILIO_PKG_MB:-32}"
+case "$PKG_MB" in ''|*[!0-9]*) echo "kamailio: KAMAILIO_PKG_MB=$PKG_MB ungültig, nehme 32" >&2; PKG_MB=32 ;; esac
+[ "$ANLAGE" = asterisk ] && PKG_M="-M $PKG_MB"
+[ "${1:-}" = "check" ] && exec kamailio -c $PKG_M -f /run/kamailio/kamailio.cfg
 # nur die Datei erzeugen (tests/test_kamailio_cfg.py)
 [ "${1:-}" = "erzeugen" ] && exit 0
 
@@ -674,7 +691,7 @@ rm -f "$LOGPIPE"
 mkfifo "$LOGPIPE"
 awk -W interactive -v f="$F2BLOG" -v on="$F2B_ON" -v cb="$CALLBACKS" \
   '{ print; fflush() } on == 1 && / F2B: / { print >> f; fflush(f) } / XN: / { print >> cb; fflush(cb) }' < "$LOGPIPE" &
-kamailio -DD -E -f /run/kamailio/kamailio.cfg > "$LOGPIPE" 2>&1 &
+kamailio -DD -E $PKG_M -f /run/kamailio/kamailio.cfg > "$LOGPIPE" 2>&1 &
 KPID=$!
 # Anmeldungen (usrloc) und topos auf die Platte: db_text schreibt Änderungen sonst nicht von selbst zurück, nach
 # einem Neustart fehlten Apps und bekamen auch keinen Push mehr
@@ -716,6 +733,18 @@ while kill -0 $KPID 2>/dev/null; do
   if out=$(python3 /usr/local/bin/passwd2htable.py --standorte "$STANDORTE_DATEI" "$DBDIR" 2>/dev/null) && [ "$out" = "changed" ]; then
     kamcmd -s unix:/run/kamailio/kamailio_ctl htable.reload standort >/dev/null 2>&1 || true
     echo "kamailio: Standorte aktualisiert"
+  fi
+  # Rand-Proxy gekoppelt oder entkoppelt: neu starten (Docker), der Zweig WITH_RAND gilt nur ab dem Start
+  if [ "$STANDORT" = 1 ]; then
+    if rand_da; then r_jetzt=1; else r_jetzt=0; fi
+    if [ "$r_jetzt" != "$RAND" ]; then
+      echo "kamailio: Rand-Proxy $( [ "$r_jetzt" = 1 ] && echo gekoppelt || echo entkoppelt ) - Neustart"
+      db_dump
+      kill -TERM $KPID 2>/dev/null || true
+      wait $KPID || true
+      [ "$F2B_ON" = 1 ] && fail2ban-client stop >/dev/null 2>&1 || true
+      exit 1
+    fi
   fi
   # Tunneladresse kam erst nach dem Start: neu starten (Docker), dann mit Standorten
   if [ "$WG_WARTET" = 1 ] && wg_da; then

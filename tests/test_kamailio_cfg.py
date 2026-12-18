@@ -511,4 +511,98 @@ for gesetzt in (set(), {"WITH_EXT"}):
     text = "\n".join(auswerten(NEU, gesetzt))
     for s in ("x-cisco-alarm", "service-control", "DIALOG_ABO", "NEUSTART", "ANGENOMMEN_MELDEN", "x-cme-angenommen", "adr=>@", "SHARED_LINE_PORT};transport", "X-CME-Ohne"):
         assert s not in text, s
+# --- Rand-Proxy (R1): Zweig WITH_RAND, nur mit Standorten und einer R-Zeile in der Datei standorte ---
+VOR_RAND = (ROOT / "tests/daten/kamailio-vor-rand.cfg").read_text()
+# ohne WITH_RAND genau wie vor dem Zweig (alle Betriebsarten, auch mit CME)
+for gesetzt in (set(), {"WITH_EXT"}, {"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}, {"WITH_ASTERISK", "WITH_STANDORTE"},
+                {"WITH_ASTERISK", "WITH_STANDORTE", "WITH_EXT"}):
+    assert auswerten(NEU, gesetzt) == auswerten(VOR_RAND, gesetzt), f"ohne Rand geändert: {gesetzt}"
+
+# entrypoint: WITH_RAND nur mit Standorten (Tunneladresse da) und R-Zeile, nie mit CME
+(TMP / "st-rand").write_text("2 10.99.0.2\n3 10.99.0.3\nL7 2\nR 2\n")
+(TMP / "st-ohne").write_text("2 10.99.0.2\nL7 2\n")
+(TMP / "st-kaputt").write_text("2 10.99.0.2\nR x\nR 2 3\n")
+rd = erzeugen(ANLAGE="asterisk", STANDORTE="1", ADRESSE_DA="1", STANDORTE_FILE=str(TMP / "st-rand"))
+assert "#!define WITH_RAND" in rd and "#!define WITH_STANDORTE" in rd and "${" not in rd
+for env in ({"ANLAGE": "asterisk", "STANDORTE": "1", "ADRESSE_DA": "1", "STANDORTE_FILE": str(TMP / "st-ohne")},
+            {"ANLAGE": "asterisk", "STANDORTE": "1", "ADRESSE_DA": "1", "STANDORTE_FILE": str(TMP / "st-kaputt")},
+            {"ANLAGE": "asterisk", "STANDORTE": "1", "ADRESSE_DA": "0", "STANDORTE_FILE": str(TMP / "st-rand")},
+            {"ANLAGE": "asterisk", "ADRESSE_DA": "1", "STANDORTE_FILE": str(TMP / "st-rand")},
+            {"ANLAGE": "cme", "STANDORTE": "1", "ADRESSE_DA": "1", "STANDORTE_FILE": str(TMP / "st-rand")}):
+    assert "#!define WITH_RAND" not in erzeugen(**env), env
+
+# passwd2htable: R <id> -> rand = Tunneladresse, rid = id (nur mit Zeile "<id> <wg_ip>", nur die erste)
+for inhalt, erwartet in (("2 10.99.0.2\nR 2\nR 3\n3 10.99.0.3\n", ["rand:0:0:10.99.0.2:0", "rid:0:0:2:0"]),
+                         ("2 10.99.0.2\nR 5\nR x\nR 2 3\n", [])):
+    (TMP / "st-r").write_text(inhalt)
+    r = subprocess.run([sys.executable, "-I", str(ROOT / "kamailio/passwd2htable.py"), "--standorte", str(TMP / "st-r"),
+                        str(TMP / "db-r")], capture_output=True, text=True)
+    assert r.returncode == 0, r
+    tab = (TMP / "db-r/standort_wg").read_text().splitlines()[1:]
+    assert [z for z in tab if z.startswith(("rand:", "rid:"))] == erwartet, tab
+
+for gesetzt in ({"WITH_ASTERISK", "WITH_STANDORTE", "WITH_RAND"}, {"WITH_ASTERISK", "WITH_STANDORTE", "WITH_RAND", "WITH_EXT"}):
+    zeilen = auswerten(NEU, gesetzt)
+    text, r = "\n".join(zeilen), routen(zeilen)
+    haupt, ga = r["request_route"], r["route[GERAET_ADR]"]
+    assert 'modparam("htable", "htable", "mehr=>size=8;autoexpire=32;")' in text
+    # Kopfzeilen des Rands gelten nur von seiner Tunneladresse; von allen anderen (Geräte, Anbieter, andere Standorte,
+    # draußen) entfernt, bevor irgendetwas sie liest
+    for h in ("X-CME-Rand", "X-CME-Rand-Geraet", "X-CME-Ziel-Uri"):
+        assert f'remove_hf("{h}");' in ga, h
+    gat = "\n".join(ga)
+    assert '$var(rand) = 1;' in gat and '$si == $sht(standort=>rand)' in gat
+    assert '$var(standort) == $sht(standort=>rid)' in gat
+    # X-CME-Amt-Leitung (wird am Anfang für alle entfernt) vorher nur gemerkt, gelesen nur vom Rand
+    i = haupt.index('remove_hf("X-CME-Amt-Leitung");')
+    assert any("$var(amtln)" in z for z in haupt[:i])
+    # unbekannte Art: 403 ohne F2B (R10)
+    assert 'sl_send_reply("403", "Art unbekannt");' in gat
+    assert "route(F2B);" not in gat
+    # Leitung des Rands nur, wenn sie zum Rand gehört (wie P17)
+    vrl = r["route[VON_RAND_LEITUNG]"]
+    assert 'sl_send_reply("403", "Leitung gehört nicht zu diesem Standort");' in gat
+    assert 'append_hf("X-CME-Amt-Leitung: $var(randln)\\r\\n");' in vrl
+    assert '$du = "sip:${CME_IP}:${CME_PORT};transport=udp";' in vrl
+    assert 'sl_send_reply("403", "Anmeldung macht der Rand");' in vrl
+    assert vrl.index("route(MEHRFACH);") < vrl.index("route(RELAY);")
+    # Mehrfachanmeldung: zweite Kopie derselben Call-ID über den anderen Weg -> 482, kein F2B
+    mf = r["route[MEHRFACH]"]
+    assert 'sl_send_reply("482", "Merged");' in mf and "route(F2B);" not in mf
+    assert "$sht(mehr=>$ci)" in "\n".join(mf)
+    vl = r["route[VON_LEITUNG]"]
+    assert vl.index("route(MEHRFACH);") < len(vl) - 1 - vl[::-1].index("route(RELAY);")
+    assert vl.index("route(MEHRFACH);") > vl.index('$var(lgrund) = "ohne Leitung";')
+    # Apps über den Rand: kein zweiter Digest, aber Nummer wie bei Apps; Anmeldung ohne www_challenge
+    reg = r["route[REGISTER]"]
+    assert reg[0] == "if ($var(randapp) == 1) {" and reg[1] == "route(REGISTER_RAND);"
+    rr = "\n".join(r["route[REGISTER_RAND]"])
+    assert "www_challenge" not in rr and "$sht(num=>$var(randgeraet)) != $tU" in rr
+    assert '$avp(RECEIVED) = "sip:" + $var(qadr);' in rr and 'save("location")' in rr and "ts_append(" in rr
+    app = r["route[FROM_APP]"]
+    assert app[0] == "if ($var(randapp) == 1) {"
+    assert "$sht(num=>$var(randgeraet)) != $fU" in "\n".join(app)
+    assert "$var(geraet) = $var(randgeraet);" in app
+    # Zweig an eine App über den Rand: RTP/AVP, SRTP macht der Rand
+    ba = "\n".join(r["branch_route[TO_APP]"])
+    assert "$var(tph) == $sht(standort=>rand)" in ba
+    # Folgeanfragen vom Rand: Route nur mit eigenen Einträgen
+    assert r["route[WITHINDLG]"][1:4] == ["if ($var(rand) == 1) {", "route(RAND_ROUTE);", "}"]
+    rr2 = "\n".join(r["route[RAND_ROUTE]"])
+    assert 'sl_send_reply("403", "Route nicht erlaubt");' in rr2 and '$var(i) == 0 && $var(rh) != "${WG_IP}"' in rr2
+    if "WITH_EXT" in gesetzt:
+        # Adressen von draußen über den Rand wie von draußen (FROM_OUTSIDE), nach draußen über den Rand
+        assert '$var(randart) == "adresse"' in "\n".join(r["route[EXT_CHECK]"])
+        out = r["route[TO_EXT_OUT]"]
+        outt = "\n".join(out)
+        assert 'append_hf("X-CME-Ziel-Uri: $var(zu)\\r\\n");' in out
+        assert '$du = "sip:" + $sht(standort=>rand) + ":5060;transport=tcp";' in out
+        assert "force_send_socket(tcp:${WG_IP}:5060);" in out
+        for h in ("X-CME-Leitung", "X-CME-Ziel-Uri"):
+            assert out.index(f'remove_hf("{h}");') < out.index('append_hf("X-CME-Ziel-Uri: $var(zu)\\r\\n");'), h
+        assert out.index("route(DOMAIN_PRUEFEN);") < out.index('append_hf("X-CME-Ziel-Uri: $var(zu)\\r\\n");')
+        assert "direction=tunnel" in "\n".join(r["route[FROM_EXT]"])
+    else:
+        assert "X-CME-Ziel-Uri: $var(zu)" not in text
+
 print("ok")
