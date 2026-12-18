@@ -543,6 +543,13 @@ for inhalt, erwartet in (("2 10.99.0.2\nR 2\nR 3\n3 10.99.0.3\n", ["rand:0:0:10.
     tab = (TMP / "db-r/standort_wg").read_text().splitlines()[1:]
     assert [z for z in tab if z.startswith(("rand:", "rid:"))] == erwartet, tab
 
+# ohne Rand: ZU_STANDORT wie bisher (nur FROM_APP), keine failure_route ZU_RAND
+for gesetzt in ({"WITH_ASTERISK", "WITH_STANDORTE"}, {"WITH_ASTERISK", "WITH_STANDORTE", "WITH_EXT"}, {"WITH_ASTERISK"}):
+    zeilen = auswerten(NEU, gesetzt)
+    r = routen(zeilen)
+    assert "failure_route[ZU_RAND]" not in r and "t_set_fr(125000, 5000);" not in r["route[ZU_LEITUNG]"]
+    if "route[ZU_STANDORT]" in r:
+        assert 't_on_failure("ZU_RAND");' not in r["route[ZU_STANDORT]"] and 't_on_failure("FROM_APP");' in r["route[ZU_STANDORT]"]
 for gesetzt in ({"WITH_ASTERISK", "WITH_STANDORTE", "WITH_RAND"}, {"WITH_ASTERISK", "WITH_STANDORTE", "WITH_RAND", "WITH_EXT"}):
     zeilen = auswerten(NEU, gesetzt)
     text, r = "\n".join(zeilen), routen(zeilen)
@@ -597,6 +604,17 @@ for gesetzt in ({"WITH_ASTERISK", "WITH_STANDORTE", "WITH_RAND"}, {"WITH_ASTERIS
     assert app[0] == "if ($var(randapp) == 1) {"
     assert "$sht(num=>$var(randgeraet)) != $fU" in "\n".join(app)
     assert "$var(geraet) = $var(randgeraet);" in app
+    # Leitung am Rand: Klingeldauer von Asterisk, eigene 503 nur ohne jede Antwort des Rands; andere Standorte wie bisher
+    zs = r["route[ZU_STANDORT]"]
+    i_r = zs.index('if (is_method("INVITE") && $sht(standort=>rid) != $null && $var(st) == $sht(standort=>rid)) {')
+    assert zs[i_r + 1:i_r + 3] == ["t_set_fr(125000, 5000);", 't_on_failure("ZU_RAND");'] and zs[i_r + 4] == 't_on_failure("FROM_APP");'
+    assert zs.index("route(RELAY);") > i_r + 4
+    fr = r["failure_route[ZU_RAND]"]
+    assert fr[:2] == ["rtpengine_delete();", "if (t_is_canceled()) exit;"] and "if (!t_branch_replied()) {" in fr
+    assert 't_reply("503", "Rand nicht erreichbar");' in fr and not any("route(F2B)" in z for z in fr)
+    zl = r["route[ZU_LEITUNG]"]
+    i_l = zl.index('if ($sht(standort=>$var(lk)) == $sht(standort=>rid)) {')
+    assert zl[i_l + 1] == "t_set_fr(125000, 5000);" and i_l < len(zl) - 1 - zl[::-1].index("route(RELAY);")
     # Zweig an eine App über den Rand: RTP/AVP, SRTP macht der Rand
     ba = "\n".join(r["branch_route[TO_APP]"])
     assert "$var(tph) == $sht(standort=>rand)" in ba

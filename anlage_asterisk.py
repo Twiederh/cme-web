@@ -618,10 +618,18 @@ class AsteriskAnlage:
             return
         if not isinstance(j, dict):
             return
-        self.ersatz.laden(j)
-        t = j.get("tunnel_weg")
-        self._tunnel_weg = float(t) if isinstance(t, (int, float)) and not isinstance(t, bool) else None
-        self._direkt = frozenset(l for l in j.get("direkt") or [] if isinstance(l, int) and not isinstance(l, bool))
+        try:            # gültiges JSON mit falschen Typen darf den Start nicht verhindern
+            self.ersatz.laden(j)
+        except Exception as e:  # noqa: BLE001
+            print(f"Anlage: Ersatz Zentrale: Stand unbrauchbar ({type(e).__name__})", flush=True)
+            self.ersatz.laden({})
+        try:
+            t = j.get("tunnel_weg")
+            self._tunnel_weg = float(t) if isinstance(t, (int, float)) and not isinstance(t, bool) else None
+            self._direkt = frozenset(l for l in j.get("direkt") or [] if isinstance(l, int) and not isinstance(l, bool))
+        except Exception as e:  # noqa: BLE001
+            print(f"Anlage: Ersatz Zentrale: Stand unbrauchbar ({type(e).__name__})", flush=True)
+            self._tunnel_weg, self._direkt = None, frozenset()
         self._ersatz_gespeichert = self._ersatz_stand()
         if self.ersatz.angemeldet() or self._direkt:
             print(f"Anlage: Ersatz Zentrale vom letzten Lauf übernommen (Leitungen "

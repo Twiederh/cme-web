@@ -1232,6 +1232,16 @@ route[ZU_LEITUNG] {
 	} else {
 		xlog("L_INFO", "$rm an Leitung $var(ln) ($rd) über $pr\n");
 	}
+#!ifdef WITH_RAND
+	# Leitung am Rand direkt (Ersatz Zentrale, Ausweichen bei Mehrfachanmeldung): Klingeldauer bestimmt Asterisk wie
+	# über den Rand, sonst endete der Anruf nach 30 s (fr_inv_timer). Leitungen der Zentrale bleiben wie bisher.
+	if (is_method("INVITE") && $sht(standort=>rid) != $null) {
+		$var(lk) = "ln=" + $var(ln);
+		if ($sht(standort=>$var(lk)) == $sht(standort=>rid)) {
+			t_set_fr(125000, 5000);
+		}
+	}
+#!endif
 	route(RELAY);
 }
 
@@ -1624,7 +1634,19 @@ route[ZU_STANDORT] {
 	}
 	xlog("L_INFO", "$rm an Leitung $var(ln) am Standort $var(st) ($ru) über $du\n");
 	t_on_reply("MANAGE");
+#!ifdef WITH_RAND
+	if (is_method("INVITE") && $sht(standort=>rid) != $null && $var(st) == $sht(standort=>rid)) {
+		# Leitung am Rand-Proxy: Klingeldauer bestimmt Asterisk (wie FROM_APP), sonst endete jeder Anruf nach 30 s
+		# (fr_inv_timer); antwortet der Rand gar nicht (Tunnel tot), eine eigene 503, an der Asterisk erkennt, dass
+		# eine Leitung mit Mehrfachanmeldung direkt hinaus kann (L_DIREKT in [raus]/[notruf])
+		t_set_fr(125000, 5000);
+		t_on_failure("ZU_RAND");
+	} else {
+		t_on_failure("FROM_APP");
+	}
+#!else
 	t_on_failure("FROM_APP");
+#!endif
 	route(RELAY);
 }
 
@@ -2334,6 +2356,20 @@ failure_route[FROM_APP] {
 		rtpengine_delete();
 	}
 }
+
+#!ifdef WITH_RAND
+# Asterisk -> Leitung am Rand (ZU_STANDORT): wie FROM_APP; kam vom Rand gar keine Antwort (nicht einmal 100 Trying:
+# Tunnel tot oder Rand weg), antwortet Kamailio selbst 503 „Rand nicht erreichbar“ (Asterisk: CONGESTION). Antwortet der
+# Rand (auch mit 408 vom Anbieter oder nach dem Klingeln), bleibt dessen Antwort, Asterisk wählt dann nicht noch einmal.
+failure_route[ZU_RAND] {
+	rtpengine_delete();
+	if (t_is_canceled()) exit;
+	if (!t_branch_replied()) {
+		xlog("L_WARN", "$rm an eine Leitung am Rand: Rand antwortet nicht\n");
+		t_reply("503", "Rand nicht erreichbar");
+	}
+}
+#!endif
 
 #!ifdef WITH_EXT
 # Anfragen über die Sockets für draußen: $var(extsock) = 1, $var(pubsrc) = 1 bei Absendern aus dem Internet.

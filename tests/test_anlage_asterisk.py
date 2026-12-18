@@ -521,6 +521,14 @@ check(c.delete("/api/anlage/rufnummer/+4961879999").status_code == 200 and c.del
       and c.delete(f"/api/anlage/standort/{rid}").status_code == 200, "Rand wieder weg")
 sd.write_text("{kaputt")
 check(E.AsteriskAnlage(Path(d + "/cfg")).ersatz.angemeldet() == frozenset(), "kaputter Stand: wie ohne Datei")
+for falsch in ({"aktiv": 5}, {"freigabe": [1]}, {"aktiv": [4], "direkt": 3}, {"freigabe": {"4": "x"}, "stabil_seit": "y"}, [1]):
+    sd.write_text(json.dumps(falsch))
+    try:
+        x = E.AsteriskAnlage(Path(d + "/cfg"))
+        gut = x.ersatz.angemeldet() in (frozenset(), frozenset({4})) and x._direkt == frozenset()
+    except Exception as e:  # noqa: BLE001
+        gut = f"{type(e).__name__}: {e}"
+    check(gut is True, f"falsche Typen {falsch}: Start geht ({gut})")
 sd.unlink()
 
 # --- Ansagemenüs ---
