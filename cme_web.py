@@ -1041,7 +1041,8 @@ def create_app(router, web_user: str = "", web_pass: str = "") -> Flask:
     import standort_status
     import trunk_web
     if demo:
-        trunk_web.register(app, Path(tempfile.gettempdir()) / "cme-web-demo-trunk" / "cfg",
+        # Konfiguration wie voicemail.register im Demo-Betrieb: Tab Einrichtung sieht die Leitungen
+        trunk_web.register(app, Path(tempfile.gettempdir()) / "cme-web-demo-vm" / "config",
                            Path(tempfile.gettempdir()) / "cme-web-demo-trunk" / "push", standort_status.rpc_url(),
                            hintergrund=False)
     else:

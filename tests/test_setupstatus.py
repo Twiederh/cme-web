@@ -255,6 +255,65 @@ if not ohne_flask:
     check(x["state"] == "warn" and x["detail"] ==
           "Von 203.0.113.7 aus nicht erreichbar: TCP 443, 5060. Portweiterleitung im Router prüfen.", f"Ports zu ({x})")
 
+# Leitungen vor der CME (Tab Leitungen): Trunk cme-web <-> CME über Kamailio :5065
+TK = FULL.replace("dial-peer voice 1 voip\n session target dns:sipconnect.sipgate.de\n",
+                  "voice translation-rule 1\n /^0/ //\nvoice translation-rule 6\n /^/ /0/\n"
+                  "voice translation-profile stripzero\n translate called 1\n translate calling 6\n"
+                  "dial-peer voice 1 voip\n corlist outgoing intern\n destination-pattern 0T\n preference 1\n"
+                  " max-conn 4\n session target dns:sipconnect.sipgate.de\n translation-profile outgoing stripzero\n"
+                  " voice-class sip asserted-id ppi\n voice-class sip options-keepalive\n voice-class codec 2\n")
+r = by(S.evaluate(ENV, TK))
+check(r["cme-trunk"]["state"] == "off" and not r["cme-trunk"].get("fix") and r["cme-trunk"]["tab"] == "trunk",
+      "cme-trunk aus ohne aktive Leitung")
+check(r["cme-trunk"]["title"] == "Trunk zu cme-web (Leitungen, Kamailio :5065)", "Titel")
+r = by(S.evaluate(ENV, TK, trunk_aktiv=True))
+check(r["cme-trunk"]["state"] == "bad" and r["cme-trunk"].get("fix"), f"fehlt -> Einrichten ({r['cme-trunk']})")
+tl = S.fix_lines("cme-trunk", TK, ENV)
+print("  " + "\n  ".join(tl))
+check("voice class uri CMEWEB-TRUNK sip" in tl and r" pattern 10\.0\.0\.5:5065" in tl, "URI-Klasse auf Kamailio :5065")
+i_ein = tl.index("dial-peer voice 5065 voip")
+ein = tl[i_ein:]
+check(" incoming uri via CMEWEB-TRUNK" in ein and " voice-class codec 3" in ein and " dtmf-relay rtp-nte" in ein
+      and " description cme-web Leitungen eingehend" in ein, "eingehender Dial-Peer")
+i_aus = tl.index("dial-peer voice 5069 voip") if "dial-peer voice 5069 voip" in tl else \
+    next(i for i, l in enumerate(tl) if l.startswith("dial-peer voice") and i > i_ein)
+aus = tl[i_aus:]
+for z in (" description cme-web Leitungen abgehend", " corlist outgoing intern", " destination-pattern 0T",
+          " max-conn 4", " media-class 8999", " voice-class sip asserted-id ppi", " voice-class sip options-keepalive",
+          " preference 2", " session protocol sipv2", " session target ipv4:10.0.0.5:5065", " session transport udp",
+          " voice-class codec 3", " translation-profile outgoing CMEWEB-TRUNK"):
+    check(z in aus, f"abgehend: {z.strip()}")
+check(not any("stripzero" in z for z in tl) and not any("translate calling" in z for z in tl),
+      "stripzero und calling-Übersetzung kommen nicht mit")
+check("voice translation-profile CMEWEB-TRUNK" in tl and " translate called 1" in tl, "nur translate called 1")
+check(not any("dns:" in z or "tenant" in z for z in aus), "kein Ziel und kein Tenant des Anbieters")
+# eingerichtet -> OK, Einrichten abgelehnt
+fertig = TK + "\n".join(tl) + "\n"
+r = by(S.evaluate(ENV, fertig, trunk_aktiv=True))
+check(r["cme-trunk"]["state"] == "ok", f"eingerichtet -> ok ({r['cme-trunk']['detail']})")
+try:
+    S.fix_lines("cme-trunk", fertig, ENV)
+    check(False, "doppelt einrichten abgelehnt")
+except ValueError as e:
+    check("schon" in str(e), f"doppelt einrichten abgelehnt: {e}")
+# ohne Dial-Peer zum Anbieter: feste Werte, Hinweis auf Ziel-Nummern
+ohne = EMPTY.replace(" session target dns:x\n", " session target ipv4:10.0.0.5:5060\n")
+tl = S.fix_lines("cme-trunk", ohne, {**ENV, "TRUNK_PORT": "5075"})
+aus = tl[next(i for i, l in enumerate(tl) if "abgehend" in l) - 1:]
+check(" preference 2" in aus and " media-class 8999" in aus and " voice-class sip asserted-id ppi" in aus
+      and not any(z.startswith(" destination-pattern") for z in aus) and " session target ipv4:10.0.0.5:5075" in aus,
+      "ohne Anbieter-Dial-Peer: feste Werte, Port aus TRUNK_PORT")
+check(tl[:4] == S.CODEC_LINES, "Codec-Klasse 3 wird mit angelegt")
+r = by(S.evaluate(ENV, ohne, trunk_aktiv=True))
+check("Ziel-Nummern von Hand" in r["cme-trunk"]["detail"], "Hinweis Ziel-Nummern von Hand")
+# Teile da: nur das Fehlende
+halb = TK + "voice class uri CMEWEB-TRUNK sip\n pattern 10\\.0\\.0\\.5:5065\ndial-peer voice 5065 voip\n incoming uri via CMEWEB-TRUNK\n"
+r = by(S.evaluate(ENV, halb, trunk_aktiv=True))
+check(r["cme-trunk"]["state"] == "warn" and r["cme-trunk"].get("fix"), "nur eingehend -> warn mit Einrichten")
+tl = S.fix_lines("cme-trunk", halb, ENV)
+check(not any(z.startswith("voice class uri") for z in tl) and " incoming uri via CMEWEB-TRUNK" not in tl
+      and " session target ipv4:10.0.0.5:5065" in tl, "nur der abgehende Dial-Peer")
+
 # Web-Teil (nur mit Flask, z. B. im Container cme-web)
 try:
     import flask  # noqa: F401
@@ -264,7 +323,8 @@ except ImportError:
 if flask:
     import tempfile
     d = tempfile.mkdtemp()
-    os.environ.update(VM_CONFIG_DIR=d + "/cfg", PHONEAPP_DATA_DIR=d + "/push", VM_REC_DIR=d + "/rec", **ENV)
+    os.environ.update(VM_CONFIG_DIR=d + "/cfg", PHONEAPP_DATA_DIR=d + "/push", VM_REC_DIR=d + "/rec",
+                      SIP_PUBLIC_IP="203.0.113.5", **ENV)
     import cme_web
     c = cme_web.create_app(cme_web.DemoRouter()).test_client()
     j = c.get("/api/setup").get_json()
@@ -275,4 +335,13 @@ if flask:
     j = c.post("/api/setup/fix/cme-trusted", json={}).get_json()
     check(j["ok"] and j["config"][-1] == f"  ipv4 {HOST}", "Vorschau ohne Übernehmen")
     check(c.post("/api/setup/fix/gibtsnicht", json={}).status_code == 400, "unbekannter Schritt -> 400")
+    rows = {x["id"]: x for x in c.get("/api/setup").get_json()["rows"]}
+    check(rows["cme-trunk"]["state"] == "off", "Web: cme-trunk aus ohne Leitung")
+    l = {"name": "Giganetz", "aktiv": True, "server": "192.0.2.10", "port": 5060, "transport": "udp",
+         "benutzer": "konto", "kennwort": "x", "anmelden": True, "format": "plus", "vorwahl": "6187",
+         "gerufen": "ruri", "absender": ["from"], "nummern": ["+4961879990"]}
+    a = c.put("/api/trunk", json={"leitungen": [l], "standard": None, "ablehnen": False})
+    check(a.status_code == 200, f"Web: Leitung gespeichert ({a.status_code} {a.get_json()})")
+    rows = {x["id"]: x for x in c.get("/api/setup").get_json()["rows"]}
+    check(rows["cme-trunk"]["state"] != "off", f"Web: aktive Leitung -> cme-trunk geprüft ({rows['cme-trunk']['state']})")
 print("alles ok")
