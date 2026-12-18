@@ -575,12 +575,19 @@ check(nd.index("#!ifdef WITH_TEST_DRAUSSEN") < nd.index('is_in_subnet("$nh(d)", 
 # Tunnel stirbt im Gespräch einer Leitung: Rand fragt die Seite der Zentrale im Dialog ab (dialog keepalive)
 check('loadmodule "dialog.so"' in cfg_r and 'modparam("dialog", "ka_interval", 30)' in cfg_r
       and 'modparam("dialog", "ka_failed_limit", 2)' in cfg_r, "rand.cfg: dialog mit Keepalive")
+# ohne send_bye läuft der Dialog nach den Fehlschlägen nur ab, der Anbieter bekommt kein BYE
+check('modparam("dialog", "send_bye", 1)' in cfg_r, "rand.cfg: BYE nach Ablauf des Dialogs")
 for teil, art in (("($si) an die Zentrale", "ka-dst"), ("der Zentrale über Leitung", "ka-src")):
     route = cfg_r[:cfg_r.index(teil)]
     route = route[route.rindex("\nroute["):]
     check(route.index("dlg_manage();") < route.index(f'dlg_set_property("{art}");') < route.index("record_route();"),
           f"rand.cfg: {art} vor record_route ({teil.strip()})")
 check(cfg_r.count("dlg_manage();") == 2, "rand.cfg: Dialoge nur für Leitungen über die Zentrale")
+
+# Ersatz Zentrale: abgemeldete Leitung nicht in jedem Takt erneut abmelden (uac_reg_status -3 = ausgeschaltet)
+i = cfg_r.index('uac_reg_status("$var(lk)");')
+check('if ($rc != -3 && $rc != -1) {' in cfg_r[i:i + 120] and "$rc != -2" not in cfg_r,
+      "rand.cfg: Abmelden nur, wenn die Anmeldung wieder eingeschaltet ist")
 
 if fehler:
     sys.exit(f"{fehler} Prüfung(en) gescheitert")

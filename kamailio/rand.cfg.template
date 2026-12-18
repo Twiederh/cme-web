@@ -114,9 +114,13 @@ modparam("rr", "enable_full_lr", 1)
 # Seite der Zentrale alle 30 s (Mindestwert des Moduls) im Dialog (OPTIONS); bleiben zwei Fragen ohne Antwort (408/481),
 # schickt er beiden Seiten BYE (der Anbieter bekommt es, die Zentrale nicht; dort legt Asterisk ohne Ton auf, rtp_timeout
 # der Leitung). Eine verlorene Frage allein beendet kein Gespräch.
+# Nach den Fehlschlägen läuft der Dialog nur ab (dlg_ontimeout); BYE schickt das Modul erst mit send_bye (ohne: das
+# Gespräch blieb beim Anbieter stehen, RP9 bei Tunnel weg in beiden Richtungen). send_bye gilt auch für den
+# Standard-Ablauf nach 12 h (default_timeout).
 modparam("dialog", "ka_timer", 5)
 modparam("dialog", "ka_interval", 30)
 modparam("dialog", "ka_failed_limit", 2)
+modparam("dialog", "send_bye", 1)
 # Anfragen der Zentrale an eine App: Ziel aus dem received-Parameter der Path-Route
 modparam("path", "use_received", 1)
 modparam("auth", "nonce_expire", 600)
@@ -1891,9 +1895,10 @@ route[NB_TAKT] {
 					uac_reg_disable("l_uuid", "$var(lk)");
 					xlog("L_WARN", "Notbetrieb: Leitung $var(lid) abgemeldet (Ersatz Zentrale)\n");
 				} else {
-					# uac.reg_reload (neue Daten) schaltet die Anmeldung wieder ein
+					# uac.reg_reload (neue Daten) schaltet die Anmeldung wieder ein. uac_reg_status: -3 = ausgeschaltet
+					# (dann nichts tun; mit „!= -2“ ging alle 5 s ein REGISTER mit Expires 0 an den Anbieter), -1 = unbekannt
 					uac_reg_status("$var(lk)");
-					if ($rc != -2) {
+					if ($rc != -3 && $rc != -1) {
 						$var(j) = '{"jsonrpc":"2.0","method":"uac.reg_unregister","params":["l_uuid","' + $var(lk) + '"],"id":1}';
 						jsonrpc_exec("$var(j)");
 						uac_reg_disable("l_uuid", "$var(lk)");
