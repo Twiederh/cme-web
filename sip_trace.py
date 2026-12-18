@@ -7,11 +7,16 @@ erscheinen nie im Protokoll. Entwurf: docs/superpowers/specs/2026-12-18-sip-trac
 Start der Tests: tests/run.sh test_sip_trace
 """
 import ipaddress
+import json
+import os
 import re
 import socket
 import struct
+import threading
+import time
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from praesenz import normal
 
@@ -285,3 +290,274 @@ class Zuordnung:
             if abs(x.zeit - t) <= VERBUND_S and _nummern(x) & nummern:
                 out += self._aufnehmen(ci, ursprung)
         return out
+
+
+# ---------------- Speicher ----------------
+
+MAX_TRACES = 10
+MAX_BYTES = 20 * 1024 * 1024
+MAX_MINUTEN = 60
+RE_ID = re.compile(r"^[0-9]{8}-[0-9]{6}(-[0-9]+)?$")
+
+
+class Belegt(Exception):
+    """Es läuft schon ein Trace"""
+
+
+def _schreiben(pfad: Path, inhalt: str) -> None:
+    tmp = pfad.with_name(pfad.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(inhalt)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, pfad)
+
+
+class Speicher:
+    """Traces in <ordner>/<id>.json (Meta) und <id>.jsonl (Nachrichten), Ordner 0700, Dateien 0600"""
+
+    def __init__(self, ordner: Path):
+        self.ordner = Path(ordner)
+        self.lock = threading.RLock()
+        self._aktiv: dict | None = None
+
+    def _ordner(self) -> None:
+        self.ordner.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.ordner, 0o700)
+
+    def _pfad(self, id: str, endung: str) -> Path:
+        if not isinstance(id, str) or not RE_ID.match(id):
+            raise KeyError(id)
+        return self.ordner / f"{id}{endung}"
+
+    def _meta_schreiben(self, m: dict) -> None:
+        _schreiben(self._pfad(m["id"], ".json"), json.dumps(m, ensure_ascii=False))
+
+    def starten(self, ziel: dict, minuten: int, jetzt: float) -> dict:
+        with self.lock:
+            if self.aktiv():
+                raise Belegt()
+            self._ordner()
+            basis = time.strftime("%Y%m%d-%H%M%S", time.localtime(jetzt))
+            id, i = basis, 1
+            while self._pfad(id, ".json").exists():
+                i += 1
+                id = f"{basis}-{i}"
+            m = {"id": id, "ziel": {k: ziel.get(k, "") for k in ("art", "id", "name")}, "start": jetzt,
+                 "bis": jetzt + minuten * 60, "zustand": "laeuft", "grund": "", "anzahl": 0, "bytes": 0, "luecken": []}
+            fd = os.open(self._pfad(id, ".jsonl"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.close(fd)
+            self._meta_schreiben(m)
+            self._aktiv = m
+            alle = self.liste()
+            for alt in alle[MAX_TRACES:]:
+                self.loeschen(alt["id"])
+            return dict(m)
+
+    def aktiv(self) -> dict | None:
+        with self.lock:
+            return dict(self._aktiv) if self._aktiv else None
+
+    def anhaengen(self, eintraege: list) -> bool:
+        with self.lock:
+            m = self._aktiv
+            if not m:
+                return False
+            zeilen = "".join(json.dumps(dict(als_dict(n), b=b), ensure_ascii=False) + "\n" for n, b in eintraege)
+            daten = zeilen.encode("utf-8")
+            if m["bytes"] + len(daten) > MAX_BYTES:
+                self.beenden("groesse", time.time())
+                return False
+            if daten:
+                with open(self._pfad(m["id"], ".jsonl"), "ab") as f:
+                    f.write(daten)
+                m["bytes"] += len(daten)
+                m["anzahl"] += len(eintraege)
+                self._meta_schreiben(m)
+            return True
+
+    def luecke(self, von: float | None, bis: float | None) -> None:
+        with self.lock:
+            m = self._aktiv
+            if not m:
+                return
+            offen = m["luecken"] and m["luecken"][-1][1] is None
+            if von is not None and not offen:
+                m["luecken"].append([von, bis])
+            elif offen and bis is not None:
+                m["luecken"][-1][1] = bis
+            self._meta_schreiben(m)
+
+    def beenden(self, grund: str, jetzt: float) -> None:
+        with self.lock:
+            m = self._aktiv
+            if not m:
+                return
+            if m["luecken"] and m["luecken"][-1][1] is None:
+                m["luecken"][-1][1] = jetzt
+            m.update(zustand="beendet", grund=grund, ende=jetzt)
+            self._meta_schreiben(m)
+            self._aktiv = None
+
+    def beim_start(self, jetzt: float) -> None:
+        with self.lock:
+            for m in self.liste():
+                if m.get("zustand") == "laeuft":
+                    m.update(zustand="beendet", grund="unterbrochen", ende=jetzt)
+                    if m["luecken"] and m["luecken"][-1][1] is None:
+                        m["luecken"][-1][1] = jetzt
+                    self._meta_schreiben(m)
+
+    def liste(self) -> list[dict]:
+        with self.lock:
+            if not self.ordner.is_dir():
+                return []
+            out = []
+            for p in self.ordner.glob("*.json"):
+                if not RE_ID.match(p.stem):
+                    continue
+                try:
+                    out.append(json.loads(p.read_text(encoding="utf-8")))
+                except (OSError, ValueError):
+                    continue
+            if self._aktiv:
+                out = [self._aktiv if m["id"] == self._aktiv["id"] else m for m in out]
+            return sorted((dict(m) for m in out), key=lambda m: (m["start"], m["id"]), reverse=True)
+
+    def meta(self, id: str) -> dict:
+        with self.lock:
+            p = self._pfad(id, ".json")
+            if self._aktiv and self._aktiv["id"] == id:
+                return dict(self._aktiv)
+            try:
+                return json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raise KeyError(id) from None
+
+    def lesen(self, id: str) -> list[dict]:
+        with self.lock:
+            p = self._pfad(id, ".jsonl")
+            if not p.exists():
+                raise KeyError(id)
+            out = []
+            with open(p, encoding="utf-8") as f:
+                for z in f:
+                    try:
+                        out.append(json.loads(z))
+                    except ValueError:
+                        continue
+            return out
+
+    def loeschen(self, id: str) -> None:
+        with self.lock:
+            p, q = self._pfad(id, ".json"), self._pfad(id, ".jsonl")
+            if not p.exists() and not q.exists():
+                raise KeyError(id)
+            if self._aktiv and self._aktiv["id"] == id:
+                self.beenden("knopf", time.time())
+            for x in (p, q):
+                x.unlink(missing_ok=True)
+
+
+# ---------------- Gespräche ----------------
+
+def _benutzer(wert: str) -> str:
+    m = RE_BENUTZER.search(wert or "")
+    return m.group(1) if m else ""
+
+
+def gespraeche(eintraege: list[dict], options: bool) -> list[dict]:
+    gruppen: dict[str, list[tuple[Nachricht, str | None]]] = {}
+    for e in eintraege:
+        n = aus_dict(e)
+        gruppen.setdefault(n.call_id, []).append((n, e.get("b")))
+    out = []
+    for ci, liste in gruppen.items():
+        liste.sort(key=lambda x: x[0].zeit)
+        anfragen = [n for n, _ in liste if n.status is None]
+        erste = anfragen[0] if anfragen else liste[0][0]
+        methode = erste.methode
+        if methode == "OPTIONS" and not options:
+            continue
+        cseq = (erste.kopf("cseq") or [""])[0]
+        status = None
+        endstatus = None
+        for n, _ in liste:
+            if n.status is not None and (n.kopf("cseq") or [""])[0] == cseq:
+                if n.status >= 200:
+                    endstatus = n.status
+                status = n.status
+        out.append({"call_id": ci, "beginn": liste[0][0].zeit, "methode": methode,
+                    "von": _benutzer((erste.kopf("from") or [""])[0]), "an": _benutzer((erste.kopf("to") or [""])[0]),
+                    "status": endstatus if endstatus is not None else status, "anzahl": len(liste),
+                    "bezug": next((b for _, b in liste if b), None)})
+    haupt = sorted((g for g in out if not g["bezug"] or g["bezug"] not in gruppen), key=lambda g: g["beginn"])
+    kinder: dict[str, list[dict]] = {}
+    for g in out:
+        if g["bezug"] and g["bezug"] in gruppen:
+            kinder.setdefault(g["bezug"], []).append(g)
+    sortiert = []
+    for g in haupt:
+        sortiert.append(g)
+        sortiert += sorted(kinder.get(g["call_id"], []), key=lambda k: k["beginn"])
+    return sortiert
+
+
+def gespraech(eintraege: list[dict], call_id: str) -> list[dict]:
+    treffer = [e for e in eintraege if aus_dict(e).call_id == call_id or e.get("b") == call_id]
+    return sorted(treffer, key=lambda e: e["z"])
+
+
+# ---------------- pcap ----------------
+
+def _ip_port(adresse: str) -> tuple[bytes, int]:
+    ip, _, port = adresse.rpartition(":")
+    ip = ip.strip("[]")
+    try:
+        roh = socket.inet_aton(ip)
+    except OSError:
+        roh = b"\0\0\0\0"           # IPv6: pcap nur RAW IPv4
+    return roh, int(port or 0)
+
+
+def _pruefsumme(daten: bytes) -> int:
+    if len(daten) % 2:
+        daten += b"\0"
+    s = sum(struct.unpack(f"!{len(daten) // 2}H", daten))
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return ~s & 0xFFFF
+
+
+def pcap(eintraege: list[dict]) -> bytes:
+    out = [struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 101)]
+    folgen: dict[tuple, int] = {}
+    for i, e in enumerate(sorted(eintraege, key=lambda e: e["z"])):
+        n = aus_dict(e)
+        nutz = n.text.encode("utf-8")
+        sip_, sport = _ip_port(n.quelle)
+        dip, dport = _ip_port(n.ziel)
+        if n.transport == "tls":
+            sport = 5060 if sport == TLS_PORT else sport
+            dport = 5060 if dport == TLS_PORT else dport
+        if n.transport == "udp":
+            proto = 17
+            l4 = struct.pack("!HHHH", sport, dport, 8 + len(nutz), 0) + nutz
+        else:
+            proto = 6
+            strom = (sip_, sport, dip, dport)
+            seq = folgen.get(strom, 1)
+            folgen[strom] = (seq + len(nutz)) & 0xFFFFFFFF
+            ack = folgen.get((dip, dport, sip_, sport), 1)
+            l4 = struct.pack("!HHIIBBHHH", sport, dport, seq, ack, 5 << 4, 0x18, 65535, 0, 0) + nutz
+        laenge = 20 + len(l4)
+        if laenge > 65535:
+            l4 = l4[:65535 - 20]
+            laenge = 65535
+        kopf = struct.pack("!BBHHHBBH4s4s", 0x45, 0, laenge, i & 0xFFFF, 0x4000, 64, proto, 0, sip_, dip)
+        kopf = kopf[:10] + struct.pack("!H", _pruefsumme(kopf)) + kopf[12:]
+        paket = kopf + l4
+        sek = int(n.zeit)
+        out.append(struct.pack("<IIII", sek, int(round((n.zeit - sek) * 1e6)) % 1000000, len(paket), len(paket)))
+        out.append(paket)
+    return b"".join(out)

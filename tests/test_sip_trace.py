@@ -246,6 +246,201 @@ def test_puffer_verfaellt():
     check(r == [("neu", None)], f"alter Puffer nicht nachgetragen: {r}")
 
 
+# ---------------- Task 3: Speicher, Gespräche, pcap ----------------
+
+import stat, tempfile
+from pathlib import Path
+
+ZIEL = {"art": "geraet", "id": "laba", "name": "LABa"}
+
+
+def speicher():
+    return T.Speicher(Path(tempfile.mkdtemp()) / "sip-trace")
+
+
+def modus(p):
+    return stat.S_IMODE(os.stat(p).st_mode)
+
+
+def test_start_belegt():
+    sp = speicher()
+    m = sp.starten(ZIEL, 10, T0)
+    check(m["zustand"] == "laeuft" and m["bis"] == T0 + 600 and m["anzahl"] == 0, str(m))
+    check(sp.aktiv()["id"] == m["id"], "aktiv")
+    try:
+        sp.starten(ZIEL, 10, T0 + 1)
+        check(False, "zweiter Start müsste scheitern")
+    except T.Belegt:
+        check(True, "zweiter Start: Belegt")
+    sp.beenden("knopf", T0 + 5)
+    check(sp.aktiv() is None and sp.meta(m["id"])["grund"] == "knopf", "beendet")
+
+
+def test_rechte():
+    sp = speicher()
+    m = sp.starten(ZIEL, 10, T0)
+    sp.anhaengen([(nachricht("1.1.1.1:5060", "2.2.2.2:5060", req("INVITE", "sip:x@y", "r1")), None)])
+    check(modus(sp.ordner) == 0o700, oct(modus(sp.ordner)))
+    for f in sp.ordner.iterdir():
+        check(modus(f) == 0o600, f"{f.name} {oct(modus(f))}")
+
+
+def test_max_traces():
+    sp = speicher()
+    ids = []
+    for i in range(T.MAX_TRACES + 1):
+        ids.append(sp.starten(ZIEL, 10, T0 + i * 100)["id"])
+        sp.beenden("knopf", T0 + i * 100 + 1)
+    liste = [m["id"] for m in sp.liste()]
+    check(len(liste) == T.MAX_TRACES, f"{len(liste)} Traces")
+    check(ids[0] not in liste and liste[0] == ids[-1], f"ältester weg, neuester zuerst: {liste[:2]}")
+
+
+def test_id_kollision():
+    sp = speicher()
+    a = sp.starten(ZIEL, 10, T0)["id"]
+    sp.beenden("knopf", T0)
+    b = sp.starten(ZIEL, 10, T0)["id"]
+    check(b == a + "-2", f"{a} {b}")
+
+
+def test_groesse():
+    sp = speicher()
+    alt = T.MAX_BYTES
+    T.MAX_BYTES = 1500
+    try:
+        m = sp.starten(ZIEL, 10, T0)
+        e = [(nachricht("1.1.1.1:5060", "2.2.2.2:5060", req("INVITE", "sip:x@y", "g1"), T0 + 1), None)]
+        check(sp.anhaengen(e), "erste passt")
+        ok = True
+        for _ in range(10):
+            ok = sp.anhaengen(e)
+            if not ok:
+                break
+        check(not ok, "Grenze erreicht")
+        mm = sp.meta(m["id"])
+        check(mm["zustand"] == "beendet" and mm["grund"] == "groesse", str(mm))
+        check(sp.aktiv() is None, "nicht mehr aktiv")
+        check(not sp.anhaengen(e), "danach nichts mehr")
+    finally:
+        T.MAX_BYTES = alt
+
+
+def test_beim_start():
+    sp = speicher()
+    m = sp.starten(ZIEL, 10, T0)
+    sp2 = T.Speicher(sp.ordner)
+    sp2.beim_start(T0 + 50)
+    mm = sp2.meta(m["id"])
+    check(mm["zustand"] == "beendet" and mm["grund"] == "unterbrochen", str(mm))
+
+
+def test_luecke():
+    sp = speicher()
+    m = sp.starten(ZIEL, 10, T0)
+    sp.luecke(T0 + 10, None)
+    sp.luecke(None, T0 + 20)
+    check(sp.meta(m["id"])["luecken"] == [[T0 + 10, T0 + 20]], str(sp.meta(m["id"])["luecken"]))
+
+
+def test_id_pruefung():
+    sp = speicher()
+    for bad in ("../x", "", "20261218-120000/../../a", "abc"):
+        for f in (sp.meta, sp.lesen, sp.loeschen):
+            try:
+                f(bad)
+                check(False, f"{f.__name__}({bad!r}) müsste scheitern")
+            except KeyError:
+                pass
+    check(True, "ungültige IDs abgelehnt")
+
+
+def test_loeschen():
+    sp = speicher()
+    m = sp.starten(ZIEL, 10, T0)
+    sp.loeschen(m["id"])
+    check(sp.aktiv() is None and sp.liste() == [], "laufender gelöscht")
+    check(list(sp.ordner.iterdir()) == [], "keine Dateien")
+
+
+def test_lesen():
+    sp = speicher()
+    m = sp.starten(ZIEL, 10, T0)
+    n = nachricht("1.1.1.1:5060", "2.2.2.2:5060", req("INVITE", "sip:x@y", "l1"), T0 + 1)
+    sp.anhaengen([(n, None), (n, "bez")])
+    e = sp.lesen(m["id"])
+    check(len(e) == 2 and e[1]["b"] == "bez" and T.aus_dict(e[0]) == n, str(e))
+    check(sp.meta(m["id"])["anzahl"] == 2, "anzahl")
+
+
+def eintraege(*liste):
+    return [dict(T.als_dict(n), b=b) for n, b in liste]
+
+
+def test_gespraeche_options():
+    a, b = "1.1.1.1:5060", "2.2.2.2:5060"
+    e = eintraege(
+        (nachricht(a, b, req("REGISTER", "sip:anlage", "reg"), T0), None),
+        (nachricht(b, a, resp(200, "reg", "REGISTER"), T0 + 0.1), None),
+        (nachricht(a, b, req("OPTIONS", "sip:anlage", "opt"), T0 + 1), None),
+        (nachricht(b, a, resp(200, "opt", "OPTIONS"), T0 + 1.1), None),
+        (nachricht(a, b, req("INVITE", "sip:22@anlage", "inv"), T0 + 2), None),
+        (nachricht(b, a, resp(100, "inv"), T0 + 2.1), None),
+        (nachricht(b, a, resp(180, "inv"), T0 + 2.2), None),
+        (nachricht(b, a, resp(200, "inv"), T0 + 3), None),
+        (nachricht(a, b, req("ACK", "sip:22@anlage", "inv"), T0 + 3.1), None),
+        (nachricht(a, b, req("BYE", "sip:22@anlage", "inv"), T0 + 9), None),
+        (nachricht(b, a, resp(481, "inv", "BYE"), T0 + 9.1), None),
+        (nachricht(a, b, req("REGISTER", "sip:anlage", "reg2"), T0 + 2.5), None),
+        (nachricht(a, b, req("INVITE", "sip:+49@amt", "ast"), T0 + 2.4), "inv"),
+    )
+    ohne = T.gespraeche(e, False)
+    mit = T.gespraeche(e, True)
+    check(len(mit) == len(ohne) + 1, f"OPTIONS ausgeblendet: {len(ohne)} {len(mit)}")
+    check("opt" not in [g["call_id"] for g in ohne], "opt fehlt")
+    inv = next(g for g in ohne if g["call_id"] == "inv")
+    check(inv["status"] == 200 and inv["methode"] == "INVITE" and inv["anzahl"] == 7, str(inv))
+    check(inv["von"] == "21" and inv["an"] == "22", str(inv))
+    ids = [g["call_id"] for g in ohne]
+    check(ids == ["reg", "inv", "ast", "reg2"], f"Reihenfolge {ids}")
+    check(next(g for g in ohne if g["call_id"] == "ast")["bezug"] == "inv", "bezug")
+    g = T.gespraech(e, "inv")
+    check([x["x"].split(" ")[0] for x in g][:2] == ["INVITE", "SIP/2.0"], "nach Zeit")
+    check(len(g) == 8 and any(x["b"] == "inv" for x in g), f"mit verbundenem Abschnitt: {len(g)}")
+
+
+def test_pcap():
+    e = eintraege(
+        (nachricht("1.1.1.1:5062", "2.2.2.2:5062", req("INVITE", "sip:x@y", "p1"), T0), None),
+        (nachricht("3.3.3.3:40000", "2.2.2.2:5061", req("REGISTER", "sip:y", "p2"), T0 + 1, "tls"), None),
+        (nachricht("3.3.3.3:40000", "2.2.2.2:5061", req("REGISTER", "sip:y", "p3"), T0 + 2, "tls"), None),
+    )
+    d = T.pcap(e)
+    magic, _, _, _, _, _, link = struct.unpack("<IHHiIII", d[:24])
+    check(magic == 0xa1b2c3d4 and link == 101, f"{magic:x} {link}")
+    i, saetze = 24, []
+    while i < len(d):
+        sek, us, incl, orig = struct.unpack("<IIII", d[i:i + 16])
+        saetze.append(d[i + 16:i + 16 + incl])
+        i += 16 + incl
+    check(len(saetze) == 3, f"{len(saetze)} Datensätze")
+    ip = saetze[0]
+    check(ip[9] == 17 and socket.inet_ntoa(ip[12:16]) == "1.1.1.1", "UDP, Quelle")
+    ulen = struct.unpack("!H", ip[24:26])[0]
+    check(ulen == 8 + len(e[0]["x"].encode()), f"UDP-Länge {ulen}")
+    tcp = saetze[1]
+    check(tcp[9] == 6, "TCP")
+    dport = struct.unpack("!H", tcp[22:24])[0]
+    check(dport == 5060, f"TLS-Port umgeschrieben: {dport}")
+    seq1 = struct.unpack("!I", saetze[1][24:28])[0]
+    seq2 = struct.unpack("!I", saetze[2][24:28])[0]
+    check(seq2 == seq1 + len(e[1]["x"].encode()), "Folgenummern fortlaufend")
+    check(saetze[2][20 + 13] == 0x18, "PSH|ACK")
+
+
+T0 = 1_800_000_000.0
+
+
 if __name__ == "__main__":
     for name, f in list(globals().items()):
         if name.startswith("test_") and callable(f):
