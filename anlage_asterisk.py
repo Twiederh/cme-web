@@ -249,7 +249,10 @@ class AsteriskAnlage:
             rufnummern=alle("SELECT * FROM rufnummer ORDER BY e164"),
             leitungen=leitungen,
             postfaecher=alle("SELECT * FROM postfach ORDER BY nummer"),
-            faxe=alle("SELECT * FROM fax ORDER BY nummer"))
+            faxe=alle("SELECT * FROM fax ORDER BY nummer"),
+            ki=(ki := self.db.get("ki-empfang", {})).get("an") is True,
+            ki_rueckfall=next((str(p.get("anschluss")) for p in ki.get("personen") or []
+                               if isinstance(p, dict) and p.get("name") == ki.get("rueckfall_person")), ""))
         namen = waehlplan.namen(d)
         raeume = [{**json.loads(z["inhalt"]), "id": z["id"], "name": z["name"], "number": z["nummer"]}
                   for z in alle("SELECT * FROM konferenz ORDER BY id")]
@@ -588,9 +591,14 @@ class AsteriskAnlage:
             raise AnlageError(f"Die Rufnummer {key} gibt es schon.")
         l = self._vorhanden(d.leitungen, "id", self._id(b.get("leitung")), "Die Leitung")
         ziel = str(b.get("ziel") or "")
-        self._vorhanden(d.anschluesse + d.gruppen + list(d.faxe)
-                        + [{"nummer": m["number"]} for m in d.menues + list(d.konferenzen) + list(d.jitsi)],
-                        "nummer", ziel, "Das Ziel")
+        ki, person = waehlplan.ki_ziel(ziel)
+        if ki:                      # KI-Empfang, ki:<anschluss> mit Vorauswahl der Person (kein Platz im Nummernraum)
+            if person or ziel != "ki":
+                self._vorhanden(d.anschluesse, "nummer", person, "Das Ziel")
+        else:
+            self._vorhanden(d.anschluesse + d.gruppen + list(d.faxe)
+                            + [{"nummer": m["number"]} for m in d.menues + list(d.konferenzen) + list(d.jitsi)],
+                            "nummer", ziel, "Das Ziel")
         if l["gerufen"] == "fest" and any(r["leitung"] == l["id"] and r["e164"] != key for r in d.rufnummern):
             raise AnlageError(f"Die Leitung {l['name']} meldet die gerufene Nummer nicht, sie kann nur eine Rufnummer haben.")
         c.execute("INSERT INTO rufnummer (e164, leitung, ziel) VALUES (?, ?, ?) ON CONFLICT (e164) DO UPDATE "
@@ -912,8 +920,12 @@ class AsteriskAnlage:
                 self._vorhanden(liste, "nummer", key, was)
                 stoert = [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == key] + self.menue_nutzer(d, key)
                 if art == "anschluss":
+                    ki = self.db.get("ki-empfang", {})
                     stoert = ([f"Gerät {g['name']}" for g in self.geraete(key)]
-                              + [f"Gruppe {g['nummer']}" for g in d.gruppen if key in g["mitglieder"]] + stoert)
+                              + [f"Gruppe {g['nummer']}" for g in d.gruppen if key in g["mitglieder"]] + stoert
+                              + [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == f"ki:{key}"]
+                              + [f"KI-Empfang ({p.get('name')})" for p in ki.get("personen") or []
+                                 if isinstance(p, dict) and p.get("anschluss") == key])
                 sql, wert = f"DELETE FROM {art} WHERE nummer = ?", key
             if stoert:
                 raise AnlageError("Wird noch benutzt: " + ", ".join(stoert) + ".")
@@ -1147,6 +1159,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     abgleichen = modul.register(app, an, dienste.Client(agent_url, os.environ.get("AGENT_TOKEN", "")) if agent_url else None)
     import fax_anlage                    # Faxnummern: Ablage und Versand (Benutzerseite wie mit CME)
     fax_anlage.register(app, an, demo)
+    import ki_einstellung                # KI-Empfang: Einstellung, Home Assistant, /api/ki
+    ki_einstellung.register(app, an)
     import jitsi                         # Jitsi-Räume: Nummern im Nummernraum, Warteraum liest JITSI_RAUM, keine Dial-Peers
     jitsi.register(app, router, nicht, demo, cfgdir, ami=an.ami, anlage=JitsiAnlage(an))
     import setupstatus
@@ -1208,7 +1222,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                        postfaecher=an.postfaecher(d), konferenzen=an.konferenzen_aussen(d), menues=[menue_aussen(m, unbekannt.get(m["id"], [])) for m in d.menues],
                        sprache={**an.sprache.info(), "erkennung": erkennung}, mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),
                        anschluesse=[{**a, "geraete": an.geraete(a["nummer"])} for a in d.anschluesse], faxe=d.faxe,
-                       jitsi=[{k: j[k] for k in ("number", "room", "name")} for j in d.jitsi])
+                       jitsi=[{k: j[k] for k in ("number", "room", "name")} for j in d.jitsi],
+                       ki_personen=[{"name": p.get("name"), "anschluss": p.get("anschluss")}       # Zielauswahl „KI-Empfang (<Person>)“
+                                    for p in an.db.get("ki-empfang", {}).get("personen") or [] if isinstance(p, dict)])
 
     def menue_aussen(m: dict, unbekannt: list[str]) -> dict:
         """Menü für die Oberfläche: ohne die internen Felder, mit den Wörtern, die die Erkennung nicht kennt"""
@@ -1333,5 +1349,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                                           praesenz_ami.PraesenzAmi(app.config["PRAESENZ"], verbindung) if app.config.get("PRAESENZ") else None,
                                           leitungsanzeige(verbindung)))
         an.halten.start()
+        import ki_empfang                # KI-Empfang: ARI-App ki-empfang (nur mit ARI_URL und ARI_PASS)
+        if not demo:
+            ki_empfang.register(app, an)
     if not demo:
         threading.Thread(target=an.nachholen, daemon=True, name="anlage").start()

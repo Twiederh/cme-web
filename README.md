@@ -206,6 +206,19 @@ Oben im Tab stehen Hinweise, solange etwas fehlt, zum Beispiel eine Notrufleitun
   (ICS-Link oder CalDAV) je eigener Nummer ein; der Administrator verbirgt Anschlüsse oder macht sie fest unsichtbar im Tab
   Benutzer. Mit CME zeigt sie nur frei und spricht. Heranholen (`**<Nummer>`) gibt es nur ohne CME. Einzelheiten und Grenzen:
   `docs/superpowers/specs/2026-12-17-besetztanzeige-bericht.md`.
+- **KI-Empfang** (18.12., noch nicht ausgerollt): Ein Assistent nimmt Anrufe an, fragt, wen der Anrufer sprechen will,
+  und stellt an die Tischtelefone, mit Ankündigung an die App der Person (annehmen mit Taste 1) oder ins Postfach.
+  Einrichten:
+  1. Im Stack muss `ARI_PASS` gesetzt sein (beliebiges langes Kennwort; die Installation erzeugt es mit `install.sh`,
+     nach einem Update ohne den Wert einmal `install.sh` erneut laufen lassen). Ohne `ARI_PASS` sagt die Anlage nur
+     „nicht erreichbar“ an und nimmt eine Nachricht auf.
+  2. Tab **KI-Empfang**: Modell (OpenAI Realtime oder Google Gemini Live) und dessen API-Schlüssel, Personen mit
+     Anschluss und Home-Assistant-Entität (`person.…`), Home-Assistant-Adresse und ein langlebiges Zugriffstoken
+     (Profil in Home Assistant → Sicherheit), Liste der Nummern, die direkt durchgestellt werden, Nachtzeiten.
+     „Prüfen“ zeigt, ob Agent und Home Assistant erreichbar sind.
+  3. Tab **Anlage**, Rufnummern: Ziel „KI-Empfang“ für die gewünschte Nummer.
+  Es wird nichts aufgezeichnet. Ton und Inhalt des Gesprächs gehen an OpenAI bzw. Google. Einzelheiten und Grenzen:
+  `docs/superpowers/specs/2026-12-18-ki-empfang-bericht.md`.
 
 ## Installation auf einem eigenen Server
 

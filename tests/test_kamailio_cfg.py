@@ -623,4 +623,32 @@ def test_trunk_entrypoint():
 test_trunk_vorlage()
 test_trunk_entrypoint()
 
+
+def test_ki_nur():
+    """KI-Empfang: X-CME-Nur von Asterisk wählt nur Tischtelefone oder nur Apps (htable kinur)"""
+    for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}, {"WITH_ASTERISK", "WITH_STANDORTE"}):
+        z = auswerten(NEU, gesetzt)
+        r = routen(z)
+        assert any(x.startswith('modparam("htable", "htable", "kinur=>') and "autoexpire=300" in x for x in z)
+        fc = r["route[FROM_CME]"]
+        i = fc.index('if (is_present_hf("X-CME-Nur")) {')
+        assert i < fc.index("route(PUSH);"), "vor dem Push"
+        kn = r["route[KI_NUR]"]
+        assert '$var(kn) = $(hdr(X-CME-Nur){s.trim}{s.tolower});' in kn
+        assert 'if ($var(kn) == "telefone" || $var(kn) == "apps") {' in kn
+        assert '$sht(kinur=>$ci) = $var(kn);' in kn and 'remove_hf("X-CME-Nur");' in kn
+        # nur Tischtelefone: kein Push, kein Warte-Zweig (Apps würden geweckt und gleich verworfen)
+        j = fc.index('if ($sht(kinur=>$ci) == "telefone") {')
+        assert fc[j + 1] == "$var(pushed) = 0;" and fc[j + 2] == "} else {" and fc[j + 3] == "route(PUSH);"
+        ba = r["branch_route[TO_APP]"]
+        k = ba.index('if ($sht(kinur=>$ci) == "telefone" && $ru =~ "pn-provider=|cme-srtp=1") {')
+        assert ba[k + 1] == "drop;"
+        k = ba.index('if ($sht(kinur=>$ci) == "apps" && !($ru =~ "pn-provider=|cme-srtp=1")) {')
+        assert ba[k + 1] == "drop;"
+        assert 'remove_hf("X-CME-Nur");' in r["route[GERAET_HDR]"], "Geräte dürfen X-CME-Nur nicht setzen"
+    for gesetzt in (set(), {"WITH_EXT"}):
+        assert "X-CME-Nur" not in "\n".join(auswerten(NEU, gesetzt)) and "kinur" not in "\n".join(auswerten(NEU, gesetzt))
+
+
+test_ki_nur()
 print("ok")

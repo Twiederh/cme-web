@@ -77,6 +77,17 @@ printf '[sprache]\ntype=client\nurl=%s\nprotocol=speech_to_text\ncodecs=slin16\n
   "${SPRACHE_URL:-ws://sprache:9091}" > /etc/asterisk/aeap.conf
 chmod 640 /etc/asterisk/aeap.conf
 
+# KI-Empfang (nur ohne CME): ARI-Benutzer cme fuer cme-web. Ohne ARI_PASS kein Benutzer, Stasis(ki-empfang) kehrt dann
+# sofort zurueck und der Wählplan nimmt den Rueckfall. Das Kennwort steht nur in dieser Datei (0640), nie in argv.
+if [ "$ANLAGE" = asterisk ]; then
+  if [ -n "${ARI_PASS:-}" ]; then
+    printf '[general]\nenabled=yes\n\n[cme]\ntype=user\nread_only=no\npassword=%s\n' "$ARI_PASS" > /etc/asterisk/ari.conf
+  else
+    printf '[general]\nenabled=yes\n' > /etc/asterisk/ari.conf
+  fi
+  chmod 640 /etc/asterisk/ari.conf
+fi
+
 mkdir -p /var/spool/asterisk/voicemail/default /run/asterisk
 # Eingang des Recorders (Aufzeichnung ohne CME, Volume aufnahmen): Asterisk schreibt, cme-web legt <id>.info.json dazu, der
 # Recorder liest und loescht. Alle drei laufen mit uid 10001 (Recorder mit --clear-groups, also nur ueber den Besitzer);
