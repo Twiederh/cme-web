@@ -16,7 +16,7 @@ from phoneapp import MOBILE_CODEC, MOBILE_PREFIX, AppError, harmless, new_pw
 
 BETRIEBE = ("cme", "asterisk")
 # Kennungen wie in static/tabs.js
-TABS_CME = ("overview", "phones", "dialpeers", "translation", "voicemail", "phonebook", "recording", "softphone",
+TABS_CME = ("overview", "phones", "dialpeers", "trunk", "translation", "voicemail", "phonebook", "recording", "softphone",
             "jitsi", "user", "users", "backup", "setup")
 
 

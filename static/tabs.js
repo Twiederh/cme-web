@@ -47,6 +47,7 @@
                            ["phonebook-card", "/static/phonebook.js"], ["users-card", "/static/users.js"],
                            ["phoneapp-card", "/static/phoneapp.js"], ["sharedline-card", "/static/sharedline.js"],
                            ["jitsi-card", "/static/jitsi.js"], ["acme-card", "/static/acme.js"],
+                           ["trunk-card", "/static/trunk.js"],
                            ["setup-card", "/static/setup.js"]]) {
     if (document.getElementById(id)) continue;
     const c = document.createElement("section");
@@ -88,6 +89,7 @@
     { id: "phones", label: "Telefone & Rufnummern",
       parts: [top("#t-phones"), top("#f-phone"), top("#t-numbers"), top("#egress-card"), top("#t-hunts"), top("#t-codecs"), top("#pickup-card"), top("#cor-card"), top("#firmware-card"), top("#phonecfg-card"), top("#sharedline-card")] },
     { id: "dialpeers", label: "Dial-Peers & Trunks", parts: [top("#dialpeer-card")] },
+    { id: "trunk", label: "Leitungen", parts: [top("#trunk-card")] },
     { id: "translation", label: "Übersetzungen", parts: [top("#translation-card"), top("#e164-card")] },
     { id: "voicemail", label: "Voicemail, IVR & Konferenzen", parts: [top("#voicemail-card"), top("#vvm-card"), top("#queue-card"), top("#conf-card")] },
     { id: "phonebook", label: "Telefonbuch", parts: [top("#phonebook-card")] },
