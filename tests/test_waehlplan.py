@@ -555,4 +555,70 @@ check(an_[1] == ' same => n,GotoIf($["${ADRESSE}" != ""]?extern)' and "Gosub(ans
       f"anrufer: über eine Adresse nie als Anschluss erkannt (auch nach REFER oder Menü): {an_}")
 zg = fester("zum-geraet")
 check('ExecIf($["${ADRESSE}" != ""]?Set(PJSIP_HEADER(add,X-CME-Adresse)=${ADRESSE}))' in zg, "zum-geraet: X-CME-Adresse für Kamailio")
+# --- Rand-Proxy (R1): Reserveleitung und Ersatz Zentrale ---
+from dataclasses import replace as _ersetzen
+import waehlplan as _wp
+
+
+def test_reserve_waehlt_alle():
+    dr = _ersetzen(daten(), leitungen=[leitung(1), leitung(2, reserve=1)],
+                   rufnummern=[{"e164": "+4961871111", "leitung": 1, "ziel": "21"}, {"e164": "+4961872222", "leitung": 2, "ziel": "30"}])
+    k = kontexte(extensions(dr))
+    check(" same => n,Set(RESERVE=1)" in k["von-leitung-2"] and not any("RESERVE" in z for z in k["von-leitung-1"]),
+          "nur die Reserveleitung setzt RESERVE")
+    check(k["von-leitung-2"].index(" same => n,Set(RESERVE=1)") < next(i for i, z in enumerate(k["von-leitung-2"]) if "Goto(herein" in z),
+          "RESERVE vor dem Sprung nach herein")
+    r = k["reserve"]
+    check(any(z.startswith(" same => n(klingeln),Dial(PJSIP/21@kamailio&PJSIP/22@kamailio,") for z in r) and r[-1] == " same => n,Hangup()",
+          f"[reserve]: alle Anschlüsse, jedes Gerät über Kamailio {r}")
+    check(not any("30@" in z for z in r), "keine Gruppen doppelt")
+    ohne = _ersetzen(dr, leitungen=[leitung(1), leitung(2)])
+    check("reserve" not in kontexte(extensions(ohne)), "ohne Reserveleitung kein Kontext reserve")
+    check(extensions(_ersetzen(dr, anschluesse=[])).count("[reserve]") == 0, "ohne Anschlüsse kein Kontext reserve")
+    h = fester("herein")
+    check('GotoIf($["${NUMMER}" = "" & "${RESERVE}" != "1"]?unbekannt)' in h, "herein: Reserve auch ohne bekannte gerufene Nummer")
+    i_res, i_eig = h.index("?reserve,s,1)"), h.index("?eigene,${NUMMER},1)")
+    i_auf, i_opt = h.index("Gosub(aufzeichnen,s,1(in))"), h.index("Set(WAHLOPTION=I)")
+    check(i_auf < i_res and i_opt < i_res < i_eig, "herein: Reserve nach Aufzeichnung und WAHLOPTION, vor eigene")
+    check("${DIALPLAN_EXISTS(reserve,s,1)}" in h, "herein: nur wenn es den Kontext gibt")
+
+
+def test_reserve_notruf_normal():
+    a = _ersetzen(daten(), leitungen=[leitung(1), leitung(2)],
+                  rufnummern=[{"e164": "+4961872222", "leitung": 2, "ziel": "21"}])
+    b = _ersetzen(a, leitungen=[leitung(1), leitung(2, reserve=1)])
+    ka, kb = kontexte(extensions(a)), kontexte(extensions(b))
+    for name in ka:
+        if name != "von-leitung-2":
+            check(ka[name] == kb[name], f"Reserve ändert {name} nicht (abgehend, Notruf, Grenzen)")
+    check([z for z in kb["von-leitung-2"] if "RESERVE" not in z] == ka["von-leitung-2"], "von-leitung: nur RESERVE dazu")
+    check(pjsip(a, "192.168.1.110") == pjsip(b, "192.168.1.110"), "Leitung selbst unverändert")
+    n = fester("notruf")
+    check("RESERVE" not in n, "Notruf kennt keine Reserve (jede Leitung darf)")
+
+
+def test_ersatz_pjsip():
+    st = [{"id": 1, "name": "Zentrale", "vorwahl": "6187", "notruf_leitung": None},
+          {"id": 5, "name": "Rand", "art": "rand", "proxy": 1, "notruf_leitung": None}]
+    dr = Daten(st, [], [], [], [leitung(1, standort=5, ersatz=1), leitung(2, standort=5, mehrfach=1), leitung(3)])
+    x = abschnitte(pjsip(dr, "192.168.1.110"))
+    check(x[("leitung-1", "endpoint")]["outbound_proxy"] == "sip:192.168.1.110:5064;lr;cme-st=5;cme-ln=1"
+          and ("leitung-1", "registration") not in x, "Rand ohne Ersatz: über den Rand, keine Anmeldung")
+    r2 = x[("leitung-2", "registration")]
+    check(x[("leitung-2", "endpoint")]["outbound_proxy"] == "sip:192.168.1.110:5064;lr;cme-st=5;cme-ln=2"
+          and r2["outbound_proxy"] == "sip:192.168.1.110:5064;lr;cme-ln=2" and r2["transport"] == "transport-leitung",
+          "Mehrfach: abgehend über den Rand, Anmeldung direkt über Kamailio")
+    xe = abschnitte(pjsip(_ersetzen(dr, ersatz=frozenset({1})), "192.168.1.110"))
+    e1, r1 = xe[("leitung-1", "endpoint")], xe[("leitung-1", "registration")]
+    check(e1["outbound_proxy"] == r1["outbound_proxy"] == "sip:192.168.1.110:5064;lr;cme-ln=1"
+          and e1["transport"] == r1["transport"] == "transport-leitung", "Ersatz: wie eine Leitung an der Zentrale über Kamailio")
+    check(xe[("leitung-1", "identify")]["match_header"] == "X-CME-Amt-Leitung: 1", "Ersatz: erkannt an X-CME-Amt-Leitung")
+    check(xe[("leitung-3", "endpoint")] == x[("leitung-3", "endpoint")], "andere Leitungen unverändert")
+    check(_wp.ueber_rand(dr, dr.leitungen[0]) and not _wp.ueber_rand(_ersetzen(dr, ersatz=frozenset({1})), dr.leitungen[0]),
+          "ueber_rand folgt dem Ersatz")
+
+
+test_reserve_waehlt_alle()
+test_reserve_notruf_normal()
+test_ersatz_pjsip()
 print("ok")

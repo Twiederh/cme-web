@@ -158,6 +158,8 @@ modparam("rtimer", "exec", "timer=nb;route=NB_TAKT")
 # uac.reg_unregister aus der Konfiguration (jsonrpc_exec); FIFO nur unter /run/kamailio (0700)
 modparam("jsonrpcs", "transport", 2)
 modparam("jsonrpcs", "fifo_name", "/run/kamailio/kamailio_rpc.fifo")
+# Antworten für rand_tabellen.py zustand (uac.reg_dump enthält Kennwörter: nicht nach /tmp)
+modparam("jsonrpcs", "fifo_reply_dir", "/run/kamailio/")
 
 modparam("db_text", "db_mode", 1)
 modparam("htable", "db_url", "text://${DBDIR}")

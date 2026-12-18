@@ -175,6 +175,26 @@ if not ohne_flask:
     check("Geräte unbekannt" in sz(geraete=None)["detail"], "Geräte unbekannt")
     x = sz(tunnel="fehler")
     check(x["state"] == "bad" and "nicht lesbar" in x["detail"], "Sammeln gescheitert -> BAD je Standort")
+    # Rand-Proxy: Zeile rand (Tab Rand-Proxy) statt standort_<id>
+    def rz(**kw):
+        z = dict(id=5, name="Rand", art="rand", tunnel="ok", handshake=20.0, abruf="ok", geraete=3, notruf=False, seit=None,
+                 zuletzt=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(J - 12)),
+                 rand={"notbetrieb": False, "leitungen": [{"id": 7, "name": "Easybell", "anbieter": True, "ersatz_aktiv": False}]})
+        z.update(kw)
+        rows = ea(standorte_status=[z], jetzt=J)
+        check("standort_5" not in rows, "Rand ohne Zeile standort_<id>")
+        return rows["rand"]
+    x = rz()
+    check(x["state"] == "ok" and x["tab"] == "rand" and x["title"] == "Rand-Proxy Rand" and "Alle Leitungen am Rand angemeldet." in x["detail"],
+          f"Rand OK {x}")
+    x = rz(rand={"notbetrieb": False, "leitungen": [{"id": 7, "name": "Easybell", "anbieter": False, "ersatz_aktiv": False}]})
+    check(x["state"] == "warn" and "Beim Anbieter nicht angemeldet: Easybell." in x["detail"], "Leitung beim Anbieter nicht angemeldet -> WARN")
+    x = rz(rand={"notbetrieb": None, "leitungen": [{"id": 7, "name": "Easybell", "anbieter": None, "ersatz_aktiv": False}]})
+    check(x["state"] == "ok" and "1 Leitung(en) ohne Meldung des Rands." in x["detail"], "ältere Fassung des Rands: ohne Meldung, kein Fehler")
+    x = rz(tunnel="weg", seit=J - 700, rand={"leitungen": [{"id": 7, "name": "E", "anbieter": None, "ersatz_aktiv": True}]})
+    check(x["state"] == "bad" and "Ersatz Zentrale" in x["detail"], "Tunnel lange weg mit Ersatz -> BAD")
+    check(rz(tunnel="unbekannt")["state"] == "bad", "Rand: wg unbekannt -> BAD")
+    check(rz(rand={"notbetrieb": True, "leitungen": []})["state"] == "warn", "Rand meldet Notbetrieb -> WARN")
     x = ea(standorte_status=[{"id": 0, "name": "", "tunnel": "fehler", "notruf": True}], jetzt=J)["standorte"]
     check(x["state"] == "bad" and x["detail"] == "Zustand nicht lesbar.", "Liste nicht lesbar -> eine BAD-Zeile")
     x = ea(abgeschlossen=False)["einrichtung"]

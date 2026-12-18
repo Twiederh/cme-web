@@ -351,7 +351,12 @@ rl = j["id"]
 teil = pj.read_text().split(f"[leitung-{rl}]", 1)[1].split("\n; ", 1)[0]
 check(f"outbound_proxy = sip:192.168.1.110:5064\;lr\;cme-st={rid}\;cme-ln={rl}\n" in teil and "transport = transport-udp\n" in teil,
       f"Rand: über Kamailio mit cme-st und cme-ln {teil}")
-check("type = registration" not in teil and "server_uri" not in teil, "Rand: keine Anmeldung von Asterisk")
+# Mehrfachanmeldung: die Zentrale meldet zusätzlich selbst an, direkt über Kamailio (ohne cme-st); abgehend über den Rand
+reg = pj.read_text().split("; Randamt", 1)[1].split("type = registration", 1)
+check(len(reg) == 2 and f"outbound_proxy = sip:192.168.1.110:5064\;lr\;cme-ln={rl}\n" in reg[1].split("\n; ", 1)[0]
+      and "transport = transport-leitung\n" in reg[1].split("\n; ", 1)[0] and "cme-st=" not in reg[1].split("\n; ", 1)[0],
+      "Rand mit Mehrfachanmeldung: Zentrale meldet direkt über Kamailio an")
+check("[transport-leitung]" in pj.read_text(), "transport-leitung für die direkte Anmeldung")
 check(f"match_header = X-CME-Amt-Leitung: {rl}\n" in teil and "match = sip.rand.test" not in teil, "Rand: erkannt an X-CME-Amt-Leitung")
 check("deny = 0.0.0.0/0.0.0.0\n" in teil and "permit = 192.168.1.110/255.255.255.255\n" in teil, "Rand: nur von Kamailio")
 check("t38" not in teil and "qualify_frequency" not in teil, "Rand: kein T.38, keine Nachfrage")
@@ -374,6 +379,102 @@ check(c.delete(f"/api/anlage/leitung/{j['id']}").status_code == 200, "TLS-Leitun
 nein("leitung", str(rl), "Mehrfachanmeldung", ersatz=1)
 ok("leitung", str(rl), mehrfach=0, ersatz=1)
 check(leitungen()[rl]["ersatz"] == 1, "Ersatz Zentrale ohne Mehrfachanmeldung")
+teil = pj.read_text().split("; Randamt", 1)[1].split("\n; ", 1)[0]
+check("type = registration" not in teil and "server_uri" not in teil, "Rand ohne Mehrfachanmeldung: keine Anmeldung von Asterisk")
+
+# --- Ersatz Zentrale (R1): Tunnel RAND_ERSATZ_NACH + ERSATZ_PUFFER weg -> Zentrale meldet an, 300 s stabil -> abgeben
+E = anlage_asterisk
+check(E.RAND_ERSATZ_NACH == 300 and E.ERSATZ_PUFFER == 30, "Zeiten: 300 s plus 30 s Puffer")
+
+
+def test_ersatz_nach_300s():
+    z = E.ErsatzZentrale()
+    check(E.ersatz_takt(1000, 1000, {7}, z) == set(), "Tunnel eben weg: Rand hält die Leitung")
+    check(E.ersatz_takt(1000 + 300 + 29, 1000, {7}, z) == set(), "nach 329 s noch nicht (Rand meldet erst ab)")
+    check(E.ersatz_takt(1000 + 330, 1000, {7}, z) == {7}, "nach 330 s meldet die Zentrale an")
+    check(z.gemeldet() == {7}, "Abruf meldet ersatz_aktiv")
+
+
+def test_ersatz_zurueck_nach_300s_stabil():
+    z = E.ErsatzZentrale()
+    E.ersatz_takt(0, 0, {7}, z)
+    E.ersatz_takt(400, 0, {7}, z)
+    check(E.ersatz_takt(500, None, {7}, z) == {7}, "Tunnel wieder da: Zentrale hält noch")
+    check(E.ersatz_takt(700, 0, {7}, z) == {7}, "kurzer Aussetzer setzt die Stabilzeit zurück")
+    check(E.ersatz_takt(710, None, {7}, z) == {7} and E.ersatz_takt(1009, None, {7}, z) == {7}, "299 s stabil: hält noch")
+    check(E.ersatz_takt(1010, None, {7}, z) == set(), "300 s stabil: abgegeben")
+    check(z.gemeldet() == {7}, "kurz nach dem Abgeben meldet der Abruf ersatz_aktiv noch (erst abmelden, dann Rand)")
+    E.ersatz_takt(1010 + E.ERSATZ_FREIGABE, None, {7}, z)
+    check(z.gemeldet() == set(), "danach ersatz_aktiv = nein, der Rand meldet an")
+
+
+def test_ersatz_nicht_bei_mehrfach():
+    st = [{"id": 5, "art": "rand", "proxy": 1, "wg_pub": "x"}]
+    lt = [{"id": 1, "standort": 5, "ersatz": 1, "mehrfach": 1, "anmelden": 1, "transport": "udp"},
+          {"id": 2, "standort": 5, "ersatz": 1, "mehrfach": 0, "anmelden": 1, "transport": "udp"},
+          {"id": 3, "standort": 5, "ersatz": 0, "mehrfach": 0, "anmelden": 1, "transport": "udp"},
+          {"id": 4, "standort": 1, "ersatz": 1, "mehrfach": 0, "anmelden": 1, "transport": "udp"}]
+    dd = E.waehlplan.Daten(st, [], [], [], lt)
+    check(E.ersatz_kandidaten(dd) == {2}, "nur Ersatz ohne Mehrfachanmeldung, nur am Rand")
+    check(E.ersatz_kandidaten(E.waehlplan.Daten([{**st[0], "proxy": 0}], [], [], [], lt)) == set(), "ungekoppelt: kein Ersatz")
+    z = E.ErsatzZentrale()
+    check(E.ersatz_takt(400, 0, set(), z) == set(), "Mehrfachanmeldung: kein Ersatz (Zentrale ist ohnehin angemeldet)")
+    E.ersatz_takt(400, 0, {2}, z)
+    check(E.ersatz_takt(401, 0, set(), z) == set() and z.gemeldet() == {2}, "Schalter aus im Ersatz: sofort abgeben")
+
+
+test_ersatz_nach_300s()
+test_ersatz_zurueck_nach_300s_stabil()
+test_ersatz_nicht_bei_mehrfach()
+
+# Ganzer Ablauf mit Asterisk-Attrappe: gekoppelter Rand, Tunnel aus wg/status.json
+with an.lock:
+    an.db.anlage().execute("UPDATE standort SET proxy = 1, wg_pub = 'PUBRAND', wg_ip = '10.99.0.2' WHERE id = ?", (rid,))
+ami.befehle.clear()
+T0 = 1_800_000_000.0
+an.ersatz_pruefen(T0, None)
+check(an._tunnel_weg is None and not an.ersatz.angemeldet(), "wg unbekannt: nichts ändern")
+an.ersatz_pruefen(T0, {"zeit": T0, "peers": {"PUBRAND": T0 - 200}})
+check(an._tunnel_weg == T0 and not an.ersatz.angemeldet(), "Tunnel weg: erst merken")
+an.ersatz_pruefen(T0 + 200, None)
+check(an._tunnel_weg == T0, "unbekannt dazwischen setzt nichts zurück")
+an.ersatz_pruefen(T0 + 330, {"zeit": T0 + 330, "peers": {"PUBRAND": T0 - 200}})
+teil = pj.read_text().split("; Randamt", 1)[1].split("\n; ", 1)[0]
+check(an.ersatz.angemeldet() == {rl} and f"pjsip send register leitung-{rl}" in ami.befehle, f"Ersatz: angemeldet {ami.befehle}")
+check(f"outbound_proxy = sip:192.168.1.110:5064\;lr\;cme-ln={rl}\n" in teil and "cme-st=" not in teil
+      and "type = registration" in teil and "transport = transport-leitung" in teil, "Ersatz: direkter Weg über Kamailio")
+import standort_proxy as SP
+dz = SP.daten(rid, an.daten(klartext=True), db=an.db, datadir=Path(d + "/push"), ersatz_aktiv=an.ersatz.gemeldet())
+check(next(x for x in dz["rand"]["leitungen"] if x["id"] == rl)["ersatz_aktiv"] is True, "Abruf: ersatz_aktiv = ja")
+ami.befehle.clear()
+an.ersatz_pruefen(T0 + 400, {"zeit": T0 + 400, "peers": {"PUBRAND": T0 + 390}})
+check(an.ersatz.angemeldet() == {rl}, "Tunnel wieder da: noch nicht abgeben")
+an.ersatz_pruefen(T0 + 700, {"zeit": T0 + 700, "peers": {"PUBRAND": T0 + 690}})
+check(not an.ersatz.angemeldet() and ami.befehle and ami.befehle[0] == f"pjsip send unregister leitung-{rl}",
+      f"nach 300 s stabil: erst abmelden {ami.befehle}")
+teil = pj.read_text().split("; Randamt", 1)[1].split("\n; ", 1)[0]
+check(f"cme-st={rid}" in teil and "type = registration" not in teil, "danach wieder über den Rand")
+check(an.ersatz.gemeldet() == {rl}, "Abruf meldet ersatz_aktiv bis zur Freigabe")
+an.ersatz.takt(T0 + 700 + E.ERSATZ_FREIGABE, None, E.ersatz_kandidaten(an.daten()))
+check(an.ersatz.gemeldet() == set(), "Freigabe vorbei")
+# Mehrfachanmeldung: bei totem Tunnel abgehend direkt, danach wieder über den Rand
+ok("leitung", str(rl), ersatz=0, mehrfach=1)
+an.ersatz_pruefen(T0 + 800, {"zeit": T0 + 800, "peers": {"PUBRAND": T0 + 500}})
+teil = pj.read_text().split("; Randamt", 1)[1].split("\n; ", 1)[0]
+check("cme-st=" not in teil and not an.ersatz.angemeldet(), "Mehrfach, Tunnel weg: direkt hinaus, kein Ersatz")
+an.ersatz_pruefen(T0 + 810, {"zeit": T0 + 810, "peers": {"PUBRAND": T0 + 805}})
+teil = pj.read_text().split("; Randamt", 1)[1].split("\n; ", 1)[0]
+check(f"cme-st={rid}" in teil and "type = registration" in teil, "Mehrfach, Tunnel da: wieder über den Rand, Zentrale angemeldet")
+ok("leitung", str(rl), mehrfach=0, ersatz=1)
+# Meldung des Rands im Abruf (?leitungen=…&notbetrieb=…), andere Fassungen still toleriert
+SP.meldung_merken(rid, f"{rl}:1,abc,99999999999:1,7:0,x:y", "1", T0)
+m = SP.meldung(rid)
+check(m["leitungen"] == {rl: True, 7: False} and m["notbetrieb"] is True, f"Meldung gelesen {m}")
+SP.meldung_merken(rid, None, None, T0)
+check(SP.meldung(rid) is None, "ältere Fassung ohne Angaben: keine Meldung")
+with an.lock:
+    an.db.anlage().execute("UPDATE standort SET proxy = 0, wg_pub = NULL, wg_ip = NULL WHERE id = ?", (rid,))
+an.ersatz_pruefen(T0 + 900, None)
 nein("rufnummer", "+4961879999", "Anschluss", neu=True, leitung=rl, ziel="21", notbetrieb_an="30")
 ok("rufnummer", "+4961879999", neu=True, leitung=rl, ziel="30", notbetrieb_an="22")
 check(next(x for x in c.get("/api/anlage").get_json()["rufnummern"] if x["e164"] == "+4961879999")["notbetrieb_an"] == "22", "notbetrieb_an")

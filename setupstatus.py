@@ -575,9 +575,50 @@ def register(app, router, apply, demo: bool, cfgdir: Path) -> None:
 GIB = 1024 ** 3
 
 
-def standort_zeile(zeile, st: dict, jetzt: float) -> None:
-    """Zeile „Standort <Name>“ aus standort_status.bewerten"""
+def rand_zeile(zeile, st: dict, jetzt: float) -> None:
+    """Zeile „Rand-Proxy“ (id rand) aus standort_status.bewerten: Tunnel, Abruf, Anmeldungen der Leitungen beim Anbieter
+    laut Rand, Notbetrieb, Ersatz Zentrale"""
     import standort_status
+    kopf = ("rand", "Rand-Proxy", f"Rand-Proxy {st['name']}")
+    r = st.get("rand") or {}
+    ln = r.get("leitungen") or []
+    ersatz = [l for l in ln if l.get("ersatz_aktiv")]
+    ersatz_text = f" Die Zentrale hält {len(ersatz)} Leitung(en) selbst (Ersatz Zentrale)." if ersatz else ""
+    if st["tunnel"] == "fehler":
+        zeile(*kopf, BAD, "Zustand nicht lesbar (Einzelheiten im Protokoll von cme-web).", tab="rand")
+    elif st["tunnel"] == "unbekannt":
+        zeile(*kopf, BAD, "Dienst wg meldet keinen Stand." + ersatz_text, tab="rand")
+    elif st["tunnel"] == "weg":
+        seit = st.get("seit")
+        lang = isinstance(seit, (int, float)) and jetzt - seit >= standort_status.AUSFALL_MELDEN
+        zeile(*kopf, BAD if lang else WARN, "Tunnel unterbrochen: Apps von unterwegs im Notbetrieb am Rand, Anrufe über "
+              "die Leitungen am Rand erreichen die Zentrale nicht." + ersatz_text, tab="rand")
+    else:
+        a = standort_status.alter(st.get("zuletzt"), jetzt)
+        if st["abruf"] != "ok":
+            zeile(*kopf, WARN, f"Tunnel steht, aber der Rand ruft nicht ab ({'noch nie' if a is None else f'zuletzt vor {int(a)} s'})."
+                  + ersatz_text, tab="rand")
+            return
+        aus = [l for l in ln if l.get("anbieter") is False and not l.get("ersatz_aktiv")]
+        unbekannt = [l for l in ln if l.get("anbieter") is None and not l.get("ersatz_aktiv")]
+        teile = [f"Tunnel steht, Abruf vor {int(a)} s."]
+        if r.get("notbetrieb"):
+            teile.append("Der Rand meldet Notbetrieb (erreicht Kamailio der Zentrale nicht).")
+        if aus:
+            teile.append("Beim Anbieter nicht angemeldet: " + ", ".join(l["name"] or str(l["id"]) for l in aus) + ".")
+        if unbekannt:
+            teile.append(f"{len(unbekannt)} Leitung(en) ohne Meldung des Rands.")
+        if ln and not aus and not unbekannt and not ersatz:
+            teile.append("Alle Leitungen am Rand angemeldet.")
+        zeile(*kopf, WARN if aus or r.get("notbetrieb") or ersatz else OK, " ".join(teile) + ersatz_text, tab="rand")
+
+
+def standort_zeile(zeile, st: dict, jetzt: float) -> None:
+    """Zeile „Standort <Name>“ aus standort_status.bewerten (der Rand-Proxy bekommt die Zeile rand)"""
+    import standort_status
+    if st.get("art") == "rand":
+        rand_zeile(zeile, st, jetzt)
+        return
     kopf = ("standort_%s" % st["id"], "Standorte", f"Standort {st['name']}")
     kein_notruf = "" if st.get("notruf") else " Bei Internetausfall kein Notruf: keine Notrufleitung am Standort."
     if st["tunnel"] == "fehler":
@@ -809,7 +850,8 @@ def register_anlage(app, an, cfgdir: Path) -> None:
                 orte = [s for s in an.daten().standorte if s.get("proxy")]
             except Exception:  # noqa: BLE001
                 return [{"id": 0, "name": "", "tunnel": "fehler", "notruf": True}]
-            return [{"id": s["id"], "name": s.get("name", ""), "tunnel": "fehler", "notruf": True} for s in orte]
+            return [{"id": s["id"], "name": s.get("name", ""), "tunnel": "fehler", "notruf": True,
+                     **({"art": "rand"} if s.get("art") == "rand" else {})} for s in orte]
         wache = app.config.get("STANDORT_WACHE")
         for z in zeilen:
             z["seit"] = wache.ausfall_seit(z["id"]) if wache else None

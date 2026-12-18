@@ -41,6 +41,8 @@ class Daten:
                                     # dazu ohne CME aufzeichnen (bool)
     aufnahme: dict = field(default_factory=dict)    # Aufzeichnung: enabled, mode, notice, leitungen (IDs), ansage (WAV vorhanden)
     voicemail: bool = True          # Modul Voicemail (modul.py); aus: keine Abfrage *98
+    ersatz: frozenset = frozenset() # Leitungen am Rand, die die Zentrale gerade selbst anmeldet (Ersatz Zentrale,
+                                    # anlage_asterisk.ErsatzZentrale): Weg wie ueber_kamailio, mit Anmeldung
 
 
 def namen(d: Daten) -> dict[str, str]:
@@ -280,9 +282,24 @@ def extensions(d: Daten) -> str:
         else:
             gerufen = ["GERUFEN=${EXTEN}"]
         out += [f"exten => _[+*0-9a-zA-Z]!,1,Set(LEITUNG={l['id']})", f" same => n,Set(VORWAHL={orte[l['standort']]['vorwahl']})",
-                *(f" same => n,Set({g})" for g in gerufen), " same => n,Goto(herein,s,1)"]
+                *(f" same => n,Set({g})" for g in gerufen), *([" same => n,Set(RESERVE=1)"] if l.get("reserve") else []),
+                " same => n,Goto(herein,s,1)"]
+    out += reserve_kontext(d)
     out += aufnahme_kontext(d)
     return "\n".join(out) + "\n"
+
+
+def reserve_kontext(d: Daten) -> list[str]:
+    """[reserve]: Anrufe über eine Reserveleitung (Leitung mit „Reserve“, z. B. zweiter Anbieter, auf den der
+    Hauptanbieter bei Verbindungsverlust umleitet) klingeln an allen Geräten aller Anschlüsse, gleich welche Nummer
+    gerufen wurde. Jeder Anschluss über Kamailio (alle Tischtelefone und Apps der Nummer); Apps mit „Nicht stören“ sind
+    dort abgemeldet und bekommen weder Anruf noch Push. Der feste Kontext herein springt hierher (RESERVE=1, nach
+    Anrufernummer, Aufzeichnung und WAHLOPTION). Ohne Reserveleitung gibt es den Kontext nicht (Wählplan unverändert)."""
+    if not any(l.get("reserve") for l in d.leitungen) or not d.anschluesse:
+        return []
+    return ["", "; Reserveleitung: alle Geräte aller Anschlüsse", "[reserve]",
+            "exten => s,1,NoOp(Reserveleitung ${LEITUNG})", _klingeln([a["nummer"] for a in d.anschluesse], KLINGELN),
+            " same => n,Hangup()"]
 
 
 def am_rand(d: Daten, l: dict) -> bool:
@@ -306,10 +323,29 @@ def erzeugt(d: Daten, l: dict) -> bool:
     return not (am_proxy(d, l) and (l["transport"] == "tls" or not l["anmelden"]))
 
 
+def ueber_rand(d: Daten, l: dict) -> bool:
+    """Läuft die Leitung gerade über den Rand-Proxy? Am Rand und nicht im Ersatz (dann meldet die Zentrale sie selbst an
+    und nimmt den direkten Weg über Kamailio, wie ueber_kamailio)"""
+    return am_rand(d, l) and l["id"] not in d.ersatz
+
+
 def ueber_kamailio(d: Daten, l: dict) -> bool:
     """Leitung nach draußen, deren Signalisierung über Kamailio (HOST_IP:5080) läuft: UDP und TCP, nicht am Standort
-    mit Proxy und nicht am Rand (beide haben ihren eigenen Weg). TLS baut Asterisk selbst auf (transport-tls)."""
-    return not am_proxy(d, l) and not am_rand(d, l) and l["transport"] != "tls"
+    mit Proxy und nicht über den Rand (beide haben ihren eigenen Weg). TLS baut Asterisk selbst auf (transport-tls)."""
+    return not am_proxy(d, l) and not ueber_rand(d, l) and l["transport"] != "tls"
+
+
+def direkt_anmelden(d: Daten, l: dict) -> bool:
+    """Leitung am Rand mit „Mehrfachanmeldung erlaubt“: Die Zentrale meldet sie dauernd auch selbst an (direkt über
+    Kamailio, HOST_IP:5080), der Anbieter ruft beide an, Kamailio nimmt die erste Kopie (route MEHRFACH). Abgehend
+    weiter über den Rand."""
+    return ueber_rand(d, l) and bool(l.get("mehrfach")) and bool(l["anmelden"])
+
+
+def zentral_weg(host_ip: str, l: dict) -> str:
+    """outbound_proxy einer Leitung über Kamailio (HOST_IP:5080 hinaus). cme-tp: Asterisk lässt beim INVITE die
+    Parameter des AOR-Contacts weg (auch transport=tcp), Kamailio erführe den Transport sonst nur bei der Anmeldung"""
+    return f"sip:{host_ip}:5064;lr;cme-ln={l['id']}" + (";cme-tp=tcp" if l["transport"] == "tcp" else "")
 
 
 def leitungen_ohne_anmeldung(d: Daten, aufloesen) -> list[tuple[str, int]]:
@@ -341,7 +377,7 @@ def pjsip(d: Daten, host_ip: str, medien_ip: str | None = None) -> str:
     Ports und nimmt die Adresse von Asterisk)."""
     out = [KOPF]
     erz = [l for l in d.leitungen if erzeugt(d, l)]
-    if any(ueber_kamailio(d, l) for l in erz):
+    if any(ueber_kamailio(d, l) or direkt_anmelden(d, l) for l in erz):
         # Ohne local_net gilt jedes Ziel als draußen: Via und Contact nennen HOST_IP:5080 (Kamailios Socket für die
         # Leitungen), das SDP die Adresse der veröffentlichten RTP-Ports
         out.append(_abschnitt(
@@ -362,14 +398,14 @@ def pjsip(d: Daten, host_ip: str, medien_ip: str | None = None) -> str:
         n, transport = f"leitung-{l['id']}", f"transport-{l['transport']}"
         # Am Standort mit Proxy und am Rand geht alles über Kamailio (Port 5064, wie die Geräte); cme-st/cme-ln sagen
         # ihm, wohin
-        rand = am_rand(d, l)
+        # Im Ersatz (Tunnel zum Rand lange weg) ist eine Leitung am Rand eine gewöhnliche Leitung über Kamailio
+        rand = ueber_rand(d, l)
         proxy = f"sip:{host_ip}:5064;lr;cme-st={l['standort']};cme-ln={l['id']}" if am_proxy(d, l) or rand else None
         if proxy:         # Asterisk -> Kamailio immer UDP (Port 5064); ins LAN geht der Proxy nach server_uri (transport=...)
             transport = "transport-udp"
         elif ueber_kamailio(d, l):
-            # Kamailio schickt nach HOST_IP:5080 hinaus. cme-tp: Asterisk lässt beim INVITE die Parameter des
-            # AOR-Contacts weg (auch transport=tcp), Kamailio erführe den Transport sonst nur bei der Anmeldung
-            proxy = f"sip:{host_ip}:5064;lr;cme-ln={l['id']}" + (";cme-tp=tcp" if l["transport"] == "tcp" else "")
+            # Kamailio schickt nach HOST_IP:5080 hinaus
+            proxy = zentral_weg(host_ip, l)
             transport = "transport-leitung"
         auth = n if l["kennwort"] and l["benutzer"] else None
         konto = quote(l["benutzer"], safe="")
@@ -398,11 +434,13 @@ def pjsip(d: Daten, host_ip: str, medien_ip: str | None = None) -> str:
             out.append(_abschnitt(n, type="identify", endpoint=n, match_header=f"X-CME-Amt-Leitung: {l['id']}"))
         if auth:
             out.append(_abschnitt(n, type="auth", auth_type="userpass", username=l["benutzer"], password=l["kennwort"]))
-        if l["anmelden"] and not rand:      # am Rand meldet der Rand an (uac_reg), nicht Asterisk
+        # Am Rand meldet der Rand an (uac_reg), nicht Asterisk; mit Mehrfachanmeldung zusätzlich die Zentrale direkt
+        if l["anmelden"] and (not rand or direkt_anmelden(d, l)):
+            r_transport, r_proxy = ("transport-leitung", zentral_weg(host_ip, l)) if rand else (transport, proxy)
             # Asterisk gäbe sonst nach 10 Versuchen für immer auf, nach einer Ablehnung sofort. Mit fatal_retry_interval
             # versucht es auch nach 401 weiter, auth_rejection_permanent macht daraus die lange Pause (zustand()).
             out.append(_abschnitt(
-                n, type="registration", transport=transport, outbound_auth=auth, server_uri=server, outbound_proxy=proxy,
+                n, type="registration", transport=r_transport, outbound_auth=auth, server_uri=server, outbound_proxy=r_proxy,
                 client_uri=f"sip:{konto}@{l['host']}", contact_user=konto, line="yes", endpoint=n, expiration=120,
                 max_random_initial_delay=1,       # sonst wartet Asterisk nach Start und Änderung bis zu 10 s
                 retry_interval=pausen(l)[0], forbidden_retry_interval=pausen(l)[1], fatal_retry_interval=pausen(l)[1], max_retries=1000000,

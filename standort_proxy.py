@@ -347,9 +347,10 @@ def zu_token(conn, token: str) -> int | None:
     return gefunden
 
 
-def daten(standort_id: int, d, db=None, datadir=None) -> dict:
+def daten(standort_id: int, d, db=None, datadir=None, ersatz_aktiv=frozenset()) -> dict:
     """Antwort des Abrufs. d = Anlagendaten mit Klartext-Kennwörtern (AsteriskAnlage.daten(klartext=True)).
-    Beim Rand-Proxy (art rand) dazu der Abschnitt rand (rand_block; braucht db und datadir)."""
+    Beim Rand-Proxy (art rand) dazu der Abschnitt rand (rand_block; braucht db und datadir). ersatz_aktiv: Leitungen,
+    die die Zentrale gerade selbst hält (ErsatzZentrale.gemeldet); der Rand meldet sie dann nicht an."""
     ort = next((s for s in d.standorte if s["id"] == standort_id), None)
     if ort is None:
         raise KeyError(standort_id)
@@ -375,8 +376,34 @@ def daten(standort_id: int, d, db=None, datadir=None) -> dict:
     aus = {"notruf": notruf, "absender": absender, "sip_domain": os.environ.get("SIP_DOMAIN", "").strip(),
            "image_tag": os.environ.get("IMAGE_TAG", "").strip()}
     if ort.get("art") == "rand":
-        aus["rand"] = rand_block(ort, d, db, datadir)
+        aus["rand"] = rand_block(ort, d, db, datadir, ersatz_aktiv)
     return aus
+
+
+RAND_MELDUNG: dict[int, dict] = {}     # Standort -> {"zeit", "leitungen": {id: bool}, "notbetrieb": bool | None}
+RAND_MELDUNG_LOCK = threading.Lock()
+RE_MELDUNG = re.compile(r"([0-9]{1,9}):([01])")
+
+
+def meldung_merken(sid: int, leitungen: str | None, notbetrieb: str | None, jetzt: float) -> None:
+    """Was der Rand beim Abruf meldet (?leitungen=<id>:<0|1>,…&notbetrieb=<0|1>), nur im Speicher. Unbekannte oder
+    kaputte Teile fallen still heraus (andere Fassung des Rands); ohne beide Angaben bleibt nichts stehen."""
+    ln = {}
+    for teil in (leitungen or "")[:4000].split(",")[:200]:
+        if m := RE_MELDUNG.fullmatch(teil.strip()):
+            ln[int(m.group(1))] = m.group(2) == "1"
+    nb = {"0": False, "1": True}.get((notbetrieb or "").strip())
+    with RAND_MELDUNG_LOCK:
+        if leitungen is None and notbetrieb is None:
+            RAND_MELDUNG.pop(sid, None)
+        else:
+            RAND_MELDUNG[sid] = {"zeit": jetzt, "leitungen": ln, "notbetrieb": nb}
+
+
+def meldung(sid: int) -> dict | None:
+    with RAND_MELDUNG_LOCK:
+        m = RAND_MELDUNG.get(sid)
+        return None if m is None else {**m, "leitungen": dict(m["leitungen"])}
 
 
 def rand_id(conn) -> int | None:
@@ -398,7 +425,7 @@ def _lesen(pfad: Path) -> str | None:
         return None
 
 
-def rand_block(ort: dict, d, db, datadir) -> dict:
+def rand_block(ort: dict, d, db, datadir, ersatz_aktiv=frozenset()) -> dict:
     """Was der Rand-Proxy braucht (Abschnitt rand des Abrufs). Von Geräten nie ein Kennwort, nur HA1 (wie flexisip-passwd,
     Realm SIP_DOMAIN); Zugänge der Leitungen am Rand im Klartext (der Rand meldet sie an). Nur Apps (keine Tischtelefone:
     die stehen im LAN der Zentrale oder eines Standorts, nie draußen)."""
@@ -423,7 +450,7 @@ def rand_block(ort: dict, d, db, datadir) -> dict:
     leitungen = [{"id": l["id"], "kuerzel": rand_kuerzel(th, l["id"]), "server": l["host"], "port": l["port"],
                   "transport": l["transport"], "benutzer": l["benutzer"], "kennwort": l.get("kennwort") or "",
                   "format": l["format"], "gerufen": l["gerufen"], "mehrfach": l.get("mehrfach", 0),
-                  "ersatz": l.get("ersatz", 0),
+                  "ersatz": l.get("ersatz", 0), "ersatz_aktiv": l["id"] in ersatz_aktiv,
                   "nummern": [r["e164"] for r in d.rufnummern if r["leitung"] == l["id"]]} for l in am_rand]
     ln_von = {r["e164"]: r["leitung"] for r in d.rufnummern}
     anschluesse = []
@@ -849,4 +876,9 @@ def register(app, an) -> None:
             sperre.fehlschlag(ip, _uhr())
             return jsonify(ok=False, error="Token fehlt oder ist falsch."), 401
         c.execute("UPDATE standort SET zuletzt = ? WHERE id = ?", (_jetzt(), sid))
-        return jsonify(ok=True, **daten(sid, an.daten(klartext=True), db=an.db, datadir=datadir)), 200, {"Cache-Control": "no-store"}
+        # Rand-Proxy: Zustand seiner Anmeldungen beim Anbieter und des Notbetriebs (fehlt bei älteren Fassungen)
+        meldung_merken(sid, request.args.get("leitungen"), request.args.get("notbetrieb"), time.time())
+        ersatz = getattr(an, "ersatz", None)
+        return jsonify(ok=True, **daten(sid, an.daten(klartext=True), db=an.db, datadir=datadir,
+                                        ersatz_aktiv=ersatz.gemeldet() if ersatz else frozenset())), \
+            200, {"Cache-Control": "no-store"}

@@ -6,6 +6,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 os.environ.pop("VM_SMTP_HOST", None)
 os.environ.pop("VM_SMTP_USER", None)
 import standort_status as S
+_zustand_echt = S.zustand
 
 
 def check(cond, msg):
@@ -128,4 +129,51 @@ check(len(gesendet) == 3, "ohne Empfänger still")
 zeilen[:] = []
 w2.pruefen(T + 900)
 check(w2.ausfall_seit(2) is None, "entkoppelt: Ausfall vergessen")
+# --- Rand-Proxy (R1): Zeile mit art rand, Anmeldungen laut Rand, Notbetrieb, Ersatz; Mail mit eigenem Text
+def test_status_rand_unbekannt_ohne_statusjson():
+    import standort_proxy, waehlplan
+    rand = {"id": 5, "name": "Rand", "art": "rand", "proxy": 1, "wg_pub": "R=", "wg_ip": "10.99.0.5", "notruf_leitung": None,
+            "zuletzt": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(T - 30))}
+    ln = [{"id": 7, "name": "Easybell", "standort": 5, "ersatz": 1, "mehrfach": 0, "reserve": 0},
+          {"id": 8, "name": "Giganetz", "standort": 5, "ersatz": 0, "mehrfach": 1, "reserve": 1},
+          {"id": 9, "name": "Fritz", "standort": 1}]
+    zs = S.rand_zustand(rand, ln, None, set(), T)
+    check([x["id"] for x in zs["leitungen"]] == [7, 8] and all(x["anbieter"] is None for x in zs["leitungen"])
+          and zs["notbetrieb"] is None, "ohne Meldung des Rands: Anmeldung und Notbetrieb unbekannt")
+    zs = S.rand_zustand(rand, ln, {"zeit": T - 10, "leitungen": {7: True, 8: False}, "notbetrieb": False}, {7}, T)
+    check([(x["anbieter"], x["ersatz_aktiv"]) for x in zs["leitungen"]] == [(True, True), (False, False)] and zs["notbetrieb"] is False,
+          f"frische Meldung und Ersatz {zs}")
+    alt = S.rand_zustand(rand, ln, {"zeit": T - S.ABRUF_GESUND, "leitungen": {7: True}, "notbetrieb": True}, set(), T)
+    check(alt["leitungen"][0]["anbieter"] is None and alt["notbetrieb"] is None, "alte Meldung zählt nicht")
+    z = S.bewerten([rand], None, None, {}, T, zs)[0]
+    check(z["art"] == "rand" and z["tunnel"] == "unbekannt" and z["rand"] is zs, "Rand ohne status.json: Tunnel unbekannt, Zusatz dabei")
+    check("art" not in S.bewerten([ort()], None, None, {}, T)[0], "Standort-Proxy ohne art")
+    check(S.bewerten([rand], None, None, {}, T)[0]["rand"]["leitungen"] == [], "ohne Zusatz leere Liste")
+    # zustand() mit echten Anlagendaten: ohne wg/status.json unbekannt, Meldung aus dem Abruf
+    class An:
+        ersatz = type("E", (), {"angemeldet": lambda self: frozenset({7})})()
+        def daten(self, klartext=False):
+            return waehlplan.Daten([{"id": 1, "name": "Zentrale", "notruf_leitung": None}, rand], [], [], [],
+                                   [{**l, "host": "h", "port": 5060, "transport": "udp", "anmelden": 1, "format": "e164",
+                                     "benutzer": "b", "kennwort": "k", "gerufen": "to", "absender": "pai", "art": "provider", "ausland": 0, "minuten": 120, "gleichzeitig": 2} for l in ln[:2]])
+    leer = Path(tempfile.mkdtemp())
+    alt_dump, S.kamailio_ul_dump = S.kamailio_ul_dump, lambda url: None
+    standort_proxy.meldung_merken(5, "7:0,8:1", "1", time.time())
+    try:
+        r = _zustand_echt(An(), leer, time.time())[0]
+    finally:
+        S.kamailio_ul_dump = alt_dump
+    check(r["tunnel"] == "unbekannt" and r["art"] == "rand", "zustand: ohne status.json unbekannt, nie „steht“")
+    check([(x["id"], x["anbieter"], x["ersatz_aktiv"]) for x in r["rand"]["leitungen"]] == [(7, False, True), (8, True, False)]
+          and r["rand"]["notbetrieb"] is True and r["rand"]["adressen"] is False, f"zustand: Meldung, Ersatz, ohne WITH_EXT {r['rand']}")
+
+
+test_status_rand_unbekannt_ohne_statusjson()
+gesendet.clear()
+zeilen[:] = [{"id": 5, "name": "Rand", "art": "rand", "tunnel": "weg", "notruf": False,
+              "rand": {"leitungen": [{"id": 7, "name": "Easybell", "ersatz_aktiv": True}]}}]
+w5 = S.Wache(db, Anlage(), d, senden=senden)
+w5.pruefen(T); w5.pruefen(T + 600)
+check(len(gesendet) == 1 and gesendet[0][1] == "Rand-Proxy Rand: Tunnel unterbrochen" and "Easybell" in gesendet[0][2]
+      and "Notbetrieb über den Rand-Proxy" in gesendet[0][2], f"Rand: eigene Mail {gesendet}")
 print("alles ok")

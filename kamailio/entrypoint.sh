@@ -202,6 +202,8 @@ F2BJ
       echo "kamailio: Kopplung, Adresse, Realm, Gateway-Name oder Zertifikat (da/weg) geändert - Neustart"
       ende 1
     fi
+    # Zustand für den Abruf (Anmeldungen beim Anbieter, Notbetrieb): meldet standort_abruf.py der Zentrale
+    [ -d "${RAND_ZUSTAND_DIR:-/data/zustand}" ] && python3 "$HILFE" zustand "$RD" "${RAND_ZUSTAND_DIR:-/data/zustand}/zustand.json" || true
     [ "$F2B_ON" = 1 ] && [ "$(wc -c < "$F2BLOG")" -gt 1048576 ] && : > "$F2BLOG"
   done
   wait $KPID || true

@@ -185,6 +185,29 @@ def durch_tunnel(url: str, kopplung: dict) -> bool:
     return url == f"http://{zw}:{TUNNEL_WEB_PORT}"
 
 
+ZUSTAND_FRISCH = 90     # s: ältere Zustände (Kamailio des Rands hängt) meldet der Abruf nicht
+
+
+def zustand_anhang(jetzt: float | None = None) -> str:
+    """Rand-Proxy: Anmeldungen der Leitungen beim Anbieter und Notbetrieb (zustand/zustand.json, schreibt Kamailio
+    des Rands) als ?leitungen=<id>:<0|1>,…&notbetrieb=<0|1>. Fehlt die Datei oder ist sie alt: nichts (die Zentrale
+    zeigt dann „unbekannt“). Nur Nummern der Leitungen, nie Kürzel oder Zugangsdaten."""
+    try:
+        z = json.loads((WG_DATA / "zustand" / "zustand.json").read_text(encoding="utf-8"))
+        zeit = float(z["zeit"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+    if (time.time() if jetzt is None else jetzt) - zeit > ZUSTAND_FRISCH:
+        return ""
+    ln = z.get("leitungen") if isinstance(z.get("leitungen"), dict) else {}
+    teile = [f"{int(k)}:{1 if v else 0}" for k, v in sorted(ln.items(), key=lambda kv: str(kv[0]))
+             if str(k).isdigit() and len(str(k)) <= 9][:200]
+    anhang = "?leitungen=" + ",".join(teile)
+    if z.get("notbetrieb") in (0, 1, True, False):
+        anhang += f"&notbetrieb={int(bool(z['notbetrieb']))}"
+    return anhang
+
+
 def abrufen() -> None:
     """Ein Abruf; wirft bei jedem Fehler eine Ausnahme mit Text ohne Geheimnisse"""
     try:
@@ -195,7 +218,8 @@ def abrufen() -> None:
     if not url.startswith("https://") and not durch_tunnel(url, kopplung) \
             and os.environ.get("STANDORT_HTTP_ERLAUBT") != "1":
         raise RuntimeError("Zentrale nur über HTTPS erreichbar (nur HTTPS erlaubt)")
-    anfrage = urllib.request.Request(url + "/client/v1/standort/daten", headers={"Authorization": f"Bearer {token}"})
+    anfrage = urllib.request.Request(url + "/client/v1/standort/daten" + zustand_anhang(),
+                                     headers={"Authorization": f"Bearer {token}"})
     try:
         with _oeffner().open(anfrage, timeout=ZEITLIMIT) as antwort:
             koerper = antwort.read(1024 * 1024)

@@ -43,6 +43,7 @@ services:
       TZ: Europe/Berlin
     volumes:
       - ./wg:/data/wg:ro
+      - ./wg/zustand:/data/zustand      # Anmeldungen beim Anbieter, Notbetrieb (zustand.json 0600) für den Abruf
       - kamailio:/data/kamailio
     depends_on: [wg, rtpengine]
     labels:

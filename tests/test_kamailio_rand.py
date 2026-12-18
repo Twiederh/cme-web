@@ -516,6 +516,57 @@ check("ra_geheim" in ep and "/run/kamailio/geheim_r" in ep and "umask 077" in ep
 for v in ("OEFF", "LOKAL", "TLS_NAME"):
     check(f'{v}=$(printf %s "${v}" | tr A-Z a-z)' in ep, f"entrypoint: {v} klein (Vergleich der Route)")
 
+# --- Zustand für den Abruf (rand_tabellen.py zustand): Anmeldungen beim Anbieter, Notbetrieb, nie Kennwörter
+def rpc_attrappe(antworten):
+    def rpc(methode, params):
+        return antworten.get(methode)
+    return rpc
+dump = [{"l_uuid": K1, "l_username": "konto1", "auth_password": PROVIDER_KW, "flags": 4 | 16},
+        {"l_uuid": K2, "flags": 4 | 1},           # online, aber abgeschaltet (Ersatz): nicht angemeldet
+        {"l_uuid": "fremd", "flags": 4}]
+zz = rt.zustand(rd, rpc_attrappe({"uac.reg_dump": dump, "htable.get": {"item": {"name": "tot", "value": 1800000000}}}))
+check(zz["leitungen"] == {"1": 1, "2": 0} and zz["notbetrieb"] == 1, f"zustand: je Leitung, Notbetrieb {zz}")
+check(PROVIDER_KW not in json.dumps(zz) and K1 not in json.dumps(zz), "zustand: kein Kennwort, kein Kürzel")
+zz = rt.zustand(rd, rpc_attrappe({"uac.reg_dump": {"l_uuid": K1, "flags": 0}}))
+check(zz["leitungen"] == {"1": 0} and zz["notbetrieb"] == 0, "zustand: ein Eintrag als Objekt, kein Notbetrieb (htable.get Fehler)")
+check(rt.zustand(rd, rpc_attrappe({}))["leitungen"] is None, "zustand: Kamailio antwortet nicht -> None")
+
+# echte FIFO wie jsonrpcs: Anfrage lesen, Antwort in reply_name im Antwortordner
+import threading
+fdir = Path(tempfile.mkdtemp())
+fifo = str(fdir / "kamailio_rpc.fifo")
+os.mkfifo(fifo, 0o600)
+def kamailio_attrappe(n):
+    with open(fifo, encoding="utf-8") as f:
+        for _ in range(n):
+            q = json.loads(f.readline())
+            res = {"uac.reg_dump": [{"l_uuid": K1, "flags": 4, "auth_password": PROVIDER_KW}]}.get(q["method"])
+            body = {"jsonrpc": "2.0", "id": q["id"], **({"result": res} if res is not None else {"error": {"code": 500}})}
+            with open(fdir / q["reply_name"], "w", encoding="utf-8") as a:
+                a.write(json.dumps(body))
+t = threading.Thread(target=kamailio_attrappe, args=(1,), daemon=True)
+t.start()
+r = rt.rpc("uac.reg_dump", [], fifo=fifo, antwort_dir=str(fdir), warten=5)
+check(r == [{"l_uuid": K1, "flags": 4, "auth_password": PROVIDER_KW}], "FIFO: Antwort gelesen")
+check(sorted(x.name for x in fdir.iterdir()) == ["kamailio_rpc.fifo"], "FIFO: Antwort-FIFO wieder weg")
+try:
+    rt.rpc("core.uptime", [], fifo=str(fdir / "fehlt"), antwort_dir=str(fdir), warten=1)
+    check(False, "FIFO fehlt: OSError")
+except OSError:
+    check(sorted(x.name for x in fdir.iterdir()) == ["kamailio_rpc.fifo"], "FIFO fehlt: Fehler, Antwort-FIFO weg")
+zdatei = tmp / "zustand.json"
+alt_rpc = rt.rpc
+rt.rpc = rpc_attrappe({"uac.reg_dump": dump})
+try:
+    rc = rt.main(["x", "zustand", str(rd), str(zdatei)])
+finally:
+    rt.rpc = alt_rpc
+check(rc == 0 and json.loads(zdatei.read_text())["leitungen"] == {"1": 1, "2": 0} and stat.S_IMODE(zdatei.stat().st_mode) == 0o600,
+      "zustand: Datei 0600")
+cfg_r = (ROOT / "kamailio" / "rand.cfg.template").read_text()
+check('modparam("jsonrpcs", "fifo_reply_dir", "/run/kamailio/")' in cfg_r, "rand.cfg: Antworten nicht in /tmp")
+check('zustand "$RD"' in ep, "entrypoint: Zustand alle 20 s")
+
 if fehler:
     sys.exit(f"{fehler} Prüfung(en) gescheitert")
 print("alle Prüfungen ok")

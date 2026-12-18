@@ -47,6 +47,15 @@ RAND_NUR_UDP_TCP = "Am Rand-Proxy gehen nur UDP- und TCP-Leitungen mit Anmeldung
 RAND_OHNE_ADRESSE = "Der Rand-Proxy braucht die Adresse des Proxys: die Zentrale verbindet sich dorthin."
 ERSATZ_MIT_MEHRFACH = ("Ersatz Zentrale nur ohne Mehrfachanmeldung: Erlaubt der Anbieter mehrere Anmeldungen, "
                        "ist die Zentrale ohnehin dauernd mit angemeldet.")
+RAND_ERSATZ_NACH = 300  # s Tunnel zum Rand weg, bis die Zentrale Leitungen „Ersatz Zentrale“ selbst anmeldet, und s stabiler
+                        # Tunnel, bis sie sie wieder abgibt (Umgebung RAND_ERSATZ_NACH, standort_proxy._ersatz_nach: der
+                        # Rand bekommt denselben Wert im Abruf und meldet die Leitung nach dieser Zeit ohne Zentrale ab)
+ERSATZ_PUFFER = 30      # s zusätzlich vor dem Anmelden: Der Rand merkt den Ausfall nach 10–12 s (OPTIONS alle 5 s) und
+                        # meldet im Takt von 5 s ab; die Zentrale merkt ihn frühestens am Handshake (TUNNEL_GESUND), das
+                        # kann kurz nach dem Ausfall sein. Ohne Puffer wären beide kurz zugleich angemeldet.
+ERSATZ_TAKT = 10        # s zwischen zwei Blicken auf den Tunnel
+ERSATZ_FREIGABE = 30    # s nach dem Abmelden an der Zentrale meldet der Abruf ersatz_aktiv noch (der Rand meldet erst an,
+                        # wenn die Abmeldung sicher draußen ist)
 RE_NUMMER = re.compile(r"[1-9][0-9]{1,4}")
 RE_NOTRUF = re.compile(r"11[0-9]?")       # 110, 112 und die übrigen 11x müssen immer nach draußen gehen
 
@@ -201,6 +210,76 @@ def hinweise(d: waehlplan.Daten, zustand: dict, verbraucht: dict, unaufloesbar=f
     return sorted(out, key=lambda h: ("bad", "warn", "info").index(h["stufe"]))
 
 
+class ErsatzZentrale:
+    """Ersatz Zentrale (R1): Leitungen am Rand mit „Ersatz Zentrale“ (ohne Mehrfachanmeldung) meldet die Zentrale selbst
+    an, wenn der Tunnel zum Rand RAND_ERSATZ_NACH (+ ERSATZ_PUFFER) Sekunden weg ist; nach RAND_ERSATZ_NACH Sekunden
+    stabilem Tunnel gibt sie sie wieder ab (erst abmelden, dann meldet der Abruf ersatz_aktiv = nein, dann übernimmt der
+    Rand). Nur Zustand und Zeiten, Asterisk bedient AsteriskAnlage.ersatz_anwenden. Ein unbekannter Tunnelzustand
+    (wg meldet nichts) ändert nichts: weder anmelden noch abgeben."""
+
+    def __init__(self, nach: int = RAND_ERSATZ_NACH):
+        self.nach = nach
+        self.aktiv: set[int] = set()
+        self.freigabe: dict[int, float] = {}       # Leitung -> abgegeben um
+        self.stabil_seit: float | None = None
+        self.lock = threading.Lock()
+
+    def takt(self, jetzt: float, tunnel_seit: float | None, kandidaten: set[int]) -> set[int]:
+        """tunnel_seit: seit wann der Tunnel weg ist (None = Tunnel steht). kandidaten: Leitungen, die überhaupt in
+        Frage kommen (Leitung am gekoppelten Rand, Ersatz Zentrale, ohne Mehrfachanmeldung, mit Anmeldung)."""
+        with self.lock:
+            for l in self.aktiv - kandidaten:      # gelöscht, Schalter aus, Mehrfachanmeldung an: sofort abgeben
+                self._abgeben(l, jetzt)
+            if tunnel_seit is not None:
+                self.stabil_seit = None
+                if jetzt - tunnel_seit >= self.nach + ERSATZ_PUFFER:
+                    for l in kandidaten - self.aktiv:
+                        self.aktiv.add(l)
+                        self.freigabe.pop(l, None)
+            else:
+                if self.stabil_seit is None:
+                    self.stabil_seit = jetzt
+                if self.aktiv and jetzt - self.stabil_seit >= self.nach:
+                    for l in list(self.aktiv):
+                        self._abgeben(l, jetzt)
+            for l, t in list(self.freigabe.items()):
+                if jetzt - t >= ERSATZ_FREIGABE:
+                    del self.freigabe[l]
+            return set(self.aktiv)
+
+    def _abgeben(self, l: int, jetzt: float) -> None:
+        self.aktiv.discard(l)
+        self.freigabe[l] = jetzt
+
+    def gemeldet(self) -> set[int]:
+        """ersatz_aktiv im Abruf: angemeldet oder eben erst abgegeben"""
+        with self.lock:
+            return self.aktiv | set(self.freigabe)
+
+    def angemeldet(self) -> frozenset:
+        with self.lock:
+            return frozenset(self.aktiv)
+
+
+ERSATZ = ErsatzZentrale()
+
+
+def ersatz_takt(jetzt: float, tunnel_seit: float | None, kandidaten: set[int] | None = None,
+                zustand: ErsatzZentrale | None = None) -> set[int]:
+    """IDs der Leitungen, die die Zentrale gerade selbst anmeldet (ErsatzZentrale.takt; Standard: der Zustand von
+    cme-web, kandidaten = die bisherigen)"""
+    z = zustand or ERSATZ
+    return z.takt(jetzt, tunnel_seit, z.angemeldet() if kandidaten is None else set(kandidaten))
+
+
+def ersatz_kandidaten(d: waehlplan.Daten) -> set[int]:
+    """Leitungen am gekoppelten Rand mit „Ersatz Zentrale“, ohne Mehrfachanmeldung, mit Anmeldung (ohne Anmeldung ruft
+    der Anbieter die Adresse des Rands an, die Zentrale kann nichts übernehmen)"""
+    rand = {s["id"] for s in d.standorte if s.get("art") == "rand" and s.get("proxy") and s.get("wg_pub")}
+    return {l["id"] for l in d.leitungen if l["standort"] in rand and l.get("ersatz") and not l.get("mehrfach")
+            and l["anmelden"] and l["transport"] in ("udp", "tcp")}
+
+
 class AsteriskAnlage:
     """Treiber (anlage.Anlage). Das Ziel im Formular „Mobilgerät“ ist die Nummer des Anschlusses."""
     name = "asterisk"
@@ -231,6 +310,14 @@ class AsteriskAnlage:
         self.aufnahmen = None              # register(): aufnahme.Aufnahmen
         # Dateien, die Asterisk noch laden muss. Nach dem Start alle: der letzte Versuch kann gescheitert sein
         self.offen = set() if demo else set(NEULADEN)
+        self.ersatz = ErsatzZentrale(self._ersatz_nach())
+        self._tunnel_weg: float | None = None     # Ersatz: seit wann der Tunnel zum Rand weg ist (ersatz_pruefen)
+        self._direkt: frozenset = frozenset()     # Leitungen mit Mehrfachanmeldung, die bei totem Tunnel direkt hinausgehen
+
+    @staticmethod
+    def _ersatz_nach() -> int:
+        import standort_proxy
+        return standort_proxy._ersatz_nach()
 
     # ---------- Daten ----------
 
@@ -261,7 +348,7 @@ class AsteriskAnlage:
         namen = waehlplan.namen(d)
         raeume = [{**json.loads(z["inhalt"]), "id": z["id"], "name": z["name"], "number": z["nummer"]}
                   for z in alle("SELECT * FROM konferenz ORDER BY id")]
-        return dataclasses.replace(d, konferenzen=raeume, aufnahme=self.aufnahme_daten(),
+        return dataclasses.replace(d, konferenzen=raeume, aufnahme=self.aufnahme_daten(), ersatz=self.ersatz.angemeldet() | self._direkt,
                                    menues=[self._menue_zeile(m, namen) for m in alle("SELECT * FROM menue ORDER BY id")])
 
     def aufnahme_daten(self) -> dict:
@@ -484,12 +571,80 @@ class AsteriskAnlage:
         und ein falsches fiele bis dahin nicht auf."""
         d = self.daten()
         l = next((l for l in d.leitungen if str(l["id"]) == key), None)
-        if not self.ami or self.offen or not l or not l["anmelden"] or not l["kennwort_lesbar"] or waehlplan.am_rand(d, l):
+        # Am Rand meldet der Rand an; die Zentrale nur im Ersatz oder mit Mehrfachanmeldung (dann gibt es registration)
+        if not self.ami or self.offen or not l or not l["anmelden"] or not l["kennwort_lesbar"] \
+                or (waehlplan.ueber_rand(d, l) and not waehlplan.direkt_anmelden(d, l)):
             return
         try:
             self.ami.command(f"pjsip send register leitung-{l['id']}")
         except OSError as e:
             print(f"Anlage: Leitung {key} nicht neu angemeldet ({e})", flush=True)
+
+    # ---------- Ersatz Zentrale (Rand-Proxy) ----------
+
+    def ersatz_pruefen(self, jetzt: float, wg: dict | None) -> None:
+        """Ein Takt: Tunnelzustand des Rands aus wg/status.json (standort_status.wg_status), Ersatz weiterschalten und
+        Asterisk anpassen. wg None oder kein gekoppelter Rand: nichts ändern (unbekannt ist kein Ausfall)."""
+        import standort_status
+        d = self.daten()
+        rand = next((s for s in d.standorte if s.get("art") == "rand" and s.get("proxy") and s.get("wg_pub")), None)
+        kandidaten = ersatz_kandidaten(d)
+        if rand is None or wg is None:
+            if rand is None:
+                self._tunnel_weg = None
+            if not (rand is None and self.ersatz.angemeldet()):
+                return
+            tunnel = "ok"              # Rand entkoppelt oder gelöscht: alles abgeben (kandidaten ist dann leer)
+        else:
+            tunnel = standort_status.tunnel(rand, wg, jetzt)
+        if tunnel == "weg":
+            if self._tunnel_weg is None:
+                self._tunnel_weg = jetzt
+        elif tunnel == "ok":
+            self._tunnel_weg = None
+        else:
+            return
+        # Mehrfachanmeldung: die Zentrale ist ohnehin angemeldet; abgehend direkt, solange der Tunnel weg ist
+        direkt = frozenset(l["id"] for l in d.leitungen if rand and l["standort"] == rand["id"] and l.get("mehrfach")
+                           and l["anmelden"]) if self._tunnel_weg is not None else frozenset()
+        vorher = self.ersatz.angemeldet()
+        jetzt_an = self.ersatz.takt(jetzt, self._tunnel_weg, kandidaten)
+        if jetzt_an != vorher or direkt != self._direkt:
+            if direkt != self._direkt:
+                print(f"Anlage: Leitungen mit Mehrfachanmeldung am Rand gehen {'direkt' if direkt else 'wieder über den Rand'} "
+                      f"hinaus ({', '.join(str(i) for i in sorted(direkt ^ self._direkt))})", flush=True)
+            self._direkt = direkt
+            self.ersatz_anwenden(vorher, frozenset(jetzt_an))
+
+    def ersatz_anwenden(self, vorher: frozenset, nachher: frozenset) -> None:
+        """Abgegebene Leitungen erst abmelden (der Abschnitt registration muss dafür noch da sein), dann die Dateien neu
+        schreiben und neue anmelden. Das Kürzel des Rands steht nie im Protokoll, nur die Nummer der Leitung."""
+        weg, neu = vorher - nachher, nachher - vorher
+        for l in sorted(weg):
+            print(f"Anlage: Tunnel zum Rand-Proxy steht wieder, Leitung {l} an den Rand zurückgegeben", flush=True)
+            if self.ami:
+                try:
+                    self.ami.command(f"pjsip send unregister leitung-{l}")
+                except OSError as e:
+                    print(f"Anlage: Leitung {l} nicht abgemeldet ({e})", flush=True)
+        self.schreiben()
+        for l in sorted(neu):
+            print(f"Anlage: Tunnel zum Rand-Proxy weg, die Zentrale meldet Leitung {l} selbst an (Ersatz Zentrale)", flush=True)
+            if self.ami and not self.offen:
+                try:
+                    self.ami.command(f"pjsip send register leitung-{l}")
+                except OSError as e:
+                    print(f"Anlage: Leitung {l} nicht angemeldet ({e})", flush=True)
+
+    def ersatz_schleife(self, datadir: Path) -> None:
+        import standort_status
+        while True:
+            time.sleep(ERSATZ_TAKT)
+            try:
+                jetzt = time.time()
+                self.ersatz_pruefen(jetzt, standort_status.wg_status(datadir, jetzt))
+            except Exception as e:  # noqa: BLE001
+                print(f"Anlage: Ersatz Zentrale: {type(e).__name__}: {e}", flush=True)
 
     def nachholen(self) -> None:
         while True:
@@ -1094,6 +1249,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     standort_proxy.register(app, an)
     import standort_status               # T2: Zustand je Standort, Mail bei Tunnelausfall
     standort_status.register(app, an, open_db(cfgdir), Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push")), demo)
+    if not demo:                         # Rand-Proxy: Ersatz Zentrale (Leitungen selbst anmelden, wenn der Tunnel weg ist)
+        threading.Thread(target=an.ersatz_schleife, args=(Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push")),),
+                         name="ersatz-zentrale", daemon=True).start()
     import cisco_web                     # Cisco-Telefone: Gerätedaten, Telefondateien, Neustart
     cisco_web.register(app, an)["starten"]()
 

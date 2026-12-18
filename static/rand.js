@@ -30,6 +30,12 @@
     } finally { laeuft = false; }
   }
 
+  const NEUSTART = "Kamailio der Zentrale startet dabei neu (Weg über den Rand-Proxy an oder aus): laufende Gespräche können abbrechen.";
+  // Anmeldung einer Leitung beim Anbieter laut Meldung des Rands (z.anbieter: true/false/null = unbekannt)
+  const anbieter = (l) => l.ersatz_aktiv ? badge("warn", "Zentrale hält die Leitung (Ersatz)")
+    : l.anbieter === true ? badge("ok", "beim Anbieter angemeldet")
+    : l.anbieter === false ? badge("bad", "beim Anbieter nicht angemeldet")
+    : badge("", "Anmeldung unbekannt");
   const tunnel = (z) => !z || z.tunnel === "unbekannt" ? badge("", "Tunnel unbekannt")
     : z.tunnel === "ok" ? badge("ok", "Tunnel steht")
     : badge("bad", `Tunnel weg seit ${z.seit ? uhrzeit(z.seit) : "Start"}`);
@@ -49,11 +55,16 @@
       return;
     }
     const leitungen = D.leitungen.filter(l => l.standort === r.id);
+    const lz = Object.fromEntries(((ZUSTAND && ZUSTAND.rand && ZUSTAND.rand.leitungen) || []).map(x => [x.id, x]));
     const knopf = (art, text, cls = "small") => `<button class="${cls}" type="button" data-rand="${art}">${text}</button>`;
     let kopplung;
     if (r.proxy) {
       const z = ZUSTAND;
-      kopplung = `<div>${tunnel(z)} <span class="mono">${esc(r.wg_ip || "")}</span></div>
+      const rz = z && z.rand || {};
+      const nb = rz.notbetrieb === true ? badge("bad", "Rand im Notbetrieb") : rz.notbetrieb === false ? badge("ok", "kein Notbetrieb")
+        : badge("", "Notbetrieb unbekannt");
+      kopplung = `<div>${tunnel(z)} ${nb} <span class="mono">${esc(r.wg_ip || "")}</span></div>
+        ${z && rz.adressen === false ? '<div class="hint">Die Zentrale hat noch kein Zertifikat mit öffentlichem Namen: Apps und Leitungen gehen über den Rand, Anrufe an Adressen (name@domain) nicht.</div>' : ""}
         <div class="muted">${z ? `Abruf ${z.abruf === "nie" ? "noch nie" : esc(z.zuletzt || "")}${z.abruf === "alt" ? " (zu alt)" : ""}` : r.zuletzt ? `Abruf ${esc(r.zuletzt)}` : "noch kein Abruf"}</div>
         <div class="actions">${knopf("entkoppeln", "Entkoppeln", "small danger")}</div>`;
     } else if (r.kopplung_bis && r.kopplung_bis * 1000 > Date.now()) {
@@ -74,9 +85,12 @@
       <h3>Kopplung</h3>${kopplung}${meld}
       <h3>Leitungen am Rand</h3>
       ${leitungen.length ? `<ul>${leitungen.map(l => `<li>${esc(l.name)} <span class="muted mono">${esc(l.host)}</span>
+          ${r.proxy && lz[l.id] ? anbieter(lz[l.id]) : ""}
           ${l.mehrfach ? badge("neutral", "Mehrfachanmeldung") : ""}${l.ersatz ? badge("neutral", "Ersatz Zentrale") : ""}${l.reserve ? badge("neutral", "Reserve") : ""}</li>`).join("")}</ul>`
         : '<div class="muted">Noch keine. Im Tab Anlage bei einer Leitung als Ort den Rand-Proxy wählen.</div>'}
-      <div class="hint">Leitungen am Rand meldet der Rand-Proxy beim Anbieter an, ohne T.38.</div></div>`;
+      <div class="hint">Leitungen am Rand meldet der Rand-Proxy beim Anbieter an, ohne T.38. Mit „Ersatz Zentrale“ meldet die Zentrale
+        die Leitung selbst an, wenn der Tunnel 5 Minuten weg ist, und gibt sie nach 5 Minuten stabilem Tunnel zurück. Mit Mehrfachanmeldung
+        ist die Zentrale dauernd mit angemeldet. Eine Reserveleitung lässt bei Anrufen alle Geräte aller Anschlüsse klingeln.</div></div>`;
   }
 
   karte.addEventListener("submit", async (e) => {
@@ -102,7 +116,7 @@
     if (art === "kopieren") { k.textContent = await kopieren(KOPPLUNG) ? "Kopiert" : "Bitte markieren"; return; }
     if (art === "verwerfen") { await api(basis + "/kopplung", { method: "DELETE" }); KOPPLUNG = null; return laden(); }
     if (art === "entkoppeln") {
-      if (!confirm("Apps und Leitungen über den Rand-Proxy sind dann nicht erreichbar, bis er neu gekoppelt ist.")) return;
+      if (!confirm("Apps und Leitungen über den Rand-Proxy sind dann nicht erreichbar, bis er neu gekoppelt ist.\n\n" + NEUSTART)) return;
       const j = await api(basis + "/proxy", { method: "DELETE" });
       if (!j.ok) MELDUNG = { ok: false, text: j.error || "Fehler" };
       return laden();
@@ -116,6 +130,7 @@
       return;
     }
     // koppeln: Einmalcode, bei ausgeschaltetem Tunnel erst nach Rückfrage (Agent schaltet STANDORTE ein)
+    if (!confirm("Rand-Proxy koppeln? " + NEUSTART)) return;
     k.disabled = true;
     let j = await api(basis + "/kopplung", { method: "POST", body: "{}" });
     if (!j.ok && j.bestaetigen) {

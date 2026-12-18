@@ -12,6 +12,10 @@ denselben Weg.
       aufgelöste IPv4-Adressen der Anbieter, eine je Zeile (fail2ban sperrt sie nie)
   rand_tabellen.py namen <rand-ordner>
       "<Realm> <Gateway-Name>" aus name.json (leer: "-")
+  rand_tabellen.py zustand <rand-ordner> <ziel-datei>
+      fragt Kamailio über die JSON-RPC-FIFO (uac.reg_dump, htable.get nbz tot) und schreibt den Zustand für den Abruf
+      (standort_abruf.py meldet ihn der Zentrale): {"zeit", "leitungen": {"<id>": 0|1}, "notbetrieb": 0|1}. Die Antwort
+      von uac.reg_dump enthält die Kennwörter der Leitungen: sie bleibt im Speicher, ausgegeben wird nur 0/1 je Leitung.
 
 Geheimnisse (HA1 der Geräte, Zugänge der Leitungen) stehen nur in den Tabellen (0600, unter /run, nicht im Volume), nie
 in der Ausgabe oder einer Befehlszeile. Klartext-Kennwörter der Geräte gibt es am Rand nicht (nur HA1).
@@ -327,6 +331,76 @@ def vorlage_fuellen(text: str, werte: dict[str, str], tls: bool) -> str:
     return text
 
 
+RPC_FIFO = "/run/kamailio/kamailio_rpc.fifo"
+RPC_ANTWORT = "/run/kamailio"       # modparam("jsonrpcs", "fifo_reply_dir") in rand.cfg.template
+UAC_ONLINE, UAC_DISABLED = 4, 1     # Flags von uac_reg (UAC_REG_ONLINE, UAC_REG_DISABLED)
+
+
+def rpc(methode: str, params: list, fifo: str = RPC_FIFO, antwort_dir: str = RPC_ANTWORT, warten: float = 3.0):
+    """Eine Anfrage an jsonrpcs über die FIFO; Ergebnis (result) oder None bei Fehler/Zeitablauf. Die Antwort kommt in
+    eine eigene FIFO (reply_name) im Ordner fifo_reply_dir."""
+    import secrets
+    import select
+    name = f"cme_zustand_{os.getpid()}_{secrets.token_hex(4)}"
+    pfad = os.path.join(antwort_dir, name)
+    os.mkfifo(pfad, 0o600)
+    try:
+        fd = os.open(pfad, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            anfrage = json.dumps({"jsonrpc": "2.0", "method": methode, "params": params, "id": 1, "reply_name": name})
+            w = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)      # ENXIO: Kamailio liest nicht (läuft nicht)
+            try:
+                os.write(w, (anfrage + "\n").encode())
+            finally:
+                os.close(w)
+            daten, ende = b"", time.monotonic() + warten
+            while (rest := ende - time.monotonic()) > 0:
+                bereit, _, _ = select.select([fd], [], [], rest)
+                if not bereit:
+                    break
+                stueck = os.read(fd, 1 << 16)
+                if not stueck:                  # noch kein Schreiber (oder fertig ohne ganzes JSON)
+                    time.sleep(0.05)
+                    continue
+                daten += stueck
+                try:
+                    j = json.loads(daten)
+                except ValueError:
+                    continue
+                return j.get("result") if isinstance(j, dict) and "error" not in j else None
+            return None
+        finally:
+            os.close(fd)
+    finally:
+        os.unlink(pfad)
+
+
+def zustand(rd: Path, rpc_aufruf=None) -> dict:
+    """Je Leitung am Rand: beim Anbieter angemeldet (uac_reg online und nicht abgeschaltet); Notbetrieb laut nbz tot.
+    Nicht befragbar: Leitungen fehlen (die Zentrale zeigt dann „unbekannt“)."""
+    rpc_aufruf = rpc_aufruf or rpc
+    nach_kuerzel = {l["kuerzel"]: l["id"] for l in leitungen(rd)}
+    dump = rpc_aufruf("uac.reg_dump", [])
+    if isinstance(dump, dict):
+        dump = [dump]
+    ln = {}
+    for e in dump if isinstance(dump, list) else []:
+        if not isinstance(e, dict) or (lid := nach_kuerzel.get(str(e.get("l_uuid", "")))) is None:
+            continue
+        try:
+            f = int(e.get("flags", 0))
+        except (TypeError, ValueError):
+            continue
+        ln[str(lid)] = int(bool(f & UAC_ONLINE) and not f & UAC_DISABLED)
+    aus = {"zeit": int(time.time()), "leitungen": ln}
+    if dump is None:
+        aus["leitungen"] = None
+    tot = rpc_aufruf("htable.get", ["nbz", "tot"])
+    wert = tot.get("item", {}).get("value") if isinstance(tot, dict) and isinstance(tot.get("item"), dict) else None
+    aus["notbetrieb"] = int(wert is not None)
+    return aus
+
+
 def main(argv: list[str]) -> int:
     if len(argv) in (6, 7) and argv[1] == "tabellen":
         for n in schreiben(Path(argv[2]), Path(argv[3]), Path(argv[4]), argv[5], lokal=argv[6] if len(argv) == 7 else ""):
@@ -350,6 +424,17 @@ def main(argv: list[str]) -> int:
     if len(argv) == 3 and argv[1] == "namen":
         n = namen(Path(argv[2]))
         print(n["realm"], n["gw"] or "-")
+        return 0
+    if len(argv) == 4 and argv[1] == "zustand":
+        try:
+            z = zustand(Path(argv[2]))
+        except OSError as e:                # FIFO fehlt, Kamailio startet gerade: ohne Inhalt der Antwort
+            print(f"kamailio: Zustand der Leitungen nicht abgefragt ({type(e).__name__})", file=sys.stderr)
+            return 1
+        if z["leitungen"] is None:
+            print("kamailio: Zustand der Leitungen nicht abgefragt (keine Antwort)", file=sys.stderr)
+            return 1
+        _schreiben(Path(argv[3]), json.dumps(z, sort_keys=True) + "\n")
         return 0
     print(__doc__, file=sys.stderr)
     return 2
