@@ -852,6 +852,8 @@ check("exten => 880,1,Set(__JITSI_RAUM=team-a@conference.jitsi.example.de)" in e
 wc = Path(d + "/cfg/extensions_confwait.conf").read_text()
 check("${JITSI_RAUM}" in wc and "X-CME-Room)" not in wc.splitlines()[3], "Warteraum der Anlage liest JITSI_RAUM")
 check(c.get("/api/jitsi").get_json()["anlage"] is True, "Tab Jitsi weiß von der Anlage")
+jl = c.get("/api/anlage").get_json()["jitsi"]
+check([(x["number"], x["room"]) for x in jl] == [("880", "team-a")], f"Jitsi-Räume in /api/anlage {jl}")
 nein("anschluss", "880", "gibt es schon (Jitsi-Raum)", neu=True, name="x", standort=1)
 nein("konferenz", "neu", "gibt es schon (Jitsi-Raum)", name="x", number="880")
 ok("rufnummer", "+4961875556", neu=True, leitung=1, ziel="880")

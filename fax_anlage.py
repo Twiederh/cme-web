@@ -8,7 +8,9 @@ die Seite der Anlage spielt [fax-senden] das TIFF ab. Nie aufgezeichnet, nie an 
 
 from __future__ import annotations
 
-from flask import abort
+from pathlib import Path
+
+from flask import abort, jsonify, send_file
 
 import faxablage
 import modul
@@ -62,5 +64,18 @@ def register(app, an, demo: bool) -> None:
         if r.get("Response") != "Success":
             raise FaxFehler(f"Asterisk hat den Anruf abgelehnt: {r.get('Message', r.get('Response'))}")
 
-    faxablage.register(app, faxdir=faxdir, outdir=outdir, need=need, absender=absender, originate=originate,
-                       numbers=numbers, enabled=an_, vorab=vorab)
+    ablage = faxablage.register(app, faxdir=faxdir, outdir=outdir, need=need, absender=absender, originate=originate,
+                                numbers=numbers, enabled=an_, vorab=vorab)
+
+    @app.get("/static/fax.js")
+    def fax_js():                        # Tab Fax: Senden und Ablage
+        return send_file(Path(__file__).resolve().parent / "static" / "fax.js", mimetype="text/javascript", max_age=0)
+
+    @app.get("/api/fax")
+    def fax_uebersicht():
+        """Tab Fax: empfangene und gesendete Faxe, Absender (Faxnummern zuerst, dann Anschlüsse) mit Rufnummer nach draußen"""
+        need()
+        d = an.daten()
+        ab = ([{"nummer": f["nummer"], "name": f["name"], "art": "fax", "abgehend": f["abgehend"]} for f in d.faxe]
+              + [{"nummer": a["nummer"], "name": a["name"], "art": "anschluss", "abgehend": a["abgehend"]} for a in d.anschluesse])
+        return jsonify(ok=True, received=ablage["received"](), sent=ablage["sent"](), absender=ab)

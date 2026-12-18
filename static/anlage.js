@@ -261,12 +261,15 @@ async function api(path, opts = {}) {
         <div class="row">${liste("format", "Rufnummern wählen als", [["e164", "+49…"], ["ohneplus", "49…"], ["national", "0…"]])}
           ${liste("absender", "Eigene Nummer melden in", [["pai", "P-Asserted-Identity"], ["from", "From"], ["konto", "gar nicht, das Konto bestimmt sie"]])}</div>
         <div class="row"><div><label>Anmeldung</label><label class="check"><input type="checkbox" name="anmelden" ${w.anmelden ? "checked" : ""}>
-            bei der Gegenstelle anmelden</label></div><div></div></div></details>
+            bei der Gegenstelle anmelden</label></div>
+          <div><label>Fax</label><label class="check"><input type="checkbox" name="t38" ${w.t38 ? "checked" : ""}>
+            Fax mit T.38</label><div class="hint" style="margin:0">Nur einschalten, wenn der Anbieter T.38 kann. Aus: Faxe gehen als Ton (G.711).</div></div></div></details>
       <div class="actions"><button class="primary" type="submit">${l ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
   };
   const leitungWerte = (f) => ({ ...Object.fromEntries(["art", "name", "host", "standort", "benutzer", "minuten", "gleichzeitig", "transport", "port",
       "format", "absender", "gerufen"].map(n => [n, f.elements[n].value.trim()])),
-    ausland: f.elements.ausland.checked ? 1 : 0, anmelden: f.elements.anmelden.checked ? 1 : 0, kennwort: f.elements.kennwort.value });
+    ausland: f.elements.ausland.checked ? 1 : 0, anmelden: f.elements.anmelden.checked ? 1 : 0, t38: f.elements.t38.checked ? 1 : 0,
+    kennwort: f.elements.kennwort.value });
 
   const formRufnummer = (r) => `<form data-form="rufnummer" data-key="${esc(r ? r.e164 : "")}">
       <div class="row"><div><label>Rufnummer mit Vorwahl</label><input name="nummer" required inputmode="tel" placeholder="06187 1111"
@@ -274,7 +277,8 @@ async function api(path, opts = {}) {
         <div><label>Leitung</label><select name="leitung">${wahl(D.leitungen.map(l => [l.id, l.name]), r && r.leitung)}</select></div></div>
       <div class="row"><div><label>Klingelt bei</label><select name="ziel">${[["Anschlüsse", D.anschluesse], ["Gruppen", D.gruppen],
           ["Ansagemenüs", D.menues.map(m => ({ nummer: m.number, name: m.name }))],
-          ["Konferenzräume", D.konferenzen.map(k => ({ nummer: k.number, name: k.name }))]].filter(([, l]) => l.length).map(([t, l]) =>
+          ["Konferenzräume", D.konferenzen.map(k => ({ nummer: k.number, name: k.name }))], ["Faxnummern", D.faxe],
+          ["Jitsi-Räume", D.jitsi.map(j => ({ nummer: j.number, name: j.name || j.room }))]].filter(([, l]) => l.length).map(([t, l]) =>
           `<optgroup label="${t}">${wahl(l.map(z => [z.nummer, `${z.nummer} ${z.name}`]), r && r.ziel)}</optgroup>`).join("")}</select></div><div></div></div>
       <div class="actions"><button class="primary" type="submit">${r ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
   const e164 = (t) => {
@@ -332,13 +336,16 @@ async function api(path, opts = {}) {
     renderCisco();
     renderMenues();
     renderKonferenzen();
+    renderFaxe();
     $("#rufnummer-card").innerHTML = `<h2>Rufnummern <span class="count">(${D.rufnummern.length})</span></h2>
       <div class="body"><div class="hint">Die eigenen Nummern, unter denen man von draußen anruft. Welche Nummer ein Anschluss beim Anrufen zeigt, steht beim Anschluss.</div></div>
       <table><thead><tr><th>Rufnummer</th><th>Leitung</th><th>Klingelt bei</th><th></th></tr></thead><tbody>
       ${D.rufnummern.map(r => `<tr><td class="mono">${esc(r.e164)}</td><td>${esc(leitungName(r.leitung))}</td>
         <td><span class="mono">${esc(r.ziel)}</span> ${esc(name[r.ziel] || (D.gruppen.find(g => g.nummer === r.ziel) || {}).name
           || ((D.menues.find(m => m.number === r.ziel) || {}).name || "") && `Menü ${D.menues.find(m => m.number === r.ziel).name}`
-          || ((D.konferenzen.find(k => k.number === r.ziel) || {}).name || "") && `Konferenz ${D.konferenzen.find(k => k.number === r.ziel).name}`)}</td>
+          || ((D.konferenzen.find(k => k.number === r.ziel) || {}).name || "") && `Konferenz ${D.konferenzen.find(k => k.number === r.ziel).name}`
+          || (D.faxe.some(x => x.nummer === r.ziel) && `Fax ${D.faxe.find(x => x.nummer === r.ziel).name}`)
+          || (D.jitsi.some(j => j.number === r.ziel) && `Jitsi ${D.jitsi.find(j => j.number === r.ziel).room}`))}</td>
         <td>${knoepfe("rufnummer", r.e164)}</td></tr>
         ${offen === `rufnummer/${r.e164}` ? `<tr><td colspan="4">${formRufnummer(r)}</td></tr>` : ""}`).join("")
         || `<tr><td colspan="4" class="empty">Noch keine Rufnummer.</td></tr>`}</tbody></table>
@@ -437,9 +444,10 @@ async function api(path, opts = {}) {
     MenueEditor.oeffnen($("#menue-editor"), {
       menue: m,
       menues: D.menues.map(x => ({ id: x.id, name: x.name })),
-      ziele: { dial: nr([...D.anschluesse, ...D.gruppen]), conf: D.konferenzen.map(r => ({ id: String(r.id), name: r.name, number: r.number })), voicemail: D.postfaecher.filter(p => p.eingeschaltet).map(p => ({ number: p.nummer })) },
+      ziele: { dial: nr([...D.anschluesse, ...D.gruppen]), conf: D.konferenzen.map(r => ({ id: String(r.id), name: r.name, number: r.number })),
+        jitsi: D.jitsi.map(j => ({ number: j.number, name: j.room })), voicemail: D.postfaecher.filter(p => p.eingeschaltet).map(p => ({ number: p.nummer })) },
       neuMethode: "PUT", titelNeu: "Neues Ansagemenü", nummerPlatzhalter: "200", freieNummer: false, tasten: [..."1234567890*#"], sprache: D.sprache, hochladen: false, nummerPflicht: true, textImMenue: true,
-      aktionen: ["dial", "ivr", "conf", "voicemail", "repeat", "hangup"],
+      aktionen: ["dial", "ivr", "conf", ...(D.module.jitsi === false ? [] : ["jitsi"]), "voicemail", "repeat", "hangup"],
       urls: {
         speichern: (id) => `/api/anlage/menue/${id ?? "neu"}`,
         ansageNeu: (id) => `/api/anlage/menue/${id}/ansage`,
@@ -480,6 +488,31 @@ async function api(path, opts = {}) {
         ${offen === `konferenz/${k.id}` ? `<tr><td colspan="6">${formKonferenz(k)}</td></tr>` : ""}`).join("")
         || `<tr><td colspan="6" class="empty">Noch kein Konferenzraum.</td></tr>`}</tbody></table>
       ${neu("konferenz", "Konferenzraum anlegen", formKonferenz)}`;
+  }
+
+  const formFax = (x) => `<form data-form="fax" data-key="${esc(x ? x.nummer : "")}" autocomplete="off">
+      <div class="row"><div><label>Nummer</label><input name="nummer" required inputmode="numeric" pattern="[1-9][0-9]{1,4}" title="2 bis 5 Ziffern"
+          placeholder="810" value="${esc(x ? x.nummer : "")}" ${x ? "disabled" : ""}></div>
+        <div><label>Name</label><input name="name" required maxlength="60" value="${esc(x ? x.name : "")}" placeholder="Fax Büro"></div></div>
+      <div class="row"><div><label>Empfangene Faxe per Mail an (leer = nur hier)</label><input name="mail" type="email" maxlength="200"
+          autocapitalize="none" spellcheck="false" value="${esc(x ? x.mail : "")}"></div>
+        <div><label>Rufnummer nach draußen (zum Senden)</label><select name="abgehend"><option value="">keine, nur empfangen</option>
+          ${wahl(D.rufnummern.map(r => [r.e164, r.e164]), x && x.abgehend)}</select></div></div>
+      ${D.mail ? "" : `<div class="hint">Der Mailversand ist nicht eingerichtet (Tab Einstellungen). Faxe liegen dann nur hier.</div>`}
+      <div class="actions"><button class="primary" type="submit">${x ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
+
+  function renderFaxe() {
+    const ziel = (x) => D.rufnummern.filter(r => r.ziel === x.nummer).map(r => `<span class="mono">${esc(r.e164)}</span>`).join("<br>")
+      || '<span class="muted">keine</span>';
+    $("#fax-card").innerHTML = `<h2>Faxnummern <span class="count">(${D.faxe.length})</span></h2>
+      <div class="body"><div class="hint">Eine Faxnummer nimmt Faxe an, intern über ihre Nummer und von draußen, wenn eine Rufnummer darauf zeigt (Tab Anlage, Rufnummern).
+        Empfangene Faxe stehen unten als PDF und gehen auf Wunsch per Mail weiter. Wer sie auf seiner Benutzerseite sehen darf, steht im Tab Benutzer.</div></div>
+      <table><thead><tr><th>Nummer</th><th>Name</th><th>Mail</th><th>Nach draußen als</th><th>Rufnummern</th><th></th></tr></thead><tbody>
+      ${D.faxe.map(x => `<tr><td class="mono">${esc(x.nummer)}</td><td>${esc(x.name)}</td><td>${x.mail ? esc(x.mail) : '<span class="muted">–</span>'}</td>
+        <td class="mono">${x.abgehend ? esc(x.abgehend) : '<span class="muted">nur empfangen</span>'}</td><td>${ziel(x)}</td><td>${knoepfe("fax", x.nummer)}</td></tr>
+        ${offen === `fax/${x.nummer}` ? `<tr><td colspan="6">${formFax(x)}</td></tr>` : ""}`).join("")
+        || `<tr><td colspan="6" class="empty">Noch keine Faxnummer.</td></tr>`}</tbody></table>
+      ${neu("fax", "Faxnummer anlegen", formFax)}`;
   }
 
   function hinweis(text) {
@@ -542,8 +575,8 @@ async function api(path, opts = {}) {
     if (r.ok) showOnboarding(r); else alert(r.error || "Fehler");
   }
 
-  // Karten von anlage.js stehen in den Tabs Anlage und Einstellungen (Standorte)
-  const beide = (typ, f) => ["#tab-anlage", "#tab-einstellungen", "#tab-cisco"].forEach(t => $(t).addEventListener(typ, f));
+  // Karten von anlage.js stehen in den Tabs Anlage, Einstellungen (Standorte), Cisco-Telefone und Fax (Faxnummern)
+  const beide = (typ, f) => ["#tab-anlage", "#tab-einstellungen", "#tab-cisco", "#tab-fax"].forEach(t => $(t).addEventListener(typ, f));
   beide("click", async (e) => {
     const b = e.target.closest("button[data-act]");
     if (!b) return;
@@ -564,7 +597,7 @@ async function api(path, opts = {}) {
     b.disabled = true;
     if (act === "weg") {
       const p = art === "anschluss" || art === "gruppe" ? postfach(key) : null, n = p ? p.neu + p.alt : 0;
-      if (confirm(`${{ anschluss: "Anschluss", gruppe: "Gruppe", standort: "Standort", leitung: "Leitung", rufnummer: "Rufnummer", menue: "Ansagemenü", konferenz: "Konferenzraum" }[art]} wirklich löschen?`
+      if (confirm(`${{ anschluss: "Anschluss", gruppe: "Gruppe", standort: "Standort", leitung: "Leitung", rufnummer: "Rufnummer", menue: "Ansagemenü", konferenz: "Konferenzraum", fax: "Faxnummer" }[art]} wirklich löschen?`
                   + (n ? ` Auch ${n} Nachricht${n === 1 ? " wird" : "en werden"} gelöscht.` : "")))
         r = await api(url(art, key) + (n ? "?nachrichten=1" : ""), { method: "DELETE" });
     } else if (act === "geraet-weg") {
@@ -667,6 +700,7 @@ async function api(path, opts = {}) {
       if (art === "konferenz") Object.assign(b, { number: v("nummer"), pin: v("pin"), mpin: v("mpin"), max: v("max"),
         music: f.elements.music.checked ? "default" : "", announce: f.elements.announce.checked, aufzeichnen: f.elements.aufzeichnen.checked });
       if (art === "rufnummer") Object.assign(b, { leitung: v("leitung"), ziel: v("ziel") });
+      if (art === "fax") Object.assign(b, { mail: v("mail"), abgehend: v("abgehend") || null });
       r = await api(url(art, key), { method: "PUT", body: JSON.stringify(b) });
     }
     btn.disabled = false;
@@ -676,13 +710,14 @@ async function api(path, opts = {}) {
     const gname = v("name"), gart = v("art");
     await load();
     if (art === "geraet" && gart !== "cisco") await (gart === "telefon" ? zugang(gname) : qr(gname));
+    if (art === "fax" && window.faxAblageLaden) window.faxAblageLaden();      // Absender im Formular „Fax senden“
   });
 
   window.anlageLaden = load;
   addEventListener("load", load);   // umgebung.js ist erst danach da (Agent erkennen)
   addEventListener("hashchange", () => {
     if (location.hash === "#cisco" && !CISCO) load();         // Tab wird erst jetzt sichtbar: laden, auch wenn anderswo ein Formular offen ist
-    else if (["#anlage", "#einstellungen", "#cisco"].includes(location.hash) && !offen) load();
+    else if (["#anlage", "#einstellungen", "#cisco", "#fax"].includes(location.hash) && !offen) load();
   });
   load();
   if (window.domainKarte) window.domainKarte(document.getElementById("domain-card"));
@@ -692,6 +727,6 @@ async function api(path, opts = {}) {
   setInterval(() => {
     const bald = D && D.leitungen.some(l => l.zustand === "meldet sich an");
     if (++takt % 5 && !bald) return;
-    if (!document.hidden && !offen && !hochladend && !(($("#cisco-card input[type=file]") || {}).value) && !($("#tab-anlage").hidden && $("#tab-einstellungen").hidden && $("#tab-cisco").hidden)) load();
+    if (!document.hidden && !offen && !hochladend && !(($("#cisco-card input[type=file]") || {}).value) && !($("#tab-anlage").hidden && $("#tab-einstellungen").hidden && $("#tab-cisco").hidden && $("#tab-fax").hidden)) load();
   }, 3000);
 })();

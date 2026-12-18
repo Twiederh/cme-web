@@ -158,6 +158,10 @@ fd = Path(d) / "spool/fax"
 (fd / "20261218-1-1.json").write_text(json.dumps({"number": "8100", "pages": 1}))
 check([x["id"] for x in app.config["FAX"]["received"]()] == ["20261218-1-1"], "empfangene Faxe")
 check(c.get("/api/vmapps/fax/files/20261218-1-1.pdf").status_code == 404, "PDF fehlt: 404")
+check(c.get("/static/fax.js").status_code == 200, "fax.js wird ausgeliefert")
+l = c.get("/api/fax").get_json()
+check(l["ok"] and [x["id"] for x in l["received"]] == ["20261218-1-1"] and isinstance(l["sent"], list)
+      and {x["nummer"] for x in l["absender"]} >= {"8100", "21"}, f"Übersicht für den Tab Fax: {l}")
 en = app.config["FAX"]["enabled"]
 check(en() if callable(en) else en, "Fax an")
 
@@ -171,6 +175,7 @@ r = c.put("/api/module/fax", json={"an": False})
 check(r.status_code == 200, f"Modul fax aus {r.get_json()}")
 check(senden("21").status_code == 404, "Senden bei Modul aus: 404")
 check(c.get("/api/vmapps/fax/files/x.pdf").status_code == 404, "Ablage bei Modul aus: 404")
+check(c.get("/api/fax").status_code == 404, "Übersicht bei Modul aus: 404")
 en = app.config["FAX"]["enabled"]
 check(not (en() if callable(en) else en), "Benutzerseite: Fax aus")
 nein("fax", "8102", "ausgeschaltet", neu=True, name="x")
