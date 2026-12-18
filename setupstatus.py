@@ -35,6 +35,12 @@ EXT_URI = "KAMAILIOEXT"
 EXT_DESC = "Anrufe aus dem Internet (Kamailio)"
 CB_DESC = "Rueckruf an URI ueber Kamailio (*9 + 8 Ziffern)"
 CB_PATTERN = "*9........"
+TRUNK_URI = "CMEWEB-TRUNK"
+TRUNK_DESC_EIN = "cme-web Leitungen eingehend"
+TRUNK_DESC_AUS = "cme-web Leitungen abgehend"
+# vom Dial-Peer des Anbieters übernommen (Codec immer Klasse 3, Übersetzung nur called)
+TRUNK_UEBERNEHMEN = ("corlist outgoing", "destination-pattern", "max-conn", "media-class", "voice-class sip asserted-id",
+                     "voice-class sip options-keepalive")
 
 # Zustände (Reihenfolge = Schwere)
 OK, INFO, OFF, MANUAL, WARN, BAD = "ok", "info", "off", "manual", "warn", "bad"
@@ -184,10 +190,26 @@ def ports(env: dict) -> dict[str, int]:
         except ValueError:
             return d
     return {"ext": p("CME_EXT_PORT", 5066), "conf": p("CONF_PORT", 5068), "tcp": p("EXT_SIP_PORT", 5060),
-            "tls": p("EXT_TLS_PORT", 5061), "udp": p("EXT_UDP_PORT", 5067), "vm": 5060}
+            "tls": p("EXT_TLS_PORT", 5061), "udp": p("EXT_UDP_PORT", 5067), "vm": 5060,
+            "trunk": p("TRUNK_PORT", 5065)}
 
 
-def cme_rows(cfg: str, env: dict, pilot: str = "8000") -> list[dict]:
+def _anbieter_peer(peers: dict, host: str, uris: dict) -> str | None:
+    """Abgehender Dial-Peer zum Anbieter (heute sipgate, Dial-Peer 1): kleinster Tag mit Ziel"""
+    tags = sorted((t for t, l in peers.items() if is_trunk(l, host, uris) and value(l, "session target")), key=int)
+    return tags[0] if tags else None
+
+
+def _trunk_teile(peers: dict, uris: dict, host: str, port: int) -> tuple[list[str], list[str], list[str]]:
+    """(URI-Klassen auf Kamailio :port, eingehende Dial-Peers darüber, abgehende Dial-Peers zu Kamailio :port)"""
+    hp = f"{host}:{port}"
+    kl = [n for n, l in uris.items() if host and uri_matches(l, hp)]
+    ein = [t for t, l in peers.items() if value(l, "incoming uri via") in kl]
+    aus = [t for t, l in peers.items() if host and target_of(l) == hp]
+    return kl, ein, aus
+
+
+def cme_rows(cfg: str, env: dict, pilot: str = "8000", trunk_aktiv: bool = False) -> list[dict]:
     host = env.get("VM_HOST_IP", "").strip()
     pt = ports(env)
     peers, uris = dial_peers(cfg), uri_classes(cfg)
@@ -285,6 +307,25 @@ def cme_rows(cfg: str, env: dict, pilot: str = "8000") -> list[dict]:
     else:
         r.update(state=WARN, detail="Räume vorhanden, aber kein Dial-Peer für Anrufe von Jigasi. Im Tab Jitsi neu speichern.")
     rows.append(r)
+
+    # Leitungen vor der CME (Tab Leitungen): Trunk zu Kamailio :TRUNK_PORT
+    r = {"id": "cme-trunk", "area": "CME", "title": f"Trunk zu cme-web (Leitungen, Kamailio :{pt['trunk']})", "tab": "trunk"}
+    kl, ein, aus = _trunk_teile(peers, uris, host, pt["trunk"])
+    hand = "" if _anbieter_peer(peers, host, uris) else " Kein Dial-Peer zum Anbieter gefunden: Ziel-Nummern von Hand."
+    if not trunk_aktiv:
+        r.update(state=OFF, detail="Keine aktive Leitung (Tab Leitungen).")
+    elif not host:
+        r.update(state=BAD, detail="VM_HOST_IP fehlt.")
+    elif ein and aus:
+        r.update(state=OK, detail=f"Dial-Peer {', '.join(ein)} von cme-web, {', '.join(aus)} zu cme-web "
+                                  f"(preference {value(peers[aus[0]], 'preference') or '0'}).")
+    elif ein or aus:
+        r.update(state=WARN, fix=True, detail=("Abgehender" if ein else "Eingehender") + " Dial-Peer fehlt." + hand)
+    else:
+        r.update(state=BAD, fix=True, detail="Fehlt: Die CME bekommt keine Anrufe der Leitungen und schickt keine hinaus. "
+                 "Der abgehende Dial-Peer kommt mit schlechterer preference neben den heutigen; Umschalten = "
+                 "preferences tauschen." + hand)
+    rows.append(r)
     return rows
 
 
@@ -321,7 +362,54 @@ def fix_lines(row_id: str, cfg: str, env: dict) -> list[str]:
         return lines + [f"dial-peer voice {tag} voip", f" description {CB_DESC}", f" destination-pattern {CB_PATTERN}",
                         " session protocol sipv2", f" session target ipv4:{host}:{pt['ext']}", " session transport udp",
                         f" voice-class codec {CODEC_TAG}", " dtmf-relay rtp-nte", " no vad"]
+    if row_id == "cme-trunk":
+        return trunk_lines(cfg, host, pt["trunk"], peers, uris, need_codec)
     raise ValueError(f"Für „{row_id}“ gibt es kein Einrichten.")
+
+
+def trunk_lines(cfg: str, host: str, port: int, peers: dict, uris: dict, need_codec: bool) -> list[str]:
+    """URI-Klasse, eingehender und abgehender Dial-Peer zu Kamailio :port (nur was fehlt).
+    Abgehend mit den Eigenschaften des Dial-Peers zum Anbieter, aber ohne dessen Ziel, Tenant und Übersetzung des
+    Absenders: Kamailio normalisiert selbst. Übernommen wird nur die Übersetzung der gerufenen Nummer (Amtsholung)."""
+    kl, ein, aus = _trunk_teile(peers, uris, host, port)
+    if ein and aus:
+        raise ValueError("Den Trunk zu cme-web gibt es schon.")
+    lines = list(CODEC_LINES) if need_codec else []
+    used = set(peers)
+    vor = _anbieter_peer(peers, host, uris)
+    vl = peers.get(vor, []) if vor else []
+    # media-class (Aufzeichnung über SIPREC) gilt für beide Richtungen, wie bisher an den Dial-Peers zum Anbieter
+    mc = [l for l in vl if l.startswith("media-class")] if vor else ["media-class 8999"]
+    if not ein:
+        name = kl[0] if kl else free_name(set(uris), TRUNK_URI)
+        if not kl:
+            lines += [f"voice class uri {name} sip", f" pattern {cme_pattern(host, port)}"]
+        tag = free_tag(used, port)
+        used.add(tag)
+        lines += [f"dial-peer voice {tag} voip", f" description {TRUNK_DESC_EIN}", " session protocol sipv2",
+                  " session transport udp", f" incoming uri via {name}", f" voice-class codec {CODEC_TAG}",
+                  " dtmf-relay rtp-nte", " no vad"] + [" " + l for l in mc]
+    if not aus:
+        eigen = [l for l in vl if l.startswith(TRUNK_UEBERNEHMEN)]
+        if not vor:
+            eigen = ["media-class 8999", "voice-class sip asserted-id ppi"]
+        try:
+            pref = int(value(vl, "preference") or 0) + 1 if vor else 2
+        except ValueError:
+            pref = 2
+        prof = value(vl, "translation-profile outgoing")
+        called = value(block(cfg, f"voice translation-profile {prof}") or [], "translate called") if prof else ""
+        if called:
+            pname = free_name({h.split()[-1] for h, _ in sections(cfg) if h.startswith("voice translation-profile ")},
+                              TRUNK_URI)
+            lines += [f"voice translation-profile {pname}", f" translate called {called}"]
+        tag = free_tag(used, port + 4)
+        lines += [f"dial-peer voice {tag} voip", f" description {TRUNK_DESC_AUS}"] + [" " + l for l in eigen] + [
+            f" preference {pref}", " session protocol sipv2", f" session target ipv4:{host}:{port}",
+            " session transport udp", f" voice-class codec {CODEC_TAG}", " dtmf-relay rtp-nte", " no vad"]
+        if called:
+            lines.append(f" translation-profile outgoing {pname}")
+    return lines
 
 
 def manual_rows(env: dict) -> list[dict]:
@@ -420,7 +508,7 @@ def apns_row(configured: bool, team: str) -> dict:
 
 def evaluate(env: dict, cfg: str | None, cfg_err: str = "", cert: dict | None = None, dns: dict | None = None,
              dns_err: str = "", apns: bool = False, pilot: str = "8000", passwd: bool | None = None,
-             dns_provider: tuple[bool, str] = (False, "")) -> list[dict]:
+             dns_provider: tuple[bool, str] = (False, ""), trunk_aktiv: bool = False) -> list[dict]:
     rows = [{"id": "env", "area": "Stack", "title": "Umgebungsvariablen", **env_check(env)}]
     rows.append({"id": "cme", "area": "CME", "title": "Verbindung zur CME (SSH)",
                  **({"state": BAD, "detail": cfg_err} if cfg_err or cfg is None else
@@ -435,7 +523,7 @@ def evaluate(env: dict, cfg: str | None, cfg_err: str = "", cert: dict | None = 
                      "state": OK if passwd else INFO,
                      "detail": "Passwortdatei geschrieben." if passwd else "Noch kein Mobilgerät angelegt (Tab Softphone)."})
     if cfg is not None and not cfg_err:
-        rows += cme_rows(cfg, env, pilot)
+        rows += cme_rows(cfg, env, pilot, trunk_aktiv)
     return rows
 
 
@@ -519,6 +607,11 @@ def register(app, router, apply, demo: bool, cfgdir: Path) -> None:
         except Exception:  # noqa: BLE001
             return "8000"
 
+    def trunk_aktiv() -> bool:
+        """Gibt es im Tab Leitungen eine aktive Leitung? (dann Zeile cme-trunk)"""
+        doc = open_db(cfgdir).get("trunk", {}) or {}
+        return any(l.get("aktiv", True) for l in doc.get("leitungen", []) if isinstance(l, dict))
+
     @app.get("/static/setup.js")
     def setup_js():
         return send_from_directory(base / "static", "setup.js", mimetype="text/javascript", max_age=0)
@@ -529,7 +622,7 @@ def register(app, router, apply, demo: bool, cfgdir: Path) -> None:
         res, derr = dns(request.args.get("dns") == "1")
         import dnsprovider
         rows = evaluate(env(), cfg, err, cert(), res, derr, (data / "apns" / "AuthKey.p8").exists(), pilot(),
-                        (data / "flexisip-passwd").exists(), dnsprovider.ready(acme_settings()))
+                        (data / "flexisip-passwd").exists(), dnsprovider.ready(acme_settings()), trunk_aktiv())
         return jsonify(ok=True, rows=rows, ts=time.time())
 
     def dns_fix(do: bool):

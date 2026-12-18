@@ -1037,6 +1037,17 @@ def create_app(router, web_user: str = "", web_pass: str = "") -> Flask:
     media.register(app, router, apply, isinstance(router, DemoRouter))
     translation.register(app, router, apply)
     voicemail.register(app, router, apply, isinstance(router, DemoRouter))
+    # Leitungen vor der CME (Tab Leitungen): Anbieter enden an Kamailio, Trunk zur CME
+    import standort_status
+    import trunk_web
+    if demo:
+        # Konfiguration wie voicemail.register im Demo-Betrieb: Tab Einrichtung sieht die Leitungen
+        trunk_web.register(app, Path(tempfile.gettempdir()) / "cme-web-demo-vm" / "config",
+                           Path(tempfile.gettempdir()) / "cme-web-demo-trunk" / "push", standort_status.rpc_url(),
+                           hintergrund=False)
+    else:
+        trunk_web.register(app, Path(os.environ.get("VM_CONFIG_DIR", "/data/asterisk")),
+                           Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push")), standort_status.rpc_url())
 
     # Oberflaechen-Module, die in index.html eingehaengt werden
     extra_scripts = ["/static/voicemail.js", "/static/translation.js", "/static/softphone.js"]
