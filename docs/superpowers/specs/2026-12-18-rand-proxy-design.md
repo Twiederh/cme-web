@@ -121,8 +121,17 @@ Adressen ─┘   wg, kamailio(rand),                              wg, kamailio,
   (Vorschlag 300 s) weg, meldet Asterisk der Zentrale die Leitung selbst beim Provider an (direkt, wie heute ohne
   Rand). Steht der Tunnel wieder 300 s stabil, meldet die Zentrale ab und der Rand übernimmt **[Entscheidung Claude:
   Zeiten]**. Risiko: Ist nur der Tunnel weg, der Rand aber noch beim Provider angemeldet, sind kurz beide angemeldet;
-  der Provider stellt dann an die letzte Anmeldung zu (bei Easybell prüfen). Der Rand meldet die Leitung deshalb ab,
-  wenn er die Zentrale `RAND_ERSATZ_NACH` lang nicht erreicht.
+  der Provider stellt dann an die letzte Anmeldung zu. Der Rand meldet die Leitung deshalb ab, wenn er die Zentrale
+  `RAND_ERSATZ_NACH` lang nicht erreicht.
+- **Art der Anmeldung je Leitung (Thomas 18.12.):** Easybell und Deutsche Giganetz sind Client-Konten und erlauben
+  mehrere Anmeldungen, sipgate (Trunk) nur eine. Je Leitung daher „Mehrfachanmeldung erlaubt“ (ja/nein):
+  - **ja:** Rand und Zentrale sind **dauernd beide** angemeldet, keine Umschaltung nötig. Der Provider ruft beide
+    an; Kamailio der Zentrale nimmt je Anruf nur den ersten Weg an (gleiche Call-ID bzw. From-Tag+CSeq über beide
+    Wege → zweiter 482 „Merged“, htable je Call-ID 32 s), sonst klingelte alles doppelt. Abgehend über den Rand,
+    ohne Tunnel direkt von der Zentrale. **[Vorschlag Claude]**: bevorzugter Betrieb für solche Leitungen.
+  - **nein (Trunk):** nur einer angemeldet, Umschalten wie oben; Übergabe immer „erst abmelden, dann anmelden“.
+  Ob ein Provider bei mehreren Anmeldungen wirklich gabelt (alle zugleich) oder nur die letzte nimmt, an der echten
+  Leitung prüfen, bevor „ja“ gesetzt wird.
 - **Reserveleitung (Thomas 18.12.):** Eine Leitung kann „Reserve“ sein (z. B. ein zweiter Provider an der Zentrale,
   auf den der Hauptprovider bei Verbindungsverlust umleitet). Eingehend klingeln dann **alle Telefone** (Broadcast:
   alle Tischtelefone und Apps aller Anschlüsse, Vorschlag: außer Anschlüssen mit „Nicht stören“); abgehend läuft
