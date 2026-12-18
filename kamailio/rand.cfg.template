@@ -277,6 +277,36 @@ route[MEDIEN] {
 
 route[WITHINDLG] {
 	if (!has_totag()) return;
+	if ($var(vonz) != 1) {
+		# Von draußen nur Folgeanfragen eines Dialogs, den der Rand selbst weitergeleitet hat (art je Call-ID), und nur
+		# mit der eigenen Record-Route der Außenseite als erster Route. Sonst schickte loose_route() jede Anfrage mit
+		# erfundenem To-Tag und Route ohne Digest durch den Tunnel.
+		if ($sht(art=>$ci) == $null) {
+			if (is_method("ACK")) {
+				if (t_check_trans()) {
+					t_relay();
+				}
+				exit;
+			}
+			xlog("L_WARN", "$rm im Dialog von $si: Dialog unbekannt\n");
+			$var(f2b) = "Dialog unbekannt";
+			route(F2B);
+			sl_send_reply("404", "Not here");
+			exit;
+		}
+		$var(rh) = $(route_uri{uri.host}{s.tolower});
+		if ($route_uri == $null || !($route_uri =~ ";lr") ||
+				($var(rh) != "${OEFF}" && $var(rh) != "${LOKAL}" && $var(rh) != "${TLS_NAME}")) {
+			if (is_method("ACK")) {
+				exit;
+			}
+			xlog("L_WARN", "$rm im Dialog von $si: erste Route nicht vom Rand\n");
+			$var(f2b) = "fremde Route";
+			route(F2B);
+			sl_send_reply("404", "Not here");
+			exit;
+		}
+	}
 	if (!loose_route()) {
 		if (is_method("ACK")) {
 			if (t_check_trans()) {
@@ -303,14 +333,20 @@ route[WITHINDLG] {
 			sl_send_reply("403", "Verbinden nicht erlaubt");
 			exit;
 		}
+		remove_hf("P-Asserted-Identity");
+		remove_hf("P-Preferred-Identity");
+		remove_hf("Remote-Party-ID");
+		remove_hf("Diversion");
 		if (nat_uac_test("18")) {
 			set_contact_alias();
 		}
-		if ($sht(art=>$ci) != $null) {
-			append_hf("X-CME-Rand: $sht(art=>$ci)\r\n");
-		}
+		append_hf("X-CME-Rand: $sht(art=>$ci)\r\n");
 		append_hf("X-CME-Quelle: $si:$sp\r\n");
 		route(ZUR_ZENTRALE);
+	}
+	if (!is_method("BYE|ACK") && $sht(art=>$ci) != $null) {
+		# Abos und lange Gespräche: art läuft sonst nach 24 h ab
+		$sht(art=>$ci) = $sht(art=>$ci);
 	}
 	if (is_method("BYE")) {
 		rtpengine_delete();
@@ -459,9 +495,9 @@ route[VON_APP] {
 	append_hf("X-CME-Rand: app\r\nX-CME-Rand-Geraet: $var(g)\r\nX-CME-Quelle: $si:$sp\r\n");
 	if (is_method("INVITE|SUBSCRIBE|REFER")) {
 		record_route();
+		$sht(art=>$ci) = "app";
 	}
 	if (is_method("INVITE")) {
-		$sht(art=>$ci) = "app";
 		if (search_body("m=audio [0-9]+ RTP/SAVP")) {
 			$sht(srtp=>$ci) = 1;
 		}
@@ -499,9 +535,9 @@ route[VON_LEITUNG] {
 	}
 	if (is_method("INVITE|SUBSCRIBE|REFER")) {
 		record_route();
+		$sht(art=>$ci) = "leitung";
 	}
 	if (is_method("INVITE")) {
-		$sht(art=>$ci) = "leitung";
 		route(MEDIEN);
 		route(RUF_OFFEN);
 	}
@@ -640,9 +676,9 @@ route[ZUR_APP] {
 	set_forward_no_connect();
 	if (is_method("INVITE|SUBSCRIBE|REFER")) {
 		record_route();
+		$sht(art=>$ci) = "app";
 	}
 	if (is_method("INVITE")) {
-		$sht(art=>$ci) = "app";
 		route(RUF_OFFEN);
 		if (has_body("application/sdp")) {
 			$sht(ruf=>m:$ci) = 1;
@@ -696,9 +732,9 @@ route[ZU_LEITUNG] {
 	remove_hf("Route");
 	if (is_method("INVITE|SUBSCRIBE|REFER")) {
 		record_route();
+		$sht(art=>$ci) = "leitung";
 	}
 	if (is_method("INVITE")) {
-		$sht(art=>$ci) = "leitung";
 		route(MEDIEN);
 		route(RUF_OFFEN);
 	}
@@ -852,6 +888,11 @@ failure_route[LEITUNG_AUTH] {
 		$var(ch) = $T_rpl($hdr(WWW-Authenticate));
 		if ($var(ch) == $null) {
 			$var(ch) = $T_rpl($hdr(Proxy-Authenticate));
+		}
+		if (!($var(ch) =~ "realm=\"[^\"]*\"")) {
+			xlog("L_WARN", "Leitung $avp(ln): Aufforderung $T_reply_code ohne realm\n");
+			route(ZWEIG_ENDE);
+			exit;
 		}
 		$avp(la_r) = $(var(ch){re.subst,/^.*realm="([^"]*)".*$/\1/});
 		$avp(la_u) = $sht(lauth=>u:$avp(ln));

@@ -59,6 +59,7 @@ PY
   REALM=${N%% *}
   TLS_NAME=${N##* }
   [ "$TLS_NAME" = - ] && TLS_NAME=$OEFF
+  TLS_NAME=$(printf %s "$TLS_NAME" | tr A-Z a-z)
   ZUSTAND=$(zustand)
   mkdir -p /run/kamailio "$DBDIR"
   chmod 700 /run/kamailio

@@ -200,6 +200,32 @@ for gesetzt in ({"WITH_TLS"}, set()):
     # Tunnel nur von der Zentrale
     check(any('$si != "${ZENTRALE}"' in z or '$si != "10.99.0.1"' in z for z in q), "Tunnel nur von der Zentrale")
     check(r.get("route[NOTBETRIEB]") and any('"503"' in z for z in r["route[NOTBETRIEB]"]), "NOTBETRIEB: Platzhalter mit 503")
+    # Folgeanfragen von draußen (Prüfbericht Task 3): nur bekannte Dialoge (art) und nur mit der eigenen Route, vor
+    # loose_route(); sonst 404 und F2B, ACK still verworfen. Fremde Identität auch im Dialog weg.
+    wd = r["route[WITHINDLG]"]
+    i_lr = next(i for i, z in enumerate(wd) if "loose_route()" in z)
+    vor = "\n".join(wd[:i_lr])
+    check("$var(vonz) != 1" in vor and "$sht(art=>$ci) == $null" in vor, "WITHINDLG: von draußen art vor loose_route")
+    check(vor.count("route(F2B);") == 2 and vor.count('sl_send_reply("404"') == 2, "WITHINDLG: 404 und F2B (Dialog, Route)")
+    for h in ("${OEFF}", "${LOKAL}", "${TLS_NAME}"):
+        check(f'$var(rh) != "{h}"' in vor, f"WITHINDLG: erste Route = eigene Außenadresse {h}")
+    check("$route_uri == $null" in vor, "WITHINDLG: ohne Route abgelehnt")
+    i_draussen = next(i for i, z in enumerate(wd) if z.startswith("} else {"))
+    rest = "\n".join(wd[i_draussen:])
+    for h in ("P-Asserted-Identity", "P-Preferred-Identity", "Remote-Party-ID", "Diversion"):
+        check(f'remove_hf("{h}")' in rest, f"WITHINDLG: {h} von draußen weg")
+    check('append_hf("X-CME-Rand: $sht(art=>$ci)\\r\\n");' in rest, "WITHINDLG: X-CME-Rand immer")
+    # art für alle Dialoge, die der Rand aufbaut (auch SUBSCRIBE/REFER), sonst scheitern deren Folgeanfragen
+    for name in ("route[VON_APP]", "route[VON_LEITUNG]", "route[ZUR_APP]", "route[ZU_LEITUNG]"):
+        z = r[name]
+        i = next(i for i, x in enumerate(z) if 'is_method("INVITE|SUBSCRIBE|REFER")' in x)
+        check("record_route();" in z[i + 1] and "$sht(art=>$ci) = " in z[i + 2], f"{name}: art auch für SUBSCRIBE/REFER")
+    for name in ("route[VON_ADRESSE]", "route[ZU_ADRESSE]"):
+        check(any("$sht(art=>$ci) = " in x for x in r[name]), f"{name}: art gesetzt")
+    # Digest der Leitung: realm nur bei Treffer
+    la = r["failure_route[LEITUNG_AUTH]"]
+    i_re = next(i for i, x in enumerate(la) if "$avp(la_r) =" in x)
+    check(any('realm=' in x and "=~" in x for x in la[:i_re]), "LEITUNG_AUTH: realm nur bei Treffer")
     if gesetzt:
         check(any("tls:" in z for z in auswerten(VORLAGE, gesetzt) if z.startswith("listen=")), "TLS-Socket mit Zertifikat")
     else:
