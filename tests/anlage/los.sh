@@ -39,8 +39,9 @@ cd "$(dirname "$0")/../.." || exit 1
 # Protokolle je Modus: der angehängte Lauf ohne Zugang von außen überschreibt die des vollen Laufs nicht
 PROJEKT=${PROJEKT:-anlagetest} NETZ=${NETZ:-172.30.78} STANDORT_NETZ=${STANDORT_NETZ:-172.30.81} RAND_NETZ=${RAND_NETZ:-172.30.84}
 export PROJEKT NETZ STANDORT_NETZ RAND_NETZ HOST_IP="$NETZ.20" SIP_DOMAIN=anlage.test
-# ohne Standorte gibt es keinen Tunnel, also auch keinen Rand-Proxy
-if [ "${OHNE_STANDORTE:-}" ]; then OHNE_RAND=1; fi
+# ohne Standorte gibt es keinen Tunnel, also auch keinen Rand-Proxy; ohne Zugang von außen kein Zertifikat für TLS am
+# Rand (die Kopplung scheiterte mit „Zertifikat für den Rand nicht übernommen“, OHNE_EXT lief gar nicht)
+if [ "${OHNE_STANDORTE:-}" ] || [ "${OHNE_EXT:-}" ]; then OHNE_RAND=1; fi
 LOGS=/tmp/$PROJEKT${OHNE_EXT:+-ohne-ext}${OHNE_STANDORTE:+-ohne-standorte}${OHNE_RAND:+-ohne-rand}
 export CME_WEB_USER=- CME_WEB_PASS=-      # verlangt die Compose-Datei, im Test ohne Anmeldung
 AMI_SECRET=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); export AMI_SECRET
