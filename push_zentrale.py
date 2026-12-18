@@ -102,6 +102,11 @@ def gesetzt(db) -> bool:
     return bool(RE_SCHLUESSEL.fullmatch(str(_dokument(db).get("schluessel", ""))))
 
 
+def schluessel(db) -> str | None:
+    """Gespeicherter Schlüssel für den zentralen Push-Dienst, nur wenn gültig (sonst None); nie ins Protokoll"""
+    return _dokument(db)["schluessel"] if gesetzt(db) else None
+
+
 def empfaenger(db) -> str:
     """Empfänger der Mails zu Ausfällen: „Meldung an“ der Push-Karte, sonst die E-Mail aus cme-acme (leer: niemand)"""
     acme = db.get("cme-acme", {})

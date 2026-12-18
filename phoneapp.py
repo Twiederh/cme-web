@@ -45,13 +45,6 @@ RE_HOST = re.compile(r"^[A-Za-z0-9.\-:\[\]]{1,253}$")
 RE_REC_ID = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
 # Passwörter/Namen in der Flexisip-Passwortdatei (Grammatik "token" ohne Leerzeichen und ";")
 RE_PW_TOKEN = re.compile(r"^[A-Za-z0-9._!%*+~-]{1,64}$")
-
-
-def ha1(name: str, pw: str, realm: str) -> str | None:
-    """MD5-HA1 (Anmeldename:Realm:Kennwort) wie in flexisip-passwd; None, wenn Name oder Kennwort dort nicht erlaubt wären"""
-    if not (RE_PW_TOKEN.match(pw or "") and RE_PW_TOKEN.match(name or "")):
-        return None
-    return hashlib.md5(f"{name}:{realm}:{pw}".encode()).hexdigest()
 ENVS = ("auto", "sandbox", "production")
 DEVICE_PREFIX = "CSF"          # Geraetename der App am Router (wie cme_web.SOFTPHONE_PREFIX)
 # Mobilgeraete (iPhone/iPad) einer Rufnummer: EIN Pool "MOB<Nummer>", den cme-web (sharedline.py) mit Ziel
@@ -59,6 +52,13 @@ DEVICE_PREFIX = "CSF"          # Geraetename der App am Router (wie cme_web.SOFT
 MOBILE_PREFIX = "MOB"
 # Codec-Liste 3 (G.722, G.711); ohne Angabe bietet CME G.729 an, das liblinphone nicht hat
 MOBILE_CODEC = " voice-class codec 3"
+
+
+def ha1(name: str, pw: str, realm: str) -> str | None:
+    """MD5-HA1 (Anmeldename:Realm:Kennwort) wie in flexisip-passwd; None, wenn Name oder Kennwort dort nicht erlaubt wären"""
+    if not (RE_PW_TOKEN.match(pw or "") and RE_PW_TOKEN.match(name or "")):
+        return None
+    return hashlib.md5(f"{name}:{realm}:{pw}".encode()).hexdigest()
 
 
 class AppError(ValueError):

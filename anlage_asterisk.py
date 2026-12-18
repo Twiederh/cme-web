@@ -43,6 +43,7 @@ AUFLOESEN = 600         # s, so oft werden die Adressen der Leitungen ohne Anmel
 TLS_OHNE_ANMELDUNG = "Leitung über TLS nur mit Anmeldung: ohne Anmeldung erreicht der Anbieter die Anlage nicht."
 STANDORT_ARTEN = ("standort", "rand")      # rand: Rand-Proxy (höchstens einer, Kopplung nur „Zentrale verbindet“)
 RAND_SCHON = "Es gibt schon einen Rand-Proxy."
+RAND_NUR_UDP_TCP = "Am Rand-Proxy gehen nur UDP- und TCP-Leitungen mit Anmeldung."
 RAND_OHNE_ADRESSE = "Der Rand-Proxy braucht die Adresse des Proxys: die Zentrale verbindet sich dorthin."
 ERSATZ_MIT_MEHRFACH = ("Ersatz Zentrale nur ohne Mehrfachanmeldung: Erlaubt der Anbieter mehrere Anmeldungen, "
                        "ist die Zentrale ohnehin dauernd mit angemeldet.")
@@ -567,6 +568,9 @@ class AsteriskAnlage:
             raise AnlageError("Kennwort fehlt.")
         if w["transport"] == "tls" and not w["anmelden"]:
             raise AnlageError(TLS_OHNE_ANMELDUNG)
+        # Am Rand meldet der Rand-Proxy die Leitung an; TLS und Leitungen ohne Anmeldung kann er nicht (Entscheidung R5)
+        if any(x["id"] == w["standort"] and x.get("art") == "rand" for x in d.standorte) and (w["transport"] == "tls" or not w["anmelden"]):
+            raise AnlageError(RAND_NUR_UDP_TCP)
         if w["gerufen"] == "fest" and len([r for r in d.rufnummern if r["leitung"] == alt.get("id")]) > 1:
             raise AnlageError("„fest“ geht nur, wenn die Leitung höchstens eine Rufnummer hat.")
         if pw != "":

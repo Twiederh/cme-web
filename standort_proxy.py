@@ -447,8 +447,8 @@ def rand_block(ort: dict, d, db, datadir) -> dict:
                 "team_id": str(meta.get("team_id", "")), "env": str(meta.get("env", ""))}
     elif db is not None:
         import push_zentrale
-        if push_zentrale.gesetzt(db) and push_zentrale.url():
-            push = {"zentrale_url": push_zentrale.url(), "schluessel": push_zentrale._dokument(db)["schluessel"]}
+        if (sl := push_zentrale.schluessel(db)) and push_zentrale.url():
+            push = {"zentrale_url": push_zentrale.url(), "schluessel": sl}
     schluessel = {str(m["instanz"]): str(m["push_key"]) for m in apps.values() if m.get("instanz") and m.get("push_key")}
     tls = None
     if datadir is not None:
