@@ -1,0 +1,198 @@
+"""
+ki_einstellung.py - Einstellung des KI-Empfangs (nur ohne CME): DB-Dokument „ki-empfang“, Geheimnisse, Home Assistant,
+feste Ansagen, /api/ki
+
+Geheimnisse (API-Schlüssel, Home-Assistant-Token) stehen verschlüsselt im Dokument (geheim.Geheim, Schlüssel wie bei
+Leitungen und Kalendern); die API liefert nur, ob sie gesetzt sind. Ansagen „Einen Moment, ich verbinde mit …“ und die
+Rückfall-Ansage entstehen beim Speichern im Ordner sounds (für Asterisk /etc/asterisk/cme/sounds).
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import re
+import socket
+import threading
+from pathlib import Path
+from urllib.parse import urlparse
+
+import requests
+from flask import abort, jsonify, request
+
+import ki_regeln
+import modul
+
+DOK = "ki-empfang"
+GEHEIM = ("schluessel_openai", "schluessel_gemini", "ha_token")
+RE_ENTITAET = re.compile(r"[a-z_]+\.[a-z0-9_]+")
+RUECKFALL_TEXT = "Leider ist gerade niemand erreichbar. Bitte hinterlassen Sie eine Nachricht nach dem Signalton."
+VERBINDE_TEXT = "Einen Moment, ich verbinde mit {name}."
+
+
+def zu_hause(url: str, token: str, entitaet: str, timeout: float = 2.0) -> bool | None:
+    """Zustand einer Person in Home Assistant: True = home, False = anderswo, None = unbekannt/nicht erreichbar"""
+    if not RE_ENTITAET.fullmatch(entitaet or "") or urlparse(url or "").scheme not in ("http", "https"):
+        return None
+    try:
+        r = requests.get(f"{url.rstrip('/')}/api/states/{entitaet}", headers={"Authorization": f"Bearer {token}"},
+                         timeout=timeout, allow_redirects=False)
+        if r.status_code != 200:
+            return None
+        state = r.json().get("state")
+    except (requests.RequestException, ValueError, AttributeError):
+        return None
+    if state in (None, "unknown", "unavailable"):
+        return None
+    return state == "home"
+
+
+def wav_schreiben(sounds: Path, name: str, audio: bytes) -> None:
+    """<sounds>/<name>.wav atomar ablegen"""
+    sounds.mkdir(parents=True, exist_ok=True)
+    tmp = sounds / f".{name}-{os.getpid()}-{threading.get_ident()}.tmp"
+    tmp.unlink(missing_ok=True)
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "wb") as f:
+        f.write(audio)
+    os.replace(tmp, sounds / f"{name}.wav")
+
+
+class KiEinstellung:
+    def __init__(self, db, geheim, sounds: Path):
+        self.db, self.geheim, self.sounds = db, geheim, Path(sounds)
+        self.lock = threading.Lock()
+
+    def _roh(self) -> dict:
+        return self.db.get(DOK, {})
+
+    def einstellung(self) -> dict:
+        """Gespeicherte Einstellung ohne Geheimnisse (Standardwerte für Fehlendes)"""
+        roh = self._roh()
+        return {**ki_regeln.STANDARD, **{k: v for k, v in roh.items() if k in ki_regeln.STANDARD}}
+
+    def lesen(self) -> dict:
+        roh = self._roh()
+        return {**self.einstellung(), "ha_url": roh.get("ha_url", ""),
+                **{g: {"gesetzt": bool(roh.get(g))} for g in GEHEIM}}
+
+    def _klartext(self, feld: str) -> str | None:
+        blob = self._roh().get(feld)
+        return self.geheim.auf(base64.b64decode(blob)) if blob else None
+
+    def schluessel(self, modell: str) -> str | None:
+        return self._klartext(f"schluessel_{modell}") if modell in ki_regeln.MODELLE else None
+
+    def ha(self) -> tuple[str, str] | None:
+        url, token = self._roh().get("ha_url", ""), self._klartext("ha_token")
+        return (url, token) if url and token else None
+
+    def schreiben(self, b: dict, anschluesse: set[str]) -> dict:
+        neu = ki_regeln.pruefen(b, anschluesse)
+        url = str(b.get("ha_url") or "").strip()
+        if url and (len(url) > 200 or urlparse(url).scheme not in ("http", "https") or not urlparse(url).hostname):
+            raise ValueError("Home Assistant: Adresse mit http:// oder https://, zum Beispiel http://homeassistant.local:8123.")
+        neu["ha_url"] = url
+        for g in GEHEIM:
+            if g in b and b[g] is not None and not isinstance(b[g], str):
+                raise ValueError(f"{g}: Text erwartet.")
+            if isinstance(b.get(g), str) and len(b[g]) > 500:
+                raise ValueError(f"{g}: höchstens 500 Zeichen.")
+        with self.lock:
+            alt = self._roh()
+            for g in GEHEIM:
+                if g in b and b[g] is None:
+                    continue                                    # null = löschen
+                if isinstance(b.get(g), str) and b[g].strip():
+                    neu[g] = base64.b64encode(self.geheim.zu(b[g].strip())).decode()
+                elif alt.get(g):
+                    neu[g] = alt[g]                             # leer oder fehlt = unverändert
+            neu["erzeugt"] = alt.get("erzeugt", {})
+            self.db.put(DOK, neu)
+        return neu
+
+    def ansagen_soll(self) -> dict[str, str]:
+        e = self.einstellung()
+        soll = {"ki-rueckfall": RUECKFALL_TEXT}
+        for p in e["personen"]:
+            soll[f"ki-verbinde-{p['anschluss']}"] = VERBINDE_TEXT.format(name=p["name"])
+        return soll
+
+    def ansagen_schreiben(self, sprache) -> str:
+        """Fehlende oder veraltete Ansagen vorlesen, entfernte löschen. Rückgabe: Fehlertext oder ''"""
+        soll = self.ansagen_soll()
+        erzeugt = dict(self._roh().get("erzeugt") or {})
+        fehler = []
+        for name, text in soll.items():
+            if erzeugt.get(name) == text and (self.sounds / f"{name}.wav").exists():
+                continue
+            try:
+                t, voice, speed = sprache.eingabe({"text": text})
+                wav_schreiben(self.sounds, name, sprache.fuer_telefon(sprache.vorlesen(t, voice, speed)))
+                erzeugt[name] = text
+            except Exception as e:  # noqa: BLE001 – Piper und ffmpeg: die Einstellung bleibt trotzdem gespeichert
+                print(f"KI-Empfang: Ansage {name} nicht erzeugt ({type(e).__name__})", flush=True)
+                fehler.append(f"{name}: {type(e).__name__}: {e}")
+        if self.sounds.exists():
+            for f in self.sounds.glob("ki-verbinde-*.wav"):
+                if f.stem not in soll:
+                    f.unlink(missing_ok=True)
+                    erzeugt.pop(f.stem, None)
+        with self.lock:
+            roh = self._roh()
+            roh["erzeugt"] = {k: v for k, v in erzeugt.items() if k in soll}
+            self.db.put(DOK, roh)
+        return ("Die Ansage ließ sich nicht erzeugen: " + "; ".join(fehler)) if fehler else ""
+
+
+def _agent_erreichbar(url: str) -> bool | None:
+    if not url:
+        return None
+    u = urlparse(url)
+    try:
+        with socket.create_connection((u.hostname, u.port or 80), timeout=2):
+            return True
+    except OSError:
+        return False
+
+
+def register(app, an) -> KiEinstellung:
+    k = KiEinstellung(an.db, an.geheim, an.sounds)
+    app.config["KI"] = k
+
+    def need() -> None:
+        if "ki" in modul.aus(an.db):
+            abort(404)
+
+    def anschluesse() -> set[str]:
+        return {a["nummer"] for a in an.daten().anschluesse}
+
+    @app.get("/api/ki")
+    def ki_lesen():
+        need()
+        return jsonify(k.lesen())
+
+    @app.put("/api/ki")
+    def ki_schreiben():
+        need()
+        b = request.get_json(silent=True)
+        try:
+            k.schreiben(b if isinstance(b, dict) else None, anschluesse())
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+        antwort = {"ok": True, **k.lesen()}
+        if fehler := k.ansagen_schreiben(an.sprache):
+            antwort["ansage_fehler"] = fehler
+        return jsonify(antwort)
+
+    @app.post("/api/ki/pruefen")
+    def ki_pruefen():
+        need()
+        e, ha = k.einstellung(), k.ha()
+        stand = {}
+        for p in e["personen"]:
+            z = zu_hause(*ha, p["entitaet"]) if ha and p["entitaet"] else None
+            stand[p["name"]] = {True: "zu Hause", False: "nicht zu Hause", None: "nicht erreichbar"}[z]
+        return jsonify({"agent": _agent_erreichbar(os.environ.get("KI_AGENT_URL", "").strip()),
+                        "schluessel": bool(k.schluessel(e["modell"])), "ha": stand})
+
+    return k

@@ -1147,6 +1147,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     abgleichen = modul.register(app, an, dienste.Client(agent_url, os.environ.get("AGENT_TOKEN", "")) if agent_url else None)
     import fax_anlage                    # Faxnummern: Ablage und Versand (Benutzerseite wie mit CME)
     fax_anlage.register(app, an, demo)
+    import ki_einstellung                # KI-Empfang: Einstellung, Home Assistant, /api/ki
+    ki_einstellung.register(app, an)
     import jitsi                         # Jitsi-Räume: Nummern im Nummernraum, Warteraum liest JITSI_RAUM, keine Dial-Peers
     jitsi.register(app, router, nicht, demo, cfgdir, ami=an.ami, anlage=JitsiAnlage(an))
     import setupstatus
