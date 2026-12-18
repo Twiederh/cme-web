@@ -572,6 +572,15 @@ nd = cfg_r[cfg_r.index("route[NACH_DRAUSSEN]"):]
 nd = nd[:nd.index("\n}\n")]
 check(nd.index("#!ifdef WITH_TEST_DRAUSSEN") < nd.index('is_in_subnet("$nh(d)", TEST_DRAUSSEN)') < nd.index("#!endif"),
       "rand.cfg: Ausnahme für die Testanlage nur mit WITH_TEST_DRAUSSEN")
+# Tunnel stirbt im Gespräch einer Leitung: Rand fragt die Seite der Zentrale im Dialog ab (dialog keepalive)
+check('loadmodule "dialog.so"' in cfg_r and 'modparam("dialog", "ka_interval", 30)' in cfg_r
+      and 'modparam("dialog", "ka_failed_limit", 2)' in cfg_r, "rand.cfg: dialog mit Keepalive")
+for teil, art in (("($si) an die Zentrale", "ka-dst"), ("der Zentrale über Leitung", "ka-src")):
+    route = cfg_r[:cfg_r.index(teil)]
+    route = route[route.rindex("\nroute["):]
+    check(route.index("dlg_manage();") < route.index(f'dlg_set_property("{art}");') < route.index("record_route();"),
+          f"rand.cfg: {art} vor record_route ({teil.strip()})")
+check(cfg_r.count("dlg_manage();") == 2, "rand.cfg: Dialoge nur für Leitungen über die Zentrale")
 
 if fehler:
     sys.exit(f"{fehler} Prüfung(en) gescheitert")

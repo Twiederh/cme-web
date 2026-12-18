@@ -326,6 +326,9 @@ def erzeugt(d: Daten, l: dict) -> bool:
     return not (am_proxy(d, l) and (l["transport"] == "tls" or not l["anmelden"]))
 
 
+RAND_RTP_TIMEOUT = 60           # s ohne RTP von einer Leitung über den Rand (gehalten zählt nicht, rtp_timeout_hold fehlt)
+
+
 def ueber_rand(d: Daten, l: dict) -> bool:
     """Läuft die Leitung gerade über den Rand-Proxy? Am Rand und nicht im Ersatz (dann meldet die Zentrale sie selbst an
     und nimmt den direkten Weg über Kamailio, wie ueber_kamailio)"""
@@ -414,7 +417,7 @@ def pjsip(d: Daten, host_ip: str, medien_ip: str | None = None) -> str:
         konto = quote(l["benutzer"], safe="")
         param = "" if l["transport"] == "udp" else f";transport={l['transport']}"
         server = f"sip:{l['host']}:{l['port']}{param}"
-        def endpunkt(name, transport, proxy):
+        def endpunkt(name, transport, proxy, rtp_timeout=None):
             return _abschnitt(
                 name, type="endpoint", transport=transport, context=f"von-{n}", disallow="all", allow="g722,alaw,ulaw", aors=n,
                 outbound_auth=auth, from_domain=l["host"], outbound_proxy=proxy,
@@ -425,8 +428,11 @@ def pjsip(d: Daten, host_ip: str, medien_ip: str | None = None) -> str:
                 direct_media="no", rtp_symmetric="yes", force_rport="yes", rewrite_contact="yes", dtmf_mode="rfc4733", language="de",
                 # über Kamailio darf nur Kamailio (sendet von HOST_IP, wie der Endpunkt kamailio) die Leitung ansprechen: Wer
                 # das line-Kürzel kennt und Asterisk erreicht, kommt sonst als Leitung in deren Kontext
-                deny="0.0.0.0/0.0.0.0" if proxy else None, permit=f"{host_ip}/255.255.255.255" if proxy else None)
-        out.append(f"; {text(l['name'])}\n" + endpunkt(n, transport, proxy))
+                deny="0.0.0.0/0.0.0.0" if proxy else None, permit=f"{host_ip}/255.255.255.255" if proxy else None,
+                rtp_timeout=rtp_timeout)
+        # Am Rand: Stirbt der Tunnel im Gespräch, schickt niemand der Zentrale ein BYE (der Rand beendet nur seine Seite).
+        # Ohne Ton von der Leitung legt Asterisk nach RAND_RTP_TIMEOUT auf, das Gerät innen bekommt dann sein BYE.
+        out.append(f"; {text(l['name'])}\n" + endpunkt(n, transport, proxy, RAND_RTP_TIMEOUT if rand else None))
         if direkt_anmelden(d, l):
             # Mehrfachanmeldung am Rand: zweiter Weg hinaus direkt über Kamailio (die Zentrale ist dort ohnehin angemeldet).
             # [raus] und [notruf] nehmen ihn, wenn der Weg über den Rand scheitert (L_DIREKT), bevor cme-web den

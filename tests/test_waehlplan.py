@@ -617,6 +617,11 @@ def test_ersatz_pjsip():
     check(xe[("leitung-3", "endpoint")] == x[("leitung-3", "endpoint")], "andere Leitungen unverändert")
     check(_wp.ueber_rand(dr, dr.leitungen[0]) and not _wp.ueber_rand(_ersetzen(dr, ersatz=frozenset({1})), dr.leitungen[0]),
           "ueber_rand folgt dem Ersatz")
+    # Tunnel stirbt im Gespräch: Asterisk legt ohne Ton von der Leitung auf (nur über den Rand)
+    check(x[("leitung-1", "endpoint")].get("rtp_timeout") == x[("leitung-2", "endpoint")].get("rtp_timeout") == "60",
+          "über den Rand: rtp_timeout 60")
+    check("rtp_timeout" not in x[("leitung-3", "endpoint")] and "rtp_timeout" not in e1
+          and "rtp_timeout" not in x[("leitung-2-direkt", "endpoint")], "sonst (Zentrale, Ersatz, direkt) kein rtp_timeout")
 
 
 test_reserve_waehlt_alle()
