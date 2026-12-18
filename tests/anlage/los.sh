@@ -274,10 +274,11 @@ if [ -z "${OHNE_STANDORTE:-}" ]; then
   trennung || { echo "Netzwerkraum des Standorts nicht abgetrennt"; exit 1; }
 fi
 # Rand: aus dem Netz anlage nur der Tunnel (UDP 51820), die Zentrale erreicht draussen nur über ihn; ihre eigenen
-# Adressen draußen (.21–.29) gehören den Test-Apps. $1 im Rand: zusätzliche Regel (Tunnel aus, Abläufe RP5–RP10)
+# Adressen draußen (.21–.29) gehören den Test-Apps. $1 im Rand: zusätzliche Regel (Tunnel aus, Abläufe RP5–RP13), in
+# beiden Richtungen: nur hinaus ließ ct established die Pakete der Zentrale noch herein (RP13 sah zwei Anrufe)
 rand_trennung() {
-  printf 'table inet cme-trennung\ndelete table inet cme-trennung\ntable inet cme-trennung {\n chain aus { type filter hook output priority 0; %s ip daddr %s.0/24 udp dport 51820 accept; ip daddr %s.0/24 udp sport 51820 accept; ip daddr %s.0/24 drop; }\n chain ein { type filter hook input priority 0; ct state established,related accept; ip saddr %s.0/24 udp dport 51820 accept; ip saddr %s.0/24 drop; }\n}\n' \
-    "${1:-}" "$NETZ" "$NETZ" "$NETZ" "$NETZ" "$NETZ" | dc exec -T rand-wg nft -f -
+  printf 'table inet cme-trennung\ndelete table inet cme-trennung\ntable inet cme-trennung {\n chain aus { type filter hook output priority 0; %s ip daddr %s.0/24 udp dport 51820 accept; ip daddr %s.0/24 udp sport 51820 accept; ip daddr %s.0/24 drop; }\n chain ein { type filter hook input priority 0; %s ct state established,related accept; ip saddr %s.0/24 udp dport 51820 accept; ip saddr %s.0/24 drop; }\n}\n' \
+    "${1:-}" "$NETZ" "$NETZ" "$NETZ" "${1:-}" "$NETZ" "$NETZ" | dc exec -T rand-wg nft -f -
 }
 zentrale_trennung() {
   printf 'table inet cme-rand-trennung\ndelete table inet cme-rand-trennung\ntable inet cme-rand-trennung {\n chain aus { type filter hook output priority 0; ip daddr %s.0/24 ip saddr %s.21-%s.29 accept; ip daddr %s.0/24 drop; }\n chain ein { type filter hook input priority 0; ip saddr %s.0/24 ip daddr %s.21-%s.29 accept; ip saddr %s.0/24 drop; }\n}\n' \

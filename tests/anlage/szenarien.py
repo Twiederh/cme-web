@@ -4967,8 +4967,15 @@ def amt_aor(konto: str) -> list[str]:
 
 
 def amt_ruft_rand(konto: str, von: str = "+491701234567") -> None:
-    """Das Amt ruft die Anmeldung von konto (Request-URI = Contact, wie ein Anbieter mit „nur Kontoname“)"""
-    amt(f"Action: Originate\r\nChannel: PJSIP/{konto}\r\nApplication: Echo\r\nAsync: true\r\nTimeout: 30000\r\n"
+    """Das Amt ruft die Anmeldung von konto (Request-URI = Contact, wie ein Anbieter mit „nur Kontoname“). Sind Rand
+    und Zentrale angemeldet (Mehrfach), immer die des Rands: Dial(PJSIP/konto4) nimmt sonst irgendeinen Contact, im
+    Notbetrieb landete der Anruf dann bei der Zentrale (RP6 klingelte je nach Reihenfolge nicht; Gabeln prüft RP11)"""
+    kanal = f"PJSIP/{konto}"
+    uris = re.findall(r"^\s*contact\s+:\s+(sip:\S+)", rand_sh("AMTAOR" + konto[-1], "amtaor" + konto[-1]), re.M)
+    beim_rand = [u for u in uris if f"@{RAND[0]}:" in u]
+    if len(uris) > 1 and beim_rand:
+        kanal += "/" + beim_rand[0]
+    amt(f"Action: Originate\r\nChannel: {kanal}\r\nApplication: Echo\r\nAsync: true\r\nTimeout: 30000\r\n"
         f"CallerID: <{von}>")
 
 
@@ -5000,6 +5007,12 @@ def rand_einrichten() -> int:
         time.sleep(2)
     warten(lambda: sorted(amt_aor("konto4")) == sorted([f"{RAND_NETZ}.5", HOST_IP]),
            f"konto4 nicht vom Rand und von der Zentrale angemeldet: {amt_aor('konto4')}", 120)
+    # Der Rand ruft nur alle 60 s ab: Notbetrieb-Abläufe brauchen den Absender von 21 von eben (nicht den eines früheren
+    # Ablaufs, z. B. NR4 aus RP2/RP13 oder NR1 aus leitungen_anlegen)
+    def absender():
+        m = re.search(r"name: as:21\s.*?value:\s*(\S+)", rand_sh("RANDNB", "randnb"), re.S)
+        return m[1] if m else None
+    warten(lambda: absender() == NR3, "Rand kennt den Absender NR3 von 21 nicht", 100)
     return rid
 
 
@@ -5192,16 +5205,19 @@ def rp5_notbetrieb_hinaus(lab):
     vorher = len(gesehen())
     d = waehlen(r, ECHO)
     g = amt_neu(vorher)
-    check(len(g) == 1 and g[0][0] == "+496187999" and g[0][3] == "konto3" and f"sip:{NR3}@" in (g[0][2] + g[0][1]),
-          f"Amt sieht {g} im Notbetrieb")
-    echo(d, "Notbetrieb hinaus: ")
-    d.hangup()
+    try:
+        check(len(g) == 1 and g[0][0] == "+496187999" and g[0][3] == "konto3" and f"sip:{NR3}@" in (g[0][2] + g[0][1]),
+              f"Amt sieht {g} im Notbetrieb")
+        echo(d, "Notbetrieb hinaus: ")
+    finally:
+        d.hangup()                   # sonst hängt das Gespräch in den nächsten Ablauf
     warten(lambda: amt_gespraeche() == 0, "Amt hat das Gespräch noch", 5)
     vorher = len(gesehen())
     d = r.call("004330123456")
     check(d.wait_state("ended", 8) and d.status == 403, f"Ausland im Notbetrieb: {d.state} {d.status} {d.antwort}")
     check(len(gesehen()) == vorher, "Ausland kam beim Amt an")
     check(time.time() - t0 < RAND_ERSATZ, "zu langsam, Ersatz der Zentrale hätte schon greifen können")
+    r.register(0)                    # Notbetrieb-Anmeldung am Rand abmelden: RP6 erwartet den Weg über Push
     return f"ok, Absender NR3, Echo, Ausland: {d.antwort}"
 
 
@@ -5323,7 +5339,9 @@ def rp9_tunnel_stirbt_im_gespraech(lab):
     t_geraet = time.time() - t0
     warten(lambda: amt_gespraeche() == 0, "Amt hat das Gespräch noch", 150)
     t_amt = time.time() - t0
-    warten(lambda: "offen=0" in rand_sh("RANDRTP", "randrtp"), "rtpengine des Rands hat noch Sitzungen", 150)
+    # Das BYE des Dialog-Moduls läuft nicht durch das Skript (kein rtpengine_delete): rtpengine räumt nach --timeout=60
+    # ohne Pakete auf, also bis etwa 60 s nach dem BYE an das Amt
+    warten(lambda: "offen=0" in rand_sh("RANDRTP", "randrtp"), "rtpengine des Rands hat noch Sitzungen", 240)
     return f"ok, BYE am Gerät nach {t_geraet:.0f} s, Amt nach {t_amt:.0f} s, rtpengine leer nach {time.time() - t0:.0f} s"
 
 
