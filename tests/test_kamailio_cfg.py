@@ -39,6 +39,9 @@ def routen(zeilen: list) -> dict:
 for gesetzt in (set(), {"WITH_EXT"}):
     assert auswerten(NEU, gesetzt) == auswerten(VORHER, gesetzt), f"CME-Betrieb geändert: {gesetzt}"
 
+for gesetzt in (set(), {"WITH_EXT"}):
+    assert "siptrace" not in "\n".join(auswerten(NEU, gesetzt)), "SIP-Trace nur ohne CME"
+
 # --- Betrieb ohne CME ---
 for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}):
     zeilen = auswerten(NEU, gesetzt)
@@ -46,6 +49,11 @@ for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}):
     app, dlg, cme = (r[f"route[{n}]"] for n in ("FROM_APP", "WITHINDLG", "FROM_CME"))
 
     assert '"own=>' in text and '"adr=>' in text
+    # SIP-Trace: Kamailio spiegelt per HEPv3 an cme-web, beim Start aus
+    for z in ('loadmodule "siptrace.so"', 'modparam("siptrace", "trace_mode", 1)', 'modparam("siptrace", "trace_on", 0)',
+              'modparam("siptrace", "hep_mode_on", 1)', 'modparam("siptrace", "hep_version", 3)',
+              'modparam("siptrace", "trace_to_database", 0)', 'modparam("siptrace", "duplicate_uri", "sip:${TRACE_ZIEL}")'):
+        assert z in text, z
     assert 'change_reply_status("100"' not in text, "180 wird unterdrückt (S14)"
     assert "Remote-Party-ID: <sip:$fU@" not in text and "Remote-Party-ID: <sip:$tU@" not in text
 
