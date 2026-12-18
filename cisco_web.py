@@ -28,7 +28,7 @@ INTERVALL = 60          # Sekunden zwischen zwei Abgleichen der Dateien
 MAX_HOCHLADEN = 400 * 1024 * 1024     # Größe der Anfrage (ZIP oder Datei)
 MAX_ENTPACKT = 300 * 1024 * 1024      # entpackt, Summe aller Dateien
 MAX_EINTRAEGE = 5000
-ENDUNGEN = (".loads", ".sgn", ".zz", ".raw", ".xml", ".png", ".jpg", ".tar")
+ENDUNGEN = (".loads", ".sgn", ".sbn", ".zz", ".raw", ".xml", ".png", ".jpg", ".tar")
 # diese Dateien schreibt cme-web selbst oder der Dienst: nie durch Hochladen ersetzen
 GESCHUETZT = ("dialplan.xml", "softkey_cme.xml", "sip_germany/g3-tones.xml")
 FIRMWARE_MODELL = (("sip88xx", "8845"), ("sip8845", "8845"), ("sip6901", "6901"), ("ata192", "ata"))

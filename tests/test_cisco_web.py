@@ -320,6 +320,9 @@ check("sip8845_65.14-4-1-0401-1" in d8845.read_text(), "Telefondatei des 8845 ne
 check("sip8845" not in (CD / "SEPE840400D4BEE.cnf.xml").read_text(), "die des 6901 nicht")
 s, j = api("get", "/api/cisco")
 check(j["firmware"] == {"8845": "sip8845_65.14-4-1-0401-1", "6901": None, "ata": None}, f"Liste zeigt Firmware {j}")
+# Firmware 14.x besteht aus .sbn-Dateien (CME 18.12.: kern/rootfs/sb2/vc4/fbi …)
+s, j = hoch("fw14.zip", zipbytes([("kern8845_65.14-4-1-0401-1.sbn", "K"), ("rootfs8845_65.14-4-1-0401-1.sbn", "R")]))
+check(s == 200 and (CD / "kern8845_65.14-4-1-0401-1.sbn").exists(), f"Firmware 14.x (.sbn) angenommen {j}")
 
 # Töne und Hintergründe unter denselben Pfaden
 s, j = hoch("ton.zip", zipbytes([("CTU24.raw", "r"), ("RingList.xml", "<x/>"), ("Desktops/800x480x24/List.xml", "<x/>"),
