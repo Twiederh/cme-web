@@ -1432,16 +1432,7 @@ route[NB_HINAUS] {
 	remove_hf("P-Preferred-Identity");
 	remove_hf("Remote-Party-ID");
 	append_hf("P-Asserted-Identity: <sip:$var(abs)@$var(lh)>\r\n");
-	# Contact der App ohne Push-Angaben (pn-*, cme-*, +sip.instance) zum Anbieter; alias wie set_contact_alias
-	if ($ct != $null) {
-		$var(cu) = $(ct{nameaddr.uri});
-		$var(cu) = $(var(cu){re.subst,/;(pn-[a-z-]+|cme-[a-z-]+)=[^;>]*//gi});
-		if (nat_uac_test("18")) {
-			$var(cu) = $var(cu) + ";alias=" + $si + "~" + $sp + "~" + $prid;
-		}
-		remove_hf("Contact");
-		append_hf("Contact: <$var(cu)>\r\n");
-	}
+	route(NB_CONTACT_ZUR_LEITUNG);
 	$sht(nbd=>l:$ci) = $var(lid);
 	$sht(nbd=>ls:$ci) = "b";
 	$avp(ln) = $var(lid);
@@ -1459,6 +1450,19 @@ route[NB_HINAUS] {
 		sl_reply_error();
 	}
 	exit;
+}
+
+# Contact einer App zum Anbieter (Anfrage oder Antwort): ohne Push-Angaben (pn-*, cme-*, +sip.instance), mit alias wie
+# set_contact_alias (Folgeanfragen des Anbieters erreichen die App über ihre Verbindung, auch nach einem Adresswechsel)
+route[NB_CONTACT_ZUR_LEITUNG] {
+	if ($ct == $null) return;
+	$var(cu) = $(ct{nameaddr.uri});
+	$var(cu) = $(var(cu){re.subst,/;(pn-[a-z-]+|cme-[a-z-]+|alias)=[^;>]*//gi});
+	if (nat_uac_test("18")) {
+		$var(cu) = $var(cu) + ";alias=" + $si + "~" + $sp + "~" + $prid;
+	}
+	remove_hf("Contact");
+	append_hf("Contact: <$var(cu)>\r\n");
 }
 
 # Anruf eines Anbieters im Notbetrieb ($var(id) = Leitung): gerufene Nummer -> Anschluss (oder „Im Notbetrieb an“)
@@ -1685,7 +1689,17 @@ branch_route[NB_ZWEIG] {
 # Antworten im Notbetrieb: keine X-CME-* hinaus, Medien beantworten, Annahme merken (Abbruch-Push an die übrigen)
 onreply_route[NB_ANTWORT] {
 	route(X_CME_WEG);
-	if (nat_uac_test("18")) {
+	$var(al) = "";
+	if ($sht(nbd=>l:$ci) != $null) $var(al) = $sht(nbd=>l:$ci);
+	if ($var(al) != "" && $sht(ln=>q:$si:$var(al)) != $null) {
+		# Antwort des Anbieters: Host seines Contacts (anderer SBC) als Ziel der Leitung merken, nur aus 2xx auf INVITE
+		if (is_method("INVITE") && $rs =~ "^2" && $ct != $null) {
+			$sht(nbd=>k:$ci) = $(ct{nameaddr.uri}{uri.host}{s.tolower});
+		}
+	} else if ($var(al) != "") {
+		# Antwort der App in einem Gespräch mit der Leitung
+		route(NB_CONTACT_ZUR_LEITUNG);
+	} else if (nat_uac_test("18")) {
 		set_contact_alias();
 	}
 	if (is_method("INVITE") && $rs =~ "^2") {
@@ -1765,13 +1779,16 @@ route[NB_DIALOG] {
 		# Ziel Leitung: nur an eine Adresse des Anbieters oder den Server der Leitung, erst dann ihr Digest
 		$var(nd) = $(nh(d){s.tolower});
 		$var(zh) = $(sht(lauth=>z:$var(lid)){s.select,0,:}{s.tolower});
-		if ($sht(ln=>q:$var(nd):$var(lid)) == $null && $var(nd) != $var(zh)) {
+		$var(nk) = "";
+		if ($sht(nbd=>k:$ci) != $null) $var(nk) = $sht(nbd=>k:$ci);
+		if ($sht(ln=>q:$var(nd):$var(lid)) == $null && $var(nd) != $var(zh) && $var(nd) != $var(nk)) {
 			xlog("L_WARN", "Notbetrieb: $rm im Gespräch an $var(nd) statt an Leitung $var(lid) abgelehnt\n");
 			sl_send_reply("403", "Ziel nicht erlaubt");
 			exit;
 		}
 		$avp(ln) = $var(lid);
 		t_on_failure("LEITUNG_AUTH");
+		route(NB_CONTACT_ZUR_LEITUNG);
 	} else {
 		# Ziel App: nur über ihre bestehende Verbindung, ohne fremde Routen dahinter
 		if ($var(fremd) > 0 || $var(np) == "udp") {
@@ -1781,6 +1798,10 @@ route[NB_DIALOG] {
 		}
 		set_forward_no_connect();
 		if ($sht(nbd=>$var(seite):$ci) == 1) $var(proto) = "RTP/SAVP";
+		# Anfrage einer App an eine App (NB_INTERN): alias wie in VON_APP
+		if (!($var(lid) != "" && $sht(nbd=>ls:$ci) == $var(quelle)) && nat_uac_test("18")) {
+			set_contact_alias();
+		}
 	}
 	if (is_method("BYE")) {
 		rtpengine_delete();

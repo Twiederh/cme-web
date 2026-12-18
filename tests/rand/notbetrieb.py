@@ -2,6 +2,7 @@
 # Abmeldung der Leitung; Zentrale zurück -> wieder über die Zentrale, Leitung nach frischem Abruf wieder angemeldet.
 import os, socket, ssl, threading, time, re, hashlib, uuid, subprocess, http.server, urllib.parse
 OEFF, Z, APP, AMT, DRITT = "203.0.113.5", "10.99.0.1", "198.51.100.50", "198.51.100.60", "198.51.100.70"
+APP2, SBC = "198.51.100.51", "198.51.100.61"   # App nach Adresswechsel; zweiter Host des Anbieters (nur im Contact)
 K = "0123456789abcdef"
 INST = "urn:uuid:" + str(uuid.uuid4())
 SDP_S = "v=0\r\no=- 1 1 IN IP4 198.51.100.50\r\ns=-\r\nc=IN IP4 198.51.100.50\r\nt=0 0\r\nm=audio 4000 RTP/SAVP 0\r\na=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:WVNfX19zZW1jdGwgKCkgewkyMjA7fQp9CnVubGVzcyAoc2VuZG1zZyhzb2Nr\r\n"
@@ -86,12 +87,14 @@ def zentrale_an():
 zentrale_an()
 # --- Anbieter (Attrappe, UDP): Anmeldung 200; INVITE an 110 -> 486, sonst 200 ---
 amt = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); amt.bind((AMT, 5060))
+sbc = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); sbc.bind((SBC, 5060))
 amt_dlg = {}
-def amt_lesen():
+amt_ct = [AMT]    # Host im Contact der 200 auf ein neues INVITE (SBC: anderer Host als der Server der Leitung)
+def amt_lesen(amt=amt, wer="Amt"):
     while True:
         d, a = amt.recvfrom(65535)
         for msg in zerlegen(d)[0]:
-            log.append(("Amt", time.time(), msg))
+            log.append((wer, time.time(), msg))
             if erste(msg).startswith("SIP/2.0"):
                 if "INVITE" in hdr(msg, "CSeq")[0] and erste(msg).startswith("SIP/2.0 200"):
                     amt_dlg["200"] = msg
@@ -106,10 +109,14 @@ def amt_lesen():
                     amt.sendto(antwort(msg, 486, "Busy Here", "an").encode(), a)
                 else:
                     amt_dlg["inv"] = msg
-                    amt.sendto(antwort(msg, 200, "OK", "aa", f"Contact: <sip:amt@{AMT}:5060>\r\n", SDP(AMT)).encode(), a)
+                    amt.sendto(antwort(msg, 200, "OK", "aa", f"Contact: <sip:amt@{amt_ct[0]}:5060>\r\n", SDP(AMT)).encode(), a)
                 continue
+            if m == "INVITE":
+                amt_dlg["reinv"] = msg
+                amt.sendto(antwort(msg, 200, "OK", "", f"Contact: <sip:amt@{AMT}:5060>\r\n", SDP(AMT)).encode(), a); continue
             amt.sendto(antwort(msg, 200, "OK").encode(), a)
 threading.Thread(target=amt_lesen, daemon=True).start()
+threading.Thread(target=amt_lesen, args=(sbc, "SBC"), daemon=True).start()
 # --- Dritter (UDP): darf aus einem Gespräch des Notbetriebs nie etwas bekommen ---
 dritt = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); dritt.bind((DRITT, 5060))
 def dritt_lesen():
@@ -130,7 +137,7 @@ def app_rein(sock, msg):
     if m == "ACK": return
     if m == "INVITE" and ";tag=" not in hdr(msg, "To")[0]:
         app_rein.inv = msg
-        sock.sendall(antwort(msg, 200, "OK", "appt", f"Contact: <sip:21@{APP}:5999;transport=tls>\r\n", SDP_S).encode()); return
+        sock.sendall(antwort(msg, 200, "OK", "appt", f"Contact: <sip:21@{APP}:5999;transport=tls;pn-prid=prid1;cme-srtp=1>;+sip.instance=\"<{INST}>\"\r\n", SDP_S).encode()); return
     sock.sendall(antwort(msg, 200, "OK").encode())
 app_rein.inv = None
 def app_verbinden():
@@ -192,6 +199,30 @@ def dialog_ende(ok, ci, tag):
                 f"Call-ID: {ci}\r\nCSeq: {cseq} {m}\r\n{route}Content-Length: 0\r\n\r\n")
     senden(req("ACK", 2)); time.sleep(0.3); rx.clear(); senden(req("BYE", 3))
     return warte(lambda m: m.startswith("SIP/2.0") and ci in m and "3 BYE" in m, 5), route
+def amt_folge(m_, cs, ruri, ok, ci, route):
+    """Folgeanfrage des Anbieters (ACK, BYE) über die Record-Route der 200"""
+    amt.sendto((f"{m_} {ruri} SIP/2.0\r\nVia: SIP/2.0/UDP {AMT}:5060;branch=z9hG4bKam{m_}{ci[-6:]}\r\nMax-Forwards: 70\r\n"
+                f"From: \"Anrufer\" <sip:+4930123456@{AMT}>;tag=amtf\r\nTo: {hdr(ok,'To')[0]}\r\nCall-ID: {ci}\r\nCSeq: {cs} {m_}\r\n"
+                f"{route}Content-Length: 0\r\n\r\n").encode(), (OEFF, 5060))
+    time.sleep(0.3)
+def halten(inv0, ci, cs, senden_, liste):
+    """re-INVITE (sendonly) der App im Gespräch vom Anbieter, Via und Contact privat (NAT); danach ACK"""
+    rr = hdr(inv0, "Record-Route"); route = "".join(f"Route: {x}\r\n" for x in ", ".join(rr).split(", "))
+    ruri = re.search(r"<([^>]+)>", hdr(inv0, "Contact")[0]).group(1)
+    to = hdr(inv0, "From")[0]; fr = hdr(inv0, "To")[0] + ";tag=appt"
+    sdp = SDP_S + "a=sendonly\r\n"
+    kopf = lambda m, br: (f"{m} {ruri} SIP/2.0\r\nVia: SIP/2.0/TLS 192.168.1.5:5999;rport;branch=z9hG4bK{br}\r\nMax-Forwards: 70\r\n"
+                          f"From: {fr}\r\nTo: {to}\r\nCall-ID: {ci}\r\nCSeq: {cs} {m}\r\n{route}")
+    senden_(kopf("INVITE", "h" + ci[-6:]) + f"Contact: <sip:21@192.168.1.5:5999;transport=tls;pn-provider=apns;pn-prid=prid1;cme-srtp=1>"
+            f";+sip.instance=\"<{INST}>\"\r\nContent-Type: application/sdp\r\nContent-Length: {len(sdp)}\r\n\r\n{sdp}")
+    e = time.time() + 5; r = None
+    while time.time() < e and r is None:
+        r = next((m for m in list(liste()) if m.startswith("SIP/2.0") and not m.startswith("SIP/2.0 100") and ci in m
+                  and f"{cs} INVITE" in m), None)
+        time.sleep(0.05)
+    if r and r.startswith("SIP/2.0 2"):
+        senden_(kopf("ACK", "ha" + ci[-6:]) + "Content-Length: 0\r\n\r\n"); time.sleep(0.3)
+    return r
 def ds_aktiv():
     out = subprocess.run(["kamcmd", "-s", "unix:/run/kamailio/kamailio_ctl", "dispatcher.list"], capture_output=True, text=True).stdout
     m = re.search(r"FLAGS:\s*(\S+)", out)
@@ -227,6 +258,9 @@ amt.sendto(inv.encode(), (OEFF, 5060))
 ok_in = warte_log(lambda w, m: w == "Amt" and m.startswith("SIP/2.0 200") and ci_in in m, 8, n)
 pruefe("Anruf vom Anbieter erreicht die App", app_rein.inv is not None and ci_in in (app_rein.inv or ""), erste(app_rein.inv or "(nichts)"))
 pruefe("Anbieter bekommt 200 der App", ok_in is not None)
+ct_ok = (hdr(ok_in, "Contact") or [""])[0] if ok_in else ""
+pruefe("200 der App beim Anbieter: Contact mit alias, ohne Push-Angaben",
+       "alias=" in ct_ok and not re.search(r"(?i)pn-|cme-|sip\.instance", ct_ok), ct_ok)
 pruefe("Push mit enc=1 an das Gerät", any(p.get("pn-prid") == ["prid1"] and p.get("enc") == ["1"] and p.get("uid") == [INST] for p in pushes),
        str([sorted(p) for p in pushes])[:200])
 pruefe("Abbruch-Push nach der Annahme ohne das annehmende Gerät", not any(p.get("cancel") for p in pushes))
@@ -234,16 +268,51 @@ if ok_in:
     rr = hdr(ok_in, "Record-Route"); route = "".join(f"Route: {x}\r\n" for x in reversed(", ".join(rr).split(", ")))
     pruefe("Record-Route mit cme-nb", ";cme-nb=" in route)
     ct = re.search(r"<([^>]+)>", hdr(ok_in, "Contact")[0]).group(1)
-    for m_, cs in (("ACK", 1), ("BYE", 2)):
-        amt.sendto((f"{m_} {ct} SIP/2.0\r\nVia: SIP/2.0/UDP {AMT}:5060;branch=z9hG4bKam{m_}\r\nMax-Forwards: 70\r\n"
-                    f"From: \"Anrufer\" <sip:+4930123456@{AMT}>;tag=amtf\r\nTo: {hdr(ok_in,'To')[0]}\r\nCall-ID: {ci_in}\r\nCSeq: {cs} {m_}\r\n"
-                    f"{route}Content-Length: 0\r\n\r\n").encode(), (OEFF, 5060))
-        time.sleep(0.3)
-    pruefe("BYE des Anbieters erreicht die App", warte(lambda m: m.startswith("BYE ") and ci_in in m, 4))
+    amt_folge("ACK", 1, ct, ok_in, ci_in, route)
+    # App hält (re-INVITE) hinter NAT: Via und Contact privat, Contact mit Push-Angaben
+    h = halten(app_rein.inv, ci_in, 10, senden, lambda: rx)
+    pruefe("Halten der App beantwortet", h and h.startswith("SIP/2.0 200"), erste(h or "(keine)"))
+    ct_h = re.search(r"<([^>]+)>", (hdr(amt_dlg.get("reinv", ""), "Contact") or ["<>"])[0]).group(1)
+    pruefe("Halten beim Anbieter: Contact mit alias, ohne Push-Angaben",
+           f"alias={APP}~{app_port}~3" in ct_h and not re.search(r"(?i)pn-|cme-|sip\.instance", ct_h), ct_h)
+    amt_folge("BYE", 2, ct_h, ok_in, ci_in, route)
+    pruefe("BYE des Anbieters erreicht die App (nach dem Halten)", warte(lambda m: m.startswith("BYE ") and ci_in in m, 4))
     pruefe("200 auf das BYE beim Anbieter", warte_log(lambda w, m: w == "Amt" and m.startswith("SIP/2.0 200") and "2 BYE" in m, 4, n))
+# 3b Anruf vom Anbieter, App hält nach einem Adresswechsel (neue Verbindung von APP2): BYE erreicht die neue Verbindung
+rx.clear(); n = len(log)
+ci_in2 = "amt-" + uuid.uuid4().hex[:8]
+amt.sendto(inv.replace(ci_in, ci_in2).replace("z9hG4bKam1", "z9hG4bKam2").encode(), (OEFF, 5060))
+ok_in2 = warte_log(lambda w, m: w == "Amt" and m.startswith("SIP/2.0 200") and ci_in2 in m, 8, n)
+pruefe("Zweiter Anruf vom Anbieter angenommen", ok_in2 is not None)
+if ok_in2:
+    rr = hdr(ok_in2, "Record-Route"); route2 = "".join(f"Route: {x}\r\n" for x in reversed(", ".join(rr).split(", ")))
+    amt_folge("ACK", 1, re.search(r"<([^>]+)>", hdr(ok_in2, "Contact")[0]).group(1), ok_in2, ci_in2, route2)
+    app2 = socket.socket(); app2.bind((APP2, 0)); app2.connect((OEFF, 5061)); app2 = tls_cli.wrap_socket(app2)
+    app2_port = app2.getsockname()[1]; rx2 = []
+    def app2_rein(sock, msg):
+        rx2.append(msg)
+        if not erste(msg).startswith("SIP/2.0") and not msg.startswith("ACK"): sock.sendall(antwort(msg, 200, "OK").encode())
+    gestartet2 = [False]
+    def senden2(text):
+        app2.sendall(text.encode())
+        if not gestartet2[0]:
+            gestartet2[0] = True; threading.Thread(target=lesen, args=(app2, app2_rein, "App2"), daemon=True).start()
+    amt_dlg.pop("reinv", None)
+    h = halten(app_rein.inv, ci_in2, 10, senden2, lambda: rx2)
+    pruefe("Halten nach Adresswechsel beantwortet", h and h.startswith("SIP/2.0 200"), erste(h or "(keine)"))
+    ct_h = re.search(r"<([^>]+)>", (hdr(amt_dlg.get("reinv", ""), "Contact") or ["<>"])[0]).group(1)
+    pruefe("Halten nach Adresswechsel: alias mit der neuen Adresse", f"alias={APP2}~{app2_port}~3" in ct_h, ct_h)
+    amt_folge("BYE", 2, ct_h, ok_in2, ci_in2, route2)
+    e2 = time.time() + 4
+    while time.time() < e2 and not any(m.startswith("BYE ") and ci_in2 in m for m in rx2): time.sleep(0.05)
+    pruefe("BYE des Anbieters erreicht die App an der neuen Adresse", any(m.startswith("BYE ") and ci_in2 in m for m in rx2))
+    pruefe("200 auf das BYE beim Anbieter (neue Adresse)",
+           warte_log(lambda w, m: w == "Amt" and m.startswith("SIP/2.0 200") and "2 BYE" in m and ci_in2 in m, 4, n))
+    app2.close()
 # 4 Anruf hinaus: Leitung des Anschlusses, Absender im Format der Leitung (national)
-n = len(log); amt_dlg.clear()
+n = len(log); amt_dlg.clear(); amt_ct[0] = SBC
 e, ci = anrufen("0711999", "r")
+amt_ct[0] = AMT
 inv = amt_dlg.get("inv", "")
 pruefe("Anruf hinaus angenommen", e and e.startswith("SIP/2.0 200"), erste(e or "(keine)"))
 pruefe("Anbieter: R-URI 0711999", erste(inv).startswith(f"INVITE sip:0711999@{AMT}"), erste(inv))
@@ -272,7 +341,8 @@ if e and e.startswith("SIP/2.0 200"):
     time.sleep(0.5)
     pruefe("Dritter bekam nichts", not any(w == "Dritter" for w, _, m in log[n2:]))
     b, _ = dialog_ende(e, ci, "r")
-    pruefe("BYE der App erreicht den Anbieter", b and b.startswith("SIP/2.0 200") and warte_log(lambda w, m: w == "Amt" and m.startswith("BYE ") and ci in m, 3, n),
+    pruefe("BYE der App erreicht den Host aus dem Contact des Anbieters (SBC)",
+           b and b.startswith("SIP/2.0 200") and warte_log(lambda w, m: w == "SBC" and m.startswith("BYE ") and ci in m, 3, n),
            erste(b or "(keine)"))
 # 5 Ausland ohne Freigabe, 0900, 118xx
 for nr in ("0044201234567", "+33123456789", "09001234567", "11833"):

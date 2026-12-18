@@ -8,6 +8,7 @@ set +e
 ip addr add 203.0.113.5/32 dev lo; ip addr add 10.99.0.3/32 dev lo
 ip route add default dev lo src 203.0.113.5
 ip addr add 10.99.0.1/32 dev lo; ip addr add 198.51.100.50/32 dev lo; ip addr add 198.51.100.60/32 dev lo; ip addr add 198.51.100.70/32 dev lo
+ip addr add 198.51.100.51/32 dev lo; ip addr add 198.51.100.61/32 dev lo
 mkdir -p /data/wg/rand/tls && cd /data/wg/rand/tls
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=rand.test -keyout key.pem -out cert.pem >/dev/null 2>&1
 printf '{"wg_ip":"10.99.0.3","zentrale_wg_ip":"10.99.0.1"}' > /data/wg/standort.json

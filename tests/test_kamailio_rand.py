@@ -262,12 +262,15 @@ for gesetzt in ({"WITH_TLS"}, set()):
     check("direction=ext direction=ext" in nh and "X-CME" not in nh, "NB_HINAUS: Medien draußen, keine X-CME-*")
     check('append_hf("P-Asserted-Identity: <sip:$var(abs)@$var(lh)>\\r\\n");' in nh
           and nh.index('remove_hf("P-Asserted-Identity");') < nh.index('append_hf("P-Asserted-Identity'), "NB_HINAUS: PAI im Format der Leitung")
-    check("re.subst,/;(pn-[a-z-]+|cme-[a-z-]+)=[^;>]*//gi" in nh and 'remove_hf("Contact");' in nh
-          and 'append_hf("Contact: <$var(cu)>\\r\\n");' in nh, "NB_HINAUS: Contact ohne pn-*, cme-*, +sip.instance")
-    m_ = re.search(r"re\.subst,(/[^/]+/)/gi", nh)
+    nc = "\n".join(r["route[NB_CONTACT_ZUR_LEITUNG]"])
+    check("route(NB_CONTACT_ZUR_LEITUNG);" in nh, "NB_HINAUS: Contact über NB_CONTACT_ZUR_LEITUNG")
+    check("re.subst,/;(pn-[a-z-]+|cme-[a-z-]+|alias)=[^;>]*//gi" in nc and 'remove_hf("Contact");' in nc
+          and 'append_hf("Contact: <$var(cu)>\\r\\n");' in nc and 'nat_uac_test("18")' in nc
+          and ';alias=" + $si + "~" + $sp + "~" + $prid' in nc, "NB_CONTACT_ZUR_LEITUNG: ohne pn-*, cme-*, +sip.instance, mit alias")
+    m_ = re.search(r"re\.subst,(/[^/]+/)/gi", nc)
     if m_:
         rx_ = re.compile(m_.group(1)[1:-1], re.I)
-        ct_ = "sip:21@198.51.100.50:5555;transport=tls;pn-provider=apns;pn-prid=abc;pn-param=T.x.voip;cme-srtp=1;cme-enc=1;ob"
+        ct_ = "sip:21@198.51.100.50:5555;transport=tls;pn-provider=apns;pn-prid=abc;pn-param=T.x.voip;cme-srtp=1;cme-enc=1;alias=1.2.3.4~5~3;ob"
         check(rx_.sub("", ct_) == "sip:21@198.51.100.50:5555;transport=tls;ob", f"Contact-Filter ({rx_.sub('', ct_)})")
     check(nh.index('if (has_body("application/sdp")) {') < nh.index("rtpengine_offer("), "NB_HINAUS: rtpengine nur mit SDP")
     # Gespräche des Notbetriebs: Dialog bekannt, eigene Route, Quelle der Leitung, Ziel geprüft vor dem Digest
@@ -275,7 +278,16 @@ for gesetzt in ({"WITH_TLS"}, set()):
     i_lr = nd_.index("loose_route()")
     check(nd_.index("$sht(nbd=>t:$ci) == $null") < nd_.index('"fremde Route"') < nd_.index("$sht(ln=>q:$si:$var(lid)) == $null") < i_lr,
           "NB_DIALOG: Dialog, Route, Quelle der Leitung vor loose_route")
-    i_ziel = nd_.index("$sht(ln=>q:$var(nd):$var(lid)) == $null && $var(nd) != $var(zh)")
+    i_ziel = nd_.index("$sht(ln=>q:$var(nd):$var(lid)) == $null && $var(nd) != $var(zh) && $var(nd) != $var(nk)")
+    check(nd_.index('$avp(ln) = $var(lid);') < nd_.index("route(NB_CONTACT_ZUR_LEITUNG);") < nd_.index("} else {", nd_.index('$avp(ln) = $var(lid);')),
+          "NB_DIALOG: Contact der App zur Leitung bereinigt")
+    i_nc = nd_.index("set_forward_no_connect();")
+    check(nd_.index('$sht(nbd=>ls:$ci) == $var(quelle)) && nat_uac_test("18")', i_nc) < nd_.index("set_contact_alias();", i_nc),
+          "NB_DIALOG: alias für Anfragen einer App an eine App")
+    na = "\n".join(r["onreply_route[NB_ANTWORT]"])
+    check(na.index("$sht(ln=>q:$si:$var(al)) != $null") < na.index("$sht(nbd=>k:$ci) = $(ct{nameaddr.uri}{uri.host}{s.tolower});")
+          < na.index("route(NB_CONTACT_ZUR_LEITUNG);") < na.index("set_contact_alias();"),
+          "NB_ANTWORT: Contact-Host nur vom Anbieter, Antwort der App bereinigt")
     check(i_lr < i_ziel < nd_.index("$avp(ln) = $var(lid);") < nd_.index('t_on_failure("LEITUNG_AUTH");'),
           "NB_DIALOG: Digest der Leitung nur an den Anbieter")
     check('$var(fremd) > 0 || $var(np) == "udp"' in nd_ and nd_.index('$var(fremd) > 0') < nd_.index("set_forward_no_connect();"),
