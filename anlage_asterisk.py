@@ -1125,6 +1125,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     standort_status.register(app, an, open_db(cfgdir), Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push")), demo)
     import cisco_web                     # Cisco-Telefone: Gerätedaten, Telefondateien, Neustart
     cisco_web.register(app, an)["starten"]()
+    import sip_trace_web                 # SIP-Trace je Gerät oder Leitung (Kamailio spiegelt per HEP, nur während eines Traces)
+    sip_trace_web.register(app, an, cfgdir, demo)
 
     @app.errorhandler(404)
     def nicht_da(_e):
