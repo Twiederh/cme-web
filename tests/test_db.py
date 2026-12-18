@@ -84,11 +84,18 @@ v1.close()
 a1 = db.Db(alt)
 check(a1.get("cme-users", {}) == {"users": {"a": {}}}, "Stand 1: Einstellungen bleiben")
 check([tuple(r) for r in a1.anlage().execute("SELECT id, name FROM standort")] == [(1, "Zentrale")]
-      and a1.anlage().execute("PRAGMA user_version").fetchone()[0] == 8, "Stand 1 → 8: Tabellen und erster Standort")
+      and a1.anlage().execute("PRAGMA user_version").fetchone()[0] == 9, "Stand 1 → 9: Tabellen und erster Standort")
 a1.anlage().execute("UPDATE standort SET name = 'Büro'"); a1.anlage().commit()
 check(db.Db(alt).anlage().execute("SELECT name FROM standort").fetchone()[0] == "Büro", "zweiter Start ändert nichts")
+def ohne_adresse(conn):
+    """Zurück auf die Tabelle standort vor Stand 9 (Adresse des Proxys, „Zentrale verbindet“)"""
+    for spalte in ("proxy_adresse", "kopplung_pub"):
+        conn.execute(f"ALTER TABLE standort DROP COLUMN {spalte}")
+
+
 def ohne_kopplung(conn):
     """Zurück auf die Tabelle standort vor Stand 8 (Kopplungscode, Standort-Proxy T2)"""
+    ohne_adresse(conn)
     for spalte in ("kopplung_hash", "kopplung_bis"):
         conn.execute(f"ALTER TABLE standort DROP COLUMN {spalte}")
 
@@ -107,8 +114,8 @@ x3.execute("INSERT INTO anschluss (nummer, name, standort) VALUES ('21', 'Flur',
 x3.execute("DROP TABLE postfach")
 x3.execute("PRAGMA user_version = 3")
 x3 = db.Db(alt).anlage()
-check(x3.execute("PRAGMA user_version").fetchone()[0] == 8 and x3.execute("SELECT count(*) FROM postfach").fetchone()[0] == 0
-      and x3.execute("SELECT name FROM anschluss").fetchone()[0] == "Flur", "Stand 3 → 8: Postfächer dazu, Daten bleiben")
+check(x3.execute("PRAGMA user_version").fetchone()[0] == 9 and x3.execute("SELECT count(*) FROM postfach").fetchone()[0] == 0
+      and x3.execute("SELECT name FROM anschluss").fetchone()[0] == "Flur", "Stand 3 → 9: Postfächer dazu, Daten bleiben")
 x3.execute("INSERT INTO postfach (nummer, pin) VALUES ('21', '0471')")
 check(tuple(x3.execute("SELECT * FROM postfach").fetchone()) == ("21", 1, "0471", 25, ""), "Vorgaben eines Postfachs")
 # Stand 4 (vor den Ansagemenüs): Tabelle menue kommt dazu, Daten bleiben
@@ -116,9 +123,9 @@ x3.execute("DROP TABLE menue")
 ohne_proxy(x3)
 x3.execute("PRAGMA user_version = 4")
 x4 = db.Db(alt).anlage()
-check(x4.execute("PRAGMA user_version").fetchone()[0] == 8 and x4.execute("SELECT count(*) FROM menue").fetchone()[0] == 0
+check(x4.execute("PRAGMA user_version").fetchone()[0] == 9 and x4.execute("SELECT count(*) FROM menue").fetchone()[0] == 0
       and x4.execute("SELECT pin FROM postfach").fetchone()[0] == "0471" and x4.execute("SELECT name FROM anschluss").fetchone()[0] == "Flur",
-      "Stand 4 → 8: Menüs dazu, Daten bleiben")
+      "Stand 4 → 9: Menüs dazu, Daten bleiben")
 x4.execute("INSERT INTO menue (nummer, name, inhalt) VALUES ('200', 'Haupt', '{}')")
 try:
     x4.execute("INSERT INTO menue (nummer, name, inhalt) VALUES ('200', 'Doppelt', '{}')")
@@ -130,14 +137,14 @@ x4.execute("INSERT INTO menue (nummer, name, inhalt) VALUES ('201', 'Neu', '{}')
 check(x4.execute("SELECT id FROM menue").fetchone()[0] == 2, "ID eines gelöschten Menüs wird nicht wieder vergeben")
 
 # Stand 5 (vor den Konferenzräumen): Tabelle konferenz kommt dazu, Daten bleiben
-check(x4.execute("PRAGMA user_version").fetchone()[0] == 8 and x4.execute("SELECT count(*) FROM konferenz").fetchone()[0] == 0,
-      "frische Anlage: Stand 8 mit Tabelle konferenz")
+check(x4.execute("PRAGMA user_version").fetchone()[0] == 9 and x4.execute("SELECT count(*) FROM konferenz").fetchone()[0] == 0,
+      "frische Anlage: Stand 9 mit Tabelle konferenz")
 x4.execute("DROP TABLE konferenz")
 ohne_proxy(x4)
 x4.execute("PRAGMA user_version = 5")
 x5 = db.Db(alt).anlage()
-check(x5.execute("PRAGMA user_version").fetchone()[0] == 8 and x5.execute("SELECT count(*) FROM konferenz").fetchone()[0] == 0
-      and x5.execute("SELECT nummer FROM menue").fetchone()[0] == "201", "Stand 5 → 8: Räume dazu, Daten bleiben")
+check(x5.execute("PRAGMA user_version").fetchone()[0] == 9 and x5.execute("SELECT count(*) FROM konferenz").fetchone()[0] == 0
+      and x5.execute("SELECT nummer FROM menue").fetchone()[0] == "201", "Stand 5 → 9: Räume dazu, Daten bleiben")
 x5.execute("INSERT INTO konferenz (nummer, name, inhalt) VALUES ('300', 'Team', '{}')")
 try:
     x5.execute("INSERT INTO konferenz (nummer, name, inhalt) VALUES ('300', 'Doppelt', '{}')")
@@ -153,17 +160,26 @@ x5.execute("UPDATE standort SET name = 'Lager'")
 ohne_proxy(x5)
 x5.execute("PRAGMA user_version = 6")
 x6 = db.Db(alt).anlage()
-check(x6.execute("PRAGMA user_version").fetchone()[0] == 8 and tuple(x6.execute("SELECT name, proxy, wg_ip, token_hash FROM standort").fetchone())
-      == ("Lager", 0, None, None) and x6.execute("SELECT nummer FROM konferenz").fetchone()[0] == "301", "Stand 6 → 8: Proxy-Spalten dazu, Daten bleiben")
+check(x6.execute("PRAGMA user_version").fetchone()[0] == 9 and tuple(x6.execute("SELECT name, proxy, wg_ip, token_hash FROM standort").fetchone())
+      == ("Lager", 0, None, None) and x6.execute("SELECT nummer FROM konferenz").fetchone()[0] == "301", "Stand 6 → 9: Proxy-Spalten dazu, Daten bleiben")
 
 # Stand 7 (vor dem Kopplungscode): Spalten kommen dazu, der gekoppelte Proxy bleibt
 x6.execute("UPDATE standort SET proxy = 1, wg_ip = '10.99.0.2'")
 ohne_kopplung(x6)
 x6.execute("PRAGMA user_version = 7")
 x7 = db.Db(alt).anlage()
-check(x7.execute("PRAGMA user_version").fetchone()[0] == 8
+check(x7.execute("PRAGMA user_version").fetchone()[0] == 9
       and tuple(x7.execute("SELECT name, proxy, wg_ip, kopplung_hash, kopplung_bis FROM standort").fetchone())
-      == ("Lager", 1, "10.99.0.2", None, None), "Stand 7 → 8: Kopplungsspalten dazu, Daten bleiben")
+      == ("Lager", 1, "10.99.0.2", None, None), "Stand 7 → 9: Kopplungsspalten dazu, Daten bleiben")
+
+# Stand 8 (vor der Adresse des Proxys): Spalten kommen dazu, Kopplung und Code bleiben, Adresse NULL (Proxy verbindet)
+x7.execute("UPDATE standort SET kopplung_hash = 'h', kopplung_bis = 5.0")
+ohne_adresse(x7)
+x7.execute("PRAGMA user_version = 8")
+x8 = db.Db(alt).anlage()
+check(x8.execute("PRAGMA user_version").fetchone()[0] == 9
+      and tuple(x8.execute("SELECT name, proxy, wg_ip, kopplung_hash, kopplung_bis, proxy_adresse, kopplung_pub FROM standort").fetchone())
+      == ("Lager", 1, "10.99.0.2", "h", 5.0, None, None), "Stand 8 → 9: Spalten proxy_adresse und kopplung_pub dazu, Daten bleiben")
 
 # Datenbank einer neueren Fassung nicht anfassen
 neu = Path(tempfile.mkdtemp())
@@ -238,9 +254,9 @@ alt = Path(tempfile.mkdtemp())
 x = db.Db(alt)
 stand = lambda: x.connect().execute("PRAGMA user_version").fetchone()[0]
 check(stand() == 1, "Betrieb mit CME: Stand bleibt 1")
-check(x.anlage().execute("SELECT name FROM standort").fetchone()[0] == "Zentrale" and stand() == 8, "Betrieb ohne CME: Tabellen da")
+check(x.anlage().execute("SELECT name FROM standort").fetchone()[0] == "Zentrale" and stand() == 9, "Betrieb ohne CME: Tabellen da")
 x.put("cme-conf", {"a": 1})
 y = db.Db(alt)
-check(y.get("cme-conf", {}) == {"a": 1} and y.anlage().execute("SELECT count(*) FROM standort").fetchone()[0] == 1 and stand() == 8,
+check(y.get("cme-conf", {}) == {"a": 1} and y.anlage().execute("SELECT count(*) FROM standort").fetchone()[0] == 1 and stand() == 9,
       "erneutes Öffnen ändert nichts")
 print("alles ok")

@@ -47,8 +47,10 @@ def heute(sid):
 
 # --- Migration: neue Spalten, Vorgabe 0 ---
 spalten = {r[1] for r in conn.execute("PRAGMA table_info(standort)")}
-check({"proxy", "wg_ip", "wg_pub", "token_hash", "gekoppelt", "zuletzt", "kopplung_hash", "kopplung_bis"} <= spalten, "Spalten da")
-check(conn.execute("PRAGMA user_version").fetchone()[0] == 8, "DB-Version 8")
+check({"proxy", "wg_ip", "wg_pub", "token_hash", "gekoppelt", "zuletzt", "kopplung_hash", "kopplung_bis", "proxy_adresse"} <= spalten,
+      "Spalten da")
+check(conn.execute("PRAGMA user_version").fetchone()[0] == 9, "DB-Version 9")
+check(conn.execute("SELECT proxy_adresse FROM standort WHERE id = 1").fetchone()[0] is None, "ohne Adresse: NULL (Proxy verbindet)")
 check(conn.execute("SELECT proxy FROM standort WHERE id = 1").fetchone()[0] == 0, "Standort ohne Proxy")
 
 # --- Schlüssel prüfen ---
@@ -424,6 +426,173 @@ neu = kopplung(s2).get_json()["code"]
 r = koppeln(neu, schluessel(23))
 check(r.status_code == 200 and f"PublicKey = {schluessel(23)}" in pc.read_text(), "erneut koppeln gelingt")
 standort_proxy.entkoppeln(conn, s2)
+
+# ================================================================ Zentrale verbindet (Adresse des Proxys)
+import hashlib
+
+# --- Ableitung des vorläufigen Schlüssels: Testvektor, einmal mit openssl berechnet (X25519 aus den 32 Rohbytes,
+# PKCS#8-DER-Kopf 302e020100300506032b656e04220420) und mit cryptography, beide gleich ---
+TCODE = "AbCdEfGhIjKlMnOpQrStUv"
+check(standort_proxy.vorlaeufig_priv(TCODE) == hashlib.sha256(b"cme-standort-vorlaeufig\0" + TCODE.encode()).digest()
+      and len(standort_proxy.vorlaeufig_priv(TCODE)) == 32, "vorläufiger privater Schlüssel = sha256 mit Präfix")
+check(standort_proxy.vorlaeufig_pub(TCODE) == "aAcqLRCL2iU2o2EVATaiu4/2HfFUoFlH6ZiNJsHUIHY=", "vorläufiger öffentlicher Schlüssel: Testvektor")
+check(standort_proxy._schluessel_ok(standort_proxy.vorlaeufig_pub("x" * 22)), "vorläufiger Schlüssel im Format von wg pubkey")
+
+# --- Adresse prüfen ---
+for roh, soll in (("proxy.wiederhol.de", "proxy.wiederhol.de"), ("Proxy.Example.DE", "proxy.example.de"),
+                  ("192.168.2.10", "192.168.2.10"), ("192.168.2.10:51821", "192.168.2.10:51821"),
+                  (" 192.168.2.10 ", "192.168.2.10"), ("proxy:05182", "proxy:5182"), ("lager-1.firma.test:1", "lager-1.firma.test:1"),
+                  ("", None), (None, None), ("   ", None)):
+    check(standort_proxy.adresse_pruefen(roh) == soll, f"Adresse {roh!r} → {soll!r}")
+for schlecht in ("proxy example.de", "https://proxy.de", "http://1.2.3.4", "[::1]", "::1", "2001:db8::1", "[2001:db8::1]:51820",
+                 "fe80::1", "proxy:0", "proxy:70000", "proxy:", ":51820", "proxy:12:13", "proxy\n", "proxy\nEndpoint = 1.2.3.4",
+                 "proxy\r", "pro\txy", "-proxy.de", "proxy-.de", "a..b", ".proxy", "proxy.de.", "999.1.1.1", "1.2.3", "10",
+                 "01.2.3.4", "proxy/x", "proxy;x", "proxy#x", "a" * 64 + ".de", ("a" * 60 + ".") * 5 + "de", "prox_y.de", 5, ["x"]):
+    try:
+        standort_proxy.adresse_pruefen(schlecht)
+        check(False, f"Adresse {schlecht!r} abgelehnt")
+    except ValueError as e:
+        check(str(e).startswith("Adresse des Proxys"), f"Adresse {str(schlecht)[:30]!r} abgelehnt ({e})")
+
+# --- Adresse über die Standort-API ---
+s4 = put("standort", "neu", name="Werk", vorwahl="06182", proxy_adresse="proxy.werk.test:51821")["id"]
+check(conn.execute("SELECT proxy_adresse FROM standort WHERE id = ?", (s4,)).fetchone()[0] == "proxy.werk.test:51821", "Adresse beim Anlegen")
+r = c.put(f"/api/anlage/standort/{s4}", json={"name": "Werk", "vorwahl": "06182", "proxy_adresse": "https://x"})
+check(r.status_code == 400 and r.get_json()["error"].startswith("Adresse des Proxys")
+      and conn.execute("SELECT proxy_adresse FROM standort WHERE id = ?", (s4,)).fetchone()[0] == "proxy.werk.test:51821",
+      "ungültige Adresse: 400, alte bleibt")
+put("standort", str(s4), name="Werk", vorwahl="06182")
+check(conn.execute("SELECT proxy_adresse FROM standort WHERE id = ?", (s4,)).fetchone()[0] == "proxy.werk.test:51821",
+      "ohne Feld proxy_adresse bleibt die Adresse")
+put("standort", str(s4), name="Werk", vorwahl="06182", proxy_adresse="")
+check(conn.execute("SELECT proxy_adresse FROM standort WHERE id = ?", (s4,)).fetchone()[0] is None, "leere Adresse löscht")
+put("standort", str(s4), name="Werk", vorwahl="06182", proxy_adresse="Proxy.Werk.Test")
+ort = next(x for x in c.get("/api/anlage").get_json()["standorte"] if x["id"] == s4)
+check(ort["proxy_adresse"] == "proxy.werk.test", "Standortliste zeigt die Adresse (normalisiert)")
+
+# --- Code mit Adresse reserviert die Tunneladresse und trägt einen vorläufigen Peer ein ---
+T1 = T0 + 5000
+vorher = standort_proxy.peers_conf(conn, "10.99.0", T1)
+code_s1, _ = standort_proxy.kopplung_erzeugen(conn, 1, T1)               # Standort 1 ohne Adresse: wie T2
+check(conn.execute("SELECT wg_ip FROM standort WHERE id = 1").fetchone()[0] is None
+      and standort_proxy.peers_conf(conn, "10.99.0", T1) == vorher, "Code ohne Adresse: keine Reservierung, keine Peers")
+standort_proxy.kopplung_verwerfen(conn, 1)
+code_w, bis_w = standort_proxy.kopplung_erzeugen(conn, s4, T1)
+z = conn.execute("SELECT proxy, wg_ip, wg_pub FROM standort WHERE id = ?", (s4,)).fetchone()
+belegt = {r[0] for r in conn.execute("SELECT wg_ip FROM standort WHERE proxy = 1 AND id != ?", (s4,))}
+check(z["proxy"] == 0 and z["wg_ip"] and z["wg_ip"].startswith("10.99.0.") and z["wg_ip"] not in belegt and z["wg_pub"] is None,
+      f"Code mit Adresse reserviert {z['wg_ip']} (proxy bleibt 0)")
+wip = z["wg_ip"]
+alles = " ".join(str(v) for r in conn.execute("SELECT * FROM standort") for v in tuple(r))
+check(code_w not in alles, "Code auch mit Adresse nirgends im Klartext")
+p = standort_proxy.peers_conf(conn, "10.99.0", T1 + 1)
+vpub = standort_proxy.vorlaeufig_pub(code_w)
+check(f"[Peer]\n# Standort {s4} (vorläufig)\nPublicKey = {vpub}\nAllowedIPs = {wip}/32\nEndpoint = proxy.werk.test:51820\n"
+      "PersistentKeepalive = 25\n" in p, f"vorläufiger Peer mit Endpoint (Standardport) und Keepalive: {p!r}")
+check(p.startswith(vorher) or vorher == "", "übrige Peers unverändert")
+check(vpub not in standort_proxy.peers_conf(conn, "10.99.0", bis_w), "Code abgelaufen: vorläufiger Peer weg")
+check(vpub not in standort_proxy.peers_conf(conn, "10.99.0", bis_w + 60), "Code abgelaufen (+60 s): vorläufiger Peer weg")
+code_w2, _ = standort_proxy.kopplung_erzeugen(conn, s4, T1 + 10)
+check(conn.execute("SELECT wg_ip FROM standort WHERE id = ?", (s4,)).fetchone()[0] == wip, "neuer Code: dieselbe reservierte Adresse")
+p = standort_proxy.peers_conf(conn, "10.99.0", T1 + 11)
+check(vpub not in p and standort_proxy.vorlaeufig_pub(code_w2) in p, "neuer Code ersetzt den vorläufigen Peer des alten")
+# Reservierung zählt als belegt: ein anderer Standort bekommt eine andere Adresse
+s5 = put("standort", "neu", name="Halle", vorwahl="06183", proxy_adresse="10.20.30.40:51830")["id"]
+standort_proxy.kopplung_erzeugen(conn, s5, T1 + 12)
+wip5 = conn.execute("SELECT wg_ip FROM standort WHERE id = ?", (s5,)).fetchone()[0]
+check(wip5 and wip5 != wip, f"zweite Reservierung: andere Adresse ({wip5})")
+check(f"AllowedIPs = {wip5}/32\nEndpoint = 10.20.30.40:51830\nPersistentKeepalive = 25\n" in standort_proxy.peers_conf(conn, "10.99.0", T1 + 13),
+      "eigener Port im Endpoint")
+standort_proxy.kopplung_verwerfen(conn, s5)
+check(f"AllowedIPs = {wip5}/32" not in standort_proxy.peers_conf(conn, "10.99.0", T1 + 13), "verworfener Code: vorläufiger Peer weg")
+
+# --- koppeln mit Adresse: Antwort, echter Peer mit Endpoint und Keepalive ---
+os.environ["WG_NETZ"] = ""
+k = standort_proxy.koppeln(conn, code_w2, schluessel(51), T1 + 20)
+check(k["wg_ip"] == wip and k["standort"] == s4 and k["zentrale_url"] == f"http://10.99.0.1:{standort_proxy.TUNNEL_WEB_PORT}"
+      and k["endpunkt"] == "" and k["zentrale_pub"] == schluessel(42) and len(k["token"]) == 64, f"koppeln mit Adresse: {dict(k, token='…')}")
+p = standort_proxy.peers_conf(conn, "10.99.0", T1 + 21)
+check(f"[Peer]\n# Standort {s4}\nPublicKey = {schluessel(51)}\nAllowedIPs = {wip}/32\nEndpoint = proxy.werk.test:51820\n"
+      "PersistentKeepalive = 25\n" in p and standort_proxy.vorlaeufig_pub(code_w2) not in p, "nach koppeln: echter Peer, vorläufiger weg")
+check(standort_proxy.kamailio_standorte(conn).count(f"{s4} {wip}\n") == 1, "Datei standorte nennt den gekoppelten Standort")
+try:
+    standort_proxy.koppeln(conn, code_w2, schluessel(52), T1 + 22)
+    check(False, "benutzter Code mit Adresse")
+except standort_proxy.KopplungUngueltig:
+    check(True, "benutzter Code mit Adresse: ungültig")
+# Ohne Adresse: Peer genau wie in T2 (ohne Endpoint und Keepalive)
+code_t2, _ = standort_proxy.kopplung_erzeugen(conn, 1, T1 + 30)
+k1 = standort_proxy.koppeln(conn, code_t2, schluessel(53), T1 + 31)
+check(k1["endpunkt"] == "anlage.test:51820" and k1["zentrale_url"] == "https://anlage.test", "koppeln ohne Adresse: Antwort wie T2")
+check(f"[Peer]\n# Standort 1\nPublicKey = {schluessel(53)}\nAllowedIPs = {k1['wg_ip']}/32\n\n" in standort_proxy.peers_conf(conn, "10.99.0", T1 + 32),
+      "Peer ohne Adresse wie T2")
+standort_proxy.entkoppeln(conn, 1)
+
+# --- Adresse ändern nach der Kopplung: Peer bekommt den neuen Endpoint, ohne neues Koppeln (Datei peers.conf) ---
+uhr[0] = T1 + 40
+put("standort", str(s4), name="Werk", vorwahl="06182", proxy_adresse="192.168.2.77:51999")
+check(f"PublicKey = {schluessel(51)}\nAllowedIPs = {wip}/32\nEndpoint = 192.168.2.77:51999\nPersistentKeepalive = 25\n" in pc.read_text(),
+      "Adresse geändert: peers.conf mit neuem Endpoint")
+put("standort", str(s4), name="Werk", vorwahl="06182", proxy_adresse="")
+check(f"PublicKey = {schluessel(51)}\nAllowedIPs = {wip}/32\n\n" in pc.read_text() + "\n" and "192.168.2.77" not in pc.read_text(),
+      "Adresse gelöscht: Peer ohne Endpoint (Proxy verbindet)")
+put("standort", str(s4), name="Werk", vorwahl="06182", proxy_adresse="proxy.werk.test")
+
+# --- Zweite Kopplung desselben Standorts mit Adresse (Proxy neu aufgesetzt): gleiche Adresse, alter Schlüssel raus ---
+code_neu, bis_neu = standort_proxy.kopplung_erzeugen(conn, s4, T1 + 50)
+p = standort_proxy.peers_conf(conn, "10.99.0", T1 + 51)
+check(standort_proxy.vorlaeufig_pub(code_neu) in p and schluessel(51) not in p and p.count(f"AllowedIPs = {wip}/32") == 1,
+      "offener Code bei gekoppeltem Standort: vorläufiger Peer statt des alten (eine Adresse, ein Peer)")
+check(schluessel(51) in standort_proxy.peers_conf(conn, "10.99.0", bis_neu), "Code abgelaufen: alter Peer wieder da")
+k = standort_proxy.koppeln(conn, code_neu, schluessel(54), T1 + 52)
+p = standort_proxy.peers_conf(conn, "10.99.0", T1 + 53)
+check(k["wg_ip"] == wip and schluessel(54) in p and schluessel(51) not in p and standort_proxy.vorlaeufig_pub(code_neu) not in p,
+      "zweite Kopplung: gleiche Tunneladresse, neuer Schlüssel, alter raus")
+
+# --- Oberfläche: Code erzeugen mit Adresse, Befehl, peers.conf, Verwerfen, Benutzen durch den Tunnel, Ablauf ---
+check(standort_proxy.befehl("C0DE", "", "abc123", zentrale_verbindet=f"{schluessel(42)}@10.99.0.5") ==
+      "curl -fsSL https://raw.githubusercontent.com/Twiederh/cme-web/abc123/installation/install.sh | "
+      f"sudo bash -s -- --standort C0DE --zentrale-verbindet {schluessel(42)}@10.99.0.5", "befehl mit Adresse")
+check(standort_proxy.befehl("C0DE", "https://anlage.test", "abc123", zentrale_verbindet="") ==
+      standort_proxy.befehl("C0DE", "https://anlage.test", "abc123"), "befehl ohne Adresse unverändert")
+standort_proxy.entkoppeln(conn, s4)
+uhr[0] = T1 + 100
+r = kopplung(s4)
+j = r.get_json()
+wip = conn.execute("SELECT wg_ip FROM standort WHERE id = ?", (s4,)).fetchone()[0]
+check(r.status_code == 200 and j["befehl"].endswith(f"--standort {j['code']} --zentrale-verbindet {schluessel(42)}@{wip}")
+      and "--zentrale " not in j["befehl"], f"Oberfläche: Befehl mit --zentrale-verbindet ({j.get('befehl')})")
+vpub = standort_proxy.vorlaeufig_pub(j["code"])
+check(f"PublicKey = {vpub}\nAllowedIPs = {wip}/32\nEndpoint = proxy.werk.test:51820\n" in pc.read_text(), "Code erzeugt: peers.conf sofort mit vorläufigem Peer")
+check(c.delete(f"/api/anlage/standort/{s4}/kopplung").status_code == 200 and vpub not in pc.read_text(), "Verwerfen: vorläufiger Peer sofort weg")
+j = kopplung(s4).get_json()
+vpub = standort_proxy.vorlaeufig_pub(j["code"])
+uhr[0] = j["gueltig_bis"] + 1
+an.standort_proxy_schreiben()                       # das macht der 60-s-Abgleich
+check(vpub not in pc.read_text(), "Abgleich nach Ablauf: vorläufiger Peer weg")
+uhr[0] = T1 + 200
+j = kopplung(s4).get_json()
+r = koppeln(j["code"], schluessel(55), ip=wip, https=False)       # durch den Tunnel: HTTP an die Tunneladresse
+jj = r.get_json()
+check(r.status_code == 200 and jj["zentrale_url"] == f"http://10.99.0.1:{standort_proxy.TUNNEL_WEB_PORT}" and jj["endpunkt"] == ""
+      and jj["wg_ip"] == wip, f"Kopplung durch den Tunnel: {r.status_code}")
+check(f"PublicKey = {schluessel(55)}\nAllowedIPs = {wip}/32\nEndpoint = proxy.werk.test:51820\nPersistentKeepalive = 25\n" in pc.read_text()
+      and standort_proxy.vorlaeufig_pub(j["code"]) not in pc.read_text(), "benutzt: echter Peer in peers.conf, vorläufiger weg")
+check(koppeln(j["code"], schluessel(56), ip=wip, https=False).status_code == 403, "alter Code öffnet nichts mehr")
+# Tunnel der Zentrale noch nicht da (zentrale.pub fehlt): kein Code, kein Peer
+standort_proxy.entkoppeln(conn, s4)
+ZPUB.unlink()
+r = kopplung(s4)
+check(r.status_code == 503 and "Tunnel der Zentrale" in r.get_json()["error"]
+      and conn.execute("SELECT kopplung_hash FROM standort WHERE id = ?", (s4,)).fetchone()[0] is None, "ohne zentrale.pub: 503, kein Code")
+ZPUB.write_text(schluessel(42) + "\n")
+# Reservierung aus einem früheren WG_NETZ (nicht gekoppelt) gilt nicht: neue Adresse im aktuellen Netz
+conn.execute("UPDATE standort SET wg_ip = '10.98.0.5' WHERE id = ?", (s5,))
+standort_proxy.kopplung_erzeugen(conn, s5, T1 + 300)
+check(conn.execute("SELECT wg_ip FROM standort WHERE id = ?", (s5,)).fetchone()[0].startswith("10.99.0."), "alte Reservierung aus anderem Netz ersetzt")
+standort_proxy.entkoppeln(conn, s4)
+standort_proxy.entkoppeln(conn, s5)
+check(conn.execute("SELECT wg_ip, kopplung_pub FROM standort WHERE id = ?", (s5,)).fetchone()[:] == (None, None), "entkoppeln löscht die Reservierung")
 
 # --- ANLAGE=cme: keine Routen ---
 os.environ["ANLAGE"] = "cme"

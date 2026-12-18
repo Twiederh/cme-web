@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 DATEI = "cme-web.db"
-VERSION = 8                 # höchster Stand, den diese Fassung kennt
+VERSION = 9                 # höchster Stand, den diese Fassung kennt
 VERSION_CME = 1             # reicht für den Betrieb mit der CME, siehe Db.anlage
 NAMEN = ("cme-acme", "cme-apps", "cme-conf", "cme-jitsi", "cme-phoneapp", "cme-phoneapp-creds",
          "cme-phoneapp-mobile", "cme-queues", "cme-recording", "cme-sharedline", "cme-sharedline-apps",
@@ -110,6 +110,10 @@ SCHEMA = [
     # Kopplung eines Standort-Proxys mit Einmalcode (standort_proxy.kopplung_erzeugen, T2)
     ["ALTER TABLE standort ADD COLUMN kopplung_hash TEXT",      # sha256 des Codes, der Code selbst nirgends
      "ALTER TABLE standort ADD COLUMN kopplung_bis REAL"],      # Epoche, danach ungültig
+    # „Zentrale verbindet“: Adresse des Proxys (host[:port], NULL = der Proxy verbindet sich wie in T2) und der
+    # öffentliche vorläufige Schlüssel aus dem offenen Code (standort_proxy.vorlaeufig_pub; der Code selbst nirgends)
+    ["ALTER TABLE standort ADD COLUMN proxy_adresse TEXT",
+     "ALTER TABLE standort ADD COLUMN kopplung_pub TEXT"],
 ]
 
 
