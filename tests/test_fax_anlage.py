@@ -61,7 +61,7 @@ def nein(art, key, teil, /, **w):
 
 # --- Datenbank Stand 10 ---
 con = an.db.anlage()
-check(con.execute("PRAGMA user_version").fetchone()[0] == db.VERSION == 10, "Datenbank auf Stand 10")
+check(con.execute("PRAGMA user_version").fetchone()[0] == db.VERSION == 11, "Datenbank auf Stand 11")
 check("t38" in [r[1] for r in con.execute("PRAGMA table_info(leitung)")], "Spalte leitung.t38")
 check([r[1] for r in con.execute("PRAGMA table_info(fax)")] == ["nummer", "name", "mail", "abgehend"], "Tabelle fax")
 
@@ -78,7 +78,7 @@ if dbalt is not None:
     ca.execute("PRAGMA user_version = 8")
     ca.execute("COMMIT")
     ca = dbalt.anlage()
-    check(ca.execute("PRAGMA user_version").fetchone()[0] == 10
+    check(ca.execute("PRAGMA user_version").fetchone()[0] == 11
           and "t38" in [r[1] for r in ca.execute("PRAGMA table_info(leitung)")], "Stand 8 auf 10 ergänzt")
 
 # --- Faxnummern ---

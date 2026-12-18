@@ -5334,6 +5334,47 @@ def j7_adressen(lab):
             ruf("DELETE", f"/api/users/{adresse}")
 
 
+# ---------- Kurznummern (N) ----------
+@adresslauf(mit_amt=True)
+def n1_kurznummer(lab):
+    """NR1 (+4961871111) bekommt die Kurznummer 211 (Muster 2XX): 22 wählt 211, 21 klingelt, nichts beim Amt.
+    XXX ergäbe 111 (gesperrt). Über eine Adresse (kurz@anlage.test → 211) gibt es die Kurznummer nicht."""
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    try:
+        ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "21", "kurz": "XXX"})
+        check(False, "XXX für +4961871111 (111) wurde angenommen")
+    except RuntimeError as e:
+        check("110 bis 119" in str(e), f"Ablehnung: {e}")
+    ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "21", "kurz": "2XX"})
+    ruf("PUT", "/api/users/kurz@anlage.test", {"numbers": ["211"]})
+    try:
+        check(next(r for r in ruf("GET", "/api/anlage")["rufnummern"] if r["e164"] == NR1)["kurz"] == "211", "211 nicht gespeichert")
+        dc, da = connect(c, a, "211")
+        hoeren_sich(dc, da)
+        von = da.invite.header("from")
+        check("sip:22@" in von and "Küche" in von, f"Anrufer (wie über [anschluss]): {von}")
+        dc.hangup()
+        check(da.wait_state("ended"), "LABa spricht weiter")
+        # 222 = Kurznummer von NR2 (Gruppe 30 mit 21 und 22): 22 ruft sie an, nur 21 klingelt, nicht das anrufende Gerät
+        ruf("PUT", f"/api/anlage/rufnummer/{NR2}", {"leitung": 2, "ziel": "30", "kurz": "XXX"})
+        dc, da = connect(c, a, "222")
+        niemand_klingelt(c, sekunden=1)
+        dc.hangup()
+        check(da.wait_state("ended"), "LABa spricht weiter")
+        check(gesehen() == [] and amt_gespraeche() == 0, f"beim Amt angekommen: {gesehen()}")
+        warten(lambda: "kurz" in alias_tabelle(), "Kamailio kennt kurz@anlage.test nicht", 45)
+        gegen_ruft("kurz")
+        warten(lambda: gegen_wert("ende"), "die Gegenstelle bekommt keine Antwort", 10)
+        check("ANSWER" not in gegen_wert("ende"), f"Gegenstelle: {gegen_wert('ende')!r}")
+        niemand_klingelt(a, c, sekunden=2)
+        check(gesehen() == [] and amt_gespraeche() == 0, f"beim Amt angekommen: {gesehen()}")
+        return f"ok, Adresse: {gegen_wert('ende')}"
+    finally:
+        ruf("DELETE", "/api/users/kurz@anlage.test")
+        ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "21", "kurz": ""})
+        ruf("PUT", f"/api/anlage/rufnummer/{NR2}", {"leitung": 2, "ziel": "30", "kurz": ""})
+
+
 # ---------- SIP-Trace (T) ----------
 def trace_start(art: str, ziel: str, minuten: int = 5) -> str:
     trace_aus()

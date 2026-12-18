@@ -47,6 +47,8 @@ Anrufer von draußen unter der vollen Nummer (Zentrale, Menü, Fax …), ohne di
 
 ## Mit CME (`ANLAGE=cme`)
 
+> **Zurückgestellt (18.12.):** Thomas: „lass den CME erst mal raus, da funktioniert das noch nicht“. Umgesetzt ist nur der Betrieb ohne CME.
+
 - Kurznummer als Feld im Formular der DN (Tab Rufnummern). Speichern: `no num-exp <alt> <nummer>` (falls vorhanden),
   `num-exp <kurz> <nummer>`. DN löschen nimmt ihr `num-exp` mit heraus. Nummer der DN ändern zieht das `num-exp` nach.
 - Lesen: `show running-config | include ^num-exp`. Ein `num-exp` mit fester Kurznummer und genau passender DN-Nummer gilt

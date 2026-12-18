@@ -115,6 +115,8 @@
 
 ### Task 4: CME – `num-exp` lesen und schreiben
 
+> **Zurückgestellt (18.12.):** Thomas: „lass den CME erst mal raus, da funktioniert das noch nicht“. Umgesetzt ist nur der Betrieb ohne CME.
+
 **Files:**
 - Modify: `cme_web.py` (`collect`, `number_input`, `add_number`, `edit_number`, `delete_number`, `DemoRouter`, CME-Quelle für Task 3)
 - Test: `tests/test_numexp.py`

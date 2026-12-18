@@ -248,6 +248,12 @@ def extensions(d: Daten) -> str:
         out += [f"exten => {f['nummer']},1,Set(FAXNUM={f['nummer']})", f" same => n,Set(FAXMAIL={_mail(f['mail'])})",
                 f" same => n,Set(FAXNAME={text(f['name']).replace('(', ' ').replace(')', ' ').strip() or f['nummer']})",
                 " same => n,Goto(fax-empfang,s,1)"]
+    # Kurznummern (kurznummer.py): wie die volle eigene Nummer, also dasselbe Ziel wie von draußen. Nur hier, nicht in
+    # [von-adresse], [von-jitsi] und Menüs.
+    # Kurznummer: wie die volle eigene Nummer über [raus], also erst [anrufer] (GERAET, Name, ANLAGE_NR), dann [eigene]
+    for r in d.rufnummern:
+        if r.get("kurz"):
+            out += [f"exten => {r['kurz']},1,Gosub(anrufer,s,1)", f" same => n,Goto(eigene,{r['e164']},1)"]
     # **<Nummer>: klingelndes Gespräch eines Anschlusses heranholen (Besetztanzeige). Nur für Anschlüsse und nur für Geräte:
     # Anrufer von draußen (Leitung, Adresse, REFER) haben nach Gosub(anrufer) keine ANLAGE_NR und legen auf.
     for a in d.anschluesse:
