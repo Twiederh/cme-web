@@ -302,8 +302,15 @@ route[ZUR_ZENTRALE] {
 # (IP im Ziel; Namen löst erst tm auf). $var(draussen) = 1: in Ordnung.
 route[NACH_DRAUSSEN] {
 	$var(draussen) = 0;
-	if (is_ipv4("$nh(d)") && ($nh(d) =~ "^(0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)"
-	    || $nh(d) == "${OEFF}" || $nh(d) == "${LOKAL}")) {
+	$var(privat) = 0;
+	if (is_ipv4("$nh(d)") && $nh(d) =~ "^(0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)") {
+		$var(privat) = 1;
+#!ifdef WITH_TEST_DRAUSSEN
+		# nur Testanlage (RAND_TEST_DRAUSSEN): dieses private Netz spielt „draußen“
+		if (is_in_subnet("$nh(d)", TEST_DRAUSSEN)) $var(privat) = 0;
+#!endif
+	}
+	if ($var(privat) == 1 || $nh(d) == "${OEFF}" || $nh(d) == "${LOKAL}") {
 		xlog("L_WARN", "$rm an $nh(d): kein Ziel draußen\n");
 		return;
 	}

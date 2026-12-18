@@ -566,6 +566,12 @@ check(rc == 0 and json.loads(zdatei.read_text())["leitungen"] == {"1": 1, "2": 0
 cfg_r = (ROOT / "kamailio" / "rand.cfg.template").read_text()
 check('modparam("jsonrpcs", "fifo_reply_dir", "/run/kamailio/")' in cfg_r, "rand.cfg: Antworten nicht in /tmp")
 check('zustand "$RD"' in ep, "entrypoint: Zustand alle 20 s")
+# Testanlage: RAND_TEST_DRAUSSEN macht genau ein /24 „draußen“, nur geprüft und nur über das define
+check("grep -Eq '^([0-9]{1,3}\\.){3}0/24$'" in ep and "#!define WITH_TEST_DRAUSSEN" in ep, "entrypoint: RAND_TEST_DRAUSSEN geprüft")
+nd = cfg_r[cfg_r.index("route[NACH_DRAUSSEN]"):]
+nd = nd[:nd.index("\n}\n")]
+check(nd.index("#!ifdef WITH_TEST_DRAUSSEN") < nd.index('is_in_subnet("$nh(d)", TEST_DRAUSSEN)') < nd.index("#!endif"),
+      "rand.cfg: Ausnahme für die Testanlage nur mit WITH_TEST_DRAUSSEN")
 
 if fehler:
     sys.exit(f"{fehler} Prüfung(en) gescheitert")

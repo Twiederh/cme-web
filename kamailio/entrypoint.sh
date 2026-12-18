@@ -111,6 +111,12 @@ TLSCFG
   python3 "$HILFE" vorlage "$VORLAGE" /run/kamailio/kamailio.cfg $TLS LOKAL="$LOKAL" OEFF="$OEFF" TLS_NAME="$TLS_NAME" \
     WG_IP="$WG_IP" ZENTRALE="$ZENTRALE" DBDIR="$DBDIR" LOG_LEVEL="$LOG_LEVEL" SERVER_ID="$SERVER_ID" \
     RTPENGINE_NG_PORT="$RTPENGINE_NG_PORT" REALM="$REALM" || exit 1
+  # Nur Testanlage: ein privates Netz (a.b.c.0/24) gilt als draußen (Apps, Amt und Gegenstelle im Netz draussen)
+  if [ -n "${RAND_TEST_DRAUSSEN:-}" ]; then
+    printf '%s\n' "$RAND_TEST_DRAUSSEN" | grep -Eq '^([0-9]{1,3}\.){3}0/24$' || { echo "kamailio: RAND_TEST_DRAUSSEN=$RAND_TEST_DRAUSSEN ungültig" >&2; exit 1; }
+    sed -i "1a #!define WITH_TEST_DRAUSSEN\n#!define TEST_DRAUSSEN \"$RAND_TEST_DRAUSSEN\"" /run/kamailio/kamailio.cfg
+    echo "kamailio: Testanlage - $RAND_TEST_DRAUSSEN gilt als draußen (RAND_TEST_DRAUSSEN)"
+  fi
   echo "kamailio: Rand-Proxy draußen ${OEFF}${RAND_OEFFENTLICH:+ (lokal $LOKAL)} UDP/TCP 5060${TLS:+, TLS 5061 als $TLS_NAME}, Zentrale ${ZENTRALE} über den Tunnel ${WG_IP}, Realm ${REALM}"
   [ "${1:-}" = check ] && exec kamailio -c -f /run/kamailio/kamailio.cfg
   [ "${1:-}" = erzeugen ] && exit 0
