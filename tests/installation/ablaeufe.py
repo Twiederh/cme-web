@@ -1248,12 +1248,182 @@ def i16_nach(web, eigen):
     schritt("I16", f"Zentrale zählt {stand['geraete']} Geräte über den Proxy (ST51, ST52)")
 
 
+# -- Rand-Proxy (I17) --------------------------------------------------------------------------------------------
+
+RAND_NAME = "Rand"
+RAND_ADRESSE = "172.28.250.14"      # cmeinst-rand im äußeren Netz: hier erreicht die Zentrale den Rand
+AMT_ADRESSE = "172.28.250.15"       # simuliertes Amt (tests/anlage/amt) im äußeren Netz, Konto konto3
+RAND_NR = "+496183777"              # Rufnummer der Leitung am Rand, Ziel und Absender der 61
+RAND_APP, RAND_TELEFON = ("RA61", "61"), ("ZT62", "62")
+
+
+def zustand_i17(**neu):
+    z = json.loads(ZUSTAND.read_text())
+    z["i17"] = {**z.get("i17", {}), **neu}
+    ZUSTAND.write_text(json.dumps(z))
+    return z["i17"]
+
+
+def i17(web, eigen):
+    """Zentrale: Rand-Proxy mit Adresse, Leitung am Rand (Amt, konto3) mit Rufnummer, Anschlüsse 61 (App draußen) und
+    62 (Telefon an der Zentrale), Code mit Befehl --rand … --zentrale-verbindet. stdin: Kennwort des Amts (konto3)"""
+    kennwort = sys.stdin.readline().strip()
+    pruefe(len(kennwort) >= 16, "I17", "Kennwort des Amts fehlt auf stdin")
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I17", f"Anmeldung: {s} {d}")
+    s, d = web.ruf("PUT", "/api/anlage/standort/neu", {"name": RAND_NAME, "vorwahl": "6183", "notruf_leitung": None,
+                                                        "art": "rand", "proxy_adresse": RAND_ADRESSE})
+    pruefe(s == 200 and d.get("id"), "I17", f"Rand anlegen: {s} {d}")
+    sid = d["id"]
+    s, d = web.ruf("PUT", "/api/anlage/leitung/neu", {
+        "name": "Amt am Rand", "art": "provider", "standort": sid, "host": AMT_ADRESSE, "benutzer": "konto3",
+        "gerufen": "fest", "ausland": 0, "minuten": 120, "gleichzeitig": 2, "ersatz": 0, "mehrfach": 0,
+        "kennwort": kennwort})
+    pruefe(s == 200, "I17", f"Leitung am Rand anlegen: {s} {d}")
+    s, a = web.ruf("GET", "/api/anlage")
+    lid = next((x["id"] for x in a.get("leitungen", []) if x["name"] == "Amt am Rand"), None)
+    pruefe(s == 200 and lid is not None, "I17", f"Leitung am Rand fehlt: {s}")
+    for nr, name in (RAND_APP[1], "Unterwegs"), (RAND_TELEFON[1], "Zentrale 62"):
+        web.anschluss_anlegen(nr, name)
+    s, d = web.ruf("PUT", f"/api/anlage/rufnummer/{RAND_NR}", {"neu": True, "leitung": lid, "ziel": RAND_APP[1],
+                                                                "notbetrieb_an": RAND_APP[1]})
+    pruefe(s == 200, "I17", f"Rufnummer {RAND_NR}: {s} {d}")
+    s, d = web.ruf("PUT", f"/api/anlage/anschluss/{RAND_APP[1]}", {"name": "Unterwegs", "standort": 1,
+                                                                  "abgehend": RAND_NR})
+    pruefe(s == 200, "I17", f"Absender der {RAND_APP[1]}: {s} {d}")
+    s, d = web.ruf("PUT", f"/api/anlage/standort/{sid}", {"name": RAND_NAME, "vorwahl": "6183", "notruf_leitung": lid,
+                                                         "art": "rand", "proxy_adresse": RAND_ADRESSE})
+    pruefe(s == 200, "I17", f"Notrufleitung des Rands: {s} {d}")
+    geraete = {}
+    s, d = web.ruf("POST", "/api/phoneapp/mobiles", {"name": RAND_APP[0], "dn": RAND_APP[1], "art": "app"})
+    pruefe(s == 200, "I17", f"App {RAND_APP[0]} anlegen: {s} {d}")
+    s, d = web.ruf("GET", "/api/phoneapp")
+    pruefe(s == 200 and d.get("token"), "I17", f"App-Schlüssel: {s}")
+    app_schluessel = d["token"]
+    r = urllib.request.Request(f"{web.basis}/client/v1/info?ext={RAND_APP[1]}&device={RAND_APP[0]}",
+                               headers={"Authorization": f"Bearer {app_schluessel}"})
+    with urllib.request.urlopen(r, timeout=20) as a:
+        info = _json(a.read())
+    pw = (info.get("mobile_auth") or {}).get("password")
+    pruefe(bool(pw), "I17", f"Zugang der App fehlt in /client/v1/info: {sorted(info)}")
+    geraete[RAND_APP[0]] = [RAND_APP[1], pw]
+    s, d = web.ruf("POST", "/api/phoneapp/mobiles", {"name": RAND_TELEFON[0], "dn": RAND_TELEFON[1], "art": "telefon"})
+    pruefe(s == 200, "I17", f"Telefon {RAND_TELEFON[0]} anlegen: {s} {d}")
+    s, z = web.ruf("GET", f"/api/phoneapp/mobiles/{RAND_TELEFON[0]}/zugang")
+    pruefe(s == 200 and z.get("password"), "I17", f"Zugang {RAND_TELEFON[0]}: {s}")
+    geraete[RAND_TELEFON[0]] = [RAND_TELEFON[1], z["password"]]
+    domain = z.get("domain") or env().get("SIP_DOMAIN", "")
+    schritt("I17", f"Rand-Proxy {RAND_NAME} ({sid}) mit Adresse {RAND_ADRESSE}, Leitung {lid} am Rand (Amt "
+            f"{AMT_ADRESSE}, konto3, Notrufleitung), Rufnummer {RAND_NR} → {RAND_APP[1]} (auch im Notbetrieb), "
+            f"App {RAND_APP[0]} und Telefon {RAND_TELEFON[0]}")
+
+    # Code: ohne STANDORTE (I17 allein) erst die Rückfrage, sonst direkt
+    s, d = web.ruf("POST", f"/api/anlage/standort/{sid}/kopplung", {})
+    if s == 409 and d.get("bestaetigen"):
+        s, d = web.ruf("POST", f"/api/anlage/standort/{sid}/kopplung", {"bestaetigt": True})
+        # Beim „Zentrale verbindet“ braucht der Befehl den Schlüssel der Zentrale: solange wg erst startet, 503 mit
+        # Auftrag; danach erneut koppeln (wie der Knopf in der Karte)
+        pruefe(s in (200, 503) and d.get("auftrag"), "I17", f"Kopplung mit Bestätigung: {s} {d}")
+        a = auftrag_abwarten(d["auftrag"])
+        pruefe(a["zustand"] == "fertig", "I17", f"Auftrag STANDORTE=1: {a}")
+        pruefe(warten(lambda: inspect("cme-anlage-wg", "{{.State.Running}}") == "true", 60), "I17",
+               "cme-anlage-wg läuft nicht")
+        if s == 503:
+            erg = {}
+
+            def gekoppelt():
+                erg["s"], erg["d"] = web.ruf("POST", f"/api/anlage/standort/{sid}/kopplung", {})
+                return erg["s"] != 503
+            pruefe(warten(gekoppelt, 90), "I17", f"Kopplung nach dem Start von wg: {erg}")
+            s, d = erg["s"], erg["d"]
+    pruefe(s == 200 and d.get("code"), "I17", f"Code: {s} {d}")
+    code, befehl_ = d["code"], d["befehl"]
+    m = re.search(rf"--rand {re.escape(code)} --zentrale-verbindet ([A-Za-z0-9+/]{{43}}=)@(10\.99\.0\.\d+)$", befehl_)
+    pruefe(m is not None and "--standort" not in befehl_, "I17", f"Befehl: {befehl_}")
+    kopf, w = peer_block(sid)
+    pruefe(kopf and kopf.endswith("(vorläufig)") and w.get("Endpoint") == f"{RAND_ADRESSE}:51820", "I17",
+           f"vorläufiger Peer des Rands: {kopf} {w}")
+    zustand_i17(sid=sid, lid=lid, code=code, verbindet=f"{m.group(1)}@{m.group(2)}", wg_ip=m.group(2),
+                image_tag=env().get("IMAGE_TAG", ""),
+                telefone={"domain": domain, "zentrale": env()["HOST_IP"], "rand": RAND_ADRESSE, "amt": AMT_ADRESSE,
+                          "nr": RAND_NR, "name": NAME, "app_schluessel": app_schluessel, "geraete": geraete,
+                          "amt_kennwort": kennwort})
+    schritt("I17", f"Code: Befehl --rand <Code> --zentrale-verbindet <Schlüssel der Zentrale>@{m.group(2)}, "
+            f"vorläufiger Peer mit Endpoint {RAND_ADRESSE}:51820")
+
+
+def i17_status(web, eigen):
+    """Nach install.sh --rand: Peer mit dem Schlüssel des Rands, Tunnel und Abruf gesund, Leitung laut Rand beim
+    Anbieter angemeldet, kein Notbetrieb. stdin: öffentlicher Schlüssel des Rands"""
+    z = json.loads(ZUSTAND.read_text())["i17"]
+    sid = z["sid"]
+    rand_pub = sys.stdin.readline().strip()
+    pruefe(len(rand_pub) == 44, "I17", f"Schlüssel des Rands auf stdin: {rand_pub!r}")
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I17", f"Anmeldung: {s} {d}")
+    stand = {}
+
+    def gesund():
+        stand.clear()
+        stand.update(standort_zeile(web, sid) or {})
+        l = next((x for x in (stand.get("rand") or {}).get("leitungen", []) if x["id"] == z["lid"]), {})
+        return (stand.get("tunnel") == "ok" and stand.get("abruf") == "ok" and l.get("anbieter") is True
+                and (stand.get("rand") or {}).get("notbetrieb") is False)
+    pruefe(warten(gesund, 240, takt=5), "I17", f"Rand nicht gesund binnen 240 s: {stand}")
+    kopf, w = peer_block(sid)
+    pruefe(kopf == f"# Standort {sid}" and w.get("PublicKey") == rand_pub
+           and w.get("Endpoint") == f"{RAND_ADRESSE}:51820" and w.get("AllowedIPs") == f"{z['wg_ip']}/32", "I17",
+           f"Peer nach der Kopplung: {kopf} {w}")
+    s, ids, zeilen = setup_zeilen(web)
+    zeile = zeilen.get("rand") or {}        # der Rand bekommt die Zeile rand, nicht standort_<id>
+    pruefe(s == 200 and zeile.get("state") in ("ok", "warn") and f"standort_{sid}" not in ids, "I17",
+           f"/api/setup Zeile rand: {zeile} (Zeilen {ids})")
+    schritt("I17", f"Zentrale: Tunnel ok (Handshake vor {stand['handshake']:.0f} s), Abruf ok, Leitung {z['lid']} "
+            f"laut Rand beim Anbieter angemeldet, kein Notbetrieb; Peer mit dem Schlüssel des Rands, Endpoint "
+            f"{RAND_ADRESSE}:51820; /api/setup Zeile rand {zeile.get('state')}")
+
+
+def i17_nach(web, eigen):
+    """Nach den Gesprächen: die App draußen zählt als Gerät über den Rand, kein Notbetrieb mehr"""
+    sid = json.loads(ZUSTAND.read_text())["i17"]["sid"]
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I17", f"Anmeldung: {s} {d}")
+    stand = {}
+    # Meldung des Rands erst aus einem Abruf nach dem Tunnelausfall (der letzte davor sagte auch „kein Notbetrieb“)
+    zuvor = (standort_zeile(web, sid) or {}).get("zuletzt")
+
+    def da():
+        stand.clear()
+        stand.update(standort_zeile(web, sid) or {})
+        return (stand.get("zuletzt") != zuvor and stand.get("geraete") == 1
+                and (stand.get("rand") or {}).get("notbetrieb") is False)
+    pruefe(warten(da, 150, takt=5), "I17", f"Gerät über den Rand / Notbetrieb nach neuem Abruf: {stand}")
+    schritt("I17", f"Zentrale zählt {stand['geraete']} Gerät über den Rand ({RAND_APP[0]}), Notbetrieb beendet")
+
+
+def i17_entkoppeln(web, eigen):
+    """Entkoppeln: Peer weg aus peers.conf und wg der Zentrale, Zeile verschwindet aus dem Zustand"""
+    sid = json.loads(ZUSTAND.read_text())["i17"]["sid"]
+    s, d = web.anmelden(eigen)
+    pruefe(s == 200, "I17", f"Anmeldung: {s} {d}")
+    _, w = peer_block(sid)
+    pub = w.get("PublicKey")
+    pruefe(bool(pub), "I17", f"peers.conf ohne Rand {sid}")
+    s, d = web.ruf("DELETE", f"/api/anlage/standort/{sid}/proxy")
+    pruefe(s == 200 and d.get("ok"), "I17", f"Entkoppeln: {s} {d}")
+    pruefe(warten(lambda: pub not in peers_conf(), 10, takt=1), "I17", "peers.conf enthält den Rand noch")
+    pruefe(warten(lambda: pub not in wg_peers_zentrale(), 60), "I17", "wg der Zentrale kennt den Rand noch")
+    pruefe(standort_zeile(web, sid) is None, "I17", f"Zustand zeigt den Rand noch: {standort_zeile(web, sid)}")
+    schritt("I17", "entkoppelt: Schlüssel des Rands weder in peers.conf noch in wg der Zentrale, keine Zustandszeile")
+
+
 def main():
     beginn = time.monotonic()
     teil = sys.argv[1] if len(sys.argv) > 1 else ""
     try:
         i15_teile = {"i15": i15, "i15_status": i15_status, "i15_nach": i15_nach, "i15_entkoppeln": i15_entkoppeln,
-                     "i16": i16, "i16_adresse": i16_adresse, "i16_status": i16_status, "i16_nach": i16_nach}
+                     "i16": i16, "i16_adresse": i16_adresse, "i16_status": i16_status, "i16_nach": i16_nach,
+                     "i17": i17, "i17_status": i17_status, "i17_nach": i17_nach, "i17_entkoppeln": i17_entkoppeln}
         if teil in i15_teile:
             i15_teile[teil](Web(), json.loads(ZUSTAND.read_text())["passwort"])
             print(f"Ablauf {teil.upper()} grün nach {time.monotonic() - beginn:.0f} s", flush=True)

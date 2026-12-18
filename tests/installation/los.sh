@@ -1,10 +1,11 @@
 #!/bin/sh
 # Ende-zu-Ende-Test der Installation (installation/install.sh, Dienste-Agent): Images aus dem Repo bauen, in eine
 # eigene Registry schieben, install.sh in einem leeren Debian-12-„Server“ mit eigenem dockerd (privilegiert) laufen
-# lassen und die Abläufe I1–I16 fahren (tests/installation/ablaeufe.py, von außen tests/installation/pruefer.py).
+# lassen und die Abläufe I1–I17 fahren (tests/installation/ablaeufe.py, von außen tests/installation/pruefer.py).
 # Braucht Docker, kein GitHub; aus dem Internet nur die festen Images von Traefik und Pebble (Docker Hub, ghcr.io).
 #   tests/installation/los.sh            alles, danach wegräumen
 #   BLEIBT=1 tests/installation/los.sh   danach stehen lassen (wegräumen: tests/installation/los.sh --weg)
+#   tests/installation/los.sh I17        nur I1–I7, I10 (Zertifikat) und I17 (Rand-Proxy), zum Nacharbeiten
 # Alles heißt cmeinst-*: Container cmeinst-registry, cmeinst-server, Netz cmeinst-netz, Volumes cmeinst-*.
 # Versionen: „alt“, „neu“ (cme-web mit Label cmeinst.version=neu) und „kaputt“ (cme-web ändert Daten, endet mit
 # Exit 1 und hat kein tar, tests/installation/kaputt/), als
@@ -24,6 +25,10 @@
 # dorthin) koppelt sich per install.sh --standort … --zentrale-verbindet (tests/installation/standort_verbindet.py):
 # Die Zentrale baut den Tunnel zu .12:51820 auf; neue Verbindungen von dort zur Zentrale (.3) verwirft die
 # iptables-Kette CMEINST-SPERRE (Antworten erlaubt). Das Telefon cmeinst-telefon hängt dafür auch im LAN2 (.20).
+# I17: vierter „leerer Server“ cmeinst-rand (.14, nur im äußeren Netz = öffentlich) koppelt sich per install.sh --rand …
+# --zentrale-verbindet (tests/installation/rand.py), Sperre wie I16; das simulierte Amt cmeinst-amt (.15,
+# tests/anlage/amt aus dem Asterisk-Image, Kennwort per --env-file) ist der Anbieter der Leitung am Rand. Die App
+# draußen ist cmeinst-telefon (.11); TUNNELAUS/TUNNELAN setzt los.sh in cme-rand-wg (Notbetrieb).
 cd "$(dirname "$0")/../.." || exit 1
 LOGS=${LOGS:-/tmp/cmeinst}
 NETZ=172.28.250
@@ -37,6 +42,8 @@ PRUEFER_IP=$NETZ.9
 STANDORT_IP=$NETZ.10
 TELEFON_IP=$NETZ.11
 STANDORT2_IP=$NETZ.12          # I16, ablaeufe.STANDORT2_ADRESSE
+RAND_IP=$NETZ.14               # I17, ablaeufe.RAND_ADRESSE
+AMT_IP=$NETZ.15                # I17, ablaeufe.AMT_ADRESSE
 LAN=172.28.251                 # LAN des Standorts (I15): Gateway .1, Standort-Server .2, Telefon .20
 LAN2=172.28.252                # LAN des Standorts „Zentrale verbindet“ (I16), Aufbau wie LAN
 NAME=anlage.test
@@ -51,10 +58,11 @@ BILDER="web:cme-web voicemail:cme-voicemail kamailio:cme-kamailio rtpengine:cme-
 # Standard-Aufräumen behält die gebauten cmeinst-*-Images als Cache für den nächsten Lauf, --weg entfernt auch sie.
 weg() {
     docker rm -f cmeinst-server cmeinst-registry cmeinst-pruefer cmeinst-pebble cmeinst-challtestsrv \
-        cmeinst-zentrale cmeinst-apns cmeinst-standort cmeinst-standort2 cmeinst-telefon >/dev/null 2>&1
+        cmeinst-zentrale cmeinst-apns cmeinst-standort cmeinst-standort2 cmeinst-telefon cmeinst-rand \
+        cmeinst-amt >/dev/null 2>&1
     docker network rm cmeinst-netz cmeinst-lan cmeinst-lan2 >/dev/null 2>&1
     docker volume rm cmeinst-server-docker cmeinst-registry-daten cmeinst-pebble cmeinst-zentrale \
-        cmeinst-standort-docker cmeinst-standort2-docker >/dev/null 2>&1
+        cmeinst-standort-docker cmeinst-standort2-docker cmeinst-rand-docker >/dev/null 2>&1
     docker rmi cmeinst-neu:web cmeinst-kaputt:web >/dev/null 2>&1
     return 0
 }
@@ -64,6 +72,8 @@ if [ "${1:-}" = --weg ]; then
         cmeinst-server >/dev/null 2>&1
     exit 0
 fi
+NUR17=
+[ "${1:-}" = I17 ] && NUR17=1
 weg
 [ "${BLEIBT:-}" ] || trap weg EXIT
 trap 'exit 130' INT TERM
@@ -168,7 +178,7 @@ pruefer() {     # pruefer <entrypoint> <argumente …>
 ablaeufe </dev/null
 rc=$?
 
-if [ "$rc" = 0 ]; then
+if [ "$rc" = 0 ] && [ -z "$NUR17" ]; then
     # I8 von außen: ein anderer Rechner im selben Netz erreicht cme-web, aber nicht den Agent
     if ! pruefer curl -fsS -o /dev/null --max-time 5 "http://$SERVER:8080/healthz"; then
         echo "✗ I8: cme-web von außen nicht erreichbar (Gegenprobe)"; rc=1
@@ -178,15 +188,15 @@ if [ "$rc" = 0 ]; then
         echo "✓ I8 Agent von außen ($SERVER:9095) nicht erreichbar, cme-web (:8080) schon"
     fi
 fi
-[ "$rc" = 0 ] && { pruefer python3 -u /test/pruefer.py i9 || rc=1; }
+[ "$rc" = 0 ] && [ -z "$NUR17" ] && { pruefer python3 -u /test/pruefer.py i9 || rc=1; }
 [ "$rc" = 0 ] && { ablaeufe i10 </dev/null || rc=1; }
-if [ "$rc" = 0 ]; then
+if [ "$rc" = 0 ] && [ -z "$NUR17" ]; then
     # Zustand (Passwort, TOTP-Geheimnis) per stdin, nicht auf der Kommandozeile
     docker exec cmeinst-server cat /tmp/cmeinst-zustand.json | pruefer python3 -u /test/pruefer.py i11 || rc=1
     [ "$rc" = 0 ] && { ablaeufe i11_nach </dev/null || rc=1; }
 fi
-[ "$rc" = 0 ] && { ablaeufe i12 </dev/null || rc=1; }
-if [ "$rc" = 0 ]; then
+[ "$rc" = 0 ] && [ -z "$NUR17" ] && { ablaeufe i12 </dev/null || rc=1; }
+if [ "$rc" = 0 ] && [ -z "$NUR17" ]; then
     # I13: Schlüssel der Installation von der Zentrale (Kommandozeile), per stdin an den Ablauf; danach sperren
     neu=$(docker exec cmeinst-zentrale python3 relay.py installation neu I13) || { echo "✗ I13: installation neu: $neu"; rc=1; }
     zid=$(printf '%s\n' "$neu" | sed -n 's/^Installation \([0-9a-f]\{8\}\) angelegt\.$/\1/p')
@@ -197,7 +207,9 @@ if [ "$rc" = 0 ]; then
         [ "$rc" = 0 ] && { ablaeufe i13_gesperrt </dev/null || rc=1; }
     fi
 fi
-[ "$rc" = 0 ] && { ablaeufe i14 </dev/null || rc=1; }
+[ "$rc" = 0 ] && [ -z "$NUR17" ] && { ablaeufe i14 </dev/null || rc=1; }
+# Mit „I17“ allein: I15 und I16 überspringen (rc 2 hält alle Schritte bis I17 an, danach gilt das alte rc)
+[ -n "$NUR17" ] && [ "$rc" = 0 ] && rc=2
 
 # I15: zweiter „leerer Server“ als Standort (eigener dockerd), Test-Telefon im LAN des Standorts und im äußeren Netz
 standort() {    # standort.py im Standort-Server; stdin: Kopplungscode
@@ -302,6 +314,70 @@ fi
 [ "$rc" = 0 ] && { telefone i16 cmeinst-standort2 || rc=1; }
 [ "$rc" = 0 ] && { ablaeufe i16_nach </dev/null || rc=1; }
 [ "$rc" = 0 ] && { verbindet sperre </dev/null || rc=1; }
+[ -n "$NUR17" ] && [ "$rc" = 2 ] && rc=0
+
+# I17: Rand-Proxy im äußeren Netz, Anbieter = simuliertes Amt; der Rand erreicht die Zentrale nur durch den Tunnel
+rand() {        # rand.py im Rand-Server; stdin: JSON aus dem Zustand (Code nie auf der Kommandozeile)
+    docker exec -i -e ALT="$ALT" -e NEU="$NEU" -e KAPUTT="$KAPUTT" -e REGISTRY="$REGISTRY" -e ZENTRALE_IP="$SERVER" \
+        -e TRAEFIK_BILD="$REGISTRY/$TRAEFIK" -e DRAUSSEN="$NETZ.0/24" -e RAND_IP="$RAND_IP" cmeinst-rand python3 -u /test/rand.py "$@"
+}
+# rand_telefone: rand.py telefone in cmeinst-telefon; TUNNELAUS/TUNNELAN: UDP 51820 im Rand-Server verwerfen bzw.
+# wieder durchlassen
+rand_telefone() {
+    rcdatei=$(mktemp)
+    { i_wert i17 telefone | docker exec -i cmeinst-telefon python3 -u /test/rand.py telefone; echo $? >"$rcdatei"; } |
+        while IFS= read -r zeile; do
+            case "$zeile" in
+                TUNNELAUS) printf 'table inet cmeinst-test {\n chain aus { type filter hook output priority 0; udp dport 51820 drop; udp sport 51820 drop; }\n chain ein { type filter hook input priority 0; udp sport 51820 drop; udp dport 51820 drop; }\n}\n' |
+                    docker exec -i cmeinst-rand docker exec -i cme-rand-wg nft -f - >/dev/null 2>&1 ;;
+                TUNNELAN) docker exec cmeinst-rand docker exec cme-rand-wg nft delete table inet cmeinst-test \
+                    </dev/null >/dev/null 2>&1 ;;
+                *) printf '%s\n' "$zeile" ;;
+            esac
+        done
+    t=$(cat "$rcdatei"); rm -f "$rcdatei"
+    return "${t:-1}"
+}
+AMT_ENV=
+if [ "$rc" = 0 ]; then
+    echo "Rand-Server und Amt (I17) …"
+    # Kennwort des Amts (AMI und Konten): nur in einer Datei (0600) und per stdin, nie auf einer Befehlszeile
+    AMT_ENV=$(mktemp)
+    chmod 600 "$AMT_ENV"
+    printf 'AMI_SECRET=%s\nANLAGE_IP=%s\nSPRACHE=127.0.0.1:9\n' "$(openssl rand -hex 16)" "$SERVER" >"$AMT_ENV"
+    docker run -d --init --name cmeinst-amt --network cmeinst-netz --ip "$AMT_IP" --env-file "$AMT_ENV" \
+        -v "$PWD/tests/anlage/amt:/amt:ro" --entrypoint sh cmeinst-voicemail /amt/start.sh >/dev/null || rc=1
+    [ "$rc" = 0 ] && { docker run -d --privileged --init --name cmeinst-rand --hostname cmeinst-rand \
+        --network cmeinst-netz --ip "$RAND_IP" -e DOCKER_REGISTRY="$REGISTRY" \
+        -v cmeinst-rand-docker:/var/lib/docker -v "$PWD/installation:/installation:ro" \
+        -v "$PWD/tests/installation:/test:ro" cmeinst-server >/dev/null || rc=1; }
+    # Sperre wie I16: neue Verbindungen des Rands zur Zentrale verwerfen und zählen (eigene WireGuard-Handshakes getrennt)
+    [ "$rc" = 0 ] && { docker exec cmeinst-rand sh -c "iptables -N CMEINST-SPERRE &&
+        iptables -A CMEINST-SPERRE -p udp --dport 51820 -m conntrack --ctstate NEW -j DROP &&
+        iptables -A CMEINST-SPERRE -m conntrack --ctstate NEW -j DROP &&
+        iptables -I OUTPUT -d $SERVER -j CMEINST-SPERRE" || rc=1; }
+    # Mit „I17“ allein gibt es das Telefon aus I15 noch nicht: nur im äußeren Netz anlegen
+    if [ "$rc" = 0 ] && ! docker inspect cmeinst-telefon >/dev/null 2>&1; then
+        docker run -d --init --name cmeinst-telefon --network cmeinst-netz --ip "$TELEFON_IP" \
+            -v "$PWD/tests/anlage:/anlage:ro" -v "$PWD/tests/installation:/test:ro" --entrypoint sleep cmeinst-server \
+            infinity >/dev/null || rc=1
+    fi
+    i=0
+    until [ "$rc" != 0 ] || docker exec cmeinst-rand docker info >/dev/null 2>&1; do
+        i=$((i + 1)); [ "$i" -lt 60 ] || { echo "dockerd im Rand-Server startet nicht"; rc=1; }
+        sleep 1
+    done
+    [ "$rc" = 0 ] || echo "✗ I17: Rand-Server, Amt oder Telefon nicht gestartet"
+fi
+[ "$rc" = 0 ] && { sed -n 's/^AMI_SECRET=//p' "$AMT_ENV" | ablaeufe i17 || rc=1; }
+[ -n "$AMT_ENV" ] && rm -f "$AMT_ENV"
+[ "$rc" = 0 ] && { i_wert i17 code,verbindet,image_tag | rand installieren || rc=1; }
+[ "$rc" = 0 ] && { docker exec cmeinst-rand cat /opt/cme-rand/wg/public.key | ablaeufe i17_status || rc=1; }
+[ "$rc" = 0 ] && { rand_telefone || rc=1; }
+[ "$rc" = 0 ] && { ablaeufe i17_nach </dev/null || rc=1; }
+[ "$rc" = 0 ] && { rand sperre </dev/null || rc=1; }
+[ "$rc" = 0 ] && { ablaeufe i17_entkoppeln </dev/null || rc=1; }
+[ "$rc" = 0 ] && { rand entkoppelt </dev/null || rc=1; }
 
 if [ "$rc" != 0 ]; then
     docker exec cmeinst-server sh -c 'docker compose -p cme --project-directory /opt/cme-anlage logs --no-color --timestamps; cat /tmp/install-*.log' \
@@ -312,7 +388,10 @@ if [ "$rc" != 0 ]; then
         >"$LOGS/standort.log" 2>&1
     docker exec cmeinst-standort2 sh -c 'docker compose -p cme-standort --project-directory /opt/cme-standort logs --no-color --timestamps; cat /var/log/cme-standort-install.log' \
         >"$LOGS/standort2.log" 2>&1
-    echo "Protokoll der Dienste und von install.sh: $LOGS/dienste.log (Standort: $LOGS/standort.log, I16: $LOGS/standort2.log)"
+    docker exec cmeinst-rand sh -c 'docker compose -p cme-rand --project-directory /opt/cme-rand logs --no-color --timestamps; cat /var/log/cme-rand-install.log' \
+        >"$LOGS/rand.log" 2>&1
+    docker logs cmeinst-amt >"$LOGS/amt.log" 2>&1
+    echo "Protokoll der Dienste und von install.sh: $LOGS/dienste.log (Standort: $LOGS/standort.log, I16: $LOGS/standort2.log, I17: $LOGS/rand.log, $LOGS/amt.log)"
     echo "FEHLER nach $(($(date +%s) - beginn)) s"
 else
     echo "Alle Abläufe grün nach $(($(date +%s) - beginn)) s"

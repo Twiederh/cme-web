@@ -39,6 +39,7 @@ services:
     environment:
       KAMAILIO_ROLLE: rand
       RAND_OEFFENTLICH: ${RAND_OEFFENTLICH:-}
+      RAND_TEST_DRAUSSEN: ${RAND_TEST_DRAUSSEN:-}   # nur Installationstest: dieses private /24 gilt als draußen
       WG_DATA: /data/wg
       TZ: Europe/Berlin
     volumes:
