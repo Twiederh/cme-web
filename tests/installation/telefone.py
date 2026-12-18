@@ -6,6 +6,9 @@ Standort-Server verwerfen bzw. wieder durchlassen).
 ZT31 (31) meldet sich an der Zentrale an (Kamailio, UDP 5062, Quelle im äußeren Netz), ST41 (41) und ST42 (42) am
 Proxy (UDP 5060, Quelle im LAN des Standorts, eigene Ports). ST41 ruft 31 über den Tunnel; ohne Tunnel ruft ST41 die
 42 am Standort, 31 bekommt 503; mit Tunnel ruft ZT31 wieder ST41 an.
+I16 (Standort „Zentrale verbindet“) nimmt dieselben Schritte mit anderen Telefonen: im JSON zusätzlich "ablauf"
+("I16"), "namen" ([Zentrale, Standort 1, Standort 2], z. B. ZT33, ST51, ST52) und "lan_ip" (Adresse des Telefons im
+LAN dieses Standorts). Der Ton eines Telefons ist seine Nummer, hexadezimal gelesen (31 → 0x31).
 """
 import json
 import sys
@@ -16,7 +19,7 @@ from sipclient import Phone  # noqa: E402
 
 TELEFON_ZENTRALE = "172.28.250.11"
 TELEFON_LAN = "172.28.251.20"
-TOENE = {"ZT31": 0x31, "ST41": 0x41, "ST42": 0x42}
+ABLAUF = ["I15"]
 
 
 class Gescheitert(Exception):
@@ -25,11 +28,11 @@ class Gescheitert(Exception):
 
 def pruefe(bedingung, text):
     if not bedingung:
-        raise Gescheitert(f"I15: {text}")
+        raise Gescheitert(f"{ABLAUF[0]}: {text}")
 
 
 def schritt(text):
-    print(f"✓ I15 {text}", flush=True)
+    print(f"✓ {ABLAUF[0]} {text}", flush=True)
 
 
 def anmelden(p):
@@ -41,7 +44,7 @@ def anmelden(p):
         if status[-1] == 200:
             return
         time.sleep(3)
-    raise Gescheitert(f"I15: {p.device} nicht angemeldet ({status})")
+    raise Gescheitert(f"{ABLAUF[0]}: {p.device} nicht angemeldet ({status})")
 
 
 def hoeren_sich(a, b, text):
@@ -82,21 +85,26 @@ def gespraech(anrufer, angerufen, nummer, frist, text):
 
 def main():
     z = json.loads(sys.stdin.read())
+    ABLAUF[0] = z.get("ablauf", "I15")
     g = z["geraete"]
+    n_zt, n_s1, n_s2 = z.get("namen", ["ZT31", "ST41", "ST42"])
+    nr_zt, nr_s1, nr_s2 = g[n_zt][0], g[n_s1][0], g[n_s2][0]
+    lan_ip = z.get("lan_ip", TELEFON_LAN)
     proxy = (z["proxy"], 5060)
-    zt = Phone("ZT31", g["ZT31"][0], g["ZT31"][1], (z["zentrale"], 5062), z["domain"], TELEFON_ZENTRALE, 0,
-               TOENE["ZT31"])
-    st = {n: Phone(n, g[n][0], g[n][1], proxy, z["domain"], TELEFON_LAN, 0, TOENE[n], nur_von=proxy[0])
-          for n in ("ST41", "ST42")}
+    zt = Phone(n_zt, nr_zt, g[n_zt][1], (z["zentrale"], 5062), z["domain"], TELEFON_ZENTRALE, 0, int(nr_zt, 16))
+    st = {n: Phone(n, g[n][0], g[n][1], proxy, z["domain"], lan_ip, 0, int(g[n][0], 16), nur_von=proxy[0])
+          for n in (n_s1, n_s2)}
+    s1, s2 = st[n_s1], st[n_s2]
     try:
         for p in (zt, *st.values()):
             anmelden(p)
-        pruefe(st["ST41"].letzte.header("server") != "CME-Standort", "Anmeldung von ST41 vom Proxy statt der Zentrale")
-        schritt(f"ZT31 an der Zentrale ({z['zentrale']}:5062), ST41 und ST42 über den Proxy ({proxy[0]}:5060, "
-                f"Ports {st['ST41'].port} und {st['ST42'].port}) angemeldet")
+        pruefe(s1.letzte.header("server") != "CME-Standort", f"Anmeldung von {n_s1} vom Proxy statt der Zentrale")
+        schritt(f"{n_zt} an der Zentrale ({z['zentrale']}:5062), {n_s1} und {n_s2} über den Proxy ({proxy[0]}:5060, "
+                f"Ports {s1.port} und {s2.port}) angemeldet")
 
-        gespraech(st["ST41"], zt, "31", 10, "ST41 → 31 über den Tunnel")
-        schritt("ST41 ruft 31: ZT31 klingelt, nimmt an, beide hören die Gegenseite (Tunnel, rtpengine beidseitig)")
+        gespraech(s1, zt, nr_zt, 10, f"{n_s1} → {nr_zt} über den Tunnel")
+        schritt(f"{n_s1} ruft {nr_zt}: {n_zt} klingelt, nimmt an, beide hören die Gegenseite (Tunnel, rtpengine "
+                "beidseitig)")
 
         print("TUNNELAUS", flush=True)
         beginn = time.monotonic()
@@ -104,31 +112,31 @@ def main():
             # Erst wenn der Proxy selbst die Anmeldung beantwortet, ist er im Notbetrieb; ein Anruf davor ginge noch
             # über die Zentrale (los.sh setzt die Sperre erst nach der Zeile TUNNELAUS) und verlöre den Ton
             versuche = []
-            while not (versuche and versuche[-1] == 200 and st["ST41"].letzte.header("server") == "CME-Standort"):
+            while not (versuche and versuche[-1] == 200 and s1.letzte.header("server") == "CME-Standort"):
                 pruefe(time.monotonic() - beginn < 30, f"Notbetrieb: Proxy nimmt Anmeldungen nicht binnen 30 s "
                                                        f"selbst an ({versuche})")
                 time.sleep(1)
-                versuche.append(st["ST41"].register())
+                versuche.append(s1.register())
             nb = time.monotonic() - beginn
-            fehl = gespraech(st["ST41"], st["ST42"], "42", 10, "Notbetrieb: ST41 → 42")
+            fehl = gespraech(s1, s2, nr_s2, 10, f"Notbetrieb: {n_s1} → {nr_s2}")
             dauer = time.monotonic() - beginn
-            pruefe(dauer < 30, f"Notbetrieb: Gespräch ST41 → 42 erst nach {dauer:.0f} s")
-            d = st["ST41"].call("31")
+            pruefe(dauer < 30, f"Notbetrieb: Gespräch {n_s1} → {nr_s2} erst nach {dauer:.0f} s")
+            d = s1.call(nr_zt)
             pruefe(d.wait_state("ended", 10) and d.status == 503,
-                   f"Notbetrieb: ST41 → 31 endet mit {d.status or d.state} statt 503")
+                   f"Notbetrieb: {n_s1} → {nr_zt} endet mit {d.status or d.state} statt 503")
         finally:
             print("TUNNELAN", flush=True)
-        schritt(f"ohne Tunnel: Notbetrieb nach {nb:.0f} s (Proxy beantwortet die Anmeldung), ST41 ruft 42 am "
-                f"Standort ({fehl} Fehlversuche), Ton beidseitig, nach {dauer:.0f} s; ST41 → 31 bekommt 503")
+        schritt(f"ohne Tunnel: Notbetrieb nach {nb:.0f} s (Proxy beantwortet die Anmeldung), {n_s1} ruft {nr_s2} am "
+                f"Standort ({fehl} Fehlversuche), Ton beidseitig, nach {dauer:.0f} s; {n_s1} → {nr_zt} bekommt 503")
 
         beginn = time.monotonic()
-        fehl = gespraech(zt, st["ST41"], "41", 70, "Tunnel wieder da: ZT31 → 41")
-        schritt(f"Tunnel wieder da: ZT31 ruft ST41 nach {time.monotonic() - beginn:.0f} s ({fehl} Fehlversuche), "
+        fehl = gespraech(zt, s1, nr_s1, 70, f"Tunnel wieder da: {n_zt} → {nr_s1}")
+        schritt(f"Tunnel wieder da: {n_zt} ruft {n_s1} nach {time.monotonic() - beginn:.0f} s ({fehl} Fehlversuche), "
                 "Ton beidseitig")
     except Gescheitert as e:
         print(f"✗ {e}", flush=True)
         return 1
-    # Ohne Abmeldung (kein Phone.close): ablaeufe.py i15_nach zählt danach die Anmeldungen über den Proxy
+    # Ohne Abmeldung (kein Phone.close): ablaeufe.py i15_nach/i16_nach zählt danach die Anmeldungen über den Proxy
     return 0
 
 
