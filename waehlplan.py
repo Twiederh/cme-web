@@ -194,6 +194,17 @@ def von_adresse(d: Daten) -> list[str]:
     return out + ["exten => adresse,1,Hangup(1)", "exten => _X!,1,Hangup(1)", "exten => s,1,Hangup(1)"]
 
 
+def von_jitsi(d: Daten) -> list[str]:
+    """[von-jitsi]: Jigasi ruft aus einer Konferenz an (Kamailio route VON_JIGASI, Ziel aus X-CME-Ziel). Nur Anschlüsse und
+    Gruppen, über die Marke klingeln: nie nach draußen, an 110/112, *98, Menüs oder Räume. JITSI (vererbt) lässt [anrufer]
+    den Kanal ohne Rechte eines Anschlusses."""
+    out = ["", "; Anrufe von Jigasi (Jitsi-Konferenz): nur Anschlüsse und Gruppen", "[von-jitsi]"]
+    for x in [*d.anschluesse, *d.gruppen]:
+        out += [f"exten => {x['nummer']},1,Set(__JITSI=1)", " same => n,Set(CALLERID(name)=Jitsi)",
+                f" same => n,Goto(von-geraet,{x['nummer']},klingeln)"]
+    return out + ["exten => _X!,1,Hangup(1)", "exten => s,1,Hangup(1)", "exten => jitsi,1,Hangup(1)"]
+
+
 def extensions(d: Daten) -> str:
     faecher = _postfaecher(d)
 
@@ -210,6 +221,8 @@ def extensions(d: Daten) -> str:
            # Anruf von draußen an name@<eigene Domain>: Kamailio nennt das Ziel (nur Ziffern) und die Adresse des Anrufers.
            # Ein Gerät, das selbst adresse wählt, kommt ohne X-CME-Ziel an und landet in [von-adresse] beim Auflegen.
            "exten => adresse,1,Goto(von-adresse,${FILTER(0-9,${PJSIP_HEADER(read,X-CME-Ziel)})},1)",
+           # Jigasi ruft aus einer Konferenz an (nur mit Jitsi-Räumen): Ziel nur Anschlüsse und Gruppen
+           *(["exten => jitsi,1,Goto(von-jitsi,${FILTER(0-9,${PJSIP_HEADER(read,X-CME-Ziel)})},1)"] if d.jitsi else []),
            "exten => 110,1,Goto(notruf,110,1)",
            "exten => 112,1,Goto(notruf,112,1)"]
     # Interne Nummern haben höchstens 5 Stellen und gehen vor. Alles andere prüft der Kontext raus.
@@ -241,6 +254,8 @@ def extensions(d: Daten) -> str:
         out += [f"exten => **{a['nummer']},1,Gosub(anrufer,s,1)", ' same => n,GotoIf($["${ANLAGE_NR}" = ""]?weg)',
                 f" same => n,Pickup({a['nummer']}@PICKUPMARK)", " same => n(weg),Hangup()"]
     out += von_adresse(d)
+    if d.jitsi:
+        out += von_jitsi(d)
     out += ["", "; eingeschaltete Postfächer", "[postfach]", *(f"exten => {n},1,Return()" for n in faecher)]
     out += ["", "; Nummer und Name am Kanal eines Anschlusses, für den Anrufer und den Angerufenen", "[anschluss]"]
     for a in d.anschluesse:

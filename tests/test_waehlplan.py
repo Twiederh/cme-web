@@ -551,7 +551,8 @@ ohne = kontexte(extensions(modul.fuer_waehlplan(da_, {"ansagemenue", "konferenze
 check(not any("ivr-" in z or "conf-" in z for z in ohne) and any(z.startswith("exten => 21,1,") for z in ohne), f"Module aus: {ohne}")
 # fester Teil: Anrufer über eine Adresse bekommt nie die Rechte eines Anschlusses, das Gerät sieht die Adresse
 an_ = [z for z in fester("anrufer").splitlines() if z and not z.startswith(";")]
-check(an_[1] == ' same => n,GotoIf($["${ADRESSE}" != ""]?extern)' and "Gosub(anschluss" in an_[3],
+_i = an_.index(' same => n,GotoIf($["${ADRESSE}" != ""]?extern)')
+check(_i < next(i for i, z in enumerate(an_) if "Gosub(anschluss" in z),
       f"anrufer: über eine Adresse nie als Anschluss erkannt (auch nach REFER oder Menü): {an_}")
 zg = fester("zum-geraet")
 check('ExecIf($["${ADRESSE}" != ""]?Set(PJSIP_HEADER(add,X-CME-Adresse)=${ADRESSE}))' in zg, "zum-geraet: X-CME-Adresse für Kamailio")
@@ -638,4 +639,24 @@ z = next(z for z in jb.splitlines() if "JITSI_RAUM=" in z)
 check(not re.search(r"[,()\s$]", z.split("JITSI_RAUM=", 1)[1][:-1]) and "System(" not in jb, f"Raum gefiltert: {z}")
 fe_ = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../asterisk/etc-anlage/extensions.conf")).read()
 check("#include cme/extensions_confwait.conf" in fe_, "Warteraum eingebunden")
+
+# --- Rückweg von Jigasi: nur Anschlüsse und Gruppen ---
+def test_von_jitsi_nur_anschluesse():
+    d = daten()
+    dj = Daten(d.standorte, d.anschluesse, d.gruppen, [], [], menues=[menue(7, "40", {"1": {"action": "dial", "target": "21"}})],
+               konferenzen=[{**raum, "id": 8, "number": "300"}], faxe=[{"nummer": "8100", "name": "F", "mail": "", "abgehend": None}],
+               jitsi=[{"number": "8888", "jid": "r@conference.x", "name": "R", "room": "r"}])
+    k = kontexte(extensions(dj))
+    vj = k["von-jitsi"]
+    ziele = [m.group(1) for z in vj if (m := re.match(r"exten => ([^,]+),1,", z))]
+    check(sorted(ziele) == sorted(["21", "22", "30", "_X!", "s", "jitsi"]), f"von-jitsi: nur Anschlüsse, Gruppen und Auffänger: {ziele}")
+    check(vj[-3:] == ["exten => _X!,1,Hangup(1)", "exten => s,1,Hangup(1)", "exten => jitsi,1,Hangup(1)"], f"Auffänger am Ende: {vj[-3:]}")
+    check(taste(vj, "21") == ["Set(__JITSI=1)", "Set(CALLERID(name)=Jitsi)", "Goto(von-geraet,21,klingeln)"], f"21: {taste(vj, '21')}")
+    check(taste(vj, "30")[-1] == "Goto(von-geraet,30,klingeln)", "Gruppe klingelt")
+    zeile = "exten => jitsi,1,Goto(von-jitsi,${FILTER(0-9,${PJSIP_HEADER(read,X-CME-Ziel)})},1)"
+    check(sum(z == zeile for z in k["von-geraet"]) == 1, "jitsi in von-geraet springt nach von-jitsi")
+    check("von-jitsi" not in extensions(daten()) and "exten => jitsi," not in extensions(daten()), "ohne Jitsi-Räume kein Rückweg")
+    an_ = festz("anrufer")
+    check(an_[1] == ' same => n,GotoIf($["${JITSI}" != ""]?extern)', f"anrufer: Jigasi ohne Rechte eines Anschlusses: {an_}")
+test_von_jitsi_nur_anschluesse()
 print("ok")
