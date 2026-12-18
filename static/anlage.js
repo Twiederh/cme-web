@@ -174,14 +174,27 @@ async function api(path, opts = {}) {
       <button class="small" data-act="kennwort" data-art="${esc(g.art)}" data-name="${esc(g.name)}">Neues Kennwort</button>
       <button class="small danger" data-act="geraet-weg" data-name="${esc(g.name)}">Entfernen</button></div>`;
 
-  const formAnschluss = (a) => `<form data-form="anschluss" data-key="${esc(a ? a.nummer : "")}">
-      <div class="row"><div><label>Nummer</label><input name="nummer" required inputmode="numeric" pattern="[1-9][0-9]{1,4}"
-          title="2 bis 5 Ziffern" placeholder="24" value="${esc(a ? a.nummer : "")}" ${a ? "disabled" : ""}></div>
+  // Anschluss: eigene Rufnummer (E.164, Ziel = dieser Anschluss) und interne Nummer (Schattennummer, beim Anlegen aus dem Muster)
+  const formAnschluss = (a) => {
+    const andere = D.rufnummern.filter(r => !a || r.e164 !== a.rufnummer);
+    return `<form data-form="anschluss" data-key="${esc(a ? a.nummer : "")}">
+      ${D.leitungen.length ? `<div class="row"><div><label>Rufnummer mit Vorwahl</label><input name="rufnummer" inputmode="tel" placeholder="06187 4191286"
+          value="${esc(a ? a.rufnummer || "" : "")}"><div class="hint">Leer = nur intern.</div></div>
+        <div><label>Leitung</label><select name="leitung">${wahl(D.leitungen.map(l => [l.id, l.name]), a && a.leitung)}</select></div></div>` : ""}
+      <div class="row"><div><label>Interne Nummer</label><input name="nummer" required inputmode="numeric" pattern="[1-9][0-9]{1,4}"
+          title="2 bis 5 Ziffern" placeholder="${esc(D.kurz_muster || "24")}" value="${esc(a ? a.nummer : "")}" ${a ? "disabled" : ""}>
+          ${a ? "" : `<div class="hint">${D.kurz_muster ? `Aus der Rufnummer nach dem Muster ${esc(D.kurz_muster)}.` : "2 bis 5 Ziffern."}</div>`}</div>
         <div><label>Name (zeigen die anderen Geräte an)</label><input name="name" required maxlength="60" value="${esc(a ? a.name : "")}"></div></div>
       <div class="row"><div><label>Standort</label><select name="standort">${wahl(D.standorte.map(s => [s.id, s.name]), a && a.standort)}</select></div>
-        <div>${D.rufnummern.length ? `<label>Nummer nach draußen</label><select name="abgehend">${wahl([["", "keine, nur intern und Notruf"],
-          ...D.rufnummern.map(r => [r.e164, `${r.e164} (${leitungName(r.leitung)})`])], a && a.abgehend)}</select>` : ""}</div></div>
+        <div class="abgehend-wahl" ${a && a.rufnummer ? "hidden" : ""}>${andere.length ? `<label>Nummer nach draußen (ohne eigene Rufnummer)</label><select name="abgehend">${wahl([["", "keine, nur intern und Notruf"],
+          ...andere.map(r => [r.e164, `${r.e164} (${leitungName(r.leitung)})`])], a && !a.rufnummer && a.abgehend)}</select>` : ""}</div></div>
       <div class="actions"><button class="primary" type="submit">${a ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
+  };
+  // Muster wie kurznummer.aus_muster: jedes X ist die Ziffer an derselben Stelle vom Ende der Rufnummer
+  const ausMuster = (muster, nummer) => {
+    const z = nummer.replace(/[^0-9]/g, "").slice(-muster.length).padStart(muster.length, "0");
+    return [...muster].map((c, i) => c === "X" ? z[i] : c).join("");
+  };
 
   // Felder für Cisco-Telefone (Anlegen und „Übernehmen“ eines gesehenen Geräts); erscheinen nur bei Art „Cisco-Telefon“
   const ciscoFelder = (w = {}) => `<div class="row cisco-felder" ${w.sichtbar ? "" : "hidden"}>
@@ -281,24 +294,6 @@ async function api(path, opts = {}) {
     ausland: f.elements.ausland.checked ? 1 : 0, anmelden: f.elements.anmelden.checked ? 1 : 0, t38: f.elements.t38.checked ? 1 : 0,
     kennwort: f.elements.kennwort.value });
 
-  // Kurznummern (kurznummer_web.py): Standardmuster und „für alle ohne Kurznummer anlegen“ mit Vorschau
-  let KURZ_VORSCHAU = null;
-  const kurzKarte = () => !D.rufnummern.length ? "" : `<div class="body">
-      <form data-form="kurz-muster" class="row" style="align-items:flex-end">
-        <div><label>Standardmuster für Kurznummern</label><input name="muster" class="mono" maxlength="4" placeholder="z. B. XXX oder 1XX"
-          value="${esc(D.kurz_muster || "")}"></div>
-        <div class="actions"><button class="small" type="submit">Muster speichern</button>
-          ${D.rufnummern.some(r => !r.kurz) ? '<button class="small" type="button" data-act="kurz-vorschau">Für alle ohne Kurznummer anlegen …</button>' : ""}</div>
-        <div class="msg"></div></form>
-      <div class="hint">Jedes X übernimmt die Ziffer an derselben Stelle vom Ende der Rufnummer: XXX macht aus …4191286 die 286,
-        1XX aus …4191078 die 178 (eine 0 vorn ginge nach draußen). 110 bis 119 sind gesperrt.</div>
-      ${KURZ_VORSCHAU ? `<table><thead><tr><th>Rufnummer</th><th>Kurznummer</th><th></th></tr></thead><tbody>
-        ${KURZ_VORSCHAU.map(e => `<tr><td class="mono">${esc(e.e164)}</td><td class="mono">${esc(e.kurz)}</td>
-          <td>${e.fehler ? `<span style="color:var(--bad)">${esc(e.fehler)}</span>` : "wird angelegt"}</td></tr>`).join("")
-          || '<tr><td colspan="3" class="empty">Keine Rufnummer ohne Kurznummer.</td></tr>'}</tbody></table>
-        <div class="actions">${KURZ_VORSCHAU.some(e => !e.fehler) ? `<button class="primary small" data-act="kurz-anlegen">${KURZ_VORSCHAU.filter(e => !e.fehler).length} anlegen</button>` : ""}
-          <button class="small" data-act="kurz-zu">Abbrechen</button></div>` : ""}</div>`;
-
   const formRufnummer = (r) => `<form data-form="rufnummer" data-key="${esc(r ? r.e164 : "")}">
       <div class="row"><div><label>Rufnummer mit Vorwahl</label><input name="nummer" required inputmode="tel" placeholder="06187 1111"
           value="${esc(r ? r.e164 : "")}" ${r ? "disabled" : ""}></div>
@@ -308,10 +303,7 @@ async function api(path, opts = {}) {
           ["Konferenzräume", D.konferenzen.map(k => ({ nummer: k.number, name: k.name }))], ["Faxnummern", D.faxe],
           ["Jitsi-Räume", D.jitsi.map(j => ({ nummer: j.number, name: j.name || j.room }))],
           ["KI-Empfang", D.module.ki === false ? [] : [{ nummer: "ki", name: "" }, ...D.ki_personen.map(p => ({ nummer: "ki:" + p.anschluss, name: p.name }))]]].filter(([, l]) => l.length).map(([t, l]) =>
-          `<optgroup label="${t}">${wahl(l.map(z => [z.nummer, kiName(z.nummer) || `${z.nummer} ${z.name}`]), r && r.ziel)}</optgroup>`).join("")}</select></div>
-        <div><label>Kurznummer (intern)</label><input name="kurz" class="mono" maxlength="4" placeholder="${esc(D.kurz_muster || "XXX")}"
-          value="${esc(r ? r.kurz || "" : D.kurz_muster || "")}"><div class="hint">Muster wie XXX oder 1XX, oder eine Zahl; leer = keine.
-          Intern gewählt klingelt sie wie die Rufnummer.</div></div></div>
+          `<optgroup label="${t}">${wahl(l.map(z => [z.nummer, kiName(z.nummer) || `${z.nummer} ${z.name}`]), r && r.ziel)}</optgroup>`).join("")}</select></div></div>
       <div class="actions"><button class="primary" type="submit">${r ? "Speichern" : "Anlegen"}</button></div><div class="msg"></div></form>`;
   // Ziel „ki“ (Assistent fragt nach der Person) oder „ki:<Anschluss>“ (Person vorgewählt)
   const kiName = (z) => z === "ki" ? "KI-Empfang" : z && z.startsWith("ki:")
@@ -334,18 +326,25 @@ async function api(path, opts = {}) {
     const name = Object.fromEntries(D.anschluesse.map(a => [a.nummer, a.name]));
     $("#anschluss-card").innerHTML = `<h2>Anschlüsse <span class="count">(${D.anschluesse.length})</span></h2>
       <div class="body"><div class="hint">Ein Anschluss ist eine interne Nummer. Alle seine Geräte klingeln gemeinsam, ein gehaltenes
-        Gespräch lässt sich an jedem davon mit <b>Übernehmen</b> oder <b class="mono">*8</b> weiterführen.</div>
+        Gespräch lässt sich an jedem davon mit <b>Übernehmen</b> oder <b class="mono">*8</b> weiterführen. Die Rufnummer gilt von draußen
+        und als Absender, intern wählt man die interne Nummer.</div>
+        <form data-form="kurz-muster" class="row" style="align-items:flex-end">
+          <div><label>Muster für die interne Nummer</label><input name="muster" class="mono" maxlength="4" placeholder="z. B. XXX oder 1XX"
+            value="${esc(D.kurz_muster || "")}"></div>
+          <div class="actions"><button class="small" type="submit">Muster speichern</button></div><div class="msg"></div></form>
+        <div class="hint">Jedes X übernimmt die Ziffer an derselben Stelle vom Ende der Rufnummer: XXX macht aus …4191286 die 286,
+          1XX aus …4191078 die 178. Das Muster füllt beim Anlegen die interne Nummer vor.</div>
         <label class="check"><input type="checkbox" id="hinweis-ruf" ${D.einstellungen.hinweis_ruf ? "checked" : ""}>
           Tischtelefone klingeln kurz, wenn ein Gespräch länger als 3 Sekunden gehalten wird. Abheben übernimmt es.</label></div>
-      <table><thead><tr><th>Nummer</th><th>Name</th>${mehrere ? "<th>Standort</th>" : ""}<th>Geräte</th><th></th></tr></thead><tbody>
-      ${D.anschluesse.map(a => `<tr><td class="mono">${esc(a.nummer)}</td><td>${esc(a.name)}</td>
+      <table><thead><tr><th>Rufnummer</th><th>Intern</th><th>Name</th>${mehrere ? "<th>Standort</th>" : ""}<th>Geräte</th><th></th></tr></thead><tbody>
+      ${D.anschluesse.map(a => `<tr><td class="mono">${esc(a.rufnummer || "")}</td><td class="mono">${esc(a.nummer)}</td><td>${esc(a.name)}</td>
         ${mehrere ? `<td>${esc(ort[a.standort])}</td>` : ""}
         <td>${a.geraete.map(geraet).join("") || '<span class="muted">noch keins</span>'}
           <div><button class="small" data-act="auf" data-id="geraet/${esc(a.nummer)}">${offen === `geraet/${a.nummer}` ? "Abbrechen" : "+ Gerät"}</button></div>
           ${offen === `geraet/${a.nummer}` ? formGeraet(a) : ""}</td>
         <td>${knoepfe("anschluss", a.nummer)}</td></tr>
-        ${offen === `anschluss/${a.nummer}` ? `<tr><td colspan="5">${formAnschluss(a)}${formPostfach(a.nummer, false)}</td></tr>` : ""}`).join("")
-        || `<tr><td colspan="5" class="empty">Noch kein Anschluss.</td></tr>`}</tbody></table>
+        ${offen === `anschluss/${a.nummer}` ? `<tr><td colspan="6">${formAnschluss(a)}${formPostfach(a.nummer, false)}</td></tr>` : ""}`).join("")
+        || `<tr><td colspan="6" class="empty">Noch kein Anschluss.</td></tr>`}</tbody></table>
       ${neu("anschluss", "Anschluss anlegen", formAnschluss)}`;
     $("#gruppe-card").innerHTML = `<h2>Gruppen <span class="count">(${D.gruppen.length})</span></h2>
       <div class="body"><div class="hint">Eine Gruppe klingelt bei mehreren Anschlüssen gleichzeitig.</div></div>
@@ -374,9 +373,8 @@ async function api(path, opts = {}) {
     renderFaxe();
     $("#rufnummer-card").innerHTML = `<h2>Rufnummern <span class="count">(${D.rufnummern.length})</span></h2>
       <div class="body"><div class="hint">Die eigenen Nummern, unter denen man von draußen anruft. Welche Nummer ein Anschluss beim Anrufen zeigt, steht beim Anschluss.</div></div>
-      ${kurzKarte()}
-      <table><thead><tr><th>Rufnummer</th><th>Kurznummer</th><th>Leitung</th><th>Klingelt bei</th><th></th></tr></thead><tbody>
-      ${D.rufnummern.map(r => `<tr><td class="mono">${esc(r.e164)}</td><td class="mono">${esc(r.kurz || "")}</td><td>${esc(leitungName(r.leitung))}</td>
+      <table><thead><tr><th>Rufnummer</th><th>Leitung</th><th>Klingelt bei</th><th></th></tr></thead><tbody>
+      ${D.rufnummern.map(r => `<tr><td class="mono">${esc(r.e164)}</td><td>${esc(leitungName(r.leitung))}</td>
         <td>${kiName(r.ziel) ? esc(kiName(r.ziel)) : `<span class="mono">${esc(r.ziel)}</span> ${esc(name[r.ziel] || (D.gruppen.find(g => g.nummer === r.ziel) || {}).name
           || ((D.menues.find(m => m.number === r.ziel) || {}).name || "") && `Menü ${D.menues.find(m => m.number === r.ziel).name}`
           || ((D.konferenzen.find(k => k.number === r.ziel) || {}).name || "") && `Konferenz ${D.konferenzen.find(k => k.number === r.ziel).name}`
@@ -628,19 +626,6 @@ async function api(path, opts = {}) {
       f.elements.benutzer.focus();
       return;
     }
-    if (act === "kurz-zu") { KURZ_VORSCHAU = null; return render(); }
-    if (act === "kurz-vorschau" || act === "kurz-anlegen") {
-      const f = $("#rufnummer-card form[data-form=kurz-muster]"), muster = f.elements.muster.value.trim();
-      b.disabled = true;
-      const x = await api(`/api/kurznummern/${act === "kurz-vorschau" ? "vorschau" : "anlegen"}`, { method: "POST", body: JSON.stringify({ muster }) });
-      b.disabled = false;
-      if (!x.ok) { showMsg(f.querySelector(".msg"), false, x.error || "Fehler"); return; }
-      if (act === "kurz-vorschau") { KURZ_VORSCHAU = x.eintraege; return render(); }
-      KURZ_VORSCHAU = null;
-      await load();
-      showMsg($("#rufnummer-card form[data-form=kurz-muster] .msg"), true, `${x.gesetzt} Kurznummer${x.gesetzt === 1 ? "" : "n"} angelegt.`);
-      return;
-    }
     if (act === "menue-hoeren") { MenueEditor.abspielen(`/api/anlage/menue/${b.dataset.id}/ansage?t=${Date.now()}`).catch(() => alert("Abspielen nicht möglich.")); return; }
     let r = { ok: true };
     b.disabled = true;
@@ -705,6 +690,17 @@ async function api(path, opts = {}) {
     load();
   });
 
+  beide("input", (e) => {
+    const f = e.target.form;
+    if (!f || f.dataset.form !== "anschluss") return;
+    if (e.target.name === "nummer") f.dataset.selbst = "1";        // selbst getippt: das Muster überschreibt nichts mehr
+    if (e.target.name !== "rufnummer") return;
+    const r = e.target.value.trim(), w = f.querySelector(".abgehend-wahl");
+    if (w) w.hidden = !!r;
+    if (!f.dataset.key && !f.dataset.selbst && D.kurz_muster)
+      f.elements.nummer.value = e164(r).replace(/[^0-9]/g, "").length >= D.kurz_muster.length ? ausMuster(D.kurz_muster, e164(r)) : "";
+  });
+
   beide("submit", async (e) => {
     e.preventDefault();
     // Formulare des Menü-Editors (static/menue.js) und der Einstellungen der Installation (static/umgebung.js) behandeln diese selbst
@@ -734,7 +730,7 @@ async function api(path, opts = {}) {
       btn.disabled = false;
       if (!r.ok) { showMsg(f.querySelector(".msg"), false, r.error || "Fehler"); return; }
       await load();
-      showMsg($("#rufnummer-card form[data-form=kurz-muster] .msg"), true, r.muster ? `Muster ${r.muster} gespeichert.` : "Kein Standardmuster.");
+      showMsg($("#anschluss-card form[data-form=kurz-muster] .msg"), true, r.muster ? `Muster ${r.muster} gespeichert.` : "Kein Muster.");
       return;
     }
     if (art === "cisco-anlegen") {
@@ -748,7 +744,8 @@ async function api(path, opts = {}) {
         ...(cisco ? { cisco: { modell: v("modell"), mac: v("mac"), ...(v("modell") === "ata" ? { port: v("port") } : {}) } } : {}) }) });
     } else {
       const b = art === "leitung" ? leitungWerte(f) : { neu: !f.dataset.key, name: f.elements.name ? f.elements.name.value : "" };
-      if (art === "anschluss") Object.assign(b, { standort: v("standort"), abgehend: v("abgehend") });
+      if (art === "anschluss") Object.assign(b, { standort: v("standort"), abgehend: v("abgehend"),
+        ...(f.elements.rufnummer ? { rufnummer: v("rufnummer") && e164(v("rufnummer")), leitung: v("leitung") } : {}) });
       if (art === "gruppe") Object.assign(b, { sekunden: v("sekunden"),
         mitglieder: [...f.querySelectorAll("input[name=m]:checked")].map(i => i.value) });
       if (art === "standort") Object.assign(b, { vorwahl: v("vorwahl"), notruf_leitung: v("notruf_leitung") || null,
@@ -757,7 +754,7 @@ async function api(path, opts = {}) {
         ...(f.elements.sekunden ? { sekunden: v("sekunden") } : {}) });
       if (art === "konferenz") Object.assign(b, { number: v("nummer"), pin: v("pin"), mpin: v("mpin"), max: v("max"),
         music: f.elements.music.checked ? "default" : "", announce: f.elements.announce.checked, aufzeichnen: f.elements.aufzeichnen.checked });
-      if (art === "rufnummer") Object.assign(b, { leitung: v("leitung"), ziel: v("ziel"), kurz: v("kurz") });
+      if (art === "rufnummer") Object.assign(b, { leitung: v("leitung"), ziel: v("ziel") });
       if (art === "fax") Object.assign(b, { mail: v("mail"), abgehend: v("abgehend") || null });
       r = await api(url(art, key), { method: "PUT", body: JSON.stringify(b) });
     }
@@ -785,8 +782,8 @@ async function api(path, opts = {}) {
   setInterval(() => {
     const bald = D && D.leitungen.some(l => l.zustand === "meldet sich an");
     if (++takt % 5 && !bald) return;
-    const muster = $("#rufnummer-card input[name=muster]");      // getipptes Muster oder offene Vorschau nicht überschreiben
-    const kurzOffen = KURZ_VORSCHAU || (muster && (muster === document.activeElement || muster.value.trim() !== (D.kurz_muster || "")));
+    const muster = $("#anschluss-card input[name=muster]");      // getipptes Muster nicht überschreiben
+    const kurzOffen = muster && (muster === document.activeElement || muster.value.trim() !== (D.kurz_muster || ""));
     if (!document.hidden && !offen && !hochladend && !kurzOffen && !(($("#cisco-card input[type=file]") || {}).value) && !($("#tab-anlage").hidden && $("#tab-einstellungen").hidden && $("#tab-cisco").hidden && $("#tab-fax").hidden)) load();
   }, 3000);
 })();
