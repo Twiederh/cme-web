@@ -1,5 +1,7 @@
 # Kurznummern für externe Rufnummern – Bauplan
 
+> **Abgelöst** (18.12.) durch `docs/superpowers/specs/2026-12-18-rufnummer-am-anschluss-design.md`: Die Kurznummern sind zurückgebaut, die interne Nummer ist die des Anschlusses.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Jede externe Rufnummer bekommt eine interne Kurznummer (3–4 Ziffern); ohne CME über den Wählplan, mit CME über `num-exp`.

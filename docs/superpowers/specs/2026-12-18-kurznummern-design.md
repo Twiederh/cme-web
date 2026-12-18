@@ -1,5 +1,7 @@
 # Kurznummern für externe Rufnummern (Schatten-Rufnummernplan) – Entwurf
 
+> **Abgelöst** (18.12.) durch `docs/superpowers/specs/2026-12-18-rufnummer-am-anschluss-design.md`: Die Kurznummern sind zurückgebaut, die interne Nummer ist die des Anschlusses.
+
 Stand 18.12.2026, mit Thomas abgestimmt.
 
 ## Wozu

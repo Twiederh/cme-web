@@ -5334,45 +5334,43 @@ def j7_adressen(lab):
             ruf("DELETE", f"/api/users/{adresse}")
 
 
-# ---------- Kurznummern (N) ----------
-@adresslauf(mit_amt=True)
-def n1_kurznummer(lab):
-    """NR1 (+4961871111) bekommt die Kurznummer 211 (Muster 2XX): 22 wählt 211, 21 klingelt, nichts beim Amt.
-    XXX ergäbe 111 (gesperrt). Über eine Adresse (kurz@anlage.test → 211) gibt es die Kurznummer nicht."""
+# ---------- Rufnummer am Anschluss (N) ----------
+NR22 = "+4961871122"
+
+
+@amtslauf
+def n1_rufnummer_am_anschluss(lab):
+    """21 hat NR1 als eigene Rufnummer. 22 bekommt +4961871122 auf Leitung 1: das Amt ruft sie an, nur 22 klingelt;
+    22 ruft hinaus mit ihr als Absender. Die Nummer der Gruppe 30 kann 22 nicht bekommen. Leer nimmt sie wieder weg."""
     a, c = lab.phone("LABa"), lab.phone("LABc")
+    anschl = lambda nr: next(x for x in ruf("GET", "/api/anlage")["anschluesse"] if x["nummer"] == nr)
+    check(anschl("21")["rufnummer"] == NR1 and anschl("21")["leitung"] == 1, f"21: {anschl('21')}")
     try:
-        ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "21", "kurz": "XXX"})
-        check(False, "XXX für +4961871111 (111) wurde angenommen")
+        ruf("PUT", "/api/anlage/anschluss/22", {"name": "Küche", "standort": 1, "rufnummer": NR2, "leitung": 2})
+        check(False, "Nummer der Gruppe 30 an 22 angenommen")
     except RuntimeError as e:
-        check("110 bis 119" in str(e), f"Ablehnung: {e}")
-    ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "21", "kurz": "2XX"})
-    ruf("PUT", "/api/users/kurz@anlage.test", {"numbers": ["211"]})
+        check("schon zu 30" in str(e), f"Ablehnung: {e}")
     try:
-        check(next(r for r in ruf("GET", "/api/anlage")["rufnummern"] if r["e164"] == NR1)["kurz"] == "211", "211 nicht gespeichert")
-        dc, da = connect(c, a, "211")
-        hoeren_sich(dc, da)
-        von = da.invite.header("from")
-        check("sip:22@" in von and "Küche" in von, f"Anrufer (wie über [anschluss]): {von}")
-        dc.hangup()
-        check(da.wait_state("ended"), "LABa spricht weiter")
-        # 222 = Kurznummer von NR2 (Gruppe 30 mit 21 und 22): 22 ruft sie an, nur 21 klingelt, nicht das anrufende Gerät
-        ruf("PUT", f"/api/anlage/rufnummer/{NR2}", {"leitung": 2, "ziel": "30", "kurz": "XXX"})
-        dc, da = connect(c, a, "222")
-        niemand_klingelt(c, sekunden=1)
-        dc.hangup()
-        check(da.wait_state("ended"), "LABa spricht weiter")
-        check(gesehen() == [] and amt_gespraeche() == 0, f"beim Amt angekommen: {gesehen()}")
-        warten(lambda: "kurz" in alias_tabelle(), "Kamailio kennt kurz@anlage.test nicht", 45)
-        gegen_ruft("kurz")
-        warten(lambda: gegen_wert("ende"), "die Gegenstelle bekommt keine Antwort", 10)
-        check("ANSWER" not in gegen_wert("ende"), f"Gegenstelle: {gegen_wert('ende')!r}")
-        niemand_klingelt(a, c, sekunden=2)
-        check(gesehen() == [] and amt_gespraeche() == 0, f"beim Amt angekommen: {gesehen()}")
-        return f"ok, Adresse: {gegen_wert('ende')}"
+        ruf("PUT", "/api/anlage/anschluss/22", {"name": "Küche", "standort": 1, "rufnummer": NR22, "leitung": 1})
+        check(anschl("22")["rufnummer"] == NR22 and anschl("22")["abgehend"] == NR22, f"22: {anschl('22')}")
+        amt_ruft(NR22)
+        rc = c.wait_incoming()
+        check(rc is not None, "22 klingelt nicht")
+        niemand_klingelt(a, sekunden=1)
+        rc.answer()
+        echo(rc)
+        rc.hangup()
+        warten(lambda: amt_gespraeche() == 0, "das Amt hat das Gespräch noch", 5)
+        d = waehlen(c, ECHO)
+        g = gesehen()[-1]
+        check(f"sip:{NR22}@" in g[2], f"Absender beim Amt: {g}")
+        d.hangup()
+        ruf("PUT", "/api/anlage/anschluss/22", {"name": "Küche", "standort": 1, "rufnummer": "", "leitung": 1})
+        check(anschl("22")["rufnummer"] == "" and anschl("22")["abgehend"] is None, f"22 danach: {anschl('22')}")
+        check(NR22 not in {x["e164"] for x in ruf("GET", "/api/anlage")["rufnummern"]}, "Rufnummer von 22 bleibt stehen")
+        return "ok"
     finally:
-        ruf("DELETE", "/api/users/kurz@anlage.test")
-        ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "21", "kurz": ""})
-        ruf("PUT", f"/api/anlage/rufnummer/{NR2}", {"leitung": 2, "ziel": "30", "kurz": ""})
+        ruf("PUT", "/api/anlage/anschluss/22", {"name": "Küche", "standort": 1, "abgehend": "", "rufnummer": "", "leitung": 1})
 
 
 # ---------- SIP-Trace (T) ----------
