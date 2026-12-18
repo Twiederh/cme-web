@@ -622,6 +622,40 @@ class AsteriskAnlage:
             return {"zugang": pw != "" or any(w[k] != alt[k] for k in ("host", "port", "transport", "benutzer", "anmelden"))}
         return {"id": c.execute(f"INSERT INTO leitung ({', '.join(w)}) VALUES ({', '.join(':' + k for k in w)})", w).lastrowid}
 
+    def _leitung_fuer(self, d: waehlplan.Daten, e164: str, b: dict) -> dict:
+        """Leitung einer Rufnummer (Rufnummer- und Anschluss-Formular)"""
+        l = self._vorhanden(d.leitungen, "id", self._id(b.get("leitung")), "Die Leitung")
+        if l["gerufen"] == "fest" and any(r["leitung"] == l["id"] and r["e164"] != e164 for r in d.rufnummern):
+            raise AnlageError(f"Die Leitung {l['name']} meldet die gerufene Nummer nicht, sie kann nur eine Rufnummer haben.")
+        return l
+
+    @staticmethod
+    def eigene_rufnummer(d: waehlplan.Daten, a: dict) -> dict | None:
+        """Rufnummer des Anschlusses: abgehend, wenn diese Rufnummer auf ihn zeigt (sonst ist abgehend nur die Nummer nach draußen)"""
+        return next((r for r in d.rufnummern if a["abgehend"] and r["e164"] == a["abgehend"] and r["ziel"] == a["nummer"]), None)
+
+    def _anschluss_rufnummer(self, c, d: waehlplan.Daten, key: str, b: dict, abgehend: str | None) -> str | None:
+        """Feld rufnummer des Anschluss-Formulars: Zeile in rufnummer mit Ziel = Anschluss, abgehend = diese Rufnummer.
+        Fehlt das Feld, bleibt alles; leer nimmt die eigene Rufnummer weg. Rückgabe: abgehend"""
+        alt = next((self.eigene_rufnummer(d, a) for a in d.anschluesse if a["nummer"] == key), None)
+        if "rufnummer" not in b:
+            return alt["e164"] if alt else abgehend
+        e164 = str(b.get("rufnummer") or "").strip()
+        if e164:
+            if not RE_E164.fullmatch(e164):
+                raise AnlageError("Rufnummer: mit Landesvorwahl, zum Beispiel +4961871111.")
+            r = next((r for r in d.rufnummern if r["e164"] == e164), None)
+            if r and r["ziel"] != key:
+                raise AnlageError(f"Die Rufnummer {e164} gehört schon zu {r['ziel']}.")
+            l = self._leitung_fuer(d, e164, b)
+        if alt and alt["e164"] != e164:
+            c.execute("DELETE FROM rufnummer WHERE e164 = ? AND ziel = ?", (alt["e164"], key))
+        if not e164:
+            return None if alt and abgehend == alt["e164"] else abgehend
+        c.execute("INSERT INTO rufnummer (e164, leitung, ziel) VALUES (?, ?, ?) ON CONFLICT (e164) DO UPDATE "
+                  "SET leitung = excluded.leitung, ziel = excluded.ziel", (e164, l["id"], key))
+        return e164
+
     def _rufnummer(self, c, d: waehlplan.Daten, key: str, b: dict, neu: bool) -> None:
         if not RE_E164.fullmatch(key):
             raise AnlageError("Rufnummer: mit Landesvorwahl, zum Beispiel +4961871111.")
@@ -629,7 +663,7 @@ class AsteriskAnlage:
             self._vorhanden(d.rufnummern, "e164", key, "Die Rufnummer")
         elif any(r["e164"] == key for r in d.rufnummern):
             raise AnlageError(f"Die Rufnummer {key} gibt es schon.")
-        l = self._vorhanden(d.leitungen, "id", self._id(b.get("leitung")), "Die Leitung")
+        l = self._leitung_fuer(d, key, b)
         ziel = str(b.get("ziel") or "")
         ki, person = waehlplan.ki_ziel(ziel)
         if ki:                      # KI-Empfang, ki:<anschluss> mit Vorauswahl der Person (kein Platz im Nummernraum)
@@ -639,8 +673,6 @@ class AsteriskAnlage:
             self._vorhanden(d.anschluesse + d.gruppen + list(d.faxe)
                             + [{"nummer": m["number"]} for m in d.menues + list(d.konferenzen) + list(d.jitsi)],
                             "nummer", ziel, "Das Ziel")
-        if l["gerufen"] == "fest" and any(r["leitung"] == l["id"] and r["e164"] != key for r in d.rufnummern):
-            raise AnlageError(f"Die Leitung {l['name']} meldet die gerufene Nummer nicht, sie kann nur eine Rufnummer haben.")
         try:
             if "kurz" in b:      # ohne das Feld (ältere Aufrufer, Assistent) bleibt die Kurznummer
                 kurz = kurznummer.eingabe(str(b.get("kurz") or ""), key)
@@ -901,10 +933,11 @@ class AsteriskAnlage:
                 else:
                     self._vorhanden(d.anschluesse, "nummer", key, "Den Anschluss")
                 abgehend = str(b.get("abgehend") or "").strip() or None
-                if abgehend and not any(r["e164"] == abgehend for r in d.rufnummern):
+                if abgehend and not str(b.get("rufnummer") or "").strip() and not any(r["e164"] == abgehend for r in d.rufnummern):
                     raise AnlageError(f"Die Rufnummer {abgehend} gibt es nicht.")
                 name = _name(b)
                 standort = self._vorhanden(d.standorte, "id", self._id(b.get("standort")), "Den Standort")["id"]
+                abgehend = self._anschluss_rufnummer(c, d, key, b, abgehend)
                 c.execute("INSERT INTO anschluss (nummer, name, standort, abgehend) VALUES (?, ?, ?, ?) "
                           "ON CONFLICT (nummer) DO UPDATE SET name = excluded.name, standort = excluded.standort, "
                           "abgehend = excluded.abgehend", (key, name, standort, abgehend))
@@ -967,7 +1000,8 @@ class AsteriskAnlage:
             else:
                 liste, was = (d.anschluesse, "Den Anschluss") if art == "anschluss" else (d.gruppen, "Die Gruppe")
                 self._vorhanden(liste, "nummer", key, was)
-                stoert = [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == key] + self.menue_nutzer(d, key)
+                eigene = next((self.eigene_rufnummer(d, a) for a in d.anschluesse if a["nummer"] == key), None) if art == "anschluss" else None
+                stoert = [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == key and r is not eigene] + self.menue_nutzer(d, key)
                 if art == "anschluss":
                     ki = self.db.get("ki-empfang", {})
                     stoert = ([f"Gerät {g['name']}" for g in self.geraete(key)]
@@ -993,6 +1027,8 @@ class AsteriskAnlage:
             c.execute("BEGIN IMMEDIATE")
             try:
                 c.execute(sql, (wert,))
+                if eigene:
+                    c.execute("DELETE FROM rufnummer WHERE e164 = ? AND ziel = ?", (eigene["e164"], key))
                 c.execute("DELETE FROM postfach WHERE nummer = ?", (key,))
                 c.execute("COMMIT")
             except BaseException:
@@ -1270,11 +1306,15 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                        einstellungen=an.einstellungen(), module={k: k not in weg for k in modul.MODULE}, aufzeichnung={"immer": waehlplan.aufnahme_modus(d) == "always"}, meldung=" ".join([an.meldung, *db.problems()]).strip(),
                        postfaecher=an.postfaecher(d), konferenzen=an.konferenzen_aussen(d), menues=[menue_aussen(m, unbekannt.get(m["id"], [])) for m in d.menues],
                        sprache={**an.sprache.info(), "erkennung": erkennung}, mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),
-                       anschluesse=[{**a, "geraete": an.geraete(a["nummer"])} for a in d.anschluesse], faxe=d.faxe,
+                       anschluesse=[{**a, "geraete": an.geraete(a["nummer"]), **eigene(d, a)} for a in d.anschluesse], faxe=d.faxe,
                        jitsi=[{k: j[k] for k in ("number", "room", "name")} for j in d.jitsi],
                        ki_personen=[{"name": p.get("name"), "anschluss": p.get("anschluss")}       # Zielauswahl „KI-Empfang (<Person>)“
                                     for p in an.db.get("ki-empfang", {}).get("personen") or [] if isinstance(p, dict)],
                        kurz_muster=kurznummer.standard(an.db))
+
+    def eigene(d: waehlplan.Daten, a: dict) -> dict:
+        r = an.eigene_rufnummer(d, a)
+        return {"rufnummer": r["e164"] if r else "", "leitung": r["leitung"] if r else None}
 
     def menue_aussen(m: dict, unbekannt: list[str]) -> dict:
         """Menü für die Oberfläche: ohne die internen Felder, mit den Wörtern, die die Erkennung nicht kennt"""

@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 DATEI = "cme-web.db"
-VERSION = 11                # höchster Stand, den diese Fassung kennt
+VERSION = 12                # höchster Stand, den diese Fassung kennt
 VERSION_CME = 1             # reicht für den Betrieb mit der CME, siehe Db.anlage
 NAMEN = ("cme-acme", "cme-apps", "cme-conf", "cme-jitsi", "cme-phoneapp", "cme-phoneapp-creds",
          "cme-phoneapp-mobile", "cme-queues", "cme-recording", "cme-sharedline", "cme-sharedline-apps",
@@ -124,6 +124,11 @@ SCHEMA = [
      "ALTER TABLE leitung ADD COLUMN t38 INTEGER NOT NULL DEFAULT 0"],
     # Stand 11. Kurznummern (kurznummer.py): interne Zweitnummer einer Rufnummer, NULL = keine
     ["ALTER TABLE rufnummer ADD COLUMN kurz TEXT"],
+    # Stand 12. Rufnummer am Anschluss statt Kurznummer: kurz bleibt ungenutzt (Zurück auf 11 geht), ein Anschluss, auf den
+    # genau eine Rufnummer zeigt, bekommt sie als eigene (abgehend)
+    ["UPDATE rufnummer SET kurz = NULL",
+     "UPDATE anschluss SET abgehend = (SELECT e164 FROM rufnummer r WHERE r.ziel = anschluss.nummer) "
+     "WHERE abgehend IS NULL AND (SELECT count(*) FROM rufnummer r WHERE r.ziel = anschluss.nummer) = 1"],
 ]
 
 
