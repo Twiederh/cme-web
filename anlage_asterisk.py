@@ -584,10 +584,10 @@ class AsteriskAnlage:
             return {"zugang": pw != "" or any(w[k] != alt[k] for k in ("host", "port", "transport", "benutzer", "anmelden"))}
         return {"id": c.execute(f"INSERT INTO leitung ({', '.join(w)}) VALUES ({', '.join(':' + k for k in w)})", w).lastrowid}
 
-    def _leitung_fuer(self, d: waehlplan.Daten, e164: str, b: dict) -> dict:
-        """Leitung einer Rufnummer (Rufnummer- und Anschluss-Formular)"""
+    def _leitung_fuer(self, d: waehlplan.Daten, e164: str, b: dict, ausser: str | None = None) -> dict:
+        """Leitung einer Rufnummer (Rufnummer- und Anschluss-Formular); ausser: Rufnummer, die dabei wegfällt"""
         l = self._vorhanden(d.leitungen, "id", self._id(b.get("leitung")), "Die Leitung")
-        if l["gerufen"] == "fest" and any(r["leitung"] == l["id"] and r["e164"] != e164 for r in d.rufnummern):
+        if l["gerufen"] == "fest" and any(r["leitung"] == l["id"] and r["e164"] not in (e164, ausser) for r in d.rufnummern):
             raise AnlageError(f"Die Leitung {l['name']} meldet die gerufene Nummer nicht, sie kann nur eine Rufnummer haben.")
         return l
 
@@ -595,6 +595,12 @@ class AsteriskAnlage:
     def eigene_rufnummer(d: waehlplan.Daten, a: dict) -> dict | None:
         """Rufnummer des Anschlusses: abgehend, wenn diese Rufnummer auf ihn zeigt (sonst ist abgehend nur die Nummer nach draußen)"""
         return next((r for r in d.rufnummern if a["abgehend"] and r["e164"] == a["abgehend"] and r["ziel"] == a["nummer"]), None)
+
+    @staticmethod
+    def _abgehend_nutzer(d: waehlplan.Daten, e164: str, ohne: str) -> list[str]:
+        """Wer e164 als Nummer nach draußen hat, außer dem Anschluss ohne (die Zeile darf dann nicht wegfallen)"""
+        return ([f"Anschluss {a['nummer']}" for a in d.anschluesse if a["abgehend"] == e164 and a["nummer"] != ohne]
+                + [f"Fax {f['nummer']}" for f in d.faxe if f["abgehend"] == e164])
 
     def _anschluss_rufnummer(self, c, d: waehlplan.Daten, key: str, b: dict, abgehend: str | None) -> str | None:
         """Feld rufnummer des Anschluss-Formulars: Zeile in rufnummer mit Ziel = Anschluss, abgehend = diese Rufnummer.
@@ -609,8 +615,10 @@ class AsteriskAnlage:
             r = next((r for r in d.rufnummern if r["e164"] == e164), None)
             if r and r["ziel"] != key:
                 raise AnlageError(f"Die Rufnummer {e164} gehört schon zu {r['ziel']}.")
-            l = self._leitung_fuer(d, e164, b)
+            l = self._leitung_fuer(d, e164, b, alt and alt["e164"])
         if alt and alt["e164"] != e164:
+            if stoert := self._abgehend_nutzer(d, alt["e164"], key):
+                raise AnlageError("Wird noch benutzt: " + ", ".join(stoert) + f" (Nummer nach draußen {alt['e164']}).")
             c.execute("DELETE FROM rufnummer WHERE e164 = ? AND ziel = ?", (alt["e164"], key))
         if not e164:
             return None if alt and abgehend == alt["e164"] else abgehend
@@ -890,10 +898,17 @@ class AsteriskAnlage:
                     raise AnlageError(f"Die Rufnummer {abgehend} gibt es nicht.")
                 name = _name(b)
                 standort = self._vorhanden(d.standorte, "id", self._id(b.get("standort")), "Den Standort")["id"]
-                abgehend = self._anschluss_rufnummer(c, d, key, b, abgehend)
-                c.execute("INSERT INTO anschluss (nummer, name, standort, abgehend) VALUES (?, ?, ?, ?) "
-                          "ON CONFLICT (nummer) DO UPDATE SET name = excluded.name, standort = excluded.standort, "
-                          "abgehend = excluded.abgehend", (key, name, standort, abgehend))
+                c.execute("BEGIN IMMEDIATE")              # Rufnummer und Anschluss zusammen, sonst zeigt abgehend ins Leere
+                try:
+                    abgehend = self._anschluss_rufnummer(c, d, key, b, abgehend)
+                    c.execute("INSERT INTO anschluss (nummer, name, standort, abgehend) VALUES (?, ?, ?, ?) "
+                              "ON CONFLICT (nummer) DO UPDATE SET name = excluded.name, standort = excluded.standort, "
+                              "abgehend = excluded.abgehend", (key, name, standort, abgehend))
+                    c.execute("COMMIT")
+                except BaseException:
+                    if c.in_transaction:
+                        c.execute("ROLLBACK")
+                    raise
             else:
                 if neu:
                     self._frei(d, key)
@@ -954,7 +969,8 @@ class AsteriskAnlage:
                 liste, was = (d.anschluesse, "Den Anschluss") if art == "anschluss" else (d.gruppen, "Die Gruppe")
                 self._vorhanden(liste, "nummer", key, was)
                 eigene = next((self.eigene_rufnummer(d, a) for a in d.anschluesse if a["nummer"] == key), None) if art == "anschluss" else None
-                stoert = [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == key and r is not eigene] + self.menue_nutzer(d, key)
+                stoert = ([f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == key and r is not eigene] + self.menue_nutzer(d, key)
+                          + (self._abgehend_nutzer(d, eigene["e164"], key) if eigene else []))
                 if art == "anschluss":
                     ki = self.db.get("ki-empfang", {})
                     stoert = ([f"Gerät {g['name']}" for g in self.geraete(key)]

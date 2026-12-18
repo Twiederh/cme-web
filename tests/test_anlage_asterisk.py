@@ -362,6 +362,38 @@ ok("anschluss", "286", name="Wiederhold", standort=1, abgehend="+4961872222")
 check(anschl("286")["rufnummer"] == "" and anschl("286")["abgehend"] == "+4961872222", "Hauptnummer als Nummer nach draußen ist keine eigene")
 ok("anschluss", "286", name="Wiederhold", standort=1, rufnummer="+4961874191286", leitung=1, abgehend="+4961872222")
 check(anschl("286")["abgehend"] == "+4961874191286", "mit eigener Rufnummer ist abgehend fest diese")
+# Nutzt ein anderer Anschluss oder ein Fax die eigene Rufnummer als Nummer nach draußen, darf sie nicht still verschwinden
+ok("anschluss", "22", name="Keller", standort=1, abgehend="+4961874191286")
+for w in ({"rufnummer": "", "abgehend": ""}, {"rufnummer": "+4961874191289", "leitung": 1}):
+    nein("anschluss", "286", "Wird noch benutzt: Anschluss 22", name="Wiederhold", standort=1, **w)
+    check(anschl("286")["rufnummer"] == "+4961874191286" and ruf("+4961874191286"), f"abgelehnt: eigene Rufnummer bleibt ({w})")
+r = c.delete("/api/anlage/anschluss/286")
+check(r.status_code == 400 and "Anschluss 22" in r.get_json()["error"] and ruf("+4961874191286"), f"Löschen abgelehnt: {r.get_json()}")
+ok("anschluss", "22", name="Keller", standort=1, abgehend="")
+# „fest“: Wechsel der eigenen Rufnummer auf derselben Leitung (die alte fällt weg, also bleibt es eine)
+ok("leitung", "3", gerufen="fest")
+ok("anschluss", "286", name="Wiederhold", standort=1, rufnummer="+4961874191290", leitung=3)
+ok("anschluss", "286", name="Wiederhold", standort=1, rufnummer="+4961874191291", leitung=3)
+check(ruf("+4961874191290") is None and anschl("286")["rufnummer"] == "+4961874191291", "fest: Wechsel auf derselben Leitung")
+ok("anschluss", "286", name="Wiederhold", standort=1, rufnummer="+4961874191286", leitung=1)
+ok("leitung", "3", gerufen="ruri")
+# Scheitert das Schreiben des Anschlusses, bleibt auch die Rufnummer (eine Transaktion)
+import sqlite3 as _sq
+_alt = an.db.anlage
+class _Kaputt:
+    def __init__(s, c): s.c = c
+    def execute(s, sql, *a):
+        if sql.startswith("INSERT INTO anschluss"):
+            raise _sq.OperationalError("database is locked")
+        return s.c.execute(sql, *a)
+    def __getattr__(s, n): return getattr(s.c, n)
+an.db.anlage = lambda: _Kaputt(_alt())
+try:
+    s_, j_ = put("anschluss", "286", name="Wiederhold", standort=1, rufnummer="+4961874191292", leitung=1)
+finally:
+    an.db.anlage = _alt
+check(s_ != 200 and ruf("+4961874191286") and ruf("+4961874191292") is None and anschl("286")["abgehend"] == "+4961874191286",
+      f"Fehler beim Schreiben: nichts geändert ({s_} {j_})")
 check(c.delete("/api/anlage/anschluss/286").get_json()["ok"] and ruf("+4961874191286") is None, "Löschen nimmt die eigene Rufnummer mit")
 nein("leitung", "1", "höchstens eine Rufnummer", gerufen="fest")
 ok("rufnummer", "+4961871111", leitung=1, ziel="30")
