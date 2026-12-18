@@ -201,6 +201,8 @@ case "$ANLAGE" in
   asterisk) CME_PORT="${CME_PORT:-5080}" ;;
   *) echo "kamailio: ANLAGE=$ANLAGE unbekannt (cme oder asterisk)" >&2; exit 1 ;;
 esac
+# SIP-Trace (nur ohne CME): HEP an cme-web, feste IP .11 im Netz von Asterisk (CME_IP = .10)
+if [ "$ANLAGE" = asterisk ]; then TRACE_ZIEL="${TRACE_ZIEL:-${CME_IP%.*}.11:9060}"; else TRACE_ZIEL="127.0.0.1:9"; fi
 SIP_DOMAIN="${SIP_DOMAIN:-cme.local}"
 # Port der Apps (wie bisher Flexisip) und Port zur CME (Contact des Pools MOB<Nummer>, cme-web: B2BUA_PORT)
 APP_PORT="${SIP_PORT:-5062}"
@@ -364,7 +366,7 @@ sed -e "s|\${HOST_IP}|${HOST_IP}|g" -e "s|\${HOST_IP_RE}|${HOST_IP_RE}|g" -e "s|
     -e "s|\${EXT_ADV_TCP}|${EXT_ADV_TCP}|g" -e "s|\${EXT_ADV_TLS}|${EXT_ADV_TLS}|g" -e "s|\${CME_EXT_PORT}|${CME_EXT_PORT}|g" \
     -e "s|\${EXT_UDP_PORT}|${EXT_UDP_PORT}|g" -e "s|\${EXT_ADV_UDP}|${EXT_ADV_UDP}|g" -e "s|\${CONF_PORT}|${CONF_PORT}|g" -e "s|\${ASTERISK_SIP}|${ASTERISK_SIP}|g" \
     -e "s|\${WG_IP}|${WG_IP}|g" -e "s|\${WG_NETZ_RE}|${WG_NETZ_RE}|g" -e "s|\${LEITUNG_PORT}|${LEITUNG_PORT}|g" \
-    "$VORLAGE" > /run/kamailio/kamailio.cfg
+    -e "s|\${TRACE_ZIEL}|${TRACE_ZIEL}|g" "$VORLAGE" > /run/kamailio/kamailio.cfg
 # Zugang von außen einschalten (Präprozessor: #!ifdef WITH_EXT)
 [ "$EXT" = 1 ] && sed -i '1a #!define WITH_EXT' /run/kamailio/kamailio.cfg
 [ "$ANLAGE" = asterisk ] && sed -i '1a #!define WITH_ASTERISK' /run/kamailio/kamailio.cfg

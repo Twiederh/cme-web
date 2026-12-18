@@ -107,6 +107,9 @@ loadmodule "xhttp.so"
 loadmodule "uac.so"
 #!ifdef WITH_ASTERISK
 loadmodule "cfgutils.so"
+# SIP-Trace (Tab SIP-Trace in cme-web): spiegelt bei eingeschaltetem Trace jede gesendete und empfangene Nachricht
+# per HEPv3 an cme-web (UDP, ${TRACE_ZIEL}); cme-web schaltet per RPC siptrace.status on|off, beim Start aus.
+loadmodule "siptrace.so"
 #!endif
 #!ifdef WITH_EXT
 loadmodule "tls.so"
@@ -115,6 +118,14 @@ loadmodule "sdpops.so"
 #!endif
 
 modparam("jsonrpcs", "transport", 1)
+#!ifdef WITH_ASTERISK
+modparam("siptrace", "trace_mode", 1)
+modparam("siptrace", "trace_on", 0)
+modparam("siptrace", "trace_to_database", 0)
+modparam("siptrace", "hep_mode_on", 1)
+modparam("siptrace", "hep_version", 3)
+modparam("siptrace", "duplicate_uri", "sip:${TRACE_ZIEL}")
+#!endif
 modparam("ctl", "binrpc", "unix:/run/kamailio/kamailio_ctl")
 
 modparam("tm", "fr_timer", 5000)
