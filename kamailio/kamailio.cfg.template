@@ -503,6 +503,13 @@ route[MEDIA_OFFER] {
 #!endif
 			rtpengine_manage("RTP/AVP rtcp-mux-demux replace-origin replace-session-connection ICE=remove");
 		} else {
+#!ifdef WITH_RAND
+			# App hinter dem Rand-Proxy (z. B. Halten der Gegenstelle): in den Tunnel immer RTP/AVP, SRTP macht der Rand
+			if ($sht(standort=>rand) != $null && $nh(d) == $sht(standort=>rand)) {
+				rtpengine_manage("RTP/AVP replace-origin replace-session-connection ICE=remove");
+				return;
+			}
+#!endif
 			rtpengine_manage("${APP_MEDIA} replace-origin replace-session-connection ICE=remove");
 		}
 		return;
@@ -1684,11 +1691,14 @@ route[MEHRFACH] {
 	$var(mk) = "ln=" + $var(mln);
 	if ($sht(standort=>$var(mk)) == $null || $sht(standort=>$var(mk)) != $sht(standort=>rid)) return;
 	$var(mw) = $var(mweg) + ":" + $var(mln);
+	# Prüfen und Setzen unter der Sperre: beide Kopien kommen fast gleichzeitig in verschiedenen Prozessen an
+	sht_lock("mehr=>$ci");
 	if ($sht(mehr=>$ci) == $null) {
 		$sht(mehr=>$ci) = $var(mw);
-		return;
 	}
-	if ($sht(mehr=>$ci) == $var(mw)) return;
+	$var(mv) = $sht(mehr=>$ci);
+	sht_unlock("mehr=>$ci");
+	if ($var(mv) == $var(mw)) return;
 	xlog("L_INFO", "Anruf über Leitung $var(mln) kam schon über den anderen Weg (Mehrfachanmeldung): 482\n");
 	sl_send_reply("482", "Merged");
 	exit;

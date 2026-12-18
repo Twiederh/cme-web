@@ -126,9 +126,12 @@ modparam("htable", "htable", "dom=>size=4;dbtable=dom_r;")
 # Angenommene Anmeldungen der Apps (für den Notbetrieb, Aufgabe 5): <Gerät> -> "<Contact>|<Nummer>|<ip:port>",
 # Gültigkeit wie von der Zentrale gewährt; entrypoint.sh legt sie alle 20 s und beim Beenden ab
 modparam("htable", "htable", "lokal=>size=8;autoexpire=604800;dbtable=lokal_r;dbmode=1;")
-# Je Call-ID: art = app | leitung | adresse | ziel (Gegenstelle einer Wahl der Zentrale), q:<ci> = Quelle draußen
+# Je Call-ID: art = app | leitung | adresse | ziel (Gegenstelle einer Wahl der Zentrale), q:<ci> = Quelle draußen.
+# Wählt eine App über den Rand eine Adresse, kommt derselbe Anruf (gleiche Call-ID) von der Zentrale zurück: Der Teil
+# nach draußen hat dann eigene Schlüssel z:<ci> (in art, artq, srtp, ruf; route[BEIN])
 modparam("htable", "htable", "art=>size=8;autoexpire=86400;")
-# Quelle eines Dialogs von draußen ohne Digest (Adresse: IP der Gegenstelle, Leitung: L<ID>, jede Adresse des Anbieters)
+# Quelle eines Dialogs von draußen ohne Digest (Adresse: IP der Gegenstelle, Leitung: L<ID>, jede Adresse des Anbieters);
+# a:<ci> = Adresse einer App beim ersten INVITE (180 s), bindet ihren Teil, wenn der Anruf zurückkommt (ZU_ADRESSE)
 modparam("htable", "htable", "artq=>size=8;autoexpire=86400;")
 # SRTP zur App (1) je Call-ID, für re-INVITEs der Zentrale
 modparam("htable", "htable", "srtp=>size=8;autoexpire=86400;")
@@ -266,36 +269,53 @@ route[MEDIEN] {
 		if (is_method("INVITE")) setflag(1);
 		return;
 	}
-	if (is_method("INVITE") && !has_totag()) $sht(ruf=>m:$ci) = 1;
+	route(BEIN);
+	if (is_method("INVITE") && !has_totag()) $sht(ruf=>m:$var(k)) = 1;
 	route(FIX_PT);
 	if ($var(vonz) == 1) {
 		$var(proto) = "RTP/AVP";
-		if ($sht(srtp=>$ci) == 1) $var(proto) = "RTP/SAVP";
-		rtpengine_manage("$var(proto) replace-origin replace-session-connection ICE=remove direction=tunnel direction=ext");
+		if ($sht(srtp=>$var(k)) == 1) $var(proto) = "RTP/SAVP";
+		rtpengine_manage("$var(proto) replace-origin replace-session-connection ICE=remove direction=tunnel direction=ext$var(rz)");
 	} else {
-		rtpengine_manage("RTP/AVP replace-origin replace-session-connection ICE=remove direction=ext direction=tunnel");
+		rtpengine_manage("RTP/AVP replace-origin replace-session-connection ICE=remove direction=ext direction=tunnel$var(rz)");
+	}
+}
+
+# Welcher Teil eines Anrufs? Normal ein Teil je Call-ID ($var(k) = Call-ID). Wählt eine App über den Rand eine Adresse,
+# schickt die Zentrale den Anruf mit derselben Call-ID zurück (ZU_ADRESSE): Der Teil nach draußen (Flag 4; Record-Route
+# mit cme-z=1, daran erkennen ihn die Folgeanfragen) hat eigene Schlüssel z:<ci> und bei rtpengine die Call-ID z-<ci>.
+# Sonst überschriebe er Art, Quelle und Medien des Teils der App. Flag 4 gilt in Antworten und failure_route mit.
+route[BEIN] {
+	$var(k) = $ci;
+	$var(rz) = "";
+	if (isflagset(4)) {
+		$var(k) = "z:" + $ci;
+		$var(rz) = " call-id=z-" + $ci;
 	}
 }
 
 route[WITHINDLG] {
 	if (!has_totag()) return;
 	if ($var(vonz) != 1) {
+		# Teil nach draußen eines zurückgekehrten Anrufs (route BEIN): an der eigenen Record-Route erkannt
+		if ($(route_uri{uri.param,cme-z}) == "1") setflag(4);
+		route(BEIN);
 		# Von draußen nur Folgeanfragen eines Dialogs, den der Rand selbst weitergeleitet hat (art je Call-ID), und nur
 		# mit der eigenen Record-Route der Außenseite als erster Route. Sonst schickte loose_route() jede Anfrage mit
 		# erfundenem To-Tag und Route ohne Digest durch den Tunnel. Dialoge ohne Digest (Adresse, Leitung) nur von
 		# ihrer Quelle (artq).
-		if ($sht(art=>$ci) == $null) {
+		if ($sht(art=>$var(k)) == $null) {
 			$var(dgrund) = "Dialog unbekannt";
 			route(DIALOG_FREMD);
 		}
-		if ($sht(artq=>$ci) != $null) {
-			if ($(sht(artq=>$ci){s.substr,0,1}) == "L") {
-				$var(lid) = $(sht(artq=>$ci){s.substr,1,0});
+		if ($sht(artq=>$var(k)) != $null) {
+			if ($(sht(artq=>$var(k)){s.substr,0,1}) == "L") {
+				$var(lid) = $(sht(artq=>$var(k)){s.substr,1,0});
 				if ($sht(ln=>q:$si:$var(lid)) == $null) {
 					$var(dgrund) = "fremde Quelle";
 					route(DIALOG_FREMD);
 				}
-			} else if ($sht(artq=>$ci) != $si) {
+			} else if ($sht(artq=>$var(k)) != $si) {
 				$var(dgrund) = "fremde Quelle";
 				route(DIALOG_FREMD);
 			}
@@ -352,10 +372,11 @@ route[WITHINDLG] {
 			sl_send_reply("403", "Ziel nicht erlaubt");
 			exit;
 		}
+		if (check_route_param("cme-z=1")) setflag(4);
 	} else {
 		# Anrufer draußen (Adresse, Leitung) dürfen nicht verbinden: Asterisk verbände sonst mit Rechten der Anlage
-		if (is_method("REFER") && $sht(art=>$ci) != "app") {
-			xlog("L_WARN", "REFER von $si ($sht(art=>$ci)) abgelehnt\n");
+		if (is_method("REFER") && $sht(art=>$var(k)) != "app") {
+			xlog("L_WARN", "REFER von $si ($sht(art=>$var(k))) abgelehnt\n");
 			sl_send_reply("403", "Verbinden nicht erlaubt");
 			exit;
 		}
@@ -366,15 +387,16 @@ route[WITHINDLG] {
 		if (nat_uac_test("18")) {
 			set_contact_alias();
 		}
-		append_hf("X-CME-Rand: $sht(art=>$ci)\r\n");
+		append_hf("X-CME-Rand: $sht(art=>$var(k))\r\n");
 		append_hf("X-CME-Quelle: $si:$sp\r\n");
 		route(ZUR_ZENTRALE);
 	}
+	route(BEIN);
 	if (is_method("BYE")) {
-		rtpengine_delete();
+		rtpengine_delete("$var(rz)");
 		route(RUF_WEG);
 	} else if (is_method("ACK") && has_body("application/sdp")) {
-		rtpengine_manage("replace-origin replace-session-connection ICE=remove");
+		rtpengine_manage("replace-origin replace-session-connection ICE=remove$var(rz)");
 	} else {
 		route(MEDIEN);
 	}
@@ -538,6 +560,8 @@ route[VON_APP] {
 		$sht(art=>$ci) = "app";
 	}
 	if (is_method("INVITE")) {
+		$sht(artq=>a:$ci) = $si;
+		$shtex(artq=>a:$ci) = 180;
 		if (search_body("m=audio [0-9]+ RTP/SAVP")) {
 			$sht(srtp=>$ci) = 1;
 		}
@@ -573,7 +597,16 @@ route[VON_LEITUNG] {
 	}
 	remove_hf("Route");
 	remove_hf("P-Preferred-Identity");
-	$ru = "sip:" + $var(lk) + "@${ZENTRALE}";
+	# Benutzer der R-URI wie auf dem direkten Weg (gerufen=ruri: Asterisk nimmt ihn als Extension). Dort meldet Asterisk
+	# sich mit dem Kontonamen an (contact_user) und der Anbieter ruft sip:<Konto>@…, hier ruft er das Kürzel des Rands:
+	# dafür der Kontoname. Hat der Anbieter die R-URI selbst gebildet (Kürzel nur im To), bleibt sein Benutzer.
+	if ($rU != $null && $rU != "" && $(rU{s.tolower}) != $var(lk)) {
+		$ru = "sip:" + $rU + "@${ZENTRALE}";
+	} else if ($sht(lauth=>u:$var(id)) != $null && $sht(lauth=>u:$var(id)) != "") {
+		$ru = "sip:" + $sht(lauth=>u:$var(id)) + "@${ZENTRALE}";
+	} else {
+		$ru = "sip:" + $var(lk) + "@${ZENTRALE}";
+	}
 	append_hf("X-CME-Rand: leitung\r\nX-CME-Amt-Leitung: $var(id)\r\nX-CME-Quelle: $si:$sp\r\n");
 	if (nat_uac_test("18")) {
 		set_contact_alias();
@@ -822,11 +855,24 @@ route[ZU_ADRESSE] {
 		sl_send_reply("403", "Ziel nicht erlaubt");
 		exit;
 	}
+	# Anruf einer App über den Rand (VON_APP, gleiche Call-ID): eigener Teil nach draußen (route BEIN). Der Teil der App
+	# gilt ab jetzt nur von ihrer Adresse, sonst gäbe sich die Gegenstelle ohne cme-z=1 als App aus.
+	if ($sht(art=>$ci) == "app") {
+		setflag(4);
+		if ($sht(artq=>a:$ci) != $null) {
+			$sht(artq=>$ci) = $sht(artq=>a:$ci);
+		}
+	}
+	route(BEIN);
 	# bis zur 2xx kurz; die Gegenstelle, die annimmt, wird die Quelle des Dialogs (onreply ANTWORT)
-	$sht(art=>$ci) = "ziel";
-	$shtex(art=>$ci) = 180;
-	$sht(artq=>$ci) = $null;
-	record_route();
+	$sht(art=>$var(k)) = "ziel";
+	$shtex(art=>$var(k)) = 180;
+	$sht(artq=>$var(k)) = $null;
+	if (isflagset(4)) {
+		record_route(";cme-z=1");
+	} else {
+		record_route();
+	}
 	route(MEDIEN);
 	route(RUF_OFFEN);
 	xlog("L_INFO", "Wahl der Zentrale an $ru\n");
@@ -842,21 +888,22 @@ route[ZU_ADRESSE] {
 # X-CME-* nur vom Rand; Antworten von draußen tragen die Quelle (die Zentrale ordnet damit das annehmende Gerät zu)
 onreply_route[ANTWORT] {
 	route(X_CME_WEG);
+	route(BEIN);
 	# 2xx auf INVITE/UPDATE/SUBSCRIBE/NOTIFY bestätigt den Dialog: art (und artq) volle Dauer (autoexpire 24 h). Nie
 	# durch OPTIONS/INFO/MESSAGE, nie durch eine Anfrage allein.
-	if ($rs =~ "^2" && $rm == "INVITE" && $sht(art=>$ci) == "ziel" && $sht(artq=>$ci) == $null && $Ri != "${WG_IP}") {
-		$sht(artq=>$ci) = $si;
+	if ($rs =~ "^2" && $rm == "INVITE" && $sht(art=>$var(k)) == "ziel" && $sht(artq=>$var(k)) == $null && $Ri != "${WG_IP}") {
+		$sht(artq=>$var(k)) = $si;
 	}
-	if ($rs =~ "^2" && $rm =~ "^(INVITE|UPDATE|SUBSCRIBE|NOTIFY)$" && $sht(art=>$ci) != $null) {
-		$sht(art=>$ci) = $sht(art=>$ci);
-		if ($sht(artq=>$ci) != $null) {
-			$sht(artq=>$ci) = $sht(artq=>$ci);
+	if ($rs =~ "^2" && $rm =~ "^(INVITE|UPDATE|SUBSCRIBE|NOTIFY)$" && $sht(art=>$var(k)) != $null) {
+		$sht(art=>$var(k)) = $sht(art=>$var(k));
+		if ($sht(artq=>$var(k)) != $null) {
+			$sht(artq=>$var(k)) = $sht(artq=>$var(k));
 		}
 	}
 	# Dialog beendet (2xx auf BYE, beide Richtungen): art nur noch für Wiederholungen des BYE. Ein BYE mit falschen
 	# Tags (481) verkürzt nichts.
-	if ($rs =~ "^2" && $rm == "BYE" && $sht(art=>$ci) != $null) {
-		$shtex(art=>$ci) = 32;
+	if ($rs =~ "^2" && $rm == "BYE" && $sht(art=>$var(k)) != $null) {
+		$shtex(art=>$var(k)) = 32;
 	}
 	if ($Ri != "${WG_IP}") {
 		append_hf("X-CME-Quelle: $si:$sp\r\n");
@@ -865,27 +912,27 @@ onreply_route[ANTWORT] {
 		}
 	}
 	if (is_method("INVITE") && $rs =~ "^2") {
-		$sht(ruf=>a:$ci) = 1;
+		$sht(ruf=>a:$var(k)) = 1;
 		if (isbflagset(1)) {
-			$sht(srtp=>$ci) = 1;
+			$sht(srtp=>$var(k)) = 1;
 		}
 	}
 	if (has_body("application/sdp")) {
-		if (is_method("INVITE")) $sht(ruf=>m:$ci) = 1;
+		if (is_method("INVITE")) $sht(ruf=>m:$var(k)) = 1;
 		route(FIX_PT);
 		if (isflagset(2) && is_method("INVITE")) {
-			rtpengine_answer("replace-origin replace-session-connection ICE=remove via-branch=1");
+			rtpengine_answer("replace-origin replace-session-connection ICE=remove via-branch=1$var(rz)");
 		} else if (isflagset(1) && is_method("INVITE")) {
 			# Angebot in der Antwort (INVITE ohne SDP): Richtung nach der Schnittstelle, auf der die Antwort ankam
 			if ($Ri == "${WG_IP}") {
 				$var(proto) = "RTP/AVP";
-				if ($sht(srtp=>$ci) == 1) $var(proto) = "RTP/SAVP";
-				rtpengine_manage("$var(proto) replace-origin replace-session-connection ICE=remove direction=tunnel direction=ext");
+				if ($sht(srtp=>$var(k)) == 1) $var(proto) = "RTP/SAVP";
+				rtpengine_manage("$var(proto) replace-origin replace-session-connection ICE=remove direction=tunnel direction=ext$var(rz)");
 			} else {
-				rtpengine_manage("RTP/AVP replace-origin replace-session-connection ICE=remove direction=ext direction=tunnel");
+				rtpengine_manage("RTP/AVP replace-origin replace-session-connection ICE=remove direction=ext direction=tunnel$var(rz)");
 			}
 		} else {
-			rtpengine_manage("replace-origin replace-session-connection ICE=remove");
+			rtpengine_manage("replace-origin replace-session-connection ICE=remove$var(rz)");
 		}
 	}
 }
@@ -990,19 +1037,22 @@ failure_route[LEITUNG_AUTH] {
 # Erstes INVITE weitergeleitet: offenen Zweig zählen, bei negativer Endantwort failure_route[FEHLER]
 route[RUF_OFFEN] {
 	if (has_totag()) return;
-	$var(n) = $shtinc(ruf=>o:$ci);      # atomar (Zweige derselben Call-ID laufen in verschiedenen Prozessen)
+	route(BEIN);
+	$var(n) = $shtinc(ruf=>o:$var(k));      # atomar (Zweige derselben Call-ID laufen in verschiedenen Prozessen)
 	t_on_failure("FEHLER");
 }
 
 route[RUF_WEG] {
-	$sht(ruf=>o:$ci) = $null;
-	$sht(ruf=>a:$ci) = $null;
-	$sht(ruf=>m:$ci) = $null;
+	route(BEIN);
+	$sht(ruf=>o:$var(k)) = $null;
+	$sht(ruf=>a:$var(k)) = $null;
+	$sht(ruf=>m:$var(k)) = $null;
 }
 
 # Zweig ohne Annahme beendet. Anruf an eine Adresse, die die Zentrale nicht kennt (404): Fehlversuch der Gegenstelle.
 failure_route[FEHLER] {
-	if ($sht(art=>$ci) == "adresse" && t_check_status("404")) {
+	route(BEIN);
+	if ($sht(art=>$var(k)) == "adresse" && t_check_status("404")) {
 		$var(vonz) = 0;
 		$var(f2b) = "unbekannte Adresse";
 		route(F2B);
@@ -1018,16 +1068,17 @@ route[RUF_ZURUECK] {
 }
 
 route[ZWEIG_ENDE] {
-	$var(n) = $shtdec(ruf=>o:$ci);
-	if ($var(n) > 0 || $sht(ruf=>a:$ci) == 1) return;
-	if ($sht(ruf=>m:$ci) == 1) {
+	route(BEIN);
+	$var(n) = $shtdec(ruf=>o:$var(k));
+	if ($var(n) > 0 || $sht(ruf=>a:$var(k)) == 1) return;
+	if ($sht(ruf=>m:$var(k)) == 1) {
 		xlog("L_INFO", "niemand angenommen ($T_reply_code): Medien freigeben\n");
-		rtpengine_delete();
+		rtpengine_delete("$var(rz)");
 	}
 	route(RUF_WEG);
 	# Niemand angenommen (negative Schlussantwort): Dialog gibt es nicht
-	$sht(art=>$ci) = $null;
-	$sht(artq=>$ci) = $null;
+	$sht(art=>$var(k)) = $null;
+	$sht(artq=>$var(k)) = $null;
 }
 
 # ---------------- Notbetrieb (Aufgabe 5) ----------------

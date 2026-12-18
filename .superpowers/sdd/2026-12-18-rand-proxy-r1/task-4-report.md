@@ -1,0 +1,110 @@
+# Task 4: Zentrale mit WITH_RAND (Kamailio) und Mehrfachanmeldung
+
+## Umgesetzt
+- `kamailio/passwd2htable.py --standorte`: Zeile `R <id>` → htable `standort` Schlüssel `rand` (Tunneladresse des Rands)
+  und `rid` (Standort-ID); nur die erste gültige R-Zeile, nur wenn der Standort eine Adresse hat; `R x`, `R 2 3` ignoriert.
+- `kamailio/entrypoint.sh`: `rand_da()`; `#!define WITH_RAND` nur mit `WITH_STANDORTE` und gültiger R-Zeile. Erscheint
+  oder verschwindet die R-Zeile im Betrieb, startet Kamailio neu (wie bei WG_WARTET: db_dump, exit 1, Compose startet neu).
+  Neu: `-M ${KAMAILIO_PKG_MB:-32}` (pkg-Speicher) nur mit `ANLAGE=asterisk` (siehe Abweichungen).
+- `kamailio/kamailio.cfg.template`, alles in `#!ifdef WITH_RAND` (ohne Rand Ausgabe Zeichen für Zeichen gleich, auch CME):
+  - htable `mehr` (32 s).
+  - request_route: `X-CME-Amt-Leitung` vor dem Entfernen in `$var(amtln)` gemerkt.
+  - GERAET_ADR: Hinweise des Rands nur, wenn `$var(tunnel) == 1`, `$si == $sht(standort=>rand)` und der Standort der
+    Tunneladresse `rid` ist. Arten app|leitung|adresse (neu), ziel nur im Dialog; ohne Art nur ACK/CANCEL/OPTIONS ohne
+    Benutzer; sonst `403 Art unbekannt` ohne F2B. app: `X-CME-Rand-Geraet` genau einmal, Regex, muss in `ha1` stehen →
+    `randapp`. leitung: `ln=<id>` muss zum Rand gehören, sonst `403 Leitung gehört nicht zu diesem Standort` →
+    `VON_RAND_LEITUNG`. adresse ohne WITH_EXT → 404. `X-CME-Rand`, `-Rand-Geraet`, `-Ziel-Uri` von jeder Quelle entfernt.
+  - `route[VON_RAND_LEITUNG]`: REGISTER 403 „Anmeldung macht der Rand“, MEHRFACH, X-CME-Amt-Leitung neu gesetzt, RTP/AVP
+    tunnel→int, an Asterisk `CME_IP:CME_PORT` über `udp:HOST_IP:CME_SIDE_PORT` (Asterisk erkennt per match_header).
+  - `route[MEHRFACH]`: nur INVITE ohne To-Tag auf Leitungen des Rands; erster Weg (r/d) je Call-ID gewinnt, anderer Weg
+    `482 Merged` ohne F2B; Wiederholungen auf demselben Weg gehen durch. Aufruf auch in VON_LEITUNG (direkter Weg).
+  - `route[RAND_ROUTE]` (aus WITHINDLG): Folgeanfragen vom Rand: ≤ 4 Route-Einträge, erster = WG_IP, alle WG_IP/HOST_IP/
+    Rand/EXT_NAME, sonst `403 Route nicht erlaubt`. In-Dialog-Anfragen werden nie über Kopfzeilen angemeldet.
+  - REGISTER → `route[REGISTER_RAND]`: kein zweiter Digest; Nummer im To muss zum Gerät passen (403), genau ein Path auf
+    die Tunneladresse des Rands (403 „Path nicht erlaubt“), received = X-CME-Quelle, geraet_st/adr, verspätete Abmeldung,
+    alte Contacts gleicher Instanz entfernt, NOTIFY x-cme-app mit X-CME-Standort, ts_append.
+  - FROM_APP: mit `randapp` kein Digest, Nummer im From geprüft (403), `$var(geraet)` = Gerät des Rands.
+  - branch_route TO_APP: App hinter dem Rand (Ziel = Tunneladresse des Rands) bekommt RTP/AVP (SRTP macht der Rand).
+  - EXT_CHECK: art adresse/ziel vom Rand → `extsock=1`, `pubsrc=0` (FROM_OUTSIDE: Domain-Regel, Alias, X-CME-Adresse;
+    kein F2B an der Zentrale). FROM_EXT: rtpengine tunnel→int.
+  - TO_EXT_OUT: mit gekoppeltem Rand nach allen Prüfungen (Domain-Regel usw.) an `sip:<rand>:5060;transport=tcp` über
+    `tcp:WG_IP:5060` mit `X-CME-Ziel-Uri: sip:<user>@<domain>` (Regex wie im Vertrag, sonst 400), RTP/AVP zum Tunnel.
+- `tests/anlage/los.sh` `kamailio_pruefen`: dritte Schleife WITH_RAND (Datei standorte mit `R 2`) mit Prüfung der Define.
+
+## Tests
+- `tests/run.sh test_kamailio_cfg` → `ok` (vorher rot an der WITH_RAND-Zusicherung). Neu: Fixture
+  `tests/daten/kamailio-vor-rand.cfg` (Vorlage vor Task 4), gleiche Auswertung ohne WITH_RAND für 6 Kombinationen,
+  entrypoint/passwd2htable, Strukturprüfungen der neuen Routen mit/ohne WITH_EXT.
+- `kamailio -c` über die Funktion aus los.sh mit frisch gebautem Image (`rand4-kamailio`):
+  WITH_EXT 0/1 × WITH_STANDORTE 0/1 × WITH_RAND 0/1 (6 Kombinationen) ok, Standort-Proxy ok, Rand-Proxy TLS=1/0 ok;
+  ANLAGE=cme `check` ok.
+- Live-Sonde (Kamailio der Zentrale allein im Container, Adressen an lo, gefälschter Rand 10.99.0.2, anderer Standort
+  10.99.0.3; `scratchpad/probe/sonde.py`): Art unbekannt / ziel ohne Dialog / ohne Art → 403 Art unbekannt; fremde Leitung
+  → 403 Leitung gehört nicht…; REGISTER Leitung → 403; Gerät unbekannt → 403; falsche Nummer → 403; REGISTER ohne/fremder
+  Path → 403; REGISTER App → 200 (angemeldet über den Rand); anderer Standort mit Rand-Kopfzeilen → 407 (nicht vertraut);
+  fremde Route / erste Route nicht Zentrale → 403; Mehrfach: direkt zuerst, dieselbe Call-ID über den Rand → 482 Merged.
+- Voller `tests/run.sh`: 68 ok, kein FEHLER.
+
+## Abweichungen vom Vertrag
+1. Kamailio kennt „mehrfach“ je Leitung nicht (nicht in `standorte`): Entdoppelung gilt für alle Leitungen des Rands.
+   Ohne Mehrfachanmeldung kommt ohnehin nur ein Weg vor, Wirkung gleich.
+2. pkg-Speicher: Mit WITH_EXT+WITH_STANDORTE+WITH_RAND scheitert `kamailio -c` mit dem Standard 8 MB („could not allocate
+   private memory from pkg pool“); ohne Rand lag die Grenze schon bei 7–8 MB. Daher `-M 32` (überschreibbar per
+   `KAMAILIO_PKG_MB`) nur ohne CME; CME-Start unverändert. 32 MB je Prozess, ca. 30 Prozesse = mehr RAM (virtuell, pkg
+   wird bei Bedarf belegt).
+3. In-Dialog vom Rand: Prüfung der Route-Einträge statt „eigener zweiter Record-Route-Eintrag“ (der Rand setzt Route wie
+   im Dialog; topos an der Zentrale). Ziel: kein Weiterleiten an Ziele, die die Zentrale nicht selbst eingetragen hat.
+
+## Bedenken
+- App über den Rand → Adresse: Der Anruf geht Rand → Zentrale → Rand mit derselben Call-ID. Am Rand überschreibt
+  `art=>$ci` „app“ mit „ziel“, und rtpengine des Rands bekommt zweimal ein Angebot mit gleicher Call-ID/From-Tag. Das
+  muss am Rand (Task 3) entschieden werden (z. B. art je Richtung/Via-Branch, rtpengine via-branch); E2E klärt es.
+- `gerufen=exten` bei Rand-Leitungen: Asterisk sieht das Kürzel als Extension (R-URI `sip:<kürzel>@…`).
+- WITH_RAND ohne WITH_EXT: Adressen über den Rand 404 (Adressen brauchen SIP_PUBLIC_DOMAIN an der Zentrale).
+- Koppeln/Entkoppeln des Rands startet Kamailio der Zentrale neu (laufende Gespräche über Kamailio bleiben per topos-db,
+  aber kurze Unterbrechung).
+- X-CME-Device im NOTIFY x-cme-app ist bei Apps über den Rand klein geschrieben (kosmetisch).
+- Kein Ende-zu-Ende-Test (Asterisk, rtpengine, echter Rand) in dieser Aufgabe.
+
+## Dateien
+kamailio/kamailio.cfg.template, kamailio/entrypoint.sh, kamailio/passwd2htable.py, tests/test_kamailio_cfg.py,
+tests/daten/kamailio-vor-rand.cfg, tests/anlage/los.sh
+
+## Nachbesserung nach Review von b46aa89
+
+1. **MEDIA_OFFER (Zentrale, wichtig):** Im Zweig `ext == 3` „von draußen → zur App“ geht es, wenn der nächste Hop der
+   Rand ist (`$nh(d) == $sht(standort=>rand)`), immer mit `RTP/AVP` in den Tunnel, nie `${APP_MEDIA}`/SRTP (auch
+   re-INVITEs beim Halten). Nur in `#!ifdef WITH_RAND`, innerhalb `WITH_EXT`; ohne Rand Zeichen für Zeichen gleich
+   (Fixture `kamailio-vor-rand.cfg`). Test: Struktur in `test_kamailio_cfg`, kein Ende-zu-Ende-Lauf an der Zentrale.
+2. **Haarnadel (Rand):** App über den Rand → Zentrale → mit derselben Call-ID zurück an den Rand (`ZU_ADRESSE`). Der Teil
+   nach draußen bekommt Flag 4 und eigene Schlüssel `z:<ci>` in `art`, `artq`, `srtp`, `ruf` (neue `route[BEIN]`:
+   `$var(k)`, `$var(rz)`), bei rtpengine die Call-ID `z-<ci>` (`call-id=`-Flag des Moduls, alle offer/answer/manage/
+   delete). Erkannt an `;cme-z=1` in der eigenen Record-Route (von draußen: erste Route vor der Prüfung; aus dem
+   Tunnel: `check_route_param` nach `loose_route`). `VON_APP` merkt die Adresse der App (`artq=>a:<ci>`, 180 s);
+   `ZU_ADRESSE` bindet damit den Teil der App an ihre Adresse (sonst gäbe sich die Gegenstelle ohne `cme-z` als App
+   aus). `ANTWORT`, `RUF_OFFEN`, `RUF_WEG`, `FEHLER`, `ZWEIG_ENDE`, `MEDIEN`, `WITHINDLG` laufen über `BEIN`.
+   Sonde `tests/rand/haarnadel.sh` (Rand-Image ohne Netz; App über TLS mit Digest, Zentrale als topos-Attrappe,
+   Gegenstelle über TLS mit eigener CA, rtpengine-Attrappe NG/bencode): 4 Läufe „ALLE OK“ – re-INVITE und BYE von
+   App und Gegenstelle gehen durch, Dritter mit Route eines der beiden Teile 404, Gegenstelle mit Route der App 404,
+   App mit Route der Gegenstelle 404; rtpengine sieht `<ci>` und `z-<ci>` getrennt (offer/answer/delete je Teil).
+   Die Route-Prüfung der Zentrale (`RAND_ROUTE`) braucht nichts Neues: Mit topos sieht der Rand nur seine eigenen
+   Record-Routes.
+3. **gerufen=ruri (EXTEN) bei Rand-Leitungen:** `VON_LEITUNG` des Rands schreibt in die R-URI zur Zentrale den
+   Kontonamen (`lauth u:<id>`), wenn der Anbieter das Kürzel des Rands ruft – wie auf dem direkten Weg
+   (`contact_user`=Konto, der Anbieter ruft `sip:<Konto>@…`). Hat der Anbieter einen eigenen Benutzer in der R-URI
+   (Kürzel nur als `line` im To), bleibt dieser (wie am Standort-Proxy, der `$rU` behält). Test in `test_kamailio_rand`.
+4. **MEHRFACH atomar:** Prüfen und Setzen von `mehr=>$ci` unter `sht_lock`/`sht_unlock`, Vergleich danach mit der
+   gelesenen Kopie (kein return/exit in der Sperre; Test).
+5. **rand_da:** Adresse mit Oktetten 0–255 wie `passwd2htable.py` (`2 10.99.0.300` → kein `WITH_RAND`; Test).
+
+Tests: `test_kamailio_cfg`, `test_kamailio_rand` ok; `kamailio -c` Zentrale (st/ext/rand, alle 6 Kombinationen) und
+Rand (TLS an/aus) ok; `tests/run.sh` voll 69/69 ok, rc 0.
+
+Grenzen (für den Bericht):
+- Mehrfachanmeldung: Ruft der Anbieter seriell (zweiter Versuch derselben Call-ID über den anderen Weg innerhalb von
+  32 s, z. B. nach Zeitüberschreitung des ersten), bekommt der zweite 482. Anbieter mit eigener Call-ID je
+  Registrierung werden nicht erkannt (zwei Anrufe, beide klingeln).
+- Haarnadel: Der Teil der App ist an die Adresse der App beim ersten INVITE gebunden; wechselt sie im Gespräch
+  (Mobilnetz ↔ WLAN), lehnt der Rand ihre Folgeanfragen mit 404 ab (ohne Haarnadel unverändert ungebunden).
+- rtpengine nur als Attrappe in der Sonde (geprüft: Kamailio schickt `call-id=z-<ci>` wirklich als Call-ID), kein Ton;
+  MEDIA_OFFER der Zentrale nur strukturell geprüft.

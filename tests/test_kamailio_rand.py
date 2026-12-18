@@ -205,12 +205,12 @@ for gesetzt in ({"WITH_TLS"}, set()):
     wd = r["route[WITHINDLG]"]
     i_lr = next(i for i, z in enumerate(wd) if "loose_route()" in z)
     vor = "\n".join(wd[:i_lr])
-    check("$var(vonz) != 1" in vor and "$sht(art=>$ci) == $null" in vor, "WITHINDLG: von draußen art vor loose_route")
+    check("$var(vonz) != 1" in vor and "$sht(art=>$var(k)) == $null" in vor, "WITHINDLG: von draußen art vor loose_route")
     check(vor.count("route(DIALOG_FREMD);") >= 6, "WITHINDLG: alle Ablehnungen über DIALOG_FREMD")
     for h in ("${OEFF}", "${LOKAL}", "${TLS_NAME}"):
         check(f'$var(rh) != "{h}"' in vor, f"WITHINDLG: erste Route = eigene Außenadresse {h}")
     check("$route_uri == $null" in vor, "WITHINDLG: ohne Route abgelehnt")
-    check('$sht(artq=>$ci) != $si' in vor and "$sht(ln=>q:$si:$var(lid)) == $null" in vor,
+    check('$sht(artq=>$var(k)) != $si' in vor and "$sht(ln=>q:$si:$var(lid)) == $null" in vor,
           "WITHINDLG: Dialoge ohne Digest nur von ihrer Quelle (Adresse, Adressen des Anbieters)")
     check('$var(rh) != "${ZENTRALE}"' in vor and "$var(rn) - $var(eigen) > 2" in vor,
           "WITHINDLG: nach der eigenen Route höchstens zwei der Zentrale")
@@ -226,7 +226,7 @@ for gesetzt in ({"WITH_TLS"}, set()):
     rest = "\n".join(wd[i_draussen:])
     for h in ("P-Asserted-Identity", "P-Preferred-Identity", "Remote-Party-ID", "Diversion"):
         check(f'remove_hf("{h}")' in rest, f"WITHINDLG: {h} von draußen weg")
-    check('append_hf("X-CME-Rand: $sht(art=>$ci)\\r\\n");' in rest, "WITHINDLG: X-CME-Rand immer")
+    check('append_hf("X-CME-Rand: $sht(art=>$var(k))\\r\\n");' in rest, "WITHINDLG: X-CME-Rand immer")
     wdt = "\n".join(wd)
     check("$shtex(art=>$ci) = 32;" not in wdt, "WITHINDLG: BYE allein verkürzt art nicht")
     check("$sht(art=>$ci) = $sht(art=>$ci)" not in wdt, "WITHINDLG: Anfragen allein frischen art nicht auf")
@@ -236,21 +236,57 @@ for gesetzt in ({"WITH_TLS"}, set()):
         check("$shtex(art=>$ci) = 180;" in t and q in t, f"{name}: art kurz und an die Quelle gebunden")
         check('"400", "Call-ID belegt"' in t, f"{name}: fremde Call-ID nicht übernommen")
     an = "\n".join(r["onreply_route[ANTWORT]"])
-    check('$rm =~ "^(INVITE|UPDATE|SUBSCRIBE|NOTIFY)$"' in an and "$sht(art=>$ci) = $sht(art=>$ci)" in an,
+    check('$rm =~ "^(INVITE|UPDATE|SUBSCRIBE|NOTIFY)$"' in an and "$sht(art=>$var(k)) = $sht(art=>$var(k))" in an,
           "ANTWORT: nur 2xx auf INVITE/UPDATE/SUBSCRIBE/NOTIFY bestätigt art")
-    check('$rm == "BYE"' in an and "$shtex(art=>$ci) = 32;" in an, "ANTWORT: 2xx auf BYE verkürzt art")
-    check('$sht(art=>$ci) == "ziel"' in an and "$sht(artq=>$ci) = $si;" in an, "ANTWORT: ziel an die annehmende Gegenstelle gebunden")
+    check('$rm == "BYE"' in an and "$shtex(art=>$var(k)) = 32;" in an, "ANTWORT: 2xx auf BYE verkürzt art")
+    check('$sht(art=>$var(k)) == "ziel"' in an and "$sht(artq=>$var(k)) = $si;" in an, "ANTWORT: ziel an die annehmende Gegenstelle gebunden")
     za = "\n".join(r["route[ZU_ADRESSE]"])
-    check("$shtex(art=>$ci) = 180;" in za, "ZU_ADRESSE: art kurz bis zur 2xx")
+    check("$shtex(art=>$var(k)) = 180;" in za, "ZU_ADRESSE: art kurz bis zur 2xx")
     ze = "\n".join(r["route[ZWEIG_ENDE]"])
-    check("$sht(art=>$ci) = $null;" in ze and "$sht(artq=>$ci) = $null;" in ze, "ZWEIG_ENDE: abgelehnt → art weg")
+    check("$sht(art=>$var(k)) = $null;" in ze and "$sht(artq=>$var(k)) = $null;" in ze, "ZWEIG_ENDE: abgelehnt → art weg")
     # art für alle Dialoge, die der Rand aufbaut (auch SUBSCRIBE/REFER), sonst scheitern deren Folgeanfragen
     for name in ("route[VON_APP]", "route[VON_LEITUNG]", "route[ZUR_APP]", "route[ZU_LEITUNG]"):
         z = r[name]
         i = next(i for i, x in enumerate(z) if 'is_method("INVITE|SUBSCRIBE|REFER")' in x)
         check("record_route();" in z[i + 1] and "$sht(art=>$ci) = " in z[i + 2], f"{name}: art auch für SUBSCRIBE/REFER")
-    for name in ("route[VON_ADRESSE]", "route[ZU_ADRESSE]"):
-        check(any("$sht(art=>$ci) = " in x for x in r[name]), f"{name}: art gesetzt")
+    check(any("$sht(art=>$ci) = " in x for x in r["route[VON_ADRESSE]"]), "route[VON_ADRESSE]: art gesetzt")
+    check(any("$sht(art=>$var(k)) = " in x for x in r["route[ZU_ADRESSE]"]), "route[ZU_ADRESSE]: art gesetzt")
+    # Haarnadel (App über den Rand an eine Adresse, gleiche Call-ID kommt von der Zentrale zurück): Teil nach draußen
+    # mit eigenen Schlüsseln z:<ci> und eigener Call-ID bei rtpengine, erkannt an cme-z=1 in der eigenen Record-Route
+    be = "\n".join(r["route[BEIN]"])
+    check('$var(k) = $ci;' in be and '$var(k) = "z:" + $ci;' in be and '" call-id=z-" + $ci' in be
+          and "isflagset(4)" in be, "BEIN: Teil nach draußen mit z:<ci> und eigener Call-ID")
+    check(not re.search(r"flag\(4\)", "\n".join(l for k, v in r.items() for l in v
+                                                 if k not in ("route[BEIN]", "route[WITHINDLG]", "route[ZU_ADRESSE]"))),
+          "Flag 4 nur in BEIN, WITHINDLG, ZU_ADRESSE")
+    i_app = next(i for i, x in enumerate(r["route[ZU_ADRESSE]"]) if '$sht(art=>$ci) == "app"' in x)
+    blk = "\n".join(r["route[ZU_ADRESSE]"][i_app:i_app + 6])
+    check("setflag(4);" in blk and "$sht(artq=>$ci) = $sht(artq=>a:$ci);" in blk,
+          "ZU_ADRESSE: Haarnadel markiert, Teil der App an ihre Adresse gebunden")
+    check('record_route(";cme-z=1");' in za, "ZU_ADRESSE: Record-Route mit cme-z=1")
+    i_bein = za.index("route(BEIN);")
+    check(i_bein < za.index('$sht(art=>$var(k)) = "ziel";') and za.index("setflag(4);") < i_bein,
+          "ZU_ADRESSE: BEIN nach dem Flag, vor art")
+    va = "\n".join(r["route[VON_APP]"])
+    check("$sht(artq=>a:$ci) = $si;" in va and "$shtex(artq=>a:$ci) = 180;" in va, "VON_APP: Adresse der App gemerkt")
+    check(vor.index("setflag(4)") < vor.index("route(BEIN);") < vor.index("$sht(art=>$var(k)) == $null")
+          and "$(route_uri{uri.param,cme-z})" in vor, "WITHINDLG: Teil von draußen an cme-z vor der Prüfung")
+    nach = "\n".join(wd[i_lr:])
+    check('check_route_param("cme-z=1")' in nach and 'rtpengine_delete("$var(rz)")' in nach,
+          "WITHINDLG: Teil aus dem Tunnel an cme-z, BYE gibt die richtige Call-ID frei")
+    for name in ("route[MEDIEN]", "onreply_route[ANTWORT]", "route[ZWEIG_ENDE]", "route[WITHINDLG]"):
+        t = "\n".join(r[name])
+        for m in re.finditer(r'rtpengine_(manage|answer|offer|delete)\(("[^"]*")?\)', t):
+            check("$var(rz)" in (m.group(2) or ""), f"{name}: rtpengine mit $var(rz) ({m.group(0)[:60]})")
+        check(not re.search(r"(art|artq|srtp|ruf)=>(o:|a:|m:)?\$ci\)", t), f"{name}: Schlüssel nur über $var(k)")
+    for name in ("route[RUF_OFFEN]", "route[RUF_WEG]", "failure_route[FEHLER]"):
+        t = "\n".join(r[name])
+        check("route(BEIN);" in t and not re.search(r"(art|ruf)=>(o:|a:|m:)?\$ci\)", t), f"{name}: Schlüssel über BEIN")
+    # gerufen=ruri (EXTEN): wie auf dem direkten Weg der Kontoname statt des Kürzels, eigener Benutzer des Anbieters bleibt
+    vlt = "\n".join(vl)
+    check('$(rU{s.tolower}) != $var(lk)' in vlt and '$ru = "sip:" + $rU + "@${ZENTRALE}";' in vlt
+          and '$ru = "sip:" + $sht(lauth=>u:$var(id)) + "@${ZENTRALE}";' in vlt,
+          "VON_LEITUNG: Kürzel in der R-URI wird zum Kontonamen")
     # Digest der Leitung: realm nur bei Treffer
     la = r["failure_route[LEITUNG_AUTH]"]
     i_re = next(i for i, x in enumerate(la) if "$avp(la_r) =" in x)

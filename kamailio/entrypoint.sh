@@ -457,7 +457,9 @@ fi
 # Standorten; der Zweig WITH_RAND gilt ab dem Start, kommt oder geht der Rand, startet Kamailio neu (wie WG_WARTET).
 rand_da() {
   r=$(grep -E '^R [0-9]{1,9}$' "$STANDORTE_DATEI" 2>/dev/null | head -n 1 | cut -d' ' -f2)
-  [ -n "$r" ] && grep -Eq "^$r [0-9]{1,3}(\.[0-9]{1,3}){3}\$" "$STANDORTE_DATEI" 2>/dev/null
+  # Adresse so streng wie passwd2htable.py (Oktette 0–255), sonst gälte WITH_RAND ohne htable rand
+  o='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+  [ -n "$r" ] && grep -Eq "^$r $o(\.$o){3}\$" "$STANDORTE_DATEI" 2>/dev/null
 }
 RAND=0
 if [ "$STANDORT" = 1 ] && rand_da; then RAND=1; fi

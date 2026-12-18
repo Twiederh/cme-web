@@ -522,10 +522,12 @@ for gesetzt in (set(), {"WITH_EXT"}, {"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_
 (TMP / "st-rand").write_text("2 10.99.0.2\n3 10.99.0.3\nL7 2\nR 2\n")
 (TMP / "st-ohne").write_text("2 10.99.0.2\nL7 2\n")
 (TMP / "st-kaputt").write_text("2 10.99.0.2\nR x\nR 2 3\n")
+(TMP / "st-ip").write_text("2 10.99.0.300\nR 2\n")   # Oktett > 255: passwd2htable legt rand nicht an
 rd = erzeugen(ANLAGE="asterisk", STANDORTE="1", ADRESSE_DA="1", STANDORTE_FILE=str(TMP / "st-rand"))
 assert "#!define WITH_RAND" in rd and "#!define WITH_STANDORTE" in rd and "${" not in rd
 for env in ({"ANLAGE": "asterisk", "STANDORTE": "1", "ADRESSE_DA": "1", "STANDORTE_FILE": str(TMP / "st-ohne")},
             {"ANLAGE": "asterisk", "STANDORTE": "1", "ADRESSE_DA": "1", "STANDORTE_FILE": str(TMP / "st-kaputt")},
+            {"ANLAGE": "asterisk", "STANDORTE": "1", "ADRESSE_DA": "1", "STANDORTE_FILE": str(TMP / "st-ip")},
             {"ANLAGE": "asterisk", "STANDORTE": "1", "ADRESSE_DA": "0", "STANDORTE_FILE": str(TMP / "st-rand")},
             {"ANLAGE": "asterisk", "ADRESSE_DA": "1", "STANDORTE_FILE": str(TMP / "st-rand")},
             {"ANLAGE": "cme", "STANDORTE": "1", "ADRESSE_DA": "1", "STANDORTE_FILE": str(TMP / "st-rand")}):
@@ -570,6 +572,18 @@ for gesetzt in ({"WITH_ASTERISK", "WITH_STANDORTE", "WITH_RAND"}, {"WITH_ASTERIS
     mf = r["route[MEHRFACH]"]
     assert 'sl_send_reply("482", "Merged");' in mf and "route(F2B);" not in mf
     assert "$sht(mehr=>$ci)" in "\n".join(mf)
+    # Prüfen und Setzen unter der Sperre (beide Kopien in verschiedenen Prozessen)
+    i_l, i_u = mf.index('sht_lock("mehr=>$ci");'), mf.index('sht_unlock("mehr=>$ci");')
+    assert i_l < mf.index("if ($sht(mehr=>$ci) == $null) {") < mf.index("$var(mv) = $sht(mehr=>$ci);") < i_u
+    assert not any("return;" in z or "exit;" in z for z in mf[i_l:i_u])
+    # App hinter dem Rand: in den Tunnel immer RTP/AVP, nie SRTP der Apps (auch re-INVITE beim Halten)
+    mo = r["route[MEDIA_OFFER]"]
+    if "WITH_EXT" not in gesetzt:   # Anrufe an Adressen (ext 3) nur mit Zugang von außen
+        assert not any("standort=>rand" in z for z in mo)
+    else:
+      i_r = mo.index("if ($sht(standort=>rand) != $null && $nh(d) == $sht(standort=>rand)) {")
+      assert mo[i_r + 1].startswith('rtpengine_manage("RTP/AVP ') and mo[i_r + 2] == "return;"
+      assert i_r < next(i for i, z in enumerate(mo) if "${APP_MEDIA}" in z)
     vl = r["route[VON_LEITUNG]"]
     assert vl.index("route(MEHRFACH);") < len(vl) - 1 - vl[::-1].index("route(RELAY);")
     assert vl.index("route(MEHRFACH);") > vl.index('$var(lgrund) = "ohne Leitung";')
