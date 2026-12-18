@@ -620,6 +620,8 @@ Einrichtung:
    Anmeldename und Realm), Ortsvorwahl, Rufnummern (einzeln oder Blöcke wie `+4961879990X`), Nummernformat zum
    Anbieter (`+49…`, `49…`, `0049…`, national), woher die gerufene Nummer eingehend kommt (R-URI, To oder „nur
    Kontoname“, dann gilt die erste Rufnummer) und welche Kopfzeilen den Absender tragen (From, PAI, PPI).
+   Ohne „From“ steht im From die Kennung des Kontos (Feld Benutzer, auch ohne Anmeldung) und die Nummer nur in
+   PAI/PPI, so erwarten es sipgate (PPI) und Deutsche Giganetz.
    „Weitere Adressen“: IPv4-Adressen, von denen der Anbieter außer seinem Server anruft (sonst 403).
    Zwei aktive Leitungen mit demselben Server gehen nur, wenn sich beide anmelden.
    Global: Standardleitung und „Ohne passende Absendernummer ablehnen“ (gilt nie für 110/112). 110/112 gehen

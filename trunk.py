@@ -106,6 +106,9 @@ def _leitung(r: dict, alt: dict | None, geheim) -> dict:
     benutzer = _text(r.get("benutzer"), f"{name}: Benutzer", pflicht=anmeldung)
     if benutzer and not _TOKEN.fullmatch(benutzer):
         raise TrunkFehler(f"{name}: Benutzer ungültig.")
+    if "from" not in absender and not benutzer:
+        raise TrunkFehler(f"{name}: Ohne „From“ beim Absender trägt der From die Kennung des Kontos: "
+                          "Benutzer (Kennung) eintragen.")
     authname = _text(r.get("authname"), f"{name}: Anmeldename", pflicht=False)
     if authname and not _TOKEN.fullmatch(authname):
         raise TrunkFehler(f"{name}: Anmeldename ungültig.")
@@ -205,7 +208,8 @@ def kamailio_trunk(doc: dict, adressen: dict, pub_ip: str) -> str:
             continue
         i = l["id"]
         z.append(f"L{i} {l['server']} {l['port']} {l['transport']} {l['format']} {l['vorwahl']} {l['gerufen']} "
-                 f"{','.join(l['absender'])} {l['nummern'][0] if l['gerufen'] == 'fest' else '-'} {hauptnummer(l)}")
+                 f"{','.join(l['absender'])} {l['nummern'][0] if l['gerufen'] == 'fest' else '-'} {hauptnummer(l)} "
+                 f"{'-' if 'from' in l['absender'] else l['benutzer']}")   # Kennung im From
         for n in l["nummern"]:
             z.append(f"B{n[:-1]} {i}" if n.endswith("X") else f"N{n} {i}")
         for ip in sorted(set(adressen.get(i, [])) | set(l.get("adressen") or [])):

@@ -105,7 +105,7 @@
       </div>
       <div class="row">
         <div><label>&nbsp;</label><label class="check"><input type="checkbox" data-k="anmeldung" ${l.anmeldung ? "checked" : ""}> beim Anbieter anmelden</label></div>
-        <div><label>Benutzer</label>${inp("benutzer")}</div>
+        <div><label>Benutzer (Kennung des Kontos)</label>${inp("benutzer")}</div>
         <div><label>Anmeldename (falls anders)</label>${inp("authname")}</div>
       </div>
       <div class="row">
@@ -122,7 +122,7 @@
         <textarea data-k="nummern" class="mono" rows="2" style="width:100%" placeholder="+4961871234, +496187999X">${esc(l.nummern.join(", "))}</textarea></div>
       <div><label>Weitere Adressen des Anbieters (IPv4, nur wenn er von anderen Adressen anruft als sein Server)</label>
         <input data-k="adressen" class="mono" style="width:100%" placeholder="217.10.79.9, 217.10.79.10" value="${esc((l.adressen || []).join(", "))}"></div>
-      <div><label>Absender abgehend in</label>
+      <div><label>Absender abgehend in (ohne „From“ trägt der From die Kennung, z. B. sipgate, Deutsche Giganetz)</label>
         ${ABSENDER.map(([v, t]) => `<label class="check"><input type="checkbox" data-abs="${v}" ${l.absender.includes(v) ? "checked" : ""}> ${t}</label>`).join(" ")}</div>
       <div class="actions"><button type="button" class="primary" id="tk-uebernehmen">Übernehmen und speichern</button>
         <button type="button" id="tk-abbruch">Abbrechen</button></div>`;
