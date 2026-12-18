@@ -199,9 +199,12 @@ class SipTrace:
                 z = self.zuordnung
                 if z is not None:
                     try:
-                        z.ziel_setzen(self.ziel_aufloesen(z.ziel.art, z.ziel.id))
+                        neu = self.ziel_aufloesen(z.ziel.art, z.ziel.id)
                     except Fehler:          # Ziel gelöscht: mit den bekannten Adressen weiter
-                        pass
+                        neu = None
+                    # adr ist nach einem Neustart von Kamailio leer, bis sich das Gerät meldet: bekannte Adresse behalten
+                    if neu is not None and not (neu.art == "geraet" and not neu.adressen and not neu.quellen):
+                        z.ziel_setzen(neu)
                     self.aufgeloest = jetzt
 
     def empfangen(self, daten: bytes, absender: str) -> None:
@@ -247,6 +250,16 @@ class SipTrace:
         threading.Thread(target=schleife, name="sip-trace-takt", daemon=True).start()
 
 
+def kamailio_ports() -> list[int]:
+    """Ports, auf denen Kamailio lauscht (Standardwerte wie in kamailio/entrypoint.sh). Geräte der Testanlage und
+    cme-web haben dieselbe IP: Im Diagramm heißt nur eine Adresse an diesen Ports "Kamailio"."""
+    e = os.environ.get
+    werte = (e("SIP_PORT") or 5062, e("CME_SIDE_PORT") or e("B2BUA_PORT") or 5064, e("EXT_SIP_PORT") or 5060,
+             e("EXT_TLS_PORT") or 5061, e("EXT_UDP_PORT") or 5067, e("CME_EXT_PORT") or 5066, e("CONF_PORT") or 5068,
+             e("LEITUNG_PORT") or 5080)
+    return sorted({int(w) for w in werte if str(w).isdigit()})
+
+
 def _nachricht(e: dict) -> dict:
     n = T.aus_dict(e)
     return {"zeit": n.zeit, "quelle": n.quelle, "ziel": n.ziel, "transport": n.transport, "erste": n.erste_zeile,
@@ -254,7 +267,7 @@ def _nachricht(e: dict) -> dict:
 
 
 def routen(app, tr: SipTrace) -> None:
-    from flask import Response, jsonify, request
+    from flask import Response, jsonify, request, send_file
 
     def fehler(e: Fehler):
         return jsonify(ok=False, error=str(e)), e.code
@@ -267,10 +280,17 @@ def routen(app, tr: SipTrace) -> None:
 
     nicht_da = (lambda: (jsonify(ok=False, error="Trace nicht gefunden."), 404))
 
+    @app.get("/static/trace.js")
+    def sip_trace_js():                  # Tab SIP-Trace
+        return send_file(Path(__file__).resolve().parent / "static" / "trace.js", mimetype="text/javascript", max_age=0)
+
     @app.get("/api/sip-trace")
     def sip_trace_liste():
         namen = {ip: name for ip, name in ((tr.host_ip, "Kamailio"), (tr.cme_ip, "Asterisk")) if ip}
-        return jsonify(ok=True, ziele=tr.ziele_liste(), aktiv=tr.speicher.aktiv(), traces=tr.speicher.liste(), namen=namen)
+        if tr.host_ip:
+            namen[f"{tr.host_ip}:{os.environ.get('SHARED_LINE_PORT') or 5074}"] = "cme-web"
+        return jsonify(ok=True, ziele=tr.ziele_liste(), aktiv=tr.speicher.aktiv(), traces=tr.speicher.liste(), namen=namen,
+                       kamailio_ports=kamailio_ports())
 
     @app.post("/api/sip-trace")
     def sip_trace_starten():

@@ -77,7 +77,9 @@ def test_start_schaltet_ein():
     check(rpc.status() == ["on"], f"RPC on: {rpc.aufrufe}")
     j = c.get("/api/sip-trace").get_json()
     check(j["aktiv"]["ziel"]["name"] == "LABa", "aktiv")
-    check(j["namen"] == {HOST: "Kamailio", AST: "Asterisk"}, f"Namen fürs Diagramm: {j.get('namen')}")
+    check(j["namen"] == {HOST: "Kamailio", AST: "Asterisk", f"{HOST}:5074": "cme-web"}, f"Namen fürs Diagramm: {j.get('namen')}")
+    # Geräte und cme-web können dieselbe IP wie Kamailio haben: "Kamailio" heißt nur, was an seinen Ports liegt
+    check(j["kamailio_ports"] == [5060, 5061, 5062, 5064, 5066, 5067, 5068, 5080], f"Ports: {j.get('kamailio_ports')}")
     r = c.post("/api/sip-trace", json={"art": "geraet", "id": "labb", "minuten": 10}, headers=H)
     check(r.status_code == 409, f"zweiter Start {r.status_code}")
     tr.stoppen()
@@ -143,6 +145,23 @@ def test_kamailio_neu():
     tr.takt()
     l = tr.speicher.meta(id)["luecken"]
     check(len(l) == 2 and l[1][1] == T0 + 40 and tr.speicher.aktiv(), f"zweite Lücke: {l}")
+
+
+def test_adresse_bleibt_nach_neustart():
+    """Nach einem Neustart von Kamailio ist die htable adr leer, bis sich das Gerät wieder meldet: das Nachschlagen
+    alle 30 s darf die bekannte Adresse nicht verwerfen (sonst fehlt gerade das REGISTER nach dem Neustart)"""
+    tr, rpc, uhr, c = neu()
+    tr.starten("geraet", "laba", 10)
+    rpc.tabellen["adr"] = {}
+    uhr.t += 40
+    tr.takt()
+    tr.empfangen(hep(src="192.168.1.50", sport=5062, dst=HOST, dport=5062, payload=INVITE_A), HOST)
+    check(tr.speicher.aktiv()["anzahl"] == 1, f"Adresse vergessen: {tr.speicher.aktiv()}")
+    rpc.tabellen["adr"] = {"laba": "192.168.1.60:5062"}   # neue Adresse: gilt ab dem nächsten Nachschlagen
+    uhr.t += 40
+    tr.takt()
+    tr.empfangen(hep(src="192.168.1.60", sport=5062, dst=HOST, dport=5062, payload=INVITE_A), HOST)
+    check(tr.speicher.aktiv()["anzahl"] == 2, f"neue Adresse: {tr.speicher.aktiv()}")
 
 
 def test_aus_ohne_trace():
@@ -254,10 +273,12 @@ def test_mit_anlage():
             "SPRACHE_HOST='127.0.0.1', SPRACHE_PORT='9', MENUE_SPRACHE_ERSATZ='1');"
             "os.environ.pop('CME_HOST', None); sys.path.insert(0, '.'); import cme_web;"
             "app = cme_web.create_app(cme_web.DemoRouter()); c = app.test_client();"
-            "j = c.get('/api/sip-trace').get_json(); print('ZIELE', sorted(j['ziele']), j['aktiv'], j['traces'])")
+            "j = c.get('/api/sip-trace').get_json(); print('ZIELE', sorted(j['ziele']), j['aktiv'], j['traces']);"
+            "r = c.get('/static/trace.js'); print('JS', r.status_code, r.mimetype, b'trace-card' in r.data)")
     r = subprocess.run([sys.executable, "-c", code], cwd=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."),
                        capture_output=True, text=True, timeout=120)
     check("ZIELE ['geraete', 'leitungen'] None []" in r.stdout, f"Routen mit ANLAGE=asterisk: {r.stdout[-500:]} {r.stderr[-1500:]}")
+    check("JS 200 text/javascript True" in r.stdout, f"Tab-Skript /static/trace.js: {r.stdout[-300:]}")
 
 
 if __name__ == "__main__":
