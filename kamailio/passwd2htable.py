@@ -21,6 +21,11 @@ Mit --aliases <datei> <db_text-verzeichnis>: Adressen für Anrufe von draußen (
                               Identität nach draußen <name>@<domain>
 in die Tabelle sip_alias (htable "alias", Schlüssel = Name in Kleinbuchstaben).
 
+Mit --trunk <datei> <db_text-verzeichnis>: Leitungen vor der CME (cme-web, trunk.kamailio_trunk), Tabelle trunk
+    (htable tk, Schlüssel = erstes Wort: L<id>, N<nummer>, B<präfix>, A<ip>, K<benutzer>, U<id>, S, R, P).
+Mit --uacreg <datei> <db_text-verzeichnis> <HOST_IP>: Anmeldungen der Leitungen (trunk.kamailio_uacreg) in die
+    db_text-Tabelle uacreg (uac_reg) und Kennwörter in trunk_auth (htable tka), beide 0600.
+
 Mit --conf <datei> <db_text-verzeichnis>: Konferenzräume in Jitsi (cme-web, jitsi.write_conf)
     version:1
     @ip 192.168.2.111          Jigasi (SIP)
@@ -43,6 +48,7 @@ Mit --standorte <datei> <db_text-verzeichnis>: Standorte mit Proxy (cme-web, sta
 in die Tabelle standort_wg (htable "standort"): <id> -> wg_ip, ip=<wg_ip> -> id, ln=<leitung> -> id.
 Ungültige Zeilen fallen weg.
 """
+import os
 import re
 import sys
 from pathlib import Path
@@ -199,7 +205,86 @@ def callbacks(src: Path, dbdir: Path, now=None) -> int:
     return 0
 
 
+TRUNK_ZEILE = [re.compile(x) for x in (
+    r"(L[0-9]{1,3}) ([a-z0-9.-]{1,253} [0-9]{1,5} (?:udp|tcp) (?:plus|ohneplus|nullnull|national) [0-9]{2,5} "
+    r"(?:ruri|to|fest) (?:from|pai|ppi)(?:,(?:from|pai|ppi)){0,2} (?:\+[0-9]{5,17}|-) \+[0-9]{5,17})",
+    r"([NB]\+[0-9]{3,17}) ([0-9]{1,3})",
+    r"(A[0-9]{1,3}(?:\.[0-9]{1,3}){3}) ([0-9]{1,3})",
+    r"(K[A-Za-z0-9._+-]{1,64}) ([0-9]{1,3})",
+    r"(U[0-9]{1,3}) ([A-Za-z0-9._+-]{1,64} (?:[a-z0-9.-]{1,253}|-))",
+    r"(S) ([0-9]{1,3})",
+    r"(R) (1)",
+    r"(P) ([0-9]{1,3}(?:\.[0-9]{1,3}){3})")]
+UACREG_HEADER = ("id(int,auto) l_uuid(string) l_username(string) l_domain(string) r_username(string) "
+                 "r_domain(string) realm(string) auth_username(string) auth_password(string) auth_ha1(string) "
+                 "auth_proxy(string) expires(int) flags(int) reg_delay(int) contact_addr(string) socket(string) \n")
+
+
+def _esc(v: str) -> str:
+    """Wert für db_text: \\ und : escapen (Kennwörter dürfen beides enthalten)"""
+    return v.replace("\\", "\\\\").replace(":", "\\:")
+
+
+def _schreiben(path: Path, body: str, modus=None) -> bool:
+    if path.exists() and path.read_text() == body and (modus is None or path.stat().st_mode & 0o777 == modus):
+        return False
+    tmp = path.with_suffix(".tmp")
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, modus or 0o644)
+    with os.fdopen(fd, "w") as f:
+        f.write(body)
+    tmp.replace(path)
+    return True
+
+
+def trunk(src: Path, dbdir: Path) -> int:
+    """Leitungen vor der CME (cme-web, trunk.kamailio_trunk) → Tabelle trunk (htable tk)"""
+    try:
+        lines = src.read_text().splitlines()
+    except OSError:
+        lines = []
+    data = {}
+    for raw in lines:
+        for rx in TRUNK_ZEILE:
+            if m := rx.fullmatch(raw.strip()):
+                data[m.group(1)] = m.group(2)
+                break
+    print("changed" if write_tables(dbdir, [("trunk", data)]) else "unchanged")
+    return 0
+
+
+def uacreg(src: Path, dbdir: Path, host_ip: str) -> int:
+    """Anmeldungen der Leitungen (cme-web, trunk.kamailio_uacreg, Tab-getrennt) → db_text uacreg (uac_reg) und
+    trunk_auth (htable tka, P<id> → Kennwort für uac_auth abgehend). Beide 0600, Kennwörter nie im Protokoll."""
+    try:
+        lines = src.read_text().splitlines()
+    except OSError:
+        lines = []
+    dbdir.mkdir(parents=True, exist_ok=True)
+    rows, auth = [], {}
+    for raw in lines:
+        f = raw.split("\t")
+        if len(f) != 12 or not re.fullmatch(r"tk[0-9]{1,3}", f[0]) or not f[7].isdigit():
+            continue
+        uuid, user, dom, realm, authname, pw, proxy, expires, flags, delay, sock, contact = f
+        auth[f"P{uuid[2:]}"] = _esc(pw)
+        if expires == "0":
+            continue
+        sock = sock.replace("${HOST_IP}", host_ip)
+        rows.append(":".join([str(len(rows) + 1)] + [_esc(x) for x in (
+            uuid, user, dom, user, dom, realm, authname, pw, "", proxy, expires, flags, delay, contact, sock)]))
+    a = _schreiben(dbdir / "uacreg", UACREG_HEADER + "".join(r + "\n" for r in rows), 0o600)
+    b = _schreiben(dbdir / "trunk_auth", HEADER + "".join(f"{k}:0:0:{v}:0\n" for k, v in sorted(auth.items())),
+                   0o600)
+    print("changed" if a or b else "unchanged")
+    return 0
+
+
 def main() -> int:
+    if sys.argv[1] == "--trunk":
+        return trunk(Path(sys.argv[2]), Path(sys.argv[3]))
+    if sys.argv[1] == "--uacreg":
+        return uacreg(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
     if sys.argv[1] == "--callbacks":
         return callbacks(Path(sys.argv[2]), Path(sys.argv[3]))
     if sys.argv[1] == "--leitungen":

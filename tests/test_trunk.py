@@ -92,7 +92,7 @@ def test_kamailio_trunk():
     check("L1 sip.giganetz.de 5060 udp plus 6187 fest from,pai,ppi +496187999 +496187999" in zeilen, "Leitung 1")
     check("A217.10.68.150 2" in zeilen and "A212.9.44.242 2" in zeilen, "Adressen")
     check("N+496187999 1" in zeilen and "B+4961879990 2" in zeilen, "Nummer und Block")
-    check("K konto1 1".replace(" ", "", 1) in zeilen, "Kontakt-Benutzer")
+    check("Kkonto1 1" in zeilen and "Ktk1 1" in zeilen, "Kontakt-Benutzer und l_uuid")
     check("U1 konto1 -" in zeilen, "Digest-Name")
     check("S 1" in zeilen and "P 203.0.113.5" in zeilen and "R 1" not in zeilen, "Standard, Adresse")
     check(not any(z.startswith("L3") for z in zeilen) and "N+4930123 3" not in zeilen, "inaktiv fehlt")
@@ -100,16 +100,18 @@ def test_kamailio_trunk():
 
 
 def test_kamailio_uacreg():
-    d = T.pruefen(doc(leitung(), leitung(id=2, name="Easybell", anmeldung=False, kennwort="", nummern=["+4961879990"])),
+    d = T.pruefen(doc(leitung(), leitung(id=2, name="Easybell", anmeldung=False, kennwort="", nummern=["+4961879990"]),
+                      leitung(id=3, name="Digest", anmeldung=False, kennwort="x", benutzer="k3", nummern=["+4930123"])),
                   geheim=GEHEIM)
     u = T.kamailio_uacreg(d, GEHEIM, "203.0.113.5")
     zeilen = u.splitlines()
-    check(len(zeilen) == 1, "nur Leitungen mit Anmeldung")
+    check(len(zeilen) == 2, "nur Leitungen mit Kennwort")
     f = zeilen[0].split("\t")
-    check(f[0] == "1" and f[1] == "konto1" and f[2] == "sip.giganetz.de", "uuid, Benutzer, Domain")
+    check(f[0] == "tk1" and f[1] == "konto1" and f[2] == "sip.giganetz.de", "uuid, Benutzer, Domain")
+    check(f[7] == "600" and zeilen[1].split("\t")[7] == "0", "expires 0 ohne Anmeldung")
     check(f[5] == "geh:eim \\x", "Kennwort im Klartext")
     check(f[6] == "sip:sip.giganetz.de:5060;transport=udp", "Proxy")
-    check(f[11] == "sip:konto1@203.0.113.5:5080", "Contact")
+    check(f[11] == "203.0.113.5:5080", "Contact-Adresse")
 
 
 for name, f in list(globals().items()):

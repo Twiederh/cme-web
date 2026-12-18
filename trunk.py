@@ -190,6 +190,7 @@ def kamailio_trunk(doc: dict, adressen: dict, pub_ip: str) -> str:
         for ip in adressen.get(i, []):
             z.append(f"A{ip} {i}")
         if l["anmeldung"]:
+            z.append(f"Ktk{i} {i}")                 # Contact-Benutzer der Anmeldung (uac_reg: l_uuid)
             z.append(f"K{l['benutzer']} {i}")
         if l["kennwort"]:
             z.append(f"U{i} {l['authname'] or l['benutzer'] or '-'} {l['realm'] or '-'}")
@@ -206,8 +207,8 @@ def kamailio_trunk(doc: dict, adressen: dict, pub_ip: str) -> str:
 def kamailio_uacreg(doc: dict, geheim, pub_ip: str) -> str:
     """Tab-getrennte Zeilen für passwd2htable.py --uacreg:
     l_uuid r_username r_domain realm auth_username auth_password auth_proxy expires flags reg_delay socket contact_addr.
-    Anmeldung (flags 0) für aktive Leitungen mit Anmeldung; Leitungen nur mit Kennwort (Digest abgehend) mit flags 1
-    (passwd2htable schreibt sie nur nach trunk_auth). Socket mit Platzhalter ${HOST_IP}."""
+    l_uuid = tk<id> (uac_reg nimmt sie als Benutzer im Contact). Leitungen ohne Anmeldung, aber mit Kennwort (Digest
+    abgehend) mit expires 0: passwd2htable schreibt sie nur nach trunk_auth. Socket mit Platzhalter ${HOST_IP}."""
     z = []
     for l in doc.get("leitungen", []):
         if not l["aktiv"] or not l["kennwort"]:
@@ -215,11 +216,9 @@ def kamailio_uacreg(doc: dict, geheim, pub_ip: str) -> str:
         kennwort = geheim.auf(l["kennwort"].encode())
         if kennwort is None:
             continue
-        if not l["anmeldung"]:
-            continue
         auth = l["authname"] or l["benutzer"]
-        z.append("\t".join([str(l["id"]), l["benutzer"], l["server"], l["realm"], auth, kennwort,
-                            f"sip:{l['server']}:{l['port']};transport={l['transport']}", "600", "0", "0",
-                            f"{l['transport']}:${{HOST_IP}}:{LEITUNG_PORT}",
-                            f"sip:{l['benutzer']}@{pub_ip}:{LEITUNG_PORT}"]))
+        z.append("\t".join([f"tk{l['id']}", l["benutzer"], l["server"], l["realm"], auth, kennwort,
+                            f"sip:{l['server']}:{l['port']};transport={l['transport']}",
+                            "600" if l["anmeldung"] else "0", "0", "0",
+                            f"{l['transport']}:${{HOST_IP}}:{LEITUNG_PORT}", f"{pub_ip}:{LEITUNG_PORT}"]))
     return "\n".join(z) + ("\n" if z else "")
