@@ -24,6 +24,7 @@ from flask import abort, jsonify, redirect, request, send_file
 import cisco_dialog
 import db
 import konferenz
+import kurznummer
 import menue
 import modul
 import praesenz_ami
@@ -515,6 +516,19 @@ class AsteriskAnlage:
                            ("Jitsi-Raum", [{"nummer": j["number"]} for j in d.jitsi])):
             if any(x["nummer"] == nummer for x in liste):
                 raise AnlageError(f"Die Nummer {nummer} gibt es schon ({art}).")
+        r = next((r for r in d.rufnummern if r.get("kurz") == nummer), None)
+        if r:
+            raise AnlageError(f"Die Nummer {nummer} gibt es schon (Kurznummer von {r['e164']}).")
+
+    def kurz_belegt(self, d: waehlplan.Daten, ohne_e164: str | None = None) -> dict[str, str]:
+        """Alle internen Nummern der Anlage und die Kurznummern der anderen Rufnummern, Nummer → Beschreibung"""
+        belegt = {}
+        for art, liste in (("Anschluss", d.anschluesse), ("Gruppe", d.gruppen), ("Fax", d.faxe)):
+            belegt.update({x["nummer"]: f"{art} {x['name']}" for x in liste})
+        for art, liste in (("Menü", d.menues), ("Konferenzraum", d.konferenzen), ("Jitsi-Raum", d.jitsi)):
+            belegt.update({str(x["number"]): f"{art} {x.get('name') or x['number']}" for x in liste})
+        belegt.update({r["kurz"]: f"Kurznummer von {r['e164']}" for r in d.rufnummern if r.get("kurz") and r["e164"] != ohne_e164})
+        return belegt
 
     def _vorhanden(self, liste: list, feld: str, wert, was: str) -> dict:
         x = next((x for x in liste if x[feld] == wert), None)
@@ -593,8 +607,14 @@ class AsteriskAnlage:
                         "nummer", ziel, "Das Ziel")
         if l["gerufen"] == "fest" and any(r["leitung"] == l["id"] and r["e164"] != key for r in d.rufnummern):
             raise AnlageError(f"Die Leitung {l['name']} meldet die gerufene Nummer nicht, sie kann nur eine Rufnummer haben.")
-        c.execute("INSERT INTO rufnummer (e164, leitung, ziel) VALUES (?, ?, ?) ON CONFLICT (e164) DO UPDATE "
-                  "SET leitung = excluded.leitung, ziel = excluded.ziel", (key, l["id"], ziel))
+        try:
+            kurz = kurznummer.eingabe(str(b.get("kurz") or ""), key)
+            if kurz:
+                kurznummer.frei(kurz, self.kurz_belegt(d, ohne_e164=key))
+        except kurznummer.KurzError as e:
+            raise AnlageError(str(e)) from None
+        c.execute("INSERT INTO rufnummer (e164, leitung, ziel, kurz) VALUES (?, ?, ?, ?) ON CONFLICT (e164) DO UPDATE "
+                  "SET leitung = excluded.leitung, ziel = excluded.ziel, kurz = excluded.kurz", (key, l["id"], ziel, kurz or None))
 
     def _postfach(self, c, d: waehlplan.Daten, key: str, b: dict) -> None:
         self._vorhanden(d.anschluesse + d.gruppen, "nummer", key, "Die Nummer")
