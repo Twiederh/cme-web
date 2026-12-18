@@ -744,6 +744,12 @@ def gesehen() -> list[list[str]]:
     return [w.split("|") for _, w in sorted((int(k), w.strip()) for k, _, w in (z.partition(":") for z in zeilen if z))]
 
 
+def amt_bindung() -> str:
+    """Ablauf der Anmeldung von konto1 beim Amt (Registrar in der AstDB), "" ohne Bindung"""
+    x = re.search(r'contact/konto1;.*"expiration_time":"(\d+)"', amt_befehl("database show registrar/contact"))
+    return x[1] if x else ""
+
+
 def amt_gespraeche() -> int:
     return sum("PJSIP/" in z for z in amt_befehl("core show channels concise").splitlines())
 
@@ -5326,6 +5332,170 @@ def j7_adressen(lab):
     finally:
         for adresse in ("konferenz@anlage.test", "faxnr@anlage.test"):
             ruf("DELETE", f"/api/users/{adresse}")
+
+
+# ---------- SIP-Trace (T) ----------
+def trace_start(art: str, ziel: str, minuten: int = 5) -> str:
+    trace_aus()
+    return ruf("POST", "/api/sip-trace", {"art": art, "id": ziel, "minuten": minuten})["trace"]["id"]
+
+
+def trace_aus() -> None:
+    a = ruf("GET", "/api/sip-trace")["aktiv"]
+    if a:
+        ruf("POST", f"/api/sip-trace/{a['id']}/stopp", {})
+
+
+def trace_meta(tid: str) -> dict:
+    return next(m for m in ruf("GET", "/api/sip-trace")["traces"] if m["id"] == tid)
+
+
+def trace_gespraeche(tid: str, options: int = 0) -> list[dict]:
+    return ruf("GET", f"/api/sip-trace/{tid}/gespraeche?options={options}")["gespraeche"]
+
+
+def trace_nachrichten(tid: str, call_id: str) -> list[dict]:
+    return ruf("GET", f"/api/sip-trace/{tid}/gespraech?callid={urllib.parse.quote(call_id)}")["nachrichten"]
+
+
+def trace_kamailio() -> str:
+    return str(kamailio_rpc("siptrace.status", "check"))
+
+
+def warte_trace(tid: str, f, text: str, sekunden: float = 8) -> list[dict]:
+    """HEP kommt per UDP und wird im Hintergrund gespeichert: bis f(gespraeche) passt"""
+    ende = time.time() + sekunden
+    while True:
+        g = trace_gespraeche(tid)
+        if f(g):
+            return g
+        check(time.time() < ende, f"{text}: {[(x['methode'], x['von'], x['an'], x['status']) for x in g]}")
+        time.sleep(0.5)
+
+
+@amtslauf
+def t1_trace_geraet(lab):
+    """Trace auf LABa, Anruf zum Amt: INVITE mit 200 und der Abschnitt zwischen Asterisk und Amt; OPTIONS ausgeblendet"""
+    a = lab.phone("LABa")
+    tid = trace_start("geraet", "laba")
+    try:
+        check("Enabled" in trace_kamailio(), f"Kamailio spiegelt nicht: {trace_kamailio()}")
+        d = waehlen(a, ECHO)
+        echo(d)
+        d.hangup()
+        g = warte_trace(tid, lambda g: any(x["methode"] == "INVITE" and x["status"] == 200 and not x["bezug"]
+                                           and x["call_id"] == d.call_id for x in g)
+                        and any(x["bezug"] == d.call_id for x in g), "INVITE von LABa samt Abschnitt zum Amt fehlt")
+        abschnitte = [x for x in g if x["bezug"] == d.call_id]
+        texte = [n for x in abschnitte for n in trace_nachrichten(tid, x["call_id"])]
+        check(any(AMT in n["quelle"] or AMT in n["ziel"] for n in texte),
+              f"Abschnitt erreicht das Amt nicht: {[(n['quelle'], n['ziel']) for n in texte][:6]}")
+        eigene = trace_nachrichten(tid, d.call_id)
+        check(any(n["erste"].startswith("BYE ") for n in eigene), "BYE fehlt im Gespräch")
+        check(all(x["methode"] != "OPTIONS" for x in g), "OPTIONS trotz Filter")
+        mit = trace_gespraeche(tid, 1)
+        check(len(mit) >= len(g), f"mit OPTIONS weniger Gespräche: {len(mit)} < {len(g)}")
+        fremd = [x for x in g if x["methode"] == "REGISTER" and x["von"] not in ("21", "")]
+        check(not fremd, f"fremde Anmeldungen im Trace: {fremd}")
+        return f"ok, {len(g)} Gespräche ({len(mit)} mit OPTIONS), {len(abschnitte)} Abschnitt(e) zum Amt"
+    finally:
+        trace_aus()
+
+
+@amtslauf
+def t2_trace_leitung(lab):
+    """Trace auf Leitung 1: ihr REGISTER und ein Anruf vom Amt sind drin, ein gleichzeitiger interner Anruf nicht"""
+    a, c, dd = lab.phone("LABa"), lab.phone("LABc"), lab.phone("LABd")
+    tid = trace_start("leitung", "1")
+    try:
+        alt = amt_bindung()
+        ami("Command", Command="pjsip send register leitung-1")
+        # neu anmelden löscht beim Amt kurz die Bindung, ein Anruf in der Lücke scheitert
+        warten(lambda: amt_bindung() not in ("", alt), "Leitung 1 meldet sich beim Amt nicht neu an", 30)
+        x1, x2 = connect(c, dd)                 # 22 -> 23 intern, gleichzeitig
+        amt_ruft()
+        r = a.wait_incoming()
+        check(r, "LABa klingelt nicht")
+        r.answer()
+        echo(r)
+        r.hangup()
+        x1.hangup()
+        g = warte_trace(tid, lambda g: any(x["methode"] == "REGISTER" for x in g)
+                        and any(x["methode"] == "INVITE" and x["status"] == 200 for x in g),
+                        "REGISTER der Leitung oder Anruf vom Amt fehlt")
+        check(all(x["call_id"] != x1.call_id and x["bezug"] != x1.call_id for x in g), "interner Anruf 22 -> 23 im Trace")
+        mit = trace_gespraeche(tid, 1)
+        return f"ok, {len(g)} Gespräche ({len(mit)} mit OPTIONS)"
+    finally:
+        trace_aus()
+
+
+@scenario
+def t3_trace_aus(lab):
+    """Beenden schaltet Kamailio aus; Neustart von cme-web während eines Trace: Trace unterbrochen, Kamailio aus"""
+    lab.phone("LABa")
+    tid = trace_start("geraet", "laba")
+    check("Enabled" in trace_kamailio(), f"an: {trace_kamailio()}")
+    ruf("POST", f"/api/sip-trace/{tid}/stopp", {})
+    check("Disabled" in trace_kamailio(), f"nach Beenden: {trace_kamailio()}")
+    check(trace_meta(tid)["grund"] == "knopf", f"Grund: {trace_meta(tid)}")
+    tid = trace_start("geraet", "laba")
+    print("WEBAUS", flush=True)
+    time.sleep(3)
+    print("WEBAN", flush=True)
+    for _ in range(60):
+        try:
+            ruf("GET", "/api/sip-trace")
+            break
+        except (OSError, RuntimeError):
+            time.sleep(1)
+    m = trace_meta(tid)
+    check(m["zustand"] != "laeuft" and m["grund"] == "unterbrochen", f"nach dem Neustart: {m}")
+    check(ruf("GET", "/api/sip-trace")["aktiv"] is None, "noch ein Trace aktiv")
+    check("Disabled" in trace_kamailio(), f"Kamailio nach dem Neustart von cme-web: {trace_kamailio()}")
+
+
+@scenario
+def t4_trace_kamailio_neu(lab):
+    """Kamailio startet während eines Trace neu: Lücke vermerkt, Spiegeln wieder an, REGISTER danach im Trace"""
+    a = lab.phone("LABa")
+    tid = trace_start("geraet", "laba")
+    try:
+        vorher = kamailio_rpc("core.uptime")["uptime"]
+        print("KAMAILIONEU", flush=True)
+
+        def neu():
+            try:
+                return kamailio_rpc("core.uptime")["uptime"] < vorher
+            except OSError:
+                return False
+        warten(neu, "Kamailio startet nicht neu", 60)
+        warten(lambda: trace_meta(tid)["luecken"] and "Enabled" in trace_kamailio(),
+               "keine Lücke vermerkt oder Spiegeln nicht wieder an", 30)
+        warten(lambda: a.register() == 200, "LABa meldet sich nach dem Neustart nicht an", 20)
+        g = warte_trace(tid, lambda g: any(x["methode"] == "REGISTER" and x["beginn"] > trace_meta(tid)["luecken"][0][0]
+                                           for x in g), "REGISTER nach dem Neustart fehlt")
+        return f"ok, Lücke {trace_meta(tid)['luecken']}"
+    finally:
+        trace_aus()
+
+
+@scenario
+def t5_trace_gleiche_ip(lab):
+    """LABa und LABb: gleiche IP, andere Ports, gleiche Nummer: Trace auf LABa sieht nur LABa"""
+    a, b = lab.phone("LABa"), lab.phone("LABb")
+    tid = trace_start("geraet", "laba")
+    try:
+        check(a.register() == 200 and b.register() == 200, "Anmeldung")
+        time.sleep(1.5)
+        g = trace_gespraeche(tid)
+        regs = [x for x in g if x["methode"] == "REGISTER"]
+        check(regs, "REGISTER von LABa fehlt")
+        quellen = {n["quelle"] for x in regs for n in trace_nachrichten(tid, x["call_id"]) if n["erste"].startswith("REGISTER")}
+        check(quellen and all(q.endswith(f":{a.port}") for q in quellen), f"Quellen {quellen}, LABa {a.port}, LABb {b.port}")
+        return f"ok, {len(regs)} REGISTER von {sorted(quellen)}"
+    finally:
+        trace_aus()
 
 
 def main(args: list[str]) -> int:

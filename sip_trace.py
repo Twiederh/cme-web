@@ -18,7 +18,6 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from praesenz import normal
 
 RPC_PORT = 5069                         # Kamailios JSON-RPC (HTTP): nie mitschneiden
 TLS_PORT = 5061
@@ -176,8 +175,24 @@ def _nummern(n: Nachricht) -> set[str]:
     for wert in [n.erste_zeile] + n.kopf("from") + n.kopf("to"):
         m = RE_BENUTZER.search(wert)
         if m and re.fullmatch(r"\+?[0-9]{2,}", m.group(1)):
-            out.add(normal(m.group(1)))
+            out.add(m.group(1).lstrip("+0") or "0")
     return out
+
+
+def _gleiche_nummer(a: set[str], b: set[str]) -> bool:
+    """Gleich ohne führende Nullen und +, oder (ab 6 Ziffern) die kürzere ist das Ende der längeren:
+    06187999 und +496187999, 061874191283 und +4961874191283; 22 und +496187122 nicht"""
+    for x in a:
+        for y in b:
+            k, l = sorted((x, y), key=len)
+            if k == l or (len(k) >= 6 and l.endswith(k)):
+                return True
+    return False
+
+
+def _cseq(n: Nachricht) -> tuple[int, str]:
+    m = re.match(r"\s*([0-9]+)\s+(\S+)", (n.kopf("cseq") or [""])[0])
+    return (int(m.group(1)), m.group(2).upper()) if m else (-1, "")
 
 
 def _erstes_invite(n: Nachricht) -> bool:
@@ -245,7 +260,7 @@ class Zuordnung:
 
     def _verbunden(self, zeit: float, nummern: set[str], ausser: str) -> str | None:
         for ci, (t, nr) in self.anfaenge.items():
-            if ci != ausser and abs(t - zeit) <= VERBUND_S and nr & nummern:
+            if ci != ausser and abs(t - zeit) <= VERBUND_S and _gleiche_nummer(nr, nummern):
                 return ci
         return None
 
@@ -289,7 +304,7 @@ class Zuordnung:
             if x.call_id not in self.call_ids and x.call_id not in kandidaten and _erstes_invite(x) and self._intern(x):
                 kandidaten[x.call_id] = x
         for ci, x in kandidaten.items():
-            if abs(x.zeit - t) <= VERBUND_S and _nummern(x) & nummern:
+            if abs(x.zeit - t) <= VERBUND_S and _gleiche_nummer(_nummern(x), nummern):
                 out += self._aufnehmen(ci, ursprung)
         return out
 
@@ -481,14 +496,20 @@ def gespraeche(eintraege: list[dict], options: bool) -> list[dict]:
         methode = erste.methode
         if methode == "OPTIONS" and not options:
             continue
-        cseq = (erste.kopf("cseq") or [""])[0]
-        status = None
-        endstatus = None
+        # Antworten auf die Anfragen, die das Gespräch beginnen (auch die Wiederholung nach 401/407): die mit der
+        # höchsten CSeq zählt, darin die letzte endgültige
+        anfaenge = {_cseq(n)[0] for n in anfragen if n.methode == methode
+                    and not (methode == "INVITE" and not _erstes_invite(n))}
+        bester, status, endstatus = -1, None, None
         for n, _ in liste:
-            if n.status is not None and (n.kopf("cseq") or [""])[0] == cseq:
-                if n.status >= 200:
-                    endstatus = n.status
-                status = n.status
+            nr, m = _cseq(n)
+            if n.status is None or m != methode or nr not in anfaenge or nr < bester:
+                continue
+            if nr > bester:
+                bester, status, endstatus = nr, None, None
+            if n.status >= 200:
+                endstatus = n.status
+            status = n.status
         out.append({"call_id": ci, "beginn": liste[0][0].zeit, "methode": methode,
                     "von": _benutzer((erste.kopf("from") or [""])[0]), "an": _benutzer((erste.kopf("to") or [""])[0]),
                     "status": endstatus if endstatus is not None else status, "anzahl": len(liste),

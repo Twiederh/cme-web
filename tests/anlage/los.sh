@@ -27,6 +27,9 @@
 #   und Aufnahme, F2 Senden über [raus] mit Minuten, F3 Ausland/110/ohne abgehende Rufnummer
 # Abläufe J (Jitsi-Räume, Jigasi-Attrappe jigasi/ .33): J1 Raum vom Amt, J2 Warteraum, J3 Jigasi ruft 21, J4 Jigasi
 #   nur an Anschlüsse und Gruppen, REFER 403, J5 gefälschte Kopfzeilen, J6 Raum über aufgezeichnete Leitung, J7 Adressen
+# Abläufe T (SIP-Trace über HEP an cme-web): T1 Gerät mit Anruf zum Amt (Abschnitt bei Asterisk, OPTIONS ausgeblendet),
+#   T2 Leitung (REGISTER, Anruf vom Amt, interner Anruf nicht), T3 Beenden und Neustart von cme-web schalten Kamailio
+#   aus, T4 Neustart von Kamailio (Lücke, wieder an), T5 zwei Geräte mit gleicher IP
 # Leitungen über Kamailio (Asterisk 5080 nur im Docker-Netz): A18 Leitung am Standort nur von Kamailio (acl), A19
 #   Anmeldung beim Amt über HOST_IP:5080, fremde Adresse mit Kürzel abgelehnt, A20 Leitung ohne Anmeldung an der
 #   Adresse des Amts, A21 gewährte Dauer übersteht einen Neustart von Kamailio, ohne line nur bei eindeutiger Adresse

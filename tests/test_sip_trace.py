@@ -222,6 +222,23 @@ def test_verbunden():
     check(r == [], f"ohne gemeinsame Nummer nicht verbunden: {r}")
 
 
+def test_verbunden_kurze_nummer():
+    """Gerät wählt 06187999, Asterisk schickt +496187999 (letzte 8 Ziffern verschieden): trotzdem verbunden;
+    eine Nummer, die nur am Ende gleich ist, verbindet nicht"""
+    z = T.Zuordnung(geraet(), EIGENE)
+    t0 = 1_800_000_000.0
+    gespeichert(z, nachricht("192.168.1.50:5062", f"{KAM}:5062",
+                             req("INVITE", "sip:06187999@anlage", "tel", an="06187999"), t0))
+    r = gespeichert(z, nachricht(f"{AST}:5082", f"{KAM}:5064",
+                                 req("INVITE", "sip:+496187999@amt", "ast", von="+4961871111", an="+496187999"), t0 + 0.1))
+    check(r == [("ast", "tel")], f"06187999 und +496187999: {r}")
+    z = T.Zuordnung(geraet(), EIGENE)
+    gespeichert(z, nachricht("192.168.1.50:5062", f"{KAM}:5062", req("INVITE", "sip:22@anlage", "kurz", an="22"), t0))
+    r = gespeichert(z, nachricht(f"{AST}:5082", f"{KAM}:5064",
+                                 req("INVITE", "sip:+496187122@amt", "x", von="+4961871111", an="+496187122"), t0 + 0.1))
+    check(r == [], f"22 verbindet nicht mit +496187122: {r}")
+
+
 def test_verbunden_rueckwaerts():
     z = T.Zuordnung(geraet(), EIGENE)
     t0 = 1_800_000_000.0
@@ -411,6 +428,22 @@ def test_gespraeche_options():
     g = T.gespraech(e, "inv")
     check([x["x"].split(" ")[0] for x in g][:2] == ["INVITE", "SIP/2.0"], "nach Zeit")
     check(len(g) == 8 and any(x["b"] == "inv" for x in g), f"mit verbundenem Abschnitt: {len(g)}")
+
+
+def test_gespraeche_nach_407():
+    """INVITE, 407, INVITE mit Anmeldedaten, 200: das Gespräch zeigt 200, nicht die Rückfrage"""
+    a, b = "1.1.1.1:5060", "2.2.2.2:5060"
+    zweit = req("INVITE", "sip:22@anlage", "inv").replace("CSeq: 1 INVITE", "CSeq: 2 INVITE")
+    ok = resp(200, "inv").replace("CSeq: 1 INVITE", "CSeq: 2 INVITE")
+    e = eintraege(
+        (nachricht(a, b, req("INVITE", "sip:22@anlage", "inv"), T0), None),
+        (nachricht(b, a, resp(407, "inv"), T0 + 0.1), None),
+        (nachricht(a, b, req("ACK", "sip:22@anlage", "inv"), T0 + 0.2), None),
+        (nachricht(a, b, zweit, T0 + 0.3), None),
+        (nachricht(b, a, ok, T0 + 1), None),
+    )
+    g = T.gespraeche(e, False)
+    check(len(g) == 1 and g[0]["status"] == 200, f"Status nach 407: {g}")
 
 
 def test_pcap():
