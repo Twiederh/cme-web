@@ -72,7 +72,8 @@ GESUND_WARTEN=${CME_GESUND_WARTEN:-300}   # s bis cme-web /healthz beantwortet
 DOCKER_SCHLUESSEL=9DC858229FC7DD38854AE2D88D81803C0EBFCD88   # Fingerabdruck des Docker-Repository-Schlüssels
 UA=cme-anlage-install
 # Ports der Anlage (Entwurf §4.1 und installation/docker-compose.yml); dazu TCP WEB_PORT (8080)
-PORTS_TCP=(80 443 5060 5061 5062 5080 8092)   # 5080: Leitungen nach draußen (Kamailio)
+# 8091: 127.0.0.1:8091 von web (cme-web für Standort-Proxys durch den Tunnel), auch ohne Standorte veröffentlicht
+PORTS_TCP=(80 443 5060 5061 5062 5080 8091 8092)   # 5080: Leitungen nach draußen (Kamailio)
 WEB_PORT_PRUEFEN=8080
 PORTS_UDP=(5060 5062 5064 5066 5067 5068 5074 5080)   # 5067: SIP über UDP von außen (Kamailio mit Zertifikat)
 PORTS_UDP_BEREICH=(40000 40399)
@@ -172,7 +173,11 @@ pruefe_ports() {
                     [ "$prozess" = "$p" ] && continue 2
                 done
             fi
-            belegt+=("${proto^^} $port (${prozess:-unbekannter Prozess})")
+            if [ "$proto" = tcp ] && [ "$port" = 8091 ] && [ "$STANDORT_MODUS" != 1 ]; then
+                belegt+=("TCP 8091 (${prozess:-unbekannter Prozess}) – die Anlage braucht 127.0.0.1:8091 für Standort-Proxys (cme-web durch den Tunnel), auch ohne Standorte")
+            else
+                belegt+=("${proto^^} $port (${prozess:-unbekannter Prozess})")
+            fi
         done <<<"$liste"
     done
     if [ "${#belegt[@]}" -gt 0 ]; then

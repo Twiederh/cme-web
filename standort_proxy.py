@@ -437,6 +437,8 @@ def dateien_schreiben(conn, datadir: Path) -> None:
 
 
 TUNNEL_PFADE = ("/client/v1/standort/koppeln", "/client/v1/standort/daten")
+# environ-Merkmal: Anfrage kam am Tunnelport an (nur die Hülle setzt es; Kopfzeilen landen als HTTP_* im environ)
+TUNNEL_MERKMAL = "cme.tunnel"
 
 
 class TunnelWeg:
@@ -450,6 +452,7 @@ class TunnelWeg:
         self.port = str(port)
 
     def __call__(self, environ, start_response):
+        environ.pop(TUNNEL_MERKMAL, None)
         if str(environ.get("SERVER_PORT", "")) != self.port:
             return self.app(environ, start_response)
         for k in [k for k in environ if k.startswith("HTTP_X_FORWARDED_") or k == "HTTP_FORWARDED"]:
@@ -458,6 +461,7 @@ class TunnelWeg:
             koerper = b'{"ok": false, "error": "Nicht gefunden"}'
             start_response("404 NOT FOUND", [("Content-Type", "application/json"), ("Content-Length", str(len(koerper)))])
             return [koerper]
+        environ[TUNNEL_MERKMAL] = True
         return self.app(environ, start_response)
 
 
@@ -523,8 +527,11 @@ def register(app, an) -> None:
 
     def klartext(ip: str):
         """Code und Token nie im Klartext über das Internet: öffentliche Anfragen nur über HTTPS (wie /auth/local);
-        im LAN (Testanlage, Zentrale ohne Traefik) auch über HTTP"""
+        im LAN (Testanlage, Zentrale ohne Traefik) auch über HTTP, ebenso durch den Tunnel (verschlüsselt per WireGuard;
+        Merkmal der Hülle TunnelWeg, unabhängig von VERWALTUNG_NETZE)"""
         import zugriff
+        if request.environ.get(TUNNEL_MERKMAL) is True:
+            return None
         if zugriff.oeffentlich(ip) and request.scheme != "https":
             return jsonify(ok=False, error=zugriff.NUR_HTTPS), 403
         return None

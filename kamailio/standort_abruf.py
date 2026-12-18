@@ -62,13 +62,17 @@ def _schreiben(pfad: Path, inhalt: bytes, rechte: int) -> None:
 
 
 def durch_tunnel(url: str, kopplung: dict) -> bool:
-    """Genau http://<zentrale_wg_ip>:TUNNEL_WEB_PORT (ohne Pfad, Zugangsdaten, Abfrage): der Weg durch den Tunnel"""
-    zw = kopplung.get("zentrale_wg_ip")
-    if not isinstance(zw, str):
+    """Genau http://<zentrale_wg_ip>:TUNNEL_WEB_PORT (ohne Pfad, Zugangsdaten, Abfrage): der Weg durch den Tunnel.
+    zentrale_wg_ip muss <WG_NETZ>.1 sein: im /24 der eigenen wg_ip, auf .1, nicht die eigene Adresse."""
+    zw, wg = kopplung.get("zentrale_wg_ip"), kopplung.get("wg_ip")
+    if not isinstance(zw, str) or not isinstance(wg, str):
         return False
     try:
-        ipaddress.IPv4Address(zw)
+        z, w = ipaddress.IPv4Address(zw), ipaddress.IPv4Address(wg)
     except (ValueError, TypeError):
+        return False
+    netz = ipaddress.IPv4Network(f"{w}/24", strict=False)
+    if z not in netz or z != netz.network_address + 1 or z == w:
         return False
     return url == f"http://{zw}:{TUNNEL_WEB_PORT}"
 

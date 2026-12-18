@@ -273,18 +273,28 @@ tunnel_probe() {
 }
 # Ablauf P0: cme-web durch den Tunnel (DNAT in wg an Port 8091): nur koppeln und daten, alles andere 404
 TUNNELWEB='
-import urllib.request, urllib.error
+import json, urllib.request, urllib.error
+# koppeln mit falschem Code (Form wie token_urlsafe(16)) und gültigem Schlüssel: 403 mit Fehlertext CODE_UNGUELTIG
+FALSCH = json.dumps({"code": "falschFALSCHfalsch1234", "wg_pub": "A" * 43 + "="}).encode()
 for pfad, methode in (("/client/v1/standort/daten", "GET"), ("/client/v1/standort/koppeln", "POST"),
                       ("/api/anlage", "GET"), ("/", "GET"), ("/client/v1/info", "GET")):
     r = urllib.request.Request("http://10.99.0.1:8091" + pfad, method=methode,
-                               data=b"{}" if methode == "POST" else None, headers={"Content-Type": "application/json"})
+                               data=FALSCH if methode == "POST" else None, headers={"Content-Type": "application/json"})
+    fehler = ""
     try:
         e = urllib.request.urlopen(r, timeout=5).status
     except urllib.error.HTTPError as f:
         e = f.code
+        try:
+            fehler = str(json.loads(f.read()).get("error", ""))
+        except Exception:
+            fehler = "?"
     except Exception as f:
         e = "fehler(%s)" % type(f).__name__
-    print("%s=%s" % (pfad.strip("/").replace("/", "_") or "wurzel", e))
+    name = pfad.strip("/").replace("/", "_") or "wurzel"
+    print("%s=%s" % (name, e))
+    if methode == "POST":
+        print("%s_fehler=%s" % (name, fehler.replace(" ", "_")))
 '
 tunnel_web() {
   { dc exec -T standort-wg python3 -c "$TUNNELWEB"

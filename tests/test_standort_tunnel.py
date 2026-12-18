@@ -62,6 +62,26 @@ check(r.status_code == 403 and r.get_json()["error"] == standort_proxy.CODE_UNGU
 r = tunnel("GET", "/client/v1/standort/daten", headers={"X-Forwarded-For": "8.8.8.8", "X-Forwarded-Proto": "https"})
 check(r.status_code == 401, f"Tunnel: X-Forwarded-* entfernt ({r.status_code} {r.get_json()})")
 
+# VERWALTUNG_NETZE ohne Tunnelnetz: 10.99.0.x gilt als öffentlich; durch den Tunnel trotzdem HTTP (Merkmal der Hülle)
+import zugriff
+os.environ["VERWALTUNG_NETZE"] = "192.168.1.0/24"
+check(zugriff.oeffentlich("10.99.0.2"), "VERWALTUNG_NETZE ohne Tunnelnetz: 10.99.0.2 öffentlich")
+r = tunnel("GET", "/client/v1/standort/daten")
+check(r.status_code == 401 and "Token" in r.get_json()["error"], f"Tunnel mit VERWALTUNG_NETZE: daten 401 ({r.status_code} {r.get_json()})")
+r = tunnel("POST", "/client/v1/standort/koppeln", json={"code": "x" * 22, "wg_pub": "A" * 43 + "="})
+check(r.status_code == 403 and r.get_json()["error"] == standort_proxy.CODE_UNGUELTIG,
+      f"Tunnel mit VERWALTUNG_NETZE: koppeln CODE_UNGUELTIG ({r.status_code} {r.get_json()})")
+# dieselbe Adresse am normalen Port: weiter nur HTTPS; das Merkmal lässt sich nicht von außen setzen
+r = c.get("/client/v1/standort/daten", environ_base={"REMOTE_ADDR": "10.99.0.2"})
+check(r.status_code == 403 and r.get_json()["error"] == zugriff.NUR_HTTPS, f"WEB_PORT öffentlich: daten nur HTTPS ({r.status_code})")
+r = c.get("/client/v1/standort/daten", environ_base={"REMOTE_ADDR": "10.99.0.2", standort_proxy.TUNNEL_MERKMAL: True},
+          headers={"Cme-Tunnel": "1"})
+check(r.status_code == 403 and r.get_json()["error"] == zugriff.NUR_HTTPS,
+      f"WEB_PORT: Merkmal aus der Umgebung des normalen Ports gelöscht ({r.status_code})")
+r = c.post("/client/v1/standort/koppeln", json={"code": "x" * 22, "wg_pub": "A" * 43 + "="}, environ_base={"REMOTE_ADDR": "10.99.0.2"})
+check(r.status_code == 403 and r.get_json()["error"] == zugriff.NUR_HTTPS, f"WEB_PORT öffentlich: koppeln nur HTTPS ({r.status_code})")
+del os.environ["VERWALTUNG_NETZE"]
+
 # --- waitress: zwei Ports, SERVER_PORT kommt vom Socket ---
 check(cme_web.listen_adressen("0.0.0.0", 8080, True) == "0.0.0.0:8080 0.0.0.0:8091", "listen mit Tunnelport (ohne CME)")
 check(cme_web.listen_adressen("0.0.0.0", 8080, False) == "0.0.0.0:8080", "listen ohne Tunnelport (mit CME)")

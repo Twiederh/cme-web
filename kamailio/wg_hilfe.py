@@ -8,13 +8,16 @@
   wg_hilfe.py aufloesen  < peers.conf  > peers.conf
       ersetzt DNS-Namen in „Endpoint = host:port“ durch die IPv4-Adresse. Ist ein Name nicht auflösbar (oder der
       Endpoint ungültig), fällt nur diese Zeile weg (Meldung auf stderr); wg syncconf scheiterte sonst für alle Peers.
+      Je Name höchstens AUFLOESEN_FRIST (3 s), danach gilt er als nicht auflösbar.
 """
 import ipaddress
 import json
 import re
 import socket
 import sys
+import threading
 
+AUFLOESEN_FRIST = 3.0      # s je Name; hängendes DNS verlängert den Takt von wg.sh sonst unbegrenzt
 IP = r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}"
 SCHLUESSEL = r"[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]="
 ENDPUNKT = re.compile(r"([A-Za-z0-9.-]+):([0-9]{1,5})")
@@ -46,12 +49,21 @@ def _ipv4(host: str, port: str) -> str | None:
         return str(ipaddress.IPv4Address(host))
     except ValueError:
         pass
-    try:
-        for *_, adr in socket.getaddrinfo(host, int(port), socket.AF_INET, socket.SOCK_DGRAM):
-            return adr[0]
-    except (OSError, UnicodeError, ValueError):
-        pass
-    return None
+    ergebnis = []
+
+    def fragen():
+        try:
+            for *_, adr in socket.getaddrinfo(host, int(port), socket.AF_INET, socket.SOCK_DGRAM):
+                ergebnis.append(adr[0])
+                return
+        except (OSError, UnicodeError, ValueError):
+            pass
+
+    # eigener Faden mit Frist: getaddrinfo kennt kein Zeitlimit; ein hängender Faden endet mit dem Prozess (daemon)
+    t = threading.Thread(target=fragen, daemon=True)
+    t.start()
+    t.join(AUFLOESEN_FRIST)
+    return ergebnis[0] if ergebnis else None
 
 
 def aufloesen() -> int:

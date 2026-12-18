@@ -85,3 +85,20 @@ check(rc == 0 and aus == "" and err == "", "keine Peers: leer")
 for schlecht in ("Endpoint = [fe80::1]:51820", "Endpoint = host", "Endpoint = a b:1"):
     rc, aus, err = lauf("aufloesen", eingabe=f"[Peer]\nPublicKey = AAAA\n{schlecht}\n")
     check(rc == 0 and "Endpoint" not in aus and "PublicKey = AAAA" in aus, f"{schlecht!r}: Endpoint weg, Peer bleibt")
+
+# --- Zeitlimit beim Auflösen: hängendes DNS verlängert den Takt höchstens um AUFLOESEN_FRIST je Name ---
+import importlib.util, socket, time
+spec = importlib.util.spec_from_file_location("wg_hilfe", HILFE)
+wg_hilfe = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(wg_hilfe)
+check(0 < wg_hilfe.AUFLOESEN_FRIST <= 3, f"Frist höchstens 3 s ({wg_hilfe.AUFLOESEN_FRIST})")
+echt = socket.getaddrinfo
+socket.getaddrinfo = lambda *a, **k: (time.sleep(30), [])[1]
+wg_hilfe.AUFLOESEN_FRIST = 0.5
+t0 = time.monotonic()
+ip = wg_hilfe._ipv4("haengt.example", "51820")
+dauer = time.monotonic() - t0
+check(ip is None and dauer < 2, f"hängendes getaddrinfo: nach Frist aufgegeben ({dauer:.2f} s)")
+socket.getaddrinfo = lambda *a, **k: [(socket.AF_INET, socket.SOCK_DGRAM, 17, "", ("192.0.2.7", 51820))]
+check(wg_hilfe._ipv4("schnell.example", "51820") == "192.0.2.7", "schnelles getaddrinfo: Adresse")
+socket.getaddrinfo = echt

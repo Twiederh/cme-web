@@ -23,11 +23,12 @@ WG_NETZ="${WG_NETZ:-10.99.0}"
 WG_IF=cme-wg
 WG_PORT=51820
 TAKT="${WG_TAKT:-10}"
-CONF=/run/cme-wg.conf
+CONF="${WG_CONF:-/run/cme-wg.conf}"     # überschreibbar nur für tests/test_wg_sh.py
 RTP_PORTS="${RTP_PORTS:-40000-40199}"   # Bereich der rtpengine dieser Rolle (wie rtpengine/entrypoint.sh)
 TUNNEL_WEB_PORT=8091                     # cme-web durch den Tunnel (standort_proxy.TUNNEL_WEB_PORT)
 WG_WEB_ZIEL="${WG_WEB_ZIEL:-}"           # Zentrale: Ziel des DNAT (cme-web im Docker-Netz bzw. HOST_IP), leer = kein Weg
-HILFE=/usr/local/bin/wg_hilfe.py
+HILFE="${WG_HILFE:-/usr/local/bin/wg_hilfe.py}"
+ABRUF_SKRIPT="${WG_ABRUF:-/usr/local/bin/standort_abruf.py}"
 
 log() { echo "wg: $*"; }
 
@@ -289,7 +290,7 @@ while :; do
   fi
   # Abruf der Notruf-Daten läuft daneben; stirbt er, startet er beim nächsten Takt neu
   if [ -z "${ABRUF:-}" ] || ! kill -0 "$ABRUF" 2>/dev/null; then
-    WG_DATA="$WG_DATA" python3 -u /usr/local/bin/standort_abruf.py &
+    WG_DATA="$WG_DATA" python3 -u "$ABRUF_SKRIPT" &
     ABRUF=$!
   fi
   sleep "$TAKT" &

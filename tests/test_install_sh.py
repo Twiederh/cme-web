@@ -163,6 +163,15 @@ check(r.returncode != 0 and "TCP 9000" in r.stderr, "pruefe_ports: .env geht vor
 r = lauf("pruefe_ports", SS_TCP=tcp_frei, SS_UDP=udp_frei, WEB_PORT="80x")
 check(r.returncode != 0 and "WEB_PORT" in r.stderr, "pruefe_ports: ungültiger WEB_PORT abgelehnt")
 
+# 127.0.0.1:8091 (cme-web für Standort-Proxys durch den Tunnel) veröffentlicht web immer, auch ohne Standorte
+tcp_8091 = ss("tcp-8091", ['LISTEN 0 511 127.0.0.1:8091 0.0.0.0:* users:(("node",pid=88,fd=9))'])
+r = lauf("pruefe_ports", SS_TCP=tcp_8091, SS_UDP=udp_frei)
+check(r.returncode != 0 and "TCP 8091 (node)" in r.stderr and "127.0.0.1:8091" in r.stderr and "Standort" in r.stderr,
+      f"pruefe_ports: 127.0.0.1:8091 belegt → Abbruch mit Erklärung ({r.stderr.strip()})")
+r = lauf("pruefe_ports", SS_TCP=ss("tcp-8091-dp", ['LISTEN 0 4096 127.0.0.1:8091 0.0.0.0:* users:(("docker-proxy",pid=3001,fd=4))']),
+         SS_UDP=udp_frei, DOCKER_PS="0123456789ab")
+check(r.returncode == 0, f"pruefe_ports: zweiter Lauf, docker-proxy auf 8091 ok ({r.stderr.strip()})")
+
 # --- host_ip, freies_netz ------------------------------------------------------------------------------------
 attrappe("ip", 'case "$*" in\n'
                '  "-4 route get 1.1.1.1") [ -n "$IP_GET" ] && echo "$IP_GET" ;;\n'

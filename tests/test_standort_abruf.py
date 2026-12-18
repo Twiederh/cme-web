@@ -71,10 +71,12 @@ srv_t = ThreadingHTTPServer(("127.0.0.1", 8091), H)
 threading.Thread(target=srv_t.serve_forever, daemon=True).start()
 
 
-def kopplung_t(url, zwip):
+def kopplung_t(url, zwip, wgip="127.0.0.5"):
     k = {"zentrale_url": url, "token": TOKEN}
     if zwip is not None:
         k["zentrale_wg_ip"] = zwip
+    if wgip is not None:
+        k["wg_ip"] = wgip
     (d / "standort.json").write_text(json.dumps(k))
 
 
@@ -88,6 +90,13 @@ for url, zwip in (("http://127.0.0.1:8091", "127.0.0.2"), ("http://127.0.0.1:809
     anzahl = len(gesehen)
     e = fehler()
     check("nur HTTPS" in e and len(gesehen) == anzahl, f"http {url} (Tunnel {zwip!r}) abgelehnt, kein Netzzugriff ({e})")
+# nur <WG_NETZ>.1: Zentrale im /24 der eigenen Tunneladresse und auf .1
+for zwip, wgip in (("127.0.0.1", None), ("127.0.0.1", ""), ("127.0.0.1", "127.0.1.5"), ("127.0.0.1", "10.99.0.2"),
+                   ("127.0.0.1", "kaputt"), ("127.0.0.2", "127.0.0.5"), ("127.0.0.1", "127.0.0.1")):
+    kopplung_t(f"http://{zwip}:8091", zwip, wgip)
+    anzahl = len(gesehen)
+    e = fehler()
+    check("nur HTTPS" in e and len(gesehen) == anzahl, f"http an {zwip} mit wg_ip {wgip!r} abgelehnt ({e})")
 check(not (d / "notruf.json").exists(), "Tunnel-Fehlversuche: keine notruf.json")
 for url in ("http://127.0.0.1:8091", "http://127.0.0.1:8091/"):
     kopplung_t(url, "127.0.0.1")
