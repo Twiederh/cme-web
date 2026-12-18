@@ -5351,7 +5351,14 @@ def n1_kurznummer(lab):
         check(next(r for r in ruf("GET", "/api/anlage")["rufnummern"] if r["e164"] == NR1)["kurz"] == "211", "211 nicht gespeichert")
         dc, da = connect(c, a, "211")
         hoeren_sich(dc, da)
-        check("sip:22@" in da.invite.header("from"), f"Anrufer: {da.invite.header('from')}")
+        von = da.invite.header("from")
+        check("sip:22@" in von and "Küche" in von, f"Anrufer (wie über [anschluss]): {von}")
+        dc.hangup()
+        check(da.wait_state("ended"), "LABa spricht weiter")
+        # 222 = Kurznummer von NR2 (Gruppe 30 mit 21 und 22): 22 ruft sie an, nur 21 klingelt, nicht das anrufende Gerät
+        ruf("PUT", f"/api/anlage/rufnummer/{NR2}", {"leitung": 2, "ziel": "30", "kurz": "XXX"})
+        dc, da = connect(c, a, "222")
+        niemand_klingelt(c, sekunden=1)
         dc.hangup()
         check(da.wait_state("ended"), "LABa spricht weiter")
         check(gesehen() == [] and amt_gespraeche() == 0, f"beim Amt angekommen: {gesehen()}")
@@ -5365,6 +5372,7 @@ def n1_kurznummer(lab):
     finally:
         ruf("DELETE", "/api/users/kurz@anlage.test")
         ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "21", "kurz": ""})
+        ruf("PUT", f"/api/anlage/rufnummer/{NR2}", {"leitung": 2, "ziel": "30", "kurz": ""})
 
 
 # ---------- SIP-Trace (T) ----------

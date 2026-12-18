@@ -64,7 +64,8 @@ ohne = extensions(daten())
 mit_leer = Daten(**{**daten().__dict__, "rufnummern": [{"e164": "+4961874191286", "leitung": 1, "ziel": "21", "kurz": None}]})
 kk = Daten(**{**daten().__dict__, "rufnummern": [{"e164": "+4961874191286", "leitung": 1, "ziel": "21", "kurz": "286"}]})
 k2 = kontexte(extensions(kk))
-check("exten => 286,1,Goto(eigene,+4961874191286,1)" in k2["von-geraet"], "Kurznummer springt in [eigene]")
+check(k2["von-geraet"][k2["von-geraet"].index("exten => 286,1,Gosub(anrufer,s,1)") + 1] == " same => n,Goto(eigene,+4961874191286,1)",
+      "Kurznummer: erst [anrufer] wie [raus], dann [eigene]")
 check(not any(z.startswith("exten => 286,") for ctx, zz in k2.items() if ctx != "von-geraet" for z in zz), "Kurznummer nur in [von-geraet]")
 check("Goto(eigene" not in extensions(mit_leer) and "Goto(eigene" not in ohne, "ohne Kurznummer keine Zeile")
 

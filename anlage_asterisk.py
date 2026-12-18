@@ -634,7 +634,10 @@ class AsteriskAnlage:
         if l["gerufen"] == "fest" and any(r["leitung"] == l["id"] and r["e164"] != key for r in d.rufnummern):
             raise AnlageError(f"Die Leitung {l['name']} meldet die gerufene Nummer nicht, sie kann nur eine Rufnummer haben.")
         try:
-            kurz = kurznummer.eingabe(str(b.get("kurz") or ""), key)
+            if "kurz" in b:      # ohne das Feld (ältere Aufrufer, Assistent) bleibt die Kurznummer
+                kurz = kurznummer.eingabe(str(b.get("kurz") or ""), key)
+            else:
+                kurz = next((r.get("kurz") or "" for r in d.rufnummern if r["e164"] == key), "")
             if kurz:
                 kurznummer.frei(kurz, self.kurz_belegt(d, ohne_e164=key))
         except kurznummer.KurzError as e:

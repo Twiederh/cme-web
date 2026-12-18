@@ -69,7 +69,7 @@ check(r.status_code == 200 and r.get_json() == {"ok": True, "gesetzt": 1}, f"nur
 liste = {x["e164"]: x["kurz"] for x in c.get("/api/kurznummern").get_json()["liste"]}
 check(liste["+4961874191286"] == "286" and not liste["+4969111286"], f"Liste {liste}")
 f = Path(d + "/cfg/extensions_anlage.conf")
-check("exten => 286,1,Goto(eigene,+4961874191286,1)" in f.read_text(), "im Wählplan")
+check("exten => 286,1,Gosub(anrufer,s,1)\n same => n,Goto(eigene,+4961874191286,1)" in f.read_text(), "im Wählplan")
 r = c.post("/api/kurznummern/anlegen", json={"muster": "1XX"})
 check(r.get_json()["gesetzt"] == 3, f"mit 1XX: 178, 186 und 187 {r.get_json()}")
 liste = {x["e164"]: x["kurz"] for x in c.get("/api/kurznummern").get_json()["liste"]}
