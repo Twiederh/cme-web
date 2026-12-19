@@ -46,6 +46,8 @@ mkdir -p /etc/asterisk/cme/sounds /etc/asterisk/cme/moh /var/spool/asterisk/voic
 
 sources=(/opt/cme-asterisk/*.conf)
 if [ "$ANLAGE" = asterisk ]; then
+  # Wartemusik, bis cme-web die Datei geschrieben hat
+  [ -s /etc/asterisk/cme/musiconhold.conf ] || printf '[default]\nmode=files\ndirectory=/usr/share/asterisk/moh\n' > /etc/asterisk/cme/musiconhold.conf
   # AstDB: gehaltene Gespraeche (held/...) zeigten nach einem Neustart auf fremde Kanaele. Von den verbrauchten Minuten
   # der Leitungen bleibt der heutige Tag, sonst hebt ein Neustart die Grenze auf.
   python3 - <<'PY' || rm -f /var/lib/asterisk/astdb.sqlite3*

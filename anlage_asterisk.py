@@ -31,6 +31,7 @@ import modul
 import praesenz_ami
 import traefik_dyn
 import waehlplan
+import umleitung
 import warteschlange
 from cisco_geraete import zusatzleitungen
 from db import open_db
@@ -406,6 +407,7 @@ class AsteriskAnlage:
                   for z in alle("SELECT * FROM konferenz ORDER BY id")]
         return dataclasses.replace(d, konferenzen=raeume, aufnahme=self.aufnahme_daten(), ersatz=self.ersatz.angemeldet() | self._direkt,
                                    jitsi=self.jitsi_raeume(), warteschlangen=ws["queues"], musik=ws["music"], musik_halten=ws["halten"],
+                                   umleitungen=umleitung.dokument(self.db, umleitung.DOK), wahlrechte=umleitung.dokument(self.db, umleitung.RECHTE),
                                    menues=[self._menue_zeile(m, namen) for m in alle("SELECT * FROM menue ORDER BY id")])
 
     def jitsi_raeume(self) -> list[dict]:
@@ -1373,7 +1375,8 @@ class Mithoerer:
     """Gibt die Ereignisse des gemeinsamen AMI-Stroms (halten.py) an Nachrichtenanzeige, Aufnahmen und den Echotest
     des Einrichtungsassistenten weiter"""
 
-    def __init__(self, lampe: Lampe, aufnahmen, echo=None, praesenz=None, leitungsanzeige=None):
+    def __init__(self, lampe: Lampe, aufnahmen, echo=None, praesenz=None, leitungsanzeige=None, umleitungen=None):
+        self.umleitungen = umleitungen              # umleitung.Umleitungen (Stern-Codes)
         self.lampe, self.aufnahmen, self.echo, self.praesenz = lampe, aufnahmen, echo, praesenz
         self.leitungsanzeige = leitungsanzeige      # cisco_dialog.Quelle
 
@@ -1392,6 +1395,8 @@ class Mithoerer:
                 self.praesenz.handle(event)
             except Exception as e:  # noqa: BLE001   wie oben
                 print(f"Besetztanzeige: {type(e).__name__}: {e}", flush=True)
+        if self.umleitungen:
+            self.umleitungen.handle(event)
         if self.leitungsanzeige:
             try:
                 self.leitungsanzeige.handle(event)
@@ -1575,6 +1580,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     anmeldung.register(app, an, cfgdir, demo)
     import fax_anlage                    # Faxnummern: Ablage und Versand (Benutzerseite wie mit CME)
     fax_anlage.register(app, an, demo)
+    umleitungen = umleitung.register(app, an)      # Rufumleitung und Wahlberechtigungen
     warteschlange.register(app, an, demo)      # Wartemusik und Warteschlangen (/api/queues wie mit CME)
     import ki_einstellung                # KI-Empfang: Einstellung, Home Assistant, /api/ki
     ki_einstellung.register(app, an)
@@ -1722,6 +1728,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         if art not in ARTEN:
             abort(404)
         an.loeschen(art, key, request.args.get("nachrichten") == "1")
+        if art in ("anschluss", "gruppe"):
+            umleitungen.entfernen(key)
         schreiben()
         warnung = an.postfach_leeren(key) if art in ("anschluss", "gruppe") else ""
         return jsonify(ok=True, warnung=" ".join(w for w in (an.meldung, warnung) if w))
@@ -1782,7 +1790,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         an.halten = Halten(verbindung, app.config["PHONEAPP_MOBILE"]["notify_held"], os.environ.get("SIP_DOMAIN", "").strip(),
                            host, klingeln=lambda: an.einstellungen()["hinweis_ruf"], ohne=mit_abo, auch=Mithoerer(an.lampe, an.aufnahmen, einrichtung.Echotest(assistent),
                                           praesenz_ami.PraesenzAmi(app.config["PRAESENZ"], verbindung) if app.config.get("PRAESENZ") else None,
-                                          leitungsanzeige(verbindung)))
+                                          leitungsanzeige(verbindung), umleitungen))
         an.halten.start()
         import ki_empfang                # KI-Empfang: ARI-App ki-empfang (nur mit ARI_URL und ARI_PASS)
         if not demo:

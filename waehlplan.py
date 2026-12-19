@@ -23,6 +23,7 @@ def pausen(l: dict) -> tuple[int, int]:
     eigenen Netz und sperren nicht wegen vieler Versuche: Dort heilt eine Ablehnung nach 30 s, bei Providern erst nach 300 s."""
     return (10, 30) if l.get("art") in ("fritzbox", "trunk") else (WIEDERHOLEN, 300)
 KLINGELN = 60       # Sekunden, einzelner Anschluss ohne Postfach
+UM_CODES = (("21", "immer"), ("61", "keine"), ("67", "besetzt"))     # wie im Festnetz
 KOPF = "; von cme-web erzeugt, Änderungen gehen verloren\n"
 
 
@@ -49,6 +50,8 @@ class Daten:
     warteschlangen: list | tuple = ()   # warteschlange.py (Dokument warteschlangen)
     musik: list | tuple = ()        # Wartemusik: id, name, shuffle, files
     musik_halten: str = ""          # Wartemusik beim Halten (id), leer = mitgelieferte
+    umleitungen: dict = field(default_factory=dict)     # Rufumleitung je Anschluss (umleitung.py)
+    wahlrechte: dict = field(default_factory=dict)      # Wahlberechtigung je Anschluss, fehlt = unbeschränkt
     ki_rueckfall: str = ""          # Anschluss der Rückfall-Person (Postfach, auch wenn cme-web nicht antwortet)
 
 
@@ -106,11 +109,52 @@ def format_nummer(format: str, nr: str) -> str:
     return nr
 
 
-def _klingeln(nummern: list[str], sekunden: int) -> str:
+def _klingeln(nummern: list[str], sekunden: int, marke: str = "klingeln") -> str:
     # r: Asterisk meldet dem Anrufer das Klingeln selbst. b: Nummer und Anrufer am Kanal zum Gerät (zum-geraet)
     # WAHLOPTION: setzt der Kontext herein
     ziele = "&".join(f"PJSIP/{n}@kamailio" for n in nummern)
-    return f" same => n(klingeln),Dial({ziele},{int(sekunden)},${{WAHLOPTION}}rb(zum-geraet^s^1(${{GERAET}})))"
+    return f" same => n({marke}),Dial({ziele},{int(sekunden)},${{WAHLOPTION}}rb(zum-geraet^s^1(${{GERAET}})))"
+
+
+def umleiten(d: Daten, nr: str, ziel: str) -> list[str] | None:
+    """Schritte zu einem Umleitungsziel, None: gibt es nicht (mehr). Nach draußen mit Leitung, Rechten und Absender des
+    umleitenden Anschlusses (Kontext raus, Marke recht), nie an 110/112."""
+    if ziel == "voicemail":
+        return ["Set(DIALSTATUS=)", f"Set(POSTFACH={nr})", "Goto(aufsprechen,s,1)"] if nr in _postfaecher(d) else None
+    if ziel in {x["nummer"] for x in [*d.anschluesse, *d.gruppen]} - {nr}:
+        return [f"Goto(von-geraet,{ziel},klingeln)"]
+    if ziel in {x["number"] for x in [*d.menues, *d.konferenzen, *d.jitsi, *d.warteschlangen]}:
+        return [f"Goto(von-geraet,{ziel},1)"]
+    if re.fullmatch(r"\+[1-9][0-9]{4,16}", ziel) and any(a["nummer"] == nr and a["abgehend"] for a in d.anschluesse):
+        return ["UserEvent(UmleitungExtern)", f"Set(ANLAGE_NR={nr})", f"Set(GEWAEHLT={ziel})", "Set(FREMD=0)", "Goto(raus,s,recht)"]
+    return None
+
+
+def anschluss_klingeln(d: Daten, nr: str, sekunden: int, danach: list[str]) -> list[str]:
+    """Ein Anschluss klingelt (Marke klingeln), davor und danach seine Rufumleitungen. Nach der dritten Umleitung eines
+    Anrufs klingelt es ohne weitere (Schleifen). 603 (HANGUPCAUSE 21) ist der Knopf „Voicemail“ der Apps: immer ins Postfach."""
+    u = d.umleitungen.get(nr) or {}
+    wege = {art: s for art in ("immer", "besetzt", "keine") if (s := umleiten(d, nr, str(u.get(art) or "")))}
+    if not wege:
+        return [_klingeln([nr], sekunden), *danach]
+    if "immer" in wege:
+        wege = {"immer": wege["immer"]}
+    out = [" same => n(klingeln),Set(__UMZAHL=$[0${UMZAHL} + 1])"]
+    if "immer" in wege:
+        out += [" same => n,GotoIf($[${UMZAHL} <= 3]?um-immer)", _klingeln([nr], sekunden, "ruf")]
+    else:
+        out += [_klingeln([nr], int(u.get("sekunden") or sekunden) if "keine" in wege else sekunden, "ruf"),
+                ' same => n,GotoIf($["${DIALSTATUS}" = "ANSWER" | ${UMZAHL} > 3]?um-aus)']
+        if nr in _postfaecher(d):
+            out += [' same => n,GotoIf($["${HANGUPCAUSE}" = "21"]?um-aus)']
+        if "besetzt" in wege:
+            out += [' same => n,GotoIf($["${DIALSTATUS}" = "BUSY"]?um-besetzt)']
+        if "keine" in wege:
+            out += [' same => n,GotoIf($["${DIALSTATUS}" != "BUSY"]?um-keine)']
+    out += [" same => n(um-aus),NoOp()", *danach]
+    for art, schritte in wege.items():
+        out += [f" same => n(um-{art}),{schritte[0]}", *(f" same => n,{z}" for z in schritte[1:])]
+    return out
 
 
 def _postfaecher(d: Daten) -> dict[str, dict]:
@@ -287,6 +331,9 @@ def extensions(d: Daten) -> str:
            "exten => adresse,1,Goto(von-adresse,${FILTER(0-9,${PJSIP_HEADER(read,X-CME-Ziel)})},1)",
            # Jigasi ruft aus einer Konferenz an (nur mit Jitsi-Räumen): Ziel nur Anschlüsse und Gruppen
            *(["exten => jitsi,1,Goto(von-jitsi,${FILTER(0-9,${PJSIP_HEADER(read,X-CME-Ziel)})},1)"] if d.jitsi else []),
+           # Rufumleitung am Telefon: *21*<Ziel> immer, *61* keine Antwort, *67* besetzt; ohne Ziel aus
+           *(f"exten => {code},1,Goto(umleitung-setzen,{art},1)" for c, art in UM_CODES for code in (f"*{c}", f"#{c}#")),
+           *(f"exten => _*{c}*!,1,Set(UMZIEL=${{FILTER(0-9+,${{EXTEN:4}})}})\n same => n,Goto(umleitung-setzen,{art},1)" for c, art in UM_CODES),
            "exten => 110,1,Goto(notruf,110,1)",
            "exten => 112,1,Goto(notruf,112,1)"]
     # Interne Nummern haben höchstens 5 Stellen und gehen vor. Alles andere prüft der Kontext raus.
@@ -296,7 +343,7 @@ def extensions(d: Daten) -> str:
                 " same => n,Goto(raus,s,1)"]
     for a in d.anschluesse:
         out += [f"exten => {a['nummer']},1,Gosub(anrufer,s,1)",
-                _klingeln([a["nummer"]], faecher[a["nummer"]]["sekunden"] if a["nummer"] in faecher else KLINGELN), *danach(a["nummer"])]
+                *anschluss_klingeln(d, a["nummer"], faecher[a["nummer"]]["sekunden"] if a["nummer"] in faecher else KLINGELN, danach(a["nummer"]))]
     for g in d.gruppen:
         out += [f"exten => {g['nummer']},1,Gosub(anrufer,s,1)", _klingeln(g["mitglieder"], g["sekunden"]), *danach(g["nummer"])]
     out += [f"exten => {m['number']},1,Goto(ivr-{m['id']},s,1)" for m in d.menues]
@@ -349,6 +396,8 @@ def extensions(d: Daten) -> str:
                 f" same => n,Set(NOTRUF={''.join(f'{i}-' for i in dict.fromkeys(reihe) if i is not None)})"]
         if eigene is not None:
             out += [f" same => n,Set(ABGEHEND={a['abgehend']})", f" same => n,Set(_LEITUNG={eigene})"]
+        if d.wahlrechte:            # immer setzen: Nach einer Umleitung gilt das Recht des umleitenden Anschlusses
+            out += [f" same => n,Set(RECHT={text(str(d.wahlrechte.get(a['nummer'], '')))})"]
         out += [" same => n,Return()"]
     # Faxnummern senden über die Leitung ihrer Rufnummer, mit der Vorwahl von deren Standort; ohne Rufnummer gar nicht.
     # Notruf gibt es für Fax nicht (fax-raus springt hinter die Prüfung auf 110/112, sonder lehnt sie ab).

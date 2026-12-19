@@ -55,9 +55,13 @@ class AmtSperre:
     def __init__(self, ami):
         self.ami = ami
         self.bruecken: dict[str, set[str]] = {}
+        self.umgeleitet: set[str] = set()       # Anrufer von draußen, die eine Rufumleitung wieder hinausschickt: gewollt
 
     def handle(self, event: dict) -> None:
         art, kanal, br = event.get("Event"), event.get("Channel", ""), event.get("BridgeUniqueid", "")
+        if art == "UserEvent" and event.get("UserEvent") == "UmleitungExtern":
+            self.umgeleitet.add(kanal)
+            return
         if art == "BridgeEnter":
             self.bruecken.setdefault(br, set()).add(kanal)
             betroffen = [br]
@@ -67,11 +71,13 @@ class AmtSperre:
                 self.bruecken[b].discard(kanal)
                 if not self.bruecken[b]:
                     del self.bruecken[b]
+            if art == "Hangup":
+                self.umgeleitet.discard(kanal)
         else:
             return
         for b in betroffen:
             wer = self.bruecken.get(b, set())
-            if len(wer) > 1 and all(k.startswith(self.LEITUNG) for k in wer):
+            if len(wer) > 1 and all(k.startswith(self.LEITUNG) for k in wer) and not wer & self.umgeleitet:
                 print(f"Anlage: zwei Leitungen ohne eigenen Teilnehmer getrennt ({', '.join(sorted(wer))})", flush=True)
                 for k in sorted(wer):
                     self.ami.action("Hangup", Channel=k, Cause="16")

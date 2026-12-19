@@ -77,10 +77,10 @@ def parse_queue_show(out: str) -> dict[str, dict]:
             cur = res[m.group(1)] = {"calls": int(m.group(2)), "holdtime": int(m.group(3)),
                                      "completed": int(m.group(4)), "abandoned": int(m.group(5)), "members": {}}
             continue
-        mm = re.match(r"^\s+.*?\(PJSIP/([^@\s]+)@cme.*?\((Not in use|In use|Busy|Ringing|Unavailable|Invalid|"
+        mm = re.match(r"^\s+.*?(?:PJSIP/([^@\s]+)@cme|Local/([^@\s]+)@warteschlange-mitglied).*?\((Not in use|In use|Busy|Ringing|Unavailable|Invalid|"
                       r"On Hold|Unknown|paused)", line)
         if cur is not None and mm:
-            cur["members"][mm.group(1)] = mm.group(2)
+            cur["members"][mm.group(1) or mm.group(2)] = mm.group(3)
     return res
 
 

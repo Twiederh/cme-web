@@ -223,6 +223,36 @@
       </div>`).join("");
   }
 
+  // ---------------- Rufumleitung (nur Anlage ohne CME) ----------------
+
+  let UM = null;
+  const umFeld = (a, art, text) => `<div class="field"><label>${text}</label>
+    <input name="${art}" list="u-um-ziele" value="${esc(a[art])}" placeholder="aus"></div>`;
+  async function ladeUm() {
+    if (!U.umleitung) return;
+    const j = await api("/api/umleitung/mein");
+    UM = j.ok ? j : null;
+    $("#u-um").hidden = !UM || !UM.anschluesse.length;
+    if ($("#u-um").hidden) return;
+    $("#u-um-body").innerHTML = `<datalist id="u-um-ziele"><option value="voicemail">Eigene Voicemail</option>
+      ${UM.ziele.map(z => `<option value="${esc(z.nummer)}">${esc(z.name)}</option>`).join("")}</datalist>` + UM.anschluesse.map(a => `
+      ${sub(`${esc(a.nummer)} ${esc(a.name)}`)}<form class="body" data-um="${esc(a.nummer)}" autocomplete="off"><div class="row">
+        ${umFeld(a, "immer", "Immer")}${umFeld(a, "besetzt", "Wenn besetzt")}${umFeld(a, "keine", "Wenn niemand abnimmt")}
+        <div class="field"><label>… nach Sekunden</label><input name="sekunden" type="number" min="5" max="120" value="${a.sekunden}"></div></div>
+        <div class="hint">Interne Nummer, Rufnummer oder „voicemail“, leer = aus. Am Telefon: *21*Ziel (immer), *67*Ziel (besetzt),
+          *61*Ziel (niemand nimmt ab), ohne Ziel aus.</div>
+        <div class="actions"><button class="primary small" type="submit">Speichern</button></div><div class="msg"></div></form>`).join("");
+  }
+  $("#u-um").addEventListener("submit", async (e) => {
+    e.preventDefault(); e.stopPropagation();
+    const f = e.target, btn = f.querySelector("button"), nr = f.dataset.um;
+    btn.disabled = true;
+    const j = await api(`/api/umleitung/mein/${nr}`, { method: "PUT", body: JSON.stringify(Object.fromEntries(new FormData(f))) });
+    btn.disabled = false;
+    if (j.ok) await ladeUm();
+    showMsg(document.querySelector(`form[data-um="${nr}"] .msg`), j.ok, j.ok ? "Gespeichert." : j.error || "Fehler");
+  });
+
   async function ladeBz() {
     const j = await api("/api/praesenz/mein");
     BZ = j.ok && Array.isArray(j.nummern) ? j.nummern : [];
@@ -315,7 +345,7 @@
     const err = $("#errors");
     err.style.display = j.error ? "block" : "none";
     err.textContent = j.error || "";
-    renderVm(); renderRec(); renderFax(); renderSd(); renderPb(); ladeBz();
+    renderVm(); renderRec(); renderFax(); renderSd(); renderPb(); ladeBz(); ladeUm();
     clearTimeout(poll);
     if (U.fax.enabled && U.fax.sent.some(x => x.status === "calling")) poll = setTimeout(load, 5000);
   }

@@ -167,6 +167,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         ("POST", r"/api/phonebook/entries", always),
         ("PUT", r"/api/phonebook/entries/[0-9A-Za-z]{1,40}", always),
         ("DELETE", r"/api/phonebook/entries/[0-9A-Za-z]{1,40}", always),
+        ("GET", r"/api/umleitung/mein", always),
+        ("PUT", r"/api/umleitung/mein/([0-9]{1,20})", chk_nummer),
         ("GET", r"/api/praesenz/mein", always),
         ("PUT", r"/api/praesenz/mein/(\+?[0-9]{1,20})", chk_nummer),
         ("POST", r"/api/praesenz/mein/(\+?[0-9]{1,20})/quellen", chk_nummer),
@@ -253,7 +255,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         u = me() or {}
         nums = my_numbers(u)
         out = {"ok": True, "user": {k: u.get(k) for k in ("name", "email", "provider", "admin")}, "numbers": [],
-               "voicemail": [], "fax": {"enabled": False}, "pools": [], "phonebook": [], "recordings": None}
+               "voicemail": [], "fax": {"enabled": False}, "pools": [], "phonebook": [], "recordings": None, "umleitung": "UMLEITUNG" in app.config}
         v = vm()
         dns = {}
         try:

@@ -742,7 +742,7 @@ for taste in ("_X.", "1,2", "11", "a"):
 # Ziele
 for ziel in ("+4961871111", "99", "200", "*98", "110"):
     mnein("neu", "Durchstellen", number="201", keys={"1": {"action": "dial", "target": ziel}})
-mnein("neu", "ungueltige Aktion", number="201", keys={"1": {"action": "queue", "target": "1"}})
+mnein("neu", "Warteschlange auswählen", number="201", keys={"1": {"action": "queue", "target": "1"}})
 mnein("neu", "ungueltige Aktion", number="201", keys={"1": {"action": "zzz", "target": "1"}})
 ok("postfach", "22", eingeschaltet=True, pin="1234")
 ok("postfach", "22", eingeschaltet=False)
