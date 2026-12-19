@@ -211,6 +211,7 @@ def pruefen(m: dict, name: str, number: str, cisco) -> dict:
 
 
 def register(app, an) -> dict:
+    import cisco_templates          # erst hier: es benutzt dieses Modul
     db = an.db
     sperre = threading.Lock()
     zustand = {"letzter_fehler": ""}
@@ -235,9 +236,11 @@ def register(app, an) -> dict:
         return cisco_geraete.sprache(doc.get("sprache"), {s["code"]: s["name"] for s in doc.get("sprachen", [])})
 
     def umgebung(regeln=True) -> dict:
+        doc = db.get("cisco", {})
         return {"host": os.environ.get("VM_HOST_IP", "").strip(), "tz": os.environ.get("TZ", ""),
+                "templates": cisco_templates.umgebung(doc, cisco_dir()),
                 "firmware": firmware(), "sprache": sprache(),
-                "regeln": db.get("cisco", {}).get("anpassungen", {}) if regeln else None}
+                "regeln": doc.get("anpassungen", {}) if regeln else None}
 
     def intern() -> list[str]:
         """Alle internen Nummern der Anlage (Wählplan der Telefone: eine Nummer, die Anfang einer anderen ist, wartet)"""
@@ -303,8 +306,15 @@ def register(app, an) -> dict:
                 print(f"Cisco: Neustart gescheitert ({type(e).__name__})", flush=True)
         return danach
 
+    def pruefen_mit_template(m: dict, name: str, number: str, cisco) -> dict:
+        """pruefen() plus Template: angegebenes, sonst das bisherige des Geräts, sonst der Standard des Modells"""
+        neu = pruefen(m, name, number, cisco)
+        alt = next((v.get("cisco") for k, v in m.items() if k.lower() == name.lower()), None)
+        tid = cisco_templates.waehlen(db.get("cisco", {}), cisco, neu["modell"], alt)
+        return {**neu, "template": tid} if tid else neu
+
     app.config["MAX_CONTENT_LENGTH"] = max(app.config.get("MAX_CONTENT_LENGTH") or 0, MAX_HOCHLADEN)
-    app.config["CISCO_PRUEFEN"] = pruefen
+    app.config["CISCO_PRUEFEN"] = pruefen_mit_template
     app.config["CISCO_NEU"] = neu
     app.config["CISCO"] = {"dateien_neu": dateien_neu, "sperre": sperre}
 
@@ -320,7 +330,8 @@ def register(app, an) -> dict:
             if e.get("art") != "telefon":
                 raise AppError("Nur Tischtelefone können Cisco-Telefone sein.")
             alt = e.get("cisco") or {}
-            e["cisco"] = pruefen(alle, name, e["number"], {k: d.get(k) for k in ("modell", "mac", "port", "typ")})
+            e["cisco"] = pruefen_mit_template(alle, name, e["number"], {
+                k: d.get(k) for k in ("modell", "mac", "port", "typ", "template")})
             if e["cisco"]["modell"] == "8845":          # andere MAC: weitere Leitungen bleiben
                 e["cisco"]["leitungen"] += (alt.get("leitungen") or [])[1:]
 
@@ -420,7 +431,9 @@ def register(app, an) -> dict:
         return {"klingeltoene": ton, "hintergruende": bild}
 
     def uebersicht() -> dict:
-        return {"modul_an": "cisco" not in modul.aus(db), "firmware": firmware(), **zaehler()}
+        return {"modul_an": "cisco" not in modul.aus(db), "firmware": firmware(), **zaehler(),
+                "templates": [{k: t[k] for k in ("id", "name", "modell")}
+                              for t in db.get("cisco", {}).get("templates", [])]}
 
     @app.get("/api/cisco")
     def cisco_uebersicht():
@@ -464,7 +477,8 @@ def register(app, an) -> dict:
             db.put("cisco", doc)
             if name and name != Path(name).name:
                 name = None
-            benutzt = {v for k, v in doc.get("firmware", {}).items()}
+            benutzt = {v for k, v in doc.get("firmware", {}).items()} \
+                | {t.get("firmware") for t in doc.get("templates", [])}
             if name and name not in benutzt:
                 for p in cisco_dir().iterdir():          # Namen genau vergleichen, kein Muster
                     if p.is_file() and p.name.startswith(name + ".") and p.name.lower().endswith(ENDUNGEN):
@@ -472,6 +486,8 @@ def register(app, an) -> dict:
         dateien_neu()
         return jsonify(ok=True, **uebersicht())
 
+    cisco_templates.register(app, {"db": db, "sperre": sperre, "dateien_neu": dateien_neu, "umgebung": umgebung,
+                                   "anzeige_fn": anzeige_fn, "neustarten": neustarten, "mobil": mobil})
     import cisco_medien             # Hintergründe, Klingeltöne, Firmware je Telefontyp, Sprache, Anpassungen
     cisco_medien.register(app, {"db": db, "sperre": sperre, "dateien_neu": dateien_neu, "firmware": firmware,
                                 "umgebung": umgebung, "anzeige_fn": anzeige_fn, "neustarten": neustarten,

@@ -100,7 +100,8 @@ def diff(orig: ET.Element, new: ET.Element) -> list[dict]:
     removed = [p for p in a if p not in b]
     # nur die obersten entfernten Elemente, tiefste zuerst entfernen
     removed = [p for p in removed if not any(p.startswith(q + "/") for q in removed if q != p)]
-    for p in sorted(removed, key=lambda x: -x.count("/")):
+    # Geschwister von hinten nach vorn: sonst rücken die Nummern nach (phoneService[3] weg, [4] gibt es nicht mehr)
+    for p in sorted(reversed(removed), key=lambda x: -x.count("/")):
         rules.append({"op": "del", "path": p})
     return rules
 

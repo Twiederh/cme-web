@@ -3,7 +3,7 @@
 (() => {
   if (!document.getElementById("cisco-fw-card")) return;
   let K = null, S = null, F = null, M = null, offen = null, geladen = false, laeuft = false;
-  let hits = [], cur = -1;
+  let hits = [], cur = -1, felder = null, ansicht = "felder";
   const EDSTYLE = "font:12px/1.45 ui-monospace,Menlo,Consolas,monospace;padding:8px;border:1px solid var(--line);border-radius:7px;" +
                   "white-space:pre;overflow-wrap:normal;tab-size:8;margin:0;";
   const groesse = (b) => b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`;
@@ -34,17 +34,18 @@
     const ed = $("#ckonfig-editor");
     const edOffen = ed && !ed.hidden ? ed : null;
     k.innerHTML = `<h2>Telefon-Konfiguration <span class="count">${liste.length ? `(${liste.length})` : ""}</span></h2>
-      <div class="body"><div class="hint">Die Telefondateien (SEP&lt;MAC&gt;.cnf.xml, ATA…) erzeugt cme-web aus den Geräten. Was du hier änderst,
-        merkt sich die Seite als Anpassung (Wert setzen, Element entfernen, Attribut ändern) und schreibt sie bei jedem Erzeugen
-        wieder hinein. Das Telefon übernimmt eine geänderte Datei erst nach einem Neustart.</div></div>
-      <table><thead><tr><th>Datei</th><th>Telefon</th><th>Anpassungen</th><th></th></tr></thead><tbody>
+      <div class="body"><div class="hint">Die Telefondateien (SEP&lt;MAC&gt;.cnf.xml, ATA…) erzeugt cme-web aus den Geräten und ihren Templates. Was mehrere Telefone betrifft, gehört ins Template. Was du hier änderst,
+        gilt nur für dieses eine Telefon:
+        Die Seite merkt es sich als Abweichung (Wert setzen, Element entfernen, Attribut ändern) und schreibt es bei jedem Erzeugen
+        wieder hinein. „Felder“ zeigt die Optionen als Text- und Auswahlfelder, „XML“ die ganze Datei. Das Telefon übernimmt eine geänderte Datei erst nach einem Neustart.</div></div>
+      <table><thead><tr><th>Datei</th><th>Telefon</th><th>Abweichungen</th><th></th></tr></thead><tbody>
       ${!K ? `<tr><td colspan="4" class="empty">Lädt …</td></tr>` : K.ok === false ? fehlerZeile(4, K.error) :
         liste.map(f => `<tr><td class="mono" style="font-size:12px">${esc(f.datei)}</td>
-          <td>${esc(f.geraet)} <span class="muted mono">${esc(f.nummern.join(", "))} · ${esc(f.typ === "ata" ? "ATA" : f.typ)}</span></td>
+          <td>${esc(f.geraet)} <span class="muted mono">${esc(f.nummern.join(", "))} · ${esc(f.typ === "ata" ? "ATA" : f.typ)}</span>${f.template ? `<br><span class="muted">Template ${esc(f.template)}</span>` : ""}</td>
           <td class="mono" style="font-size:12px">${f.regeln.length ? f.regeln.slice(0, 6).map(esc).join("<br>") + (f.regeln.length > 6 ? `<br><span class="muted">… und ${f.regeln.length - 6} weitere</span>` : "")
             : '<span class="muted">keine</span>'}</td>
           <td><div class="actions"><button class="small" data-ck-edit="${esc(f.datei)}">Bearbeiten</button>
-            ${f.regeln.length ? `<button class="small danger" data-ck-reset="${esc(f.datei)}">Anpassungen entfernen</button>` : ""}</div></td></tr>`).join("")
+            ${f.regeln.length ? `<button class="small danger" data-ck-reset="${esc(f.datei)}">Abweichungen entfernen</button>` : ""}</div></td></tr>`).join("")
         || `<tr><td colspan="4" class="empty">Noch kein Cisco-Telefon.</td></tr>`}</tbody></table>
       <div class="body" id="ckonfig-editor" style="border-top:1px solid var(--line)" hidden></div>`;
     if (edOffen) k.replaceChild(edOffen, $("#ckonfig-editor"));
@@ -61,6 +62,10 @@
       <form id="f-ckonfig">
         <label style="font-weight:600;color:var(--text);font-size:13px;margin-bottom:8px">${esc(datei)}
           <span class="muted" style="font-weight:400">${esc(j.geraet)}</span></label>
+        <div class="actions" style="margin-bottom:8px"><button type="button" class="small" data-ck-ansicht="felder">Felder</button>
+          <button type="button" class="small" data-ck-ansicht="xml">XML</button></div>
+        <div id="ck-felder" class="cf-box"></div>
+        <div id="ck-xml">
         <div style="display:flex;gap:6px;align-items:center;margin-bottom:6px">
           <input type="search" id="ck-q" placeholder="Suchen … (Enter: nächster, Umschalt+Enter: vorheriger)" autocomplete="off" style="flex:1;max-width:420px">
           <button type="button" class="small" id="ck-prev" title="Vorheriger Treffer">▲</button>
@@ -73,7 +78,7 @@
           <textarea name="text" spellcheck="false" rows="28" style="position:relative;display:block;width:100%;box-sizing:border-box;${EDSTYLE}
             background:transparent;color:inherit;resize:vertical">${esc(j.text)}</textarea>
         </div>
-        ${j.regeln.length ? `<div class="hint">Aktive Anpassungen:<br><span class="mono">${j.regeln.map(esc).join("<br>")}</span></div>` : ""}
+        </div>
         <label class="check"><input type="checkbox" name="neustart" checked> Telefon ${esc(j.geraet)} danach neu starten</label>
         <div class="actions"><button class="primary" type="submit">Speichern</button>
           <button type="button" id="ck-orig">Erzeugte Fassung einsetzen</button>
@@ -105,7 +110,17 @@
       }
     });
     malen();
+    const typ = ((K && K.dateien || []).find(f => f.datei === datei) || {}).typ || "";
+    felder = CISCO_FELDER.anzeigen({ box: $("#ck-felder"), ta, original: j.original, typ, geaendert: () => { suchen(false); showMsg($("#m-ckonfig"), true, "Noch nicht gespeichert."); } });
+    ansichtSetzen(ansicht);
     ed.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function ansichtSetzen(a) {
+    ansicht = a;
+    $("#ck-felder").hidden = a !== "felder"; $("#ck-xml").hidden = a !== "xml";
+    document.querySelectorAll("[data-ck-ansicht]").forEach(b => { b.classList.toggle("primary", b.dataset.ckAnsicht === a); b.setAttribute("aria-pressed", b.dataset.ckAnsicht === a); });
+    if (a === "felder") felder.malen(); else { syncSize(); malen(); }
   }
 
   // Suche: Treffer werden in einer Ebene hinter dem (durchsichtigen) Textfeld markiert
@@ -219,8 +234,8 @@
       ${F.firmware.map(f => `<tr><td class="mono" style="font-size:12px">${esc(f.load)}</td>
         <td>${f.typen.length ? f.typen.map(name).map(esc).join(", ") : '<span class="muted">unbekannt</span>'}</td>
         <td>${esc(f.dateien)} Dateien, ${esc(groesse(f.groesse))}</td>
-        <td>${f.zugewiesen.length ? f.zugewiesen.map(name).map(esc).join(", ") : '<span class="muted">–</span>'}</td>
-        <td>${f.zugewiesen.length ? "" : `<button class="small danger" data-cf-weg="${esc(f.load)}">Löschen</button>`}</td></tr>`).join("")
+        <td>${f.zugewiesen.length || f.templates.length ? [...f.zugewiesen.map(name), ...f.templates.map(t => `Template ${t}`)].map(esc).join(", ") : '<span class="muted">–</span>'}</td>
+        <td>${f.zugewiesen.length || f.templates.length ? "" : `<button class="small danger" data-cf-weg="${esc(f.load)}">Löschen</button>`}</td></tr>`).join("")
         || `<tr><td colspan="5" class="empty">Noch keine Firmware hochgeladen.</td></tr>`}</tbody></table>
       <div class="body" style="border-top:1px solid var(--line)">
         <form id="f-cfw-hoch" class="geraet"><input type="file" name="datei" required multiple accept=".zip,.loads,.sgn,.zz,.sbn,.bin">
@@ -288,6 +303,7 @@
     if (!geladen) { geladen = true; renderKonfig(); renderSprache(); renderFirmware(); renderMedien(); }
     laden();
   };
+  addEventListener("cisco-geaendert", () => laden(["konfig", "fw"]));      // Template geändert (cisco_templates.js)
   addEventListener("hashchange", oeffnen);
   oeffnen();
 
@@ -305,6 +321,7 @@
           body: JSON.stringify({ text: f.text.value, neustart: f.neustart.checked }) });
         if (r.ok) {
           offen = r;
+          f.text.value = r.text; felder.original(r.original); felder.malen(); suchen(false);
           await laden(["konfig"]);
           showMsg($("#m-ckonfig"), true, r.regeln.length ? `Gespeichert. ${r.regeln.length} Anpassung(en):\n${r.regeln.join("\n")}`
                                                            : "Gespeichert – keine Abweichung von der erzeugten Fassung.");
@@ -357,12 +374,13 @@
     const d = e.target.dataset || {};
     let r = null;
     if (d.ckEdit) bearbeiten(d.ckEdit);
+    else if (d.ckAnsicht) ansichtSetzen(d.ckAnsicht);
     else if (d.ckReset) {
       if (!confirm(`Alle Anpassungen an ${d.ckReset} entfernen und die erzeugte Fassung schreiben?`)) return;
       r = await api(`/api/cisco/konfig/${encodeURIComponent(d.ckReset)}`, { method: "DELETE" });
       if (r.ok) { $("#ckonfig-editor").hidden = true; offen = null; laden(["konfig"]); }
     } else if (e.target.id === "ck-prev" || e.target.id === "ck-next") schritt(e.target.id === "ck-next" ? 1 : -1);
-    else if (e.target.id === "ck-orig" && offen) { $("#f-ckonfig").text.value = offen.original; suchen(false); }
+    else if (e.target.id === "ck-orig" && offen) { $("#f-ckonfig").text.value = offen.original; suchen(false); felder.malen(); showMsg($("#m-ckonfig"), true, "Noch nicht gespeichert."); }
     else if (e.target.id === "ck-close") { $("#ckonfig-editor").hidden = true; offen = null; }
     else if (d.csWeg) {
       if (!confirm(`Sprachpaket ${d.csWeg} löschen?`)) return;

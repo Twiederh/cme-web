@@ -556,7 +556,8 @@ class AsteriskAnlage:
 
     def geraete(self, nummer: str) -> list[dict]:
         return [{"name": k, "art": v.get("art", "app"),
-                 **({"cisco": {x: v["cisco"][x] for x in ("modell", "mac", "port") if x in v["cisco"]},
+                 **({"cisco": {x: v["cisco"][x] for x in ("modell", "typ", "mac", "port", "template")
+                               if x in v["cisco"]},
                                   "leitungen": [{"nummer": l["nummer"], "name": l["name"]} for _, l in zusatzleitungen({k: v})]}
                     if v.get("cisco") else {})}
                 for k, v in sorted(self.db.get("cme-phoneapp-mobile", {}).items()) if v.get("number") == nummer]
@@ -1546,6 +1547,14 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     @app.get("/static/anlage.js")
     def anlage_js():
         return send_file(BASE / "static" / "anlage.js", mimetype="text/javascript", max_age=0)
+
+    @app.get("/static/cisco_felder.js")
+    def cisco_felder_js():
+        return send_file(BASE / "static" / "cisco_felder.js", mimetype="text/javascript", max_age=0)
+
+    @app.get("/static/cisco_templates.js")
+    def cisco_templates_js():
+        return send_file(BASE / "static" / "cisco_templates.js", mimetype="text/javascript", max_age=0)
 
     @app.get("/static/cisco_dateien.js")
     def cisco_dateien_js():
