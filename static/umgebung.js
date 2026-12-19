@@ -26,6 +26,7 @@
   };
   let U = null, ladend = null, auftrag = null;
   const meldungen = {};          // Formular-Kennung → {ok, text, link}
+  const entwurf = {};            // Formular-Kennung → {Feld: Eingabe}: bleibt beim Neuzeichnen stehen, bis gespeichert ist
 
   async function laden(neu) {
     if (U && !neu) return U;
@@ -33,9 +34,9 @@
     return ladend;
   }
 
-  function feld(k) {
-    const f = FELDER[k] || { name: k };
-    const w = (auftrag && auftrag.werte && k in auftrag.werte ? auftrag.werte[k] : (U.werte || {})[k]) ?? "";   // während des Auftrags: das Gespeicherte
+  function feld(k, id) {
+    const f = FELDER[k] || { name: k }, offen = entwurf[id] || {};
+    const w = (k in offen ? offen[k] : auftrag && auftrag.werte && k in auftrag.werte ? auftrag.werte[k] : (U.werte || {})[k]) ?? "";   // während des Auftrags: das Gespeicherte
     const nur = (U.nur_anzeige || []).includes(k), dis = auftrag || nur ? "disabled" : "";
     let eingabe;
     if (k === "VM_WHISPER_MODEL") {
@@ -45,8 +46,8 @@
       eingabe = `<select name="${k}" ${dis}>${opts.map(([v, t]) => `<option value="${esc(v)}" ${v === w ? "selected" : ""}>${esc(t)}</option>`).join("")}</select>`;
     } else if (f.typ === "password") {
       const gesetzt = (U.gesetzt || {})[k];
-      eingabe = `<input name="${k}" type="password" autocomplete="new-password" ${dis} placeholder="${gesetzt ? "gesetzt – leer lassen = unverändert" : "nicht gesetzt"}">
-        ${gesetzt ? `<label class="check"><input type="checkbox" name="${k}_LOESCHEN" ${dis}> Kennwort löschen</label>` : ""}`;
+      eingabe = `<input name="${k}" type="password" autocomplete="new-password" value="${esc(offen[k] || "")}" ${dis} placeholder="${gesetzt ? "gesetzt – leer lassen = unverändert" : "nicht gesetzt"}">
+        ${gesetzt ? `<label class="check"><input type="checkbox" name="${k}_LOESCHEN" ${offen[k + "_LOESCHEN"] ? "checked" : ""} ${dis}> Kennwort löschen</label>` : ""}`;
     } else {
       eingabe = `<input name="${k}" value="${esc(w)}" ${dis} spellcheck="false" autocapitalize="none" placeholder="${esc(f.ph || "")}" class="mono">`;
     }
@@ -57,7 +58,7 @@
     const m = meldungen[id];
     const aenderbar = schluessel.filter(k => (U.aenderbar || []).includes(k));
     return `<form class="umgebung-form" data-form="${esc(id)}" data-schluessel="${esc(aenderbar.join(","))}" autocomplete="off">
-      <div class="row">${schluessel.map(feld).join("")}</div>
+      <div class="row">${schluessel.map(k => feld(k, id)).join("")}</div>
       ${aenderbar.length ? `<div class="actions"><button class="primary" type="submit" ${auftrag ? "disabled" : ""}>Speichern</button></div>` : ""}
       ${auftrag && auftrag.form === id ? `<div class="msg ok">${esc(auftrag.text)}<ul style="margin:4px 0 0">${(auftrag.schritte || []).map(s => `<li>${esc(s)}</li>`).join("")}</ul></div>` : ""}
       ${m ? `<div class="msg ${m.ok ? "ok" : "bad"}">${esc(m.text)}${m.link ? ` <a href="${esc(m.link)}">${esc(m.link)}</a>` : ""}</div>` : ""}
@@ -96,6 +97,7 @@
       auftrag.schritte = j.auftrag.schritte || [];
       auftrag.text = "Wird übernommen …";
       if (j.auftrag.zustand === "fertig") {
+        delete entwurf[form];
         meldungen[form] = neueAdresse ? { ok: true, text: "Gespeichert. Die Oberfläche ist jetzt unter", link: neueAdresse } : { ok: true, text: "Gespeichert." };
         break;
       }
@@ -115,18 +117,28 @@
       const weg = form.elements[k + "_LOESCHEN"];
       if (weg && weg.checked) werte[k + "_LOESCHEN"] = true;
     }
+    entwurf[id] = { ...werte };
+    if (werte.SMTP_HOST) {       // „ssl://server:465/“ → Server und Port
+      const t = werte.SMTP_HOST.trim().match(/^(?:[a-z]+:\/\/)?([^\/:]+)(?::(\d+))?\/?$/i);
+      if (t) { werte.SMTP_HOST = t[1]; if (t[2]) werte.SMTP_PORT = t[2]; }
+    }
     delete meldungen[id];
     let j = await api("/api/umgebung", { method: "PUT", body: JSON.stringify({ werte }) });
     if (!j.ok && j.bestaetigen) {
-      if (!confirm(j.bestaetigen.join("\n\n") + "\n\nTrotzdem speichern?")) return;
+      if (!confirm(j.bestaetigen.join("\n\n") + "\n\nTrotzdem speichern?")) { zeichnen(); return; }
       j = await api("/api/umgebung", { method: "PUT", body: JSON.stringify({ werte, bestaetigt: true }) });
     }
     if (!j.ok) { meldungen[id] = { ok: false, text: j.error || "Fehler" }; zeichnen(); return; }
-    if (!j.auftrag) { meldungen[id] = { ok: true, text: "Nichts geändert." }; zeichnen(); return; }
+    if (!j.auftrag) { delete entwurf[id]; meldungen[id] = { ok: true, text: "Nichts geändert." }; zeichnen(); return; }
     const sichtbar = { ...werte };
     delete sichtbar.SMTP_PASSWORD;
     await verfolgen(j.auftrag, id, j.neue_adresse, sichtbar);
   }
+
+  document.addEventListener("input", (e) => {
+    const f = e.target.closest("form.umgebung-form"), n = e.target.name;
+    if (f && n) (entwurf[f.dataset.form] ||= {})[n] = e.target.type === "checkbox" ? e.target.checked : e.target.value;
+  });
 
   document.addEventListener("submit", (e) => {
     const f = e.target.closest("form.umgebung-form");
