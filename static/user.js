@@ -177,7 +177,7 @@
     : q.fehler ? badge("bad", q.fehler) : badge("neutral", "noch nicht abgerufen");
 
   let bzEdit = "";
-  const HINWEIS_ICLOUD = "iCloud: Als Benutzer die Apple-ID (E-Mail-Adresse) eintragen, als Kennwort ein app-spezifisches Passwort von account.apple.com. Das normale Passwort der Apple-ID lehnt iCloud ab.";
+  const HINWEIS_ICLOUD = "iCloud: Als Adresse genügt https://caldav.icloud.com/, es zählen dann alle Kalender des Kontos. Als Benutzer die Apple-ID (E-Mail-Adresse) eintragen, als Kennwort ein app-spezifisches Passwort von account.apple.com. Das normale Passwort der Apple-ID lehnt iCloud ab.";
   const bzEditZeile = (q) => `<tr><td colspan="5"><form data-bzaendern="${esc(q.id)}" autocomplete="off">
       <div><label>Adresse</label><input name="url" class="mono" placeholder="https://${esc(q.host)}/… (leer = unverändert)"></div>
       ${q.art === "caldav" ? `<div class="row">
