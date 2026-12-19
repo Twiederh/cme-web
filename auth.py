@@ -34,7 +34,7 @@ import secrets
 import time
 from datetime import timedelta
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from flask import Flask, jsonify, redirect, request, send_from_directory, session
 
@@ -180,6 +180,11 @@ class _PocketId:
     def start(self, aussen: bool, weiter: str):
         if aussen:
             return redirect("/login?error=" + quote("Von außen geht die Anmeldung nur mit Passwort und Code."))
+        # Mit einer öffentlichen HTTPS-Adresse läuft die Anmeldung nur dort: Pocket ID lehnt http als Rücksprung ab, und
+        # das Sitzungs-Cookie gilt nur für den Namen, unter dem sie begann.
+        fest = os.environ.get("CME_PUBLIC_URL", "").strip().rstrip("/")
+        if fest.startswith("https://") and request.host.lower() != urlsplit(fest).netloc.lower():
+            return redirect(f"{fest}/auth/login/oidc?next=" + quote(weiter))
         o = self.e.oidc()
         session["next"] = weiter
         try:

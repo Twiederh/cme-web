@@ -132,7 +132,7 @@ def ruf(art, pfad, soll=200, **b):
 
 
 o = ruf("get", "/api/anmeldung/oidc")
-check(o["callbacks"] == ["http://localhost/auth/callback/oidc", "https://anlage.example.com/auth/callback/oidc"] and "stand" not in o,
+check(o["callbacks"] == ["https://anlage.example.com/auth/callback/oidc"] and "stand" not in o,
       f"Callback-Adressen {o}")
 o = ruf("put", "/api/anmeldung/oidc", **O, secret="ganzgeheim")
 check("ganzgeheim" not in json.dumps(o) and o["secret_gesetzt"], "Antwort ohne Secret")

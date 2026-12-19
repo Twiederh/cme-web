@@ -285,7 +285,8 @@ def register(app, an, cfgdir: Path, demo: bool) -> None:
         return send_file(BASE / "static" / "anmeldung.js", mimetype="text/javascript", max_age=0)
 
     def callbacks() -> list[str]:
-        basen = [request.host_url.rstrip("/"), os.environ.get("CME_PUBLIC_URL", "").strip().rstrip("/")]
+        fest = os.environ.get("CME_PUBLIC_URL", "").strip().rstrip("/")
+        basen = [fest] if fest.startswith("https://") else [request.host_url.rstrip("/"), fest]
         return [f"{x}/auth/callback/oidc" for x in dict.fromkeys(x for x in basen if x)]
 
     def oidc_antwort():
