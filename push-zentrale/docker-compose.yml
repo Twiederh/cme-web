@@ -94,7 +94,7 @@ services:
       F2B_IGNOREIP: ${F2B_IGNOREIP:-}           # Adressen, die nie gesperrt werden (Leerzeichen dazwischen)
       TZ: Europe/Berlin
     volumes:
-      - fehlversuche:/fehlversuche:ro
+      - fehlversuche:/fehlversuche            # schreibt sperren.json für die Oberfläche
       - fail2ban:/data/fail2ban
     depends_on:
       - zentrale

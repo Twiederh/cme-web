@@ -173,7 +173,7 @@ F2BJ
   LOGPIPE=/run/kamailio/log.pipe
   rm -f "$LOGPIPE"
   mkfifo "$LOGPIPE"
-  awk -W interactive -v f="$F2BLOG" -v on="$F2B_ON" '{ print; fflush() } on == 1 && / F2B: / { print >> f; fflush(f) }' < "$LOGPIPE" &
+  awk -W interactive -v f="$F2BLOG" -v on="$F2B_ON" '{ print; fflush() } on == 1 && / F2B: / { print strftime("%Y-%m-%d %H:%M:%S") " " $0 >> f; fflush(f) }' < "$LOGPIPE" &
   kamailio -DD -E -f /run/kamailio/kamailio.cfg > "$LOGPIPE" 2>&1 &
   KPID=$!
   ablegen() {
@@ -769,7 +769,7 @@ LOGPIPE=/run/kamailio/log.pipe
 rm -f "$LOGPIPE"
 mkfifo "$LOGPIPE"
 awk -W interactive -v f="$F2BLOG" -v on="$F2B_ON" -v cb="$CALLBACKS" \
-  '{ print; fflush() } on == 1 && / F2B: / { print >> f; fflush(f) } / XN: / { print >> cb; fflush(cb) }' < "$LOGPIPE" &
+  '{ print; fflush() } on == 1 && / F2B: / { print strftime("%Y-%m-%d %H:%M:%S") " " $0 >> f; fflush(f) } / XN: / { print >> cb; fflush(cb) }' < "$LOGPIPE" &
 kamailio -DD -E $PKG_M -f /run/kamailio/kamailio.cfg > "$LOGPIPE" 2>&1 &
 KPID=$!
 # Anmeldungen (usrloc) und topos auf die Platte: db_text schreibt Änderungen sonst nicht von selbst zurück, nach

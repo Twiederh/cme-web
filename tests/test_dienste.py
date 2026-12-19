@@ -58,6 +58,9 @@ class Attrappe(BaseHTTPRequestHandler):
             if verhalten["versionen"] != 200:
                 return self.antwort(verhalten["versionen"], {"fehler": "Versionen nicht abrufbar: kein Netz"})
             return self.antwort(200, {"versionen": [{"sha": SHA, "datum": "2026-12-16T10:00:00Z", "titel": "neu"}], "aktuell": "a" * 40})
+        if self.path == "/sperren":
+            return self.antwort(200, {"zeit": 1, "an": True, "jails": ["cme-web"], "versuche": [],
+                                      "sperren": [{"jail": "cme-web", "ip": "203.0.113.5", "seit": 1, "bis": 2}]})
         if self.path == "/sicherungen":
             return self.antwort(200, {"sicherungen": [{"name": "x.tar.gz", "groesse": 10, "zeit": "2026-12-16T09:00:00+01:00"}]})
         if self.path.startswith("/protokoll/"):
@@ -112,13 +115,16 @@ j = r.get_json()
 check(r.status_code == 200 and j["ok"] and j["status"]["neuer"]["sha"] == SHA, "GET /api/dienste liefert Status")
 check(j["sicherungen"]["sicherungen"][0]["name"] == "x.tar.gz" and "versionen" not in j, "… mit Sicherungen, ohne Versionen")
 check([g[1] for g in gesehen] == ["/status", "/sicherungen"], "regelmäßiges Neuladen fragt die Versionen nicht ab")
+j = c.get("/api/sperren").get_json()
+check(j["ok"] and j["an"] and j["sperren"][0]["ip"] == "203.0.113.5", "GET /api/sperren")
+check(leer.test_client().get("/api/sperren").status_code == 404, "Sperren nur mit Agent")
 r = c.get("/api/dienste/versionen")
 j = r.get_json()
 check(r.status_code == 200 and j["versionen"][0]["sha"] == SHA and gesehen[-1][1] == "/versionen",
       "GET /api/dienste/versionen: Liste aus dem Zwischenspeicher des Agenten")
 c.get("/api/dienste/versionen?frisch=1")
 check(gesehen[-1][1] == "/versionen?frisch=1", "„Nach Updates suchen“: frisch=1 wird weitergereicht")
-check(all(g[2] == f"Bearer {TOKEN}" for g in gesehen) and len(gesehen) == 4, "Token an jeden Aufruf des Agenten angehängt")
+check(all(g[2] == f"Bearer {TOKEN}" for g in gesehen) and len(gesehen) == 5, "Token an jeden Aufruf des Agenten angehängt")
 
 verhalten["versionen"] = 502
 r = c.get("/api/dienste/versionen")

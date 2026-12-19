@@ -37,7 +37,7 @@ button:disabled{opacity:.5;cursor:default}
 table{border-collapse:collapse;width:100%;font-size:.95rem;margin-top:12px}
 th,td{text-align:left;padding:8px 12px 8px 0;border-top:1px solid var(--rand);vertical-align:middle}
 th{font-weight:600;color:var(--leise);font-size:.85rem;border-top:0}
-td:last-child{text-align:right;padding-right:0}
+#liste td:last-child{text-align:right;padding-right:0}
 tr.aus td{color:var(--leise)}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em}
 #neu-schluessel{border:2px solid var(--akzent);border-radius:8px;padding:14px;margin-top:14px}
@@ -89,6 +89,17 @@ Adresse <code id="adresse"></code>.</p>
 <div class="knoepfe"><button class="haupt">Speichern</button><button type="button" data-pruefen="fcm">Bei Google prüfen</button>
 <button type="button" data-loeschen="fcm">Entfernen</button></div></form>
 <div id="m-fcm" class="meldung" role="status"></div>
+</section>
+<section>
+<h2>Gesperrte Adressen</h2>
+<p class="leise">Wer zu oft einen falschen Schlüssel oder eine falsche Anmeldung schickt, wird für die Ports 80 und 443 gesperrt.</p>
+<p id="s-sperren"></p>
+<div class="tabelle" id="t-sperren"><table><thead><tr><th>Adresse</th><th>Gesperrt seit</th><th>Bis</th></tr></thead>
+<tbody id="sperren"></tbody></table>
+<p class="leise">Vorzeitig entsperren, auf dem Server: <code>sudo docker exec cme-push-fail2ban fail2ban-client unban &lt;Adresse&gt;</code></p></div>
+<div id="b-versuche"><h2>Letzte Fehlversuche</h2>
+<div class="tabelle"><table><thead><tr><th>Zeit</th><th>Adresse</th><th>Grund</th></tr></thead>
+<tbody id="versuche"></tbody></table></div></div>
 </section>
 </div>
 </main>
@@ -156,6 +167,21 @@ function zeige(s) {
     }
   }
   $("#leer").hidden = s.installationen.length > 0; $(".tabelle").hidden = !s.installationen.length;
+  zeigeSperren(s.sperren);
+}
+function zeigeSperren(f) {
+  const z = $("#s-sperren"), n = f ? f.sperren.length : 0;
+  z.textContent = !f ? "Kein aktueller Stand von fail2ban. Läuft der Dienst fail2ban im Stack?"
+    : n ? (n === 1 ? "1 Adresse ist gesperrt." : `${n} Adressen sind gesperrt.`) : "Keine Adresse ist gesperrt.";
+  z.className = f ? "" : "schlecht";
+  $("#t-sperren").hidden = !n; $("#b-versuche").hidden = !f || !f.versuche.length;
+  const a = $("#sperren"), b = $("#versuche"); a.replaceChildren(); b.replaceChildren();
+  for (const x of f ? f.sperren : []) {
+    const tr = a.insertRow(); zelle(tr, x.ip, true); zelle(tr, zeit(x.seit)); zelle(tr, x.bis ? zeit(x.bis) : "dauerhaft");
+  }
+  for (const x of f ? f.versuche : []) {
+    const tr = b.insertRow(); zelle(tr, zeit(x.zeit)); zelle(tr, x.ip, true); zelle(tr, x.grund);
+  }
 }
 async function mitKnopf(knopf, wo, fn) {
   knopf.disabled = true; melde(wo, "", true);
@@ -202,6 +228,10 @@ for (const b of document.querySelectorAll("[data-loeschen]")) b.onclick = () => 
   if (!confirm("Den hochgeladenen Schlüssel entfernen? Geräte an allen Anlagen werden dann womöglich nicht mehr geweckt.")) return;
   mitKnopf(b, art, async () => { if (art === "apns") $("#f-apns").reset(); zeige(await api("DELETE", "/verwaltung/" + art)); melde(art, "Entfernt.", true); });
 };
+setInterval(async () => {       // nur die Sperren auffrischen, angefangene Eingaben bleiben
+  if (!stand || document.hidden) return;
+  try { const s = await api("GET", "/verwaltung/stand"); if (stand) zeigeSperren(stand.sperren = s.sperren); } catch {}
+}, 30000);
 $("#abmelden").onclick = async () => { try { await api("POST", "/auth/abmelden"); } catch {} anmelden(); };
 (async () => {
   const f = new URLSearchParams(location.search).get("fehler");

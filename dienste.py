@@ -104,6 +104,10 @@ def register(app, url: str, token: str, nach_module=None) -> None:
             return jsonify(ok=False, error="zeilen muss eine Zahl sein"), 400
         return antwort(lambda: ag.aufruf("GET", f"/protokoll/{dienst}?" + urllib.parse.urlencode({"zeilen": zeilen})))
 
+    @app.get("/api/sperren")
+    def sperren():                       # Tab „Sperren“ (static/sperren.js)
+        return antwort(lambda: ag.aufruf("GET", "/sperren", zeitlimit=15))
+
     @app.post("/api/dienste/update")
     def dienste_update():
         sha = (request.get_json(silent=True) or {}).get("version")

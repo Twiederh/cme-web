@@ -406,6 +406,14 @@ except ValueError:
 check(w.liste_abrufe()[-1][1] == "https://api.github.com/repos/Twiederh/cme-web/commits?sha=main&per_page=30", "versionen: GitHub-API")
 w.commits = [{"sha": f"{i:040x}", "commit": {"message": str(i)}} for i in range(1, 31)]
 check(len(agent.versionen(w.github, w.registry, agent.BILDER)) == 20, "versionen: höchstens 20")
+
+# --- Sperren (fail2ban im Kamailio-Container) ----------------------------------------------------------------
+s, r = w.anfrage("GET", "/sperren")
+check(s == 502 and "fail2ban" in r["fehler"], "GET /sperren: Kamailio ohne f2b_stand.py")
+echt, w.agent.docker = w.agent.docker, lambda args: (0, 'level=warning\n{"an": true, "sperren": []}\n') if "/usr/local/bin/f2b_stand.py" in args else (1, "")
+check(w.anfrage("GET", "/sperren") == (200, {"an": True, "sperren": []}), "GET /sperren: Meldungen von Compose davor stören nicht")
+w.agent.docker = echt
+
 n_liste = len(w.liste_abrufe())
 s, r = w.anfrage("GET", "/versionen")
 check(s == 200 and r["aktuell"] == ALT and len(w.liste_abrufe()) == n_liste, "GET /versionen: aus dem Zwischenspeicher")

@@ -181,6 +181,19 @@ async def test_verwaltung_und_fcm():
         assert j["schluessel"] not in (await d.c.get("/verwaltung/stand")).text
         assert (await d.c.post("/verwaltung/installationen", json={"name": ""}, headers=K)).status_code == 400
 
+        # fail2ban: kein Stand, frischer Stand, veralteter Stand
+        async def sperren():
+            return (await d.c.get("/verwaltung/stand")).json()["sperren"]
+        os.environ["RELAY_F2B_DATEI"] = str(d.daten / "f2b-web.log")
+        assert await sperren() is None
+        f = {"zeit": int(time.time()), "an": True, "jails": ["cme-web"], "versuche": [],
+             "sperren": [{"jail": "cme-web", "ip": "203.0.113.5", "seit": 1, "bis": 2}]}
+        (d.daten / "sperren.json").write_text(json.dumps(f))
+        assert (await sperren())["sperren"][0]["ip"] == "203.0.113.5"
+        (d.daten / "sperren.json").write_text(json.dumps({**f, "zeit": f["zeit"] - 90}))
+        assert await sperren() is None
+        del os.environ["RELAY_F2B_DATEI"]
+
         # APNs
         async def apns(**k):
             return await d.c.put("/verwaltung/apns", headers=K, json=k)
