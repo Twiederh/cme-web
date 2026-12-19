@@ -375,6 +375,16 @@ def traefik_adresse(sha):
     return f"https://raw.githubusercontent.com/{GITHUB_REPO}/{sha}/installation/traefik/traefik.yml"
 
 
+# Build-Nummer = Anzahl der Commits bis dahin (git rev-list --count), wie bei den Apps. Gezählt wird ab einem
+# bekannten Commit: GitHub nennt im Vergleich, wie viele Commits dazukommen bzw. fehlen.
+BUILD_ANKER = ("382c11113950e9df79ab203d2697c1f29fac9ac5", 1005)
+
+
+def build_nummer(github, sha):
+    daten = json.loads(github(f"https://api.github.com/repos/{GITHUB_REPO}/compare/{BUILD_ANKER[0]}...{sha}?per_page=1&page=2"))
+    return BUILD_ANKER[1] + int(daten["ahead_by"]) - int(daten["behind_by"])
+
+
 def versionen(github, registry, bilder, hoechstens=20, branch="main"):
     """Commits auf dem Branch, für die alle Images existieren, neueste zuerst: [{"sha","datum","titel"}]."""
     daten = json.loads(github(versionen_adresse(branch)))
@@ -976,8 +986,37 @@ class Agent:
         zeit, liste = self._versionen
         if frisch or liste is None or time.monotonic() - zeit > VERSIONEN_CACHE:
             liste = versionen(self.github, self.registry, BILDER, branch=self._branch())
+            self._nummern_ergaenzen(liste)
             self._versionen = (time.monotonic(), liste)
         return liste
+
+    def _nummern(self):
+        try:
+            n = json.loads((self.ziel / "agent" / "build-nummern.json").read_text())
+            return n if isinstance(n, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _nummern_ergaenzen(self, liste):
+        """Build-Nummer je Version ("nr"); einmal gefragt, dann gemerkt (GitHub erlaubt 60 Abfragen je Stunde).
+        Ohne Antwort fehlt nur die Nummer."""
+        nummern = self._nummern()
+        if not os.environ.get("CME_QUELLE"):
+            neu = False
+            for sha in [env_lesen(self.env_datei).get("IMAGE_TAG", ""), *(v["sha"] for v in liste)]:
+                if sha in nummern or not SHA.fullmatch(sha):
+                    continue
+                try:
+                    nummern[sha] = build_nummer(self.github, sha)
+                    neu = True
+                except Exception as e:  # noqa: BLE001
+                    print("Build-Nummer nicht abrufbar:", e, file=sys.stderr)
+                    break
+            if neu:
+                _atomar_schreiben(self.ziel / "agent" / "build-nummern.json", json.dumps(nummern).encode())
+        for v in liste:
+            if v["sha"] in nummern:
+                v["nr"] = nummern[v["sha"]]
 
     def _versionen_im_hintergrund(self):
         """Für /status: abgelaufene Liste in einem Thread holen, die Antwort wartet nicht darauf (GitHub und Registry
@@ -1035,7 +1074,7 @@ class Agent:
     def _status(self):
         env = env_lesen(self.env_datei)
         tag = env.get("IMAGE_TAG", "")
-        aus = {"version": tag, "module": self._module(env), "frei": shutil.disk_usage(self.ziel).free,
+        aus = {"version": tag, "nr": self._nummern().get(tag), "module": self._module(env), "frei": shutil.disk_usage(self.ziel).free,
                "auftrag": self.aktiv, "zurueck_moeglich": self._vorige() is not None,
                "dienste": [], "neuer": None}
         try:

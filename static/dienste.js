@@ -9,6 +9,7 @@
   const zeit = (s) => { const d = new Date(s); return isNaN(d) ? "" : d.toLocaleString("de-DE"); };
   const mb = (n) => (n / 1048576).toFixed(1).replace(".", ",") + " MB";
   const kurz = (sha) => String(sha || "").slice(0, 7);
+  const build = (v) => v.nr ? `Build ${v.nr} (${kurz(v.sha)})` : kurz(v.sha);    // Nummer = Anzahl Commits, wie bei den Apps
   // Dienst wg (Tunnel zu Standort-Proxys) beendet sich ohne Standorte mit Exit 0: kein Fehler
   const ruht = (d) => d.dienst === "wg" && d.zustand === "exited" && /\(0\)/.test(d.status || "");
 
@@ -19,17 +20,17 @@
     const frei = vs.filter(v => v.sha !== st.version);
     const beschaeftigt = !!auftrag;
     const dis = beschaeftigt ? "disabled" : "";
-    const neuer = st.neuer ? `<div class="hint">Neue Version verfügbar: <span class="mono">${esc(kurz(st.neuer.sha))}</span> (${esc(datum(st.neuer.datum))}) ${esc(st.neuer.titel || "")}</div>` : "";
+    const neuer = st.neuer ? `<div class="hint">Neue Version verfügbar: <span class="mono">${esc(build(st.neuer))}</span> (${esc(datum(st.neuer.datum))}) ${esc(st.neuer.titel || "")}</div>` : "";
     const sichern = (D.sicherungen && D.sicherungen.sicherungen) || [];
     const dienste = st.dienste || [];
     const gewaehlt = ($("#dienste-version") || {}).value;
     karte.hidden = false;
     karte.innerHTML = `<h2>Dienste und Updates</h2><div class="body">
-      <p>Version <span class="mono">${esc(kurz(st.version))}</span>${aktuell ? ` vom ${esc(datum(aktuell.datum))}` : ""}
+      <p>Version <span class="mono">${esc(build({ sha: st.version, nr: st.nr || (aktuell && aktuell.nr) }))}</span>${aktuell ? ` vom ${esc(datum(aktuell.datum))}` : ""}
         ${aktuell && aktuell.titel ? `<span class="muted">– ${esc(aktuell.titel)}</span>` : ""}</p>
       ${neuer}
       ${vFehler ? `<div class="hint">Versionen nicht abrufbar: ${esc(vFehler)}</div>` : ""}
-      <div class="geraet"><select id="dienste-version" ${dis}>${frei.map(v => `<option value="${esc(v.sha)}">${esc(kurz(v.sha))} · ${esc(datum(v.datum))} · ${esc(v.titel || "")}</option>`).join("") || "<option value=''>keine andere Version</option>"}</select>
+      <div class="geraet"><select id="dienste-version" ${dis}>${frei.map(v => `<option value="${esc(v.sha)}">${esc(build(v))} · ${esc(datum(v.datum))} · ${esc(v.titel || "")}</option>`).join("") || "<option value=''>keine andere Version</option>"}</select>
         <button type="button" class="primary" data-d="update" ${dis} ${frei.length ? "" : "disabled"}>Update auf diese Version</button>
         <button type="button" data-d="zurueck" ${dis} ${st.zurueck_moeglich ? "" : "disabled"}>Zurück zur vorigen Version</button>
         <button type="button" data-d="suchen" ${vSuche ? "disabled" : ""}>${vSuche ? "Suche …" : "Nach Updates suchen"}</button></div>

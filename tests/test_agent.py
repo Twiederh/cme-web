@@ -137,7 +137,7 @@ class Welt:
         return [e[1] for e in self.log if e[0] == "docker"]
 
     def liste_abrufe(self):
-        return [e for e in self.log if e[0] == "github" and not e[1].endswith(".yml")]
+        return [e for e in self.log if e[0] == "github" and not e[1].endswith(".yml") and "/compare/" not in e[1]]
 
     def auffrischen_abwarten(self):
         f = self.agent._auffrischen
