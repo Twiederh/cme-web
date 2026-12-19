@@ -173,7 +173,8 @@
   let BZ = [];
   const HINWEIS_M365 = "Microsoft 365: Der veröffentlichte Kalender muss „alle Details“ freigeben, sonst greifen Schlagworte nicht. Ohne Titel zählt dann jeder Termin, wenn keine Schlagworte eingetragen sind, sonst keiner.";
   const hhmm = (t) => new Date(t * 1000).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
-  const quelleStatus = (q) => q.ok ? badge("ok", "ok" + (q.stand ? `, Stand ${hhmm(q.stand)}` : ""))
+  const HINWEIS_DATEI = "ICS-Datei: in Apple Kalender den Kalender auswählen, dann Ablage → Exportieren → Exportieren. Die Datei ist eine Momentaufnahme: Nach neuen Terminen oder geänderten Schlagworten über „Neue Datei“ noch einmal importieren.";
+  const quelleStatus = (q) => q.ok && q.art === "datei" ? badge("ok", `importiert ${fmtTime(q.importiert)}`) : q.ok ? badge("ok", "ok" + (q.stand ? `, Stand ${hhmm(q.stand)}` : ""))
     : q.fehler ? badge("bad", q.fehler) : badge("neutral", "noch nicht abgerufen");
 
   function renderBz() {
@@ -186,15 +187,16 @@
         <label class="check"><input type="checkbox" data-bzunsichtbar ${n.unsichtbar ? "checked" : ""} ${n.unsichtbar_fest ? "disabled" : ""}> Unsichtbar
           <span class="muted">${n.unsichtbar_fest ? "Vom Administrator festgelegt" : "Andere sehen dann „unbekannt“. Anrufen geht weiter."}</span></label>
         <h4 style="margin:14px 0 6px;font-size:13px">Kalender für die Besetztanzeige</h4>
-        ${n.quellen.length ? `<table><thead><tr><th>Art</th><th>Host</th><th>Benutzer</th><th>Status</th><th></th></tr></thead><tbody>
-          ${n.quellen.map(q => `<tr><td>${q.art === "caldav" ? "CalDAV" : "ICS-Link"}</td><td class="mono">${esc(q.host)}</td>
+        ${n.quellen.length ? `<table><thead><tr><th>Art</th><th>Host / Datei</th><th>Benutzer</th><th>Status</th><th></th></tr></thead><tbody>
+          ${n.quellen.map(q => `<tr><td>${{ caldav: "CalDAV", datei: "ICS-Datei" }[q.art] || "ICS-Link"}</td><td class="mono">${esc(q.host)}</td>
             <td>${esc(q.benutzer || "–")}</td><td>${quelleStatus(q)}</td>
-            <td><button class="small danger" data-bzweg="${esc(q.id)}">Entfernen</button></td></tr>`).join("")}</tbody></table>`
+            <td>${q.art === "datei" ? `<button class="small" data-bzneu="${esc(q.id)}">Neue Datei</button> ` : ""}<button class="small danger" data-bzweg="${esc(q.id)}">Entfernen</button></td></tr>`).join("")}</tbody></table>`
           : `<div class="empty">Kein Kalender eingetragen.</div>`}
         <form data-bzquelle style="margin-top:10px" autocomplete="off">
           <div class="row">
-            <div><label>Quelle hinzufügen</label><select name="art"><option value="ics">ICS-Link</option><option value="caldav">CalDAV</option></select></div>
-            <div><label>Adresse (https://…)</label><input name="url" class="mono" required placeholder="https://kalender.example.org/…"></div></div>
+            <div><label>Quelle hinzufügen</label><select name="art"><option value="ics">ICS-Link</option><option value="datei">ICS-Datei importieren</option><option value="caldav">CalDAV</option></select></div>
+            <div data-bzurl><label>Adresse (https://…)</label><input name="url" class="mono" required placeholder="https://kalender.example.org/…"></div>
+            <div data-bzdatei hidden><label>Datei (.ics)</label><input name="datei" type="file" accept=".ics,text/calendar"></div></div>
           <div class="row" data-bzcaldav hidden>
             <div><label>Benutzer</label><input name="benutzer" autocomplete="off"></div>
             <div><label>Kennwort</label><input name="kennwort" type="password" autocomplete="new-password"></div></div>
@@ -205,6 +207,7 @@
           <input name="schlagworte" value="${esc((n.schlagworte || []).join(", "))}" placeholder="Besprechung, Kunde">
           <div class="actions"><button class="small" type="submit">Speichern</button></div>
           <div class="msg"></div></form>
+        <div class="hint">${esc(HINWEIS_DATEI)}</div>
         <div class="hint">${esc(HINWEIS_M365)}</div>
         <div class="msg" data-bzmsg></div>
       </div>`).join("");
@@ -228,7 +231,39 @@
     });
     wurzel.addEventListener("change", (e) => {
       if (e.target.name !== "art") return;
-      e.target.closest("form").querySelector("[data-bzcaldav]").hidden = e.target.value !== "caldav";
+      const f = e.target.closest("form"), datei = e.target.value === "datei";
+      f.querySelector("[data-bzcaldav]").hidden = e.target.value !== "caldav";
+      f.querySelector("[data-bzurl]").hidden = datei;
+      f.querySelector("[data-bzdatei]").hidden = !datei;
+      f.url.required = !datei;
+      f.datei.required = datei;
+    });
+    const hochladen = async (ziel, datei, ersetzt = "") => {
+      const d = new FormData();
+      d.append("datei", datei);
+      if (ersetzt) d.append("ersetzt", ersetzt);
+      try {
+        const r = await fetch(ziel, { method: "POST", body: d, headers: { "X-CME-Request": "1" } });
+        return await r.json();
+      } catch { return { ok: false, error: "Hochladen fehlgeschlagen." }; }
+    };
+    const importiert = (j) => `${j.quelle.anzahl} ${j.quelle.anzahl === 1 ? "Termin" : "Termine"} importiert.`;
+    const meldung = (nummer, text) => showMsg(document.querySelector(`[data-bznr="${CSS.escape(nummer)}"] [data-bzmsg]`), true, text);
+    wurzel.addEventListener("click", (e) => {
+      const id = e.target.dataset.bzneu;
+      if (!id) return;
+      const knopf = e.target, nummer = nr(knopf), ziel = url(knopf, "/quellen"), wahl = document.createElement("input");
+      wahl.type = "file"; wahl.accept = ".ics,text/calendar";
+      wahl.onchange = async () => {
+        if (!wahl.files[0]) return;
+        knopf.disabled = true;
+        const j = await hochladen(ziel, wahl.files[0], id);
+        knopf.disabled = false;
+        if (!j.ok) { alert(j.error || "Fehler"); return; }
+        await ladeBz();
+        meldung(nummer, importiert(j));
+      };
+      wahl.click();
     });
     wurzel.addEventListener("click", async (e) => {
       const id = e.target.dataset.bzweg;
@@ -247,13 +282,14 @@
       btn.disabled = true;
       if (f.dataset.bzquelle !== undefined) {
         const caldav = f.art.value === "caldav";
-        const j = await api(url(f, "/quellen"), { method: "POST", body: JSON.stringify({
+        const datei = f.art.value === "datei";
+        const j = datei ? await hochladen(url(f, "/quellen"), f.datei.files[0]) : await api(url(f, "/quellen"), { method: "POST", body: JSON.stringify({
           art: f.art.value, url: f.url.value.trim(), benutzer: caldav ? f.benutzer.value.trim() : "", kennwort: caldav ? f.kennwort.value : "" }) });
         f.kennwort.value = "";
         btn.disabled = false;
         if (!j.ok) { showMsg(m, false, j.error || "Fehler"); return; }
         await ladeBz();
-        showMsg(document.querySelector(`[data-bznr="${CSS.escape(nummer)}"] [data-bzmsg]`), true, "Kalender hinzugefügt.");
+        meldung(nummer, datei ? importiert(j) : "Kalender hinzugefügt.");
       } else {
         const w = f.schlagworte.value.split(",").map(x => x.trim()).filter(Boolean);
         const j = await api(url(f), { method: "PUT", body: JSON.stringify({ schlagworte: w }) });
