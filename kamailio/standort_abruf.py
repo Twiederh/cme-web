@@ -169,6 +169,30 @@ def rand_schreiben(rand: dict, kopplung: dict) -> None:
     _wenn_anders(rd / "traefik" / "cme.yml", traefik_dyn(kopplung["zentrale_wg_ip"], tls))
 
 
+def fehlversuche_schreiben(liste) -> None:
+    """Falsche App-Schlüssel, die cme-web der Zentrale über den Rand gesehen hat, für fail2ban am Rand (f2b.sh).
+    [[Kennung, Adresse], …]; die Zentrale schickt die letzten 10 min, neu ist nur, was über f2b-web.stand liegt."""
+    rd = WG_DATA / "rand"
+    try:
+        stand = int((rd / "f2b-web.stand").read_text())
+    except (OSError, ValueError):
+        stand = 0
+    neu = []
+    for e in liste if isinstance(liste, list) else []:
+        try:
+            if int(e[0]) > stand:
+                neu.append((int(e[0]), str(ipaddress.ip_address(e[1]))))
+        except (ValueError, TypeError, IndexError, KeyError):
+            continue
+    if not neu:
+        return
+    log = rd / "f2b-web.log"
+    voll = log.exists() and log.stat().st_size > 512 * 1024
+    with open(log, "w" if voll else "a", encoding="utf-8") as f:
+        f.writelines(f"{time.strftime('%Y-%m-%d %H:%M:%S')} F2B: falscher Schlüssel von {ip}\n" for _, ip in neu)
+    _schreiben(rd / "f2b-web.stand", str(max(k for k, _ in neu)).encode(), 0o600)
+
+
 def durch_tunnel(url: str, kopplung: dict) -> bool:
     """Genau http://<zentrale_wg_ip>:TUNNEL_WEB_PORT (ohne Pfad, Zugangsdaten, Abfrage): der Weg durch den Tunnel.
     zentrale_wg_ip muss <WG_NETZ>.1 sein: im /24 der eigenen wg_ip, auf .1, nicht die eigene Adresse."""
@@ -241,7 +265,9 @@ def abrufen() -> None:
         raise RuntimeError(f"{url}: Antwort ohne ok")
     if "rand" in daten:
         _rand_pruefen(daten["rand"], kopplung)
-        rand_schreiben(daten.pop("rand"), kopplung)
+        rand = daten.pop("rand")
+        rand_schreiben(rand, kopplung)
+        fehlversuche_schreiben(rand.get("fehlversuche"))
         koerper = json.dumps(daten, ensure_ascii=False).encode()
     _schreiben(WG_DATA / "notruf.json", koerper, 0o600)
     _schreiben(WG_DATA / "abruf.ok", f"{time.strftime('%Y-%m-%d %H:%M:%S')}\n".encode(), 0o644)

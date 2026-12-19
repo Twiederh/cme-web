@@ -183,7 +183,7 @@ def _schreiben(pfad: Path, text: str) -> None:
 
 
 def einbauen(app: web.Application, apns, fcm, inst, besitz, limit_minute: int,
-             e: Einstellungen | None = None) -> bool:
+             e: Einstellungen | None = None, fehlversuch=lambda request, grund, geheimnis="": None) -> bool:
     """Hängt die Wege an die App des zentralen Dienstes. False: nicht eingerichtet, keine Oberfläche."""
     e = e or Einstellungen()
     if fehlt := e.fehlt():
@@ -278,14 +278,18 @@ def einbauen(app: web.Application, apns, fcm, inst, besitz, limit_minute: int,
                 not hmac.compare_digest(teile[0].encode(), q.get("state", "").encode()):
             return zur_seite("abgelaufen")
         if q.get("error") or not q.get("code") or q.get("iss", e.issuer).rstrip("/") != e.issuer:
+            fehlversuch(request, "gescheiterte Anmeldung", request.query_string)
             return zur_seite("gescheitert")
         try:
             wer = await pid.einloesen(q["code"], teile[1], teile[2])
         except Anmeldefehler:
             log.warning("Anmeldung abgelehnt: nicht in der Gruppe")
+            fehlversuch(request, "fremdes Konto", request.query_string)
             return zur_seite("gruppe")
         except Exception as f:  # noqa: BLE001 – Antwort des Anbieters unbrauchbar
             log.warning("Anmeldung gescheitert: %s", type(f).__name__)
+            if not isinstance(f, httpx.HTTPError):      # Pocket ID nicht erreichbar ist kein Fehlversuch
+                fehlversuch(request, "gescheiterte Anmeldung", request.query_string)
             return zur_seite("gescheitert")
         jetzt = time.time()
         for k in [k for k, s in sitzungen.items() if s["bis"] <= jetzt]:

@@ -150,6 +150,9 @@ ignoreip = $IGNORE
 action = nftables[type=multiport, actname=nft-tcp, name=cme-sip-tcp, port="5060,5061", protocol=tcp]
          nftables[type=multiport, actname=nft-udp, name=cme-sip-udp, port="5060", protocol=udp]
 F2BJ
+    # Web-Ports: falsche App-Schlüssel, die cme-web der Zentrale sieht (kommen mit dem Abruf)
+    . /usr/local/bin/f2b.sh
+    f2b_web "$RD/f2b-web.log" "$IGNORE"
     mkdir -p /run/fail2ban
     ok=0
     if fail2ban-client -t >/dev/null 2>&1; then
@@ -211,6 +214,7 @@ F2BJ
     # Zustand für den Abruf (Anmeldungen beim Anbieter, Notbetrieb): meldet standort_abruf.py der Zentrale
     [ -d "${RAND_ZUSTAND_DIR:-/data/zustand}" ] && python3 "$HILFE" zustand "$RD" "${RAND_ZUSTAND_DIR:-/data/zustand}/zustand.json" || true
     [ "$F2B_ON" = 1 ] && [ "$(wc -c < "$F2BLOG")" -gt 1048576 ] && : > "$F2BLOG"
+    [ "$F2B_ON" = 1 ] && f2b_web_kuerzen
   done
   wait $KPID || true
   [ "$F2B_ON" = 1 ] && fail2ban-client stop >/dev/null 2>&1 || true
@@ -735,6 +739,12 @@ ignoreip = $IGNORE
 action = nftables[type=multiport, actname=nft-tcp, name=cme-sip-tcp, port="${F2B_TCP}", protocol=tcp]
          nftables[type=multiport, actname=nft-udp, name=cme-sip-udp, port="${F2B_UDP}", protocol=udp]
 F2BJ
+  # ohne CME auch die Web-Ports (Traefik): cme-web meldet falsche App-Schlüssel und Anmeldungen. Mit CME sieht
+  # cme-web nur die Adresse des Proxys davor, dort geht das nicht.
+  if [ "$ANLAGE" = asterisk ]; then
+    . /usr/local/bin/f2b.sh
+    f2b_web /data/push/f2b-web.log "$IGNORE"
+  fi
   mkdir -p /run/fail2ban
   ok=0
   if fail2ban-client -t >/dev/null 2>&1; then
@@ -855,6 +865,7 @@ while kill -0 $KPID 2>/dev/null; do
   fi
   # Datei für fail2ban klein halten (fail2ban merkt das Kürzen und liest von vorn)
   if [ "$F2B_ON" = 1 ] && [ "$(wc -c < "$F2BLOG")" -gt 1048576 ]; then : > "$F2BLOG"; fi
+  if [ "$F2B_ON" = 1 ] && [ "$ANLAGE" = asterisk ]; then f2b_web_kuerzen; fi
   # erneuertes Zertifikat (Traefik verlängert es selbst) ohne Neustart übernehmen
   if [ "$EXT" = 1 ] && out=$(cert_update 2>/dev/null) && [ "$out" = "changed" ]; then
     kamcmd -s unix:/run/kamailio/kamailio_ctl tls.reload >/dev/null 2>&1 || true

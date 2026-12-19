@@ -40,6 +40,7 @@ from typing import Callable
 
 from aiohttp import web
 
+import fehlversuche
 import oberflaeche
 
 log = logging.getLogger("zentrale")
@@ -440,11 +441,18 @@ def build_zentrale_app(cfg, apns, inst: Installationen, limit: Mengenlimit, besi
     def fehler(code: int, **inhalt) -> web.Response:
         return web.json_response(inhalt, status=code)
 
+    fehl = fehlversuche.Fehlversuche(Path(os.getenv("RELAY_F2B_DATEI"))) if os.getenv("RELAY_F2B_DATEI") else None
+
+    def fehlversuch(request: web.Request, grund: str, geheimnis: str = "") -> None:
+        if fehl:
+            fehl.melden(grund, aufrufer_ip(request, cfg.proxy_netze), geheimnis)
+
     def anmelden(request: web.Request) -> str | None:
         kopf = request.headers.get("Authorization", "")
-        if not kopf.startswith("Bearer "):
-            return None
-        return inst.pruefen(kopf[len("Bearer "):].strip())
+        id_ = inst.pruefen(kopf[len("Bearer "):].strip()) if kopf.startswith("Bearer ") else None
+        if not id_:
+            fehlversuch(request, "falscher Schlüssel", kopf)
+        return id_
 
     async def anfang(request: web.Request) -> tuple[str | None, object, web.Response | None]:
         """Anmeldung, Mengenlimit, JSON lesen – in dieser Reihenfolge."""
@@ -590,7 +598,7 @@ def build_zentrale_app(cfg, apns, inst: Installationen, limit: Mengenlimit, besi
     app.router.add_post("/v1/erreichbar", erreichbar)
     app.router.add_get("/health", health)
     if fcm is not None:
-        oberflaeche.einbauen(app, apns, fcm, inst, besitz, cfg.limit_minute)
+        oberflaeche.einbauen(app, apns, fcm, inst, besitz, cfg.limit_minute, fehlversuch=fehlversuch)
     return app
 
 

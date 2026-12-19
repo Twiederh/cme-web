@@ -19,8 +19,10 @@ COPY acme2pem.py /usr/local/bin/acme2pem.py
 COPY entrypoint.sh /usr/local/bin/kamailio-entrypoint
 # Dienst wg (Tunnel Zentrale <-> Standort-Proxy) läuft aus diesem Image: wg.sh zentrale | wg.sh standort
 COPY wg.sh /usr/local/bin/wg.sh
+# fail2ban für die Web-Ports, auch als eigener Dienst (Stack push-zentrale): f2b.sh dienst
+COPY f2b.sh /usr/local/bin/f2b.sh
 COPY standort_abruf.py /usr/local/bin/standort_abruf.py
 COPY wg_hilfe.py /usr/local/bin/wg_hilfe.py
-RUN chmod +x /usr/local/bin/kamailio-entrypoint /usr/local/bin/wg.sh
+RUN chmod +x /usr/local/bin/kamailio-entrypoint /usr/local/bin/wg.sh /usr/local/bin/f2b.sh
 
 ENTRYPOINT ["/usr/local/bin/kamailio-entrypoint"]

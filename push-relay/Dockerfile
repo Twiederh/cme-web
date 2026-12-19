@@ -6,7 +6,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY *.py ./
 # Gemeinsames Volume mit cme-web (APNs-Schluessel, Secret, Status): gleiche Benutzer-ID wie dort (10001)
 RUN useradd --system --uid 10001 --no-create-home relay \
- && mkdir -p /data && chown relay /data
+ && mkdir -p /data /fehlversuche && chown relay /data /fehlversuche
 VOLUME /data
 USER relay
 EXPOSE 8092 5072

@@ -879,6 +879,10 @@ def register(app, an) -> None:
         # Rand-Proxy: Zustand seiner Anmeldungen beim Anbieter und des Notbetriebs (fehlt bei älteren Fassungen)
         meldung_merken(sid, request.args.get("leitungen"), request.args.get("notbetrieb"), time.time())
         ersatz = getattr(an, "ersatz", None)
-        return jsonify(ok=True, **daten(sid, an.daten(klartext=True), db=an.db, datadir=datadir,
-                                        ersatz_aktiv=ersatz.gemeldet() if ersatz else frozenset())), \
+        aus = daten(sid, an.daten(klartext=True), db=an.db, datadir=datadir,
+                    ersatz_aktiv=ersatz.gemeldet() if ersatz else frozenset())
+        # falsche App-Schlüssel sieht nur cme-web, sperren muss fail2ban am Rand
+        if isinstance(aus.get("rand"), dict) and (fehl := app.extensions.get("fehlversuche")):
+            aus["rand"]["fehlversuche"] = fehl.fuer_rand()
+        return jsonify(ok=True, **aus), \
             200, {"Cache-Control": "no-store"}

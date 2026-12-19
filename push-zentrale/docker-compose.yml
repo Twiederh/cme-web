@@ -18,6 +18,7 @@
 # Dasselbe auf der Konsole:
 #   docker exec cme-push-zentrale python3 relay.py installation neu <Name> | sperren <id> | liste
 #
+# Optional: F2B_IGNOREIP, F2B_WEB_MAXRETRY, F2B_WEB_FINDTIME, F2B_WEB_BANTIME, F2B=0 (siehe Dienst fail2ban).
 # Optional: RELAY_LIMIT_MINUTE (120 Pushes je Installation und Minute), RELAY_TOKEN_TAGE (90),
 #   RELAY_PROXY_NETZE (Absender, deren X-Forwarded-For gilt; Standard private Netze, also auch Traefik im Netz proxy).
 #   RELAY_PROXY_NETZE muss jeden Proxy davor abdecken (z. B. Nginx Proxy Manager im LAN und Traefik): Der Dienst
@@ -42,9 +43,11 @@ services:
       OIDC_GRUPPE: ${OIDC_GRUPPE:-cme-admins}
       RELAY_LIMIT_MINUTE: ${RELAY_LIMIT_MINUTE:-120}
       RELAY_TOKEN_TAGE: ${RELAY_TOKEN_TAGE:-90}
+      RELAY_F2B_DATEI: /fehlversuche/f2b-web.log    # falsche Schlüssel und Anmeldungen für fail2ban
       TZ: Europe/Berlin
     volumes:
       - daten:/data
+      - fehlversuche:/fehlversuche
     healthcheck:                            # im Image gibt es kein curl, nur python3
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8093/health', timeout=3)"]
       interval: 30s
@@ -71,9 +74,38 @@ services:
       - "traefik.http.services.push-zentrale.loadbalancer.server.port=8093"
       - "com.centurylinklabs.watchtower.enable=false"
 
+  # Sperrt Adressen nach falschen Schlüsseln oder Anmeldungen an TCP 80/443 des ganzen Hosts (nftables, auch für die
+  # anderen Dienste hinter Traefik). Sieht nur die Datei mit den Fehlversuchen, nie die Schlüssel in `daten`.
+  #   docker exec cme-push-fail2ban fail2ban-client status cme-web
+  #   docker exec cme-push-fail2ban fail2ban-client set cme-web unbanip <IP>
+  fail2ban:
+    image: ghcr.io/twiederh/cme-kamailio:${IMAGE_TAG:?IMAGE_TAG = Commit-SHA der Version}
+    container_name: cme-push-fail2ban
+    entrypoint: ["/usr/local/bin/f2b.sh", "dienst"]
+    network_mode: host
+    cap_add: [NET_ADMIN]
+    restart: unless-stopped
+    environment:
+      F2B: ${F2B:-1}                            # 0 = aus
+      F2B_DATEI: /fehlversuche/f2b-web.log
+      F2B_WEB_MAXRETRY: ${F2B_WEB_MAXRETRY:-20}
+      F2B_WEB_FINDTIME: ${F2B_WEB_FINDTIME:-10m}
+      F2B_WEB_BANTIME: ${F2B_WEB_BANTIME:-1h}   # wächst bei Wiederholung bis 4 Wochen
+      F2B_IGNOREIP: ${F2B_IGNOREIP:-}           # Adressen, die nie gesperrt werden (Leerzeichen dazwischen)
+      TZ: Europe/Berlin
+    volumes:
+      - fehlversuche:/fehlversuche:ro
+      - fail2ban:/data/fail2ban
+    depends_on:
+      - zentrale
+    labels:
+      - "com.centurylinklabs.watchtower.enable=false"
+
 networks:
   proxy:
     external: true
 
 volumes:
   daten:
+  fehlversuche:
+  fail2ban:

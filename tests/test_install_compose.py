@@ -231,11 +231,17 @@ check("PUSH_ZENTRALE_URL" in agent.UMGEBUNG_ERLAUBT, "PUSH_ZENTRALE_URL über de
 df = [z.strip() for z in open(os.path.join(ROOT, "push-relay", "Dockerfile"), encoding="utf-8")]
 check("COPY *.py ./" in df, "push-relay/Dockerfile: COPY *.py ./")
 py = sorted(f for f in os.listdir(os.path.join(ROOT, "push-relay")) if f.endswith(".py"))
-check(py == ["pushenc.py", "relay.py", "weiterleitung.py", "zentrale.py"], f"push-relay: nur die Module des Relays ({py})")
+check(py == ["fehlversuche.py", "oberflaeche.py", "oberflaeche_seite.py", "pushenc.py", "relay.py", "weiterleitung.py", "zentrale.py"], f"push-relay: nur die Module des Relays ({py})")
 
 # Stack der Zentrale (nur vorbereitet, Ausrollen macht Thomas)
 zs = lesen(os.path.join(ROOT, "push-zentrale", "docker-compose.yml"))
-check(set(zs["services"]) == {"zentrale"}, "push-zentrale: nur Dienst zentrale")
+check(set(zs["services"]) == {"zentrale", "fail2ban"}, "push-zentrale: Dienste zentrale und fail2ban")
+zf = zs["services"]["fail2ban"]
+check(zf["entrypoint"] == ["/usr/local/bin/f2b.sh", "dienst"] and zf["cap_add"] == ["NET_ADMIN"] and zf["network_mode"] == "host"
+      and zf["volumes"] == ["fehlversuche:/fehlversuche:ro", "fail2ban:/data/fail2ban"],
+      "push-zentrale fail2ban: f2b.sh, NET_ADMIN, sieht nur die Fehlversuche, nicht die Schlüssel")
+check(open(os.path.join(ROOT, "fehlversuche.py")).read() == open(os.path.join(ROOT, "push-relay", "fehlversuche.py")).read(),
+      "fehlversuche.py: in push-relay gleich")
 z = zs["services"]["zentrale"]
 check(re.fullmatch(r"ghcr\.io/twiederh/cme-push-relay:\$\{IMAGE_TAG:\?[^}]+\}", z["image"]) is not None,
       f"zentrale: Image cme-push-relay mit Tag ${{IMAGE_TAG:?…}} ({z['image']})")
@@ -243,18 +249,18 @@ check(z["container_name"] == "cme-push-zentrale", "zentrale: Container cme-push-
 ze = z["environment"]
 check(ze["RELAY_ROLLE"] == "zentral", "zentrale: RELAY_ROLLE zentral")
 check(ze["RELAY_HTTP_HOST"] == "0.0.0.0" and str(ze["RELAY_HTTP_PORT"]) == "8093", "zentrale: hört auf 0.0.0.0:8093 (hinter Traefik)")
-check(ze["RELAY_DATA_DIR"] == "/data" and ze["APNS_KEY_PATH"] == "/data/apns/AuthKey.p8", "zentrale: Daten und APNs-Schlüssel unter /data")
-check({"APNS_TEAM_ID", "APNS_KEY_ID", "TZ"} <= set(ze), "zentrale: APNS_TEAM_ID, APNS_KEY_ID, TZ")
+check(ze["RELAY_DATA_DIR"] == "/data", "zentrale: Daten unter /data")
+check({"PUBLIC_URL", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_GRUPPE", "TZ"} <= set(ze), "zentrale: Anmeldung über Pocket ID")
 check("PUSH_ZENTRALE_URL" not in ze, "zentrale: leitet nicht weiter")
 check("ports" not in z and "network_mode" not in z, "zentrale: kein Port auf dem Host")
-check(z["volumes"] == ["zentrale-daten:/data", "./apns/AuthKey.p8:/data/apns/AuthKey.p8:ro"] and "zentrale-daten" in zs["volumes"],
-      "zentrale: Volume zentrale-daten, APNs-Schlüssel nur lesbar")
+check(z["volumes"] == ["daten:/data", "fehlversuche:/fehlversuche"] and {"daten", "fehlversuche"} <= set(zs["volumes"]),
+      "zentrale: Volumes daten und fehlversuche")
 hc = z["healthcheck"]["test"]
 check(hc[:2] == ["CMD", "python3"] and "http://127.0.0.1:8093/health" in " ".join(hc), "zentrale: Healthcheck GET /health mit python3")
 check(z["networks"] == ["proxy"] and zs["networks"]["proxy"]["external"] == "true", "zentrale: nur Netz proxy (extern)")
 lab = set(z["labels"])
 for l in ("traefik.enable=true", "traefik.docker.network=proxy",
-          "traefik.http.routers.push-zentrale.rule=Host(`push.wiederhol.de`)",
+          "traefik.http.routers.push-zentrale.rule=Host(`${PUSH_HOST:-push.wiederhol.de}`)",
           "traefik.http.routers.push-zentrale.entrypoints=https",
           "traefik.http.routers.push-zentrale.tls.certresolver=letsencrypt",
           "traefik.http.services.push-zentrale.loadbalancer.server.port=8093"):

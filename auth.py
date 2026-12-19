@@ -435,6 +435,31 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
             return jsonify(ok=False, error="Nicht angemeldet", login="/login"), 401
         return redirect("/login?next=" + quote(request.full_path.rstrip("?")))
 
+    if einmal:
+        from fehlversuche import DATEI, Fehlversuche
+        fehl = app.extensions["fehlversuche"] = Fehlversuche(
+            Path(os.environ.get("PHONEAPP_DATA_DIR", "").strip() or "/data/push") / DATEI)
+
+        @app.after_request
+        def fehlversuch_melden(antwort):
+            """Falsche Zugangsdaten von öffentlichen Adressen an fail2ban. Ein 401 der Oberfläche (/api/) zählt nicht,
+            das schickt auch ein offener Tab nach dem Ende der Sitzung."""
+            pfad = request.path
+            if antwort.status_code not in (401, 403, 429) or not ueber_https() or not von_aussen():
+                return antwort
+            if pfad.startswith("/client/v1/"):
+                if antwort.status_code == 401 or (antwort.status_code == 403 and pfad == "/client/v1/standort/koppeln"):
+                    b = request.get_json(force=True, silent=True) if pfad.endswith("/koppeln") else None
+                    geheim = str(b.get("code", "")) if isinstance(b, dict) else request.headers.get("Authorization", "")
+                    fehl.melden("falscher Schlüssel", client_ip(request), geheim,
+                                rand=request.environ.get(UEBER_RAND) is True)
+            elif (pfad == "/auth/local" and antwort.status_code in (401, 429)) or \
+                    (pfad == "/api/auth/passwort" and antwort.status_code == 403):
+                import zugriff
+                if (antwort.get_json(silent=True) or {}).get("error") != zugriff.CODE_FRAGE:
+                    fehl.melden("falsche Anmeldung", client_ip(request), request.get_data(as_text=True))
+            return antwort
+
     @app.get("/login")
     def login_page():
         if not enabled:

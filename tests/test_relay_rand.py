@@ -137,8 +137,15 @@ async def main():
         wie, call = gesendet.pop()
         check(not call.get("enc") and call["display-name"] == "" and call["from-uri"] == "", "Zentrale ohne Schlüssel: Name leer")
         # FCM: am Rand nie Klartext
+        fcm_daten = []
+
+        async def fcm(_token, data):
+            fcm_daten.append(data)
+            return 200, "{}"
+        weiter.fcm = fcm
         r = await c.get(base, params={**p, "pn-provider": "fcm", "pn-prid": "f" * 40})
-        check(r.status_code == 503, f"FCM nicht eingerichtet: 503 ({r.status_code})")
+        check(r.status_code == 200 and fcm_daten and fcm_daten[-1]["from-uri"] == "" and fcm_daten[-1]["display-name"] == "",
+              f"FCM über die Zentrale: ohne Name und Nummer ({r.status_code})")
     await runner.cleanup()
 
 asyncio.run(main())
