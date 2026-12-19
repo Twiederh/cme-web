@@ -793,6 +793,24 @@ def zustand(nr: int) -> str:
     return next(x["zustand"] for x in ruf("GET", "/api/anlage")["leitungen"] if x["id"] == nr)
 
 
+def abgehend_21(nr: str) -> None:
+    """Nummer nach draußen von 21. Eine eigene Rufnummer (zeigt auf 21 und ist seine abgehende) geht vor, solange sie
+    das ist: Ihre Zeile zeigt deshalb für den Wechsel kurz auf 22"""
+    d = ruf("GET", "/api/anlage")
+    eigene = next(a for a in d["anschluesse"] if a["nummer"] == "21")["rufnummer"]
+    if eigene == nr:
+        return
+    zeile = next((r for r in d["rufnummern"] if r["e164"] == eigene), None)
+    if zeile:
+        ruf("PUT", f"/api/anlage/rufnummer/{eigene}", {"leitung": zeile["leitung"], "ziel": "22"})
+    try:
+        ruf("PUT", "/api/anlage/anschluss/21", {"name": "Thomas", "standort": 1, "abgehend": nr})
+    finally:
+        if zeile:
+            ruf("PUT", f"/api/anlage/rufnummer/{eigene}", {"leitung": zeile["leitung"], "ziel": "21"})
+    check(next(a for a in ruf("GET", "/api/anlage")["anschluesse"] if a["nummer"] == "21")["abgehend"] == nr, f"21 wählt nicht über {nr}")
+
+
 def leitungen_anlegen() -> None:
     """Grundzustand vor jedem A-Ablauf: 21 ruft über Leitung 1 an, 22 hat keine abgehende Nummer"""
     da = ruf("GET", "/api/anlage")
@@ -806,7 +824,7 @@ def leitungen_anlegen() -> None:
     for nummer, nr, ziel in ((NR1, 1, "21"), (NR2, 2, "30")):
         if nummer not in {x["e164"] for x in da["rufnummern"]}:
             ruf("PUT", f"/api/anlage/rufnummer/{nummer}", {"neu": True, "leitung": nr, "ziel": ziel})
-    ruf("PUT", "/api/anlage/anschluss/21", {"name": "Thomas", "standort": 1, "abgehend": NR1})
+    abgehend_21(NR1)
     standort(None)
     warten(lambda: zustand(1) == zustand(2) == "angemeldet", "Leitungen melden sich nicht an", 45)
     warten(lambda: amt_gespraeche() == 0, "beim Amt läuft noch ein Gespräch")
@@ -4246,7 +4264,7 @@ def a20_leitung_ohne_anmeldung(lab):
         for x in (ra, rb):
             x.hangup()
         warten(lambda: amt_gespraeche() == 0, "das Amt hat das Gespräch noch", 5)
-        ruf("PUT", "/api/anlage/anschluss/21", {"name": "Thomas", "standort": 1, "abgehend": NR2})
+        abgehend_21(NR2)
         d = waehlen(a, ECHO)
         g = gesehen()[-1]
         check(g[3] == "trunk", f"Amt sieht {g}")
@@ -4254,7 +4272,7 @@ def a20_leitung_ohne_anmeldung(lab):
         d.hangup()
     finally:
         leitung(2, anmelden=1, benutzer="konto2", kennwort=os.environ["AMT_KENNWORT"])
-        ruf("PUT", "/api/anlage/anschluss/21", {"name": "Thomas", "standort": 1, "abgehend": NR1})
+        abgehend_21(NR1)
     warten(lambda: zustand(2) == "angemeldet", f"Leitung 2 meldet sich nicht wieder an: {zustand(2)}", 45)
     return "ok, herein und hinaus über trunk"
 
@@ -5005,7 +5023,7 @@ def rand_einrichten() -> int:
     l3 = rand_leitung("Rand 3")
     ruf("PUT", f"/api/anlage/standort/{rid}", {"name": einr.RAND_NAME, "vorwahl": "6182", "notruf_leitung": l3,
                                                "art": "rand", "proxy_adresse": os.environ["RAND_ADRESSE"]})
-    ruf("PUT", "/api/anlage/anschluss/21", {"name": "Thomas", "standort": 1, "abgehend": NR3})
+    abgehend_21(NR3)
     # Anmeldungen: konto3 nur über den Rand, konto4 über den Rand und direkt von der Zentrale
     # Nach einem Ersatz der Zentrale (RP9, RP10) gibt die Zentrale erst ab, dann meldet der Rand wieder an (bis ~4 min)
     ende = time.time() + 240
@@ -5075,7 +5093,7 @@ def rp2_app_draussen_hinaus(lab):
     echo(d, "App draußen hinaus: ")
     d.hangup()
     warten(lambda: amt_gespraeche() == 0, "Amt hat das Gespräch noch", 5)
-    ruf("PUT", "/api/anlage/anschluss/21", {"name": "Thomas", "standort": 1, "abgehend": NR4})
+    abgehend_21(NR4)
     for auflegen in (False, True):
         vorher = len(gesehen())
         t0 = time.time()
@@ -5575,7 +5593,7 @@ def rp13_toter_tunnel_mehrfach(lab):
     Zentrale), auch 9110; CANCEL vor jeder Antwort des Rands: kein 503, kein Ausweichen; Tunnel stirbt nach dem Klingeln:
     kein Ausweichen"""
     a = lab.phone("LABa")
-    ruf("PUT", "/api/anlage/anschluss/21", {"name": "Thomas", "standort": 1, "abgehend": NR4})
+    abgehend_21(NR4)
     # erst wählen, wenn der Tunnel sicher weg ist (los.sh trennt asynchron; sonst erreicht das INVITE den Rand noch)
     rand_tunnel(False)
     vorher = len(gesehen())
