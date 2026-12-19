@@ -14,3 +14,4 @@ uvicorn==0.58.0
 icalendar>=5.0
 recurring-ical-events>=3.0
 tzdata>=2024.1
+ldap3>=2.9.1

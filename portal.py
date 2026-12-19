@@ -34,26 +34,38 @@ BASE = Path(__file__).resolve().parent
 RE_NUM = re.compile(r"^\+?[0-9*#]{1,32}$")
 
 
+# Wer cme-users ändert (diese Datei, adsync.py, auth.py), liest, ändert und schreibt unter dieser Sperre
+LOCK = threading.RLock()
+
+
 class PortalError(ValueError):
     pass
 
 
+def laden(db) -> dict:
+    d = db.get("cme-users", {})
+    d.setdefault("users", {})
+    d.setdefault("seen", {})
+    return d
+
+
+def speichern(app, db, d: dict) -> None:
+    db.put("cme-users", d)
+    # Adressen für Anrufe von draußen (phoneapp.write_sip_aliases) neu schreiben
+    f = app.config.get("SIP_ALIASES")
+    if f:
+        f()
+
+
 def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
     db = open_db(cfgdir)
-    lock = threading.Lock()
+    lock = LOCK
 
     def load() -> dict:
-        d = db.get("cme-users", {})
-        d.setdefault("users", {})
-        d.setdefault("seen", {})
-        return d
+        return laden(db)
 
     def save(d: dict) -> None:
-        db.put("cme-users", d)
-        # Adressen für Anrufe von draußen (phoneapp.write_sip_aliases) neu schreiben
-        f = app.config.get("SIP_ALIASES")
-        if f:
-            f()
+        speichern(app, db, d)
 
     def me() -> dict | None:
         auth = app.config.get("AUTH") or {}
@@ -290,7 +302,18 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         keys = sorted(set(d["users"]) | set(d["seen"]))
         users = [{"key": k, "numbers": d["users"].get(k, {}).get("numbers", []),
                   "sip_domain": d["users"].get(k, {}).get("sip_domain", ""), **d["seen"].get(k, {})} for k in keys]
-        return jsonify(ok=True, users=users, numbers=dns + faxes, me=(me() or {}).get("key", ""), domains=sip_domains())
+        zusatz = {}
+        if app.config.get("ANMELDUNG"):         # nur ohne CME: Abgleich mit dem AD und Anmeldung über Pocket ID
+            for u in users:
+                v = d["users"].get(u["key"], {})
+                ad, nums = v.get("ad"), v.get("numbers", [])
+                u.update(name=v.get("name") or u.get("name", ""), ad=bool(ad), ad_nummer=(ad or {}).get("nummer", ""),
+                         hand=bool(ad) and v.get("zuordnung") == "hand", gesperrt=bool(v.get("gesperrt")),
+                         gebunden=bool(v.get("sub")),
+                         kein_anschluss=bool(ad and not v.get("gesperrt") and not nums and v.get("zuordnung") == "ad"))
+            zusatz = {"anmeldung": True, "ad_an": app.config["ANMELDUNG"].ad()["an"]}
+        return jsonify(ok=True, users=users, numbers=dns + faxes, me=(me() or {}).get("key", ""), domains=sip_domains(),
+                       **zusatz)
 
     @app.put("/api/users/<path:key>")
     def users_put(key):
@@ -312,8 +335,12 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         with lock:
             d = load()
             old = d["users"].get(key, {})
-            if nums or sd:
+            if old.get("gesperrt"):
+                raise PortalError("Dieser Benutzer ist gesperrt: Er fehlt im AD oder ist dort deaktiviert.")
+            if nums or sd or old.get("ad") or old.get("sub"):
                 d["users"][key] = {**old, "numbers": nums, "sip_domain": sd}
+                if old.get("ad") and nums != old.get("numbers", []):
+                    d["users"][key]["zuordnung"] = "hand"       # ab jetzt ändert der Abgleich die Nummern nicht mehr
                 if not sd:
                     d["users"][key].pop("sip_domain")
             else:
@@ -326,6 +353,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         key = key.strip().lower()
         with lock:
             d = load()
+            old = d["users"].get(key, {})
+            if old.get("ad") and not old.get("gesperrt") and app.config.get("ANMELDUNG") and app.config["ANMELDUNG"].ad()["an"]:
+                raise PortalError("Dieser Benutzer kommt aus dem AD, der nächste Abgleich brächte ihn zurück.")
             d["users"].pop(key, None)
             d["seen"].pop(key, None)
             save(d)

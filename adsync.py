@@ -1,0 +1,382 @@
+"""
+adsync.py - Benutzer aus dem Active Directory abgleichen (nur ohne CME)
+
+lesen() holt die Personen per LDAPS oder StartTLS (Zertifikat immer geprüft), planen() rechnet daraus das neue Dokument
+cme-users, ohne etwas zu ändern. Abgleich schreibt es unter der Sperre von portal.py. Regeln im Entwurf
+docs/superpowers/specs/2026-12-19-benutzer-ad-pocketid-design.md. Das Protokoll nennt nur Zahlen.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import re
+import socket
+import ssl
+import threading
+import time
+from dataclasses import dataclass, field
+
+import portal
+import waehlplan
+from anmeldung import DOK_STAND, PORTS, RE_MAIL, AnmeldungFehler, ad_vollstaendig
+
+FRIST = 15                              # Sekunden für das ganze Lesen
+SEITE = 500
+DEAKTIVIERT = 0x2                       # userAccountControl ACCOUNTDISABLE
+MITGLIED = "1.2.840.113556.1.4.1941"    # memberOf über verschachtelte Gruppen
+MASSE_MIN = 5
+
+
+class AdFehler(AnmeldungFehler):
+    pass
+
+
+class Veraltet(AnmeldungFehler):
+    status = 409
+
+
+@dataclass
+class Gelesen:
+    personen: list[dict]                # {"guid", "mail", "name", "nummer"}
+    uebersprungen: list[dict] = field(default_factory=list)     # {"guid", "name", "grund"}
+
+
+@dataclass
+class Plan:
+    neu: dict
+    zeilen: list[dict]
+    hinweise: list[str]
+    zahlen: dict
+    massensperre: bool
+    kennung: str
+
+
+# ---------------- Lesen ----------------
+
+def verbinden(w: dict, ende: float):
+    """Verbindung zum ersten erreichbaren Server, angemeldet mit dem Lesekonto"""
+    import ldap3
+    from ldap3.core.exceptions import LDAPException
+
+    ctx = ssl.create_default_context(cadata=w["ca"] or None)
+    # ab Python 3.13 Standard, lehnt manche Zertifikate von Windows-CAs ab; Kette, Name und Ablauf prüft es weiterhin
+    ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+
+    class Tls(ldap3.Tls):
+        """Python prüft Kette und Namen selbst (mit SNI); ldap3 täte es mit eigenem Namensvergleich"""
+
+        def wrap_socket(self, connection, do_handshake=False):
+            connection.socket = ctx.wrap_socket(connection.socket, server_hostname=connection.server.host,
+                                                do_handshake_on_connect=do_handshake)
+
+    fehler = None
+    for s in w["server"]:
+        rest = int(ende - time.monotonic())
+        if rest < 1:
+            break
+        host, _, port = s.partition(":")
+        c = None
+        try:
+            srv = ldap3.Server(host, port=int(port or PORTS[w["tls"]]), use_ssl=w["tls"] == "ldaps",
+                               tls=Tls(validate=ssl.CERT_REQUIRED), connect_timeout=min(5, rest), get_info=ldap3.NONE)
+            c = ldap3.Connection(srv, user=w["konto"], password=w["kennwort"], auto_bind=ldap3.AUTO_BIND_NONE,
+                                 auto_referrals=False, check_names=False, read_only=True, receive_timeout=min(5, rest))
+            c.open()
+            if w["tls"] == "starttls" and not c.start_tls():
+                raise LDAPException("startTLS")
+            if not c.bind():
+                c.unbind()
+                # ein falsches Kennwort nicht auf jedem Server wiederholen, sonst sperrt das AD das Konto
+                raise AdFehler("Das AD lehnt das Lesekonto oder sein Kennwort ab.")
+            return c
+        except (LDAPException, OSError) as e:
+            fehler = fehler or _grund(e)
+            if c is not None and c.socket is not None:
+                try:
+                    c.socket.close()
+                except OSError:
+                    pass
+    raise AdFehler(fehler or "Das AD antwortet nicht rechtzeitig.")
+
+
+def _grund(e: Exception) -> str:
+    t = str(e)
+    if "CERTIFICATE_VERIFY_FAILED" in t:
+        if "ostname mismatch" in t or "IP address mismatch" in t:
+            return "Das Zertifikat des AD-Servers lautet auf einen anderen Namen. Bitte den Server mit diesem Namen eintragen."
+        return "Dem Zertifikat des AD-Servers wird nicht vertraut. Bitte das CA-Zertifikat eintragen."
+    if "startTLS" in t:
+        return "Der AD-Server bietet kein StartTLS an."
+    return f"AD-Server nicht erreichbar ({type(e).__name__})."
+
+
+def person_filter(gruppe_dn: str = "") -> str:
+    from ldap3.utils.conv import escape_filter_chars
+    g = f"(memberOf:{MITGLIED}:={escape_filter_chars(gruppe_dn)})" if gruppe_dn else ""
+    return f"(&(objectCategory=person)(objectClass=user){g})"
+
+
+def gruppe_filter(name: str) -> str:
+    from ldap3.utils.conv import escape_filter_chars
+    n = escape_filter_chars(name)
+    return f"(&(objectClass=group)(|(cn={n})(sAMAccountName={n})))"
+
+
+def domaene(basis: str) -> str:
+    """Wurzel der Domäne (die DC-Teile am Ende der Suchbasis): Gruppen liegen oft nicht bei den Benutzern"""
+    m = re.search(r"(?:^|,)\s*(DC=[^,]+(?:\s*,\s*DC=[^,]+)*)\s*$", basis, re.I)
+    return m[1] if m else basis
+
+
+def _suchen(c, basis: str, filter: str, attribute: list[str], ende: float) -> list[dict]:
+    """Alle Seiten; jede Antwort außer „success“ ist ein Fehler (nie mit einem Teil weiterrechnen)"""
+    out, cookie = [], None
+    while True:
+        if time.monotonic() > ende:
+            raise AdFehler("Das AD antwortet nicht rechtzeitig.")
+        c.search(basis, filter, attributes=attribute, paged_size=SEITE, paged_cookie=cookie)
+        r = c.result or {}
+        if r.get("result") != 0:
+            if r.get("description") == "noSuchObject":
+                raise AdFehler("Die Suchbasis gibt es im AD nicht.")
+            raise AdFehler(f"Das AD hat die Suche abgebrochen ({r.get('description', 'unbekannt')}).")
+        out += [x for x in c.response or [] if x.get("type") == "searchResEntry"]
+        cookie = (((r.get("controls") or {}).get("1.2.840.113556.1.4.319") or {}).get("value") or {}).get("cookie")
+        if not cookie:
+            return out
+
+
+def _wert(x: dict, name: str) -> bytes:
+    for k, v in (x.get("raw_attributes") or {}).items():
+        if k.lower() == name.lower():
+            v = v[0] if isinstance(v, list) and v else v
+            return v if isinstance(v, bytes) else str(v).encode() if v else b""
+    return b""
+
+
+def _str(x: dict, name: str) -> str:
+    return re.sub(r"\s+", " ", _wert(x, name).decode("utf-8", "replace")).strip()[:200]
+
+
+def lesen(w: dict, verbinden=verbinden) -> Gelesen:
+    """Personen aus dem AD, vollständig oder AdFehler"""
+    from ldap3.core.exceptions import LDAPException
+    ad_vollstaendig(w)
+    ende = time.monotonic() + FRIST
+    c = verbinden(w, ende)
+    zu_spaet = threading.Event()
+
+    def abbrechen():
+        zu_spaet.set()
+        try:
+            c.socket.shutdown(socket.SHUT_RDWR)
+        except (OSError, AttributeError):
+            pass
+    waechter = threading.Timer(max(0.1, ende - time.monotonic()), abbrechen)
+    waechter.daemon = True
+    waechter.start()
+    try:
+        dn = w["gruppe"]
+        if dn and "=" not in dn:
+            treffer = _suchen(c, domaene(w["basis"]), gruppe_filter(dn), ["cn"], ende)
+            if len(treffer) != 1:
+                raise AdFehler(f"Die Gruppe gibt es in der Domäne {'mehrfach' if treffer else 'nicht'}. "
+                               "Bitte den vollständigen Namen (DN) eintragen.")
+            dn = treffer[0]["dn"]
+        roh = _suchen(c, w["basis"], person_filter(dn),
+                      ["objectGUID", "mail", "displayName", "cn", "userAccountControl", w["feld"]], ende)
+    except (LDAPException, OSError) as e:
+        raise AdFehler("Das AD antwortet nicht rechtzeitig." if zu_spaet.is_set()
+                       else f"Die Verbindung zum AD ist abgebrochen ({type(e).__name__}).") from None
+    finally:
+        waechter.cancel()
+        try:
+            c.unbind()
+        except Exception:  # noqa: BLE001 – Verbindung ist schon weg
+            pass
+    return auswerten(roh, w["feld"])
+
+
+def auswerten(roh: list[dict], feld: str) -> Gelesen:
+    personen, ohne, je_mail = [], [], {}
+    for x in roh:
+        guid = _wert(x, "objectGUID").hex()
+        uac = _str(x, "userAccountControl")
+        if not guid or (uac.isdigit() and int(uac) & DEAKTIVIERT):
+            continue
+        p = {"guid": guid, "mail": _str(x, "mail").lower(), "name": (_str(x, "displayName") or _str(x, "cn"))[:100],
+             "nummer": _str(x, feld)[:60]}
+        if not RE_MAIL.fullmatch(p["mail"]):
+            ohne.append({"guid": guid, "name": p["name"], "grund": "keine E-Mail-Adresse"})
+            continue
+        je_mail.setdefault(p["mail"], []).append(p)
+    for gleiche in je_mail.values():
+        if len(gleiche) == 1:
+            personen += gleiche
+        else:
+            ohne += [{"guid": p["guid"], "name": p["name"], "grund": "E-Mail-Adresse mehrfach vergeben"} for p in gleiche]
+    if not personen:
+        raise AdFehler("Das AD liefert keinen Benutzer mit E-Mail-Adresse. Suchbasis und Gruppe prüfen.")
+    return Gelesen(sorted(personen, key=lambda p: p["mail"]), sorted(ohne, key=lambda p: p["name"]))
+
+
+# ---------------- Rechnen ----------------
+
+def nummer_finden(roh: str, daten) -> str:
+    """Interne Nummer des Anschlusses zu einer Telefonnummer aus dem AD oder "" """
+    nr = re.sub(r"\(0\)", "", roh or "")
+    nr = re.sub(r"[\s\-/.()\u00a0\u2010-\u2015]", "", nr)
+    if not re.fullmatch(r"\+?[0-9]+", nr):
+        return ""
+    intern = {a["nummer"] for a in daten.anschluesse}
+    e = waehlplan.e164(nr, "")                  # ohne + und ohne 0 ergibt das "": nur interne Nummer
+    if e:
+        ziel = {r["e164"]: r["ziel"] for r in daten.rufnummern}.get(e)
+        for a in daten.anschluesse:             # eigene Rufnummer: abgehend, und die Rufnummer zeigt auf den Anschluss
+            if a["abgehend"] == e and ziel == a["nummer"]:
+                return a["nummer"]
+        if ziel in intern:
+            return ziel
+    return nr if nr in intern else ""
+
+
+def _von_aussen(d: dict, domains: list[str]) -> set[str]:
+    return {k for k, u in d["users"].items() if u.get("numbers") and k.rpartition("@")[2] in domains}
+
+
+def planen(d: dict, g: Gelesen, daten, domains: list[str]) -> Plan:
+    """Neues Dokument cme-users aus dem jetzigen und den Personen; d bleibt unverändert"""
+    neu = copy.deepcopy(d)
+    users, seen = neu["users"], neu["seen"]
+    zeilen, hinweise, fest = [], [], set()      # fest: GUID, deren Eintrag in diesem Lauf unverändert bleibt
+    wo = {u["ad"]["guid"]: k for k, u in users.items() if u.get("ad")}
+    aktiv = {guid for guid, k in wo.items() if not users[k].get("gesperrt")}
+    personen = {p["guid"]: p for p in g.personen}
+
+    # geänderte E-Mail-Adressen, in Runden: Ein Schlüssel kann erst durch einen anderen Umzug frei werden
+    offen = {guid: p for guid, p in personen.items() if guid in wo and wo[guid] != p["mail"]}
+    umgezogen = {}
+    while True:
+        geht = [guid for guid, p in offen.items() if p["mail"] not in users]
+        if not geht:
+            break
+        for guid in geht:
+            alt, mail = wo[guid], offen.pop(guid)["mail"]
+            users[mail] = users.pop(alt)
+            if alt in seen:
+                s = seen.pop(alt)
+                seen.setdefault(mail, {**s, "email": mail})
+            wo[guid] = mail
+            umgezogen[guid] = alt
+    for guid, p in offen.items():
+        fest.add(guid)
+        hinweise.append(f"{p['name']}: Die neue E-Mail-Adresse {p['mail']} gehört schon zu einem anderen Benutzer, "
+                        f"der Eintrag {wo[guid]} bleibt unverändert.")
+
+    for guid, p in personen.items():
+        if guid in fest:
+            continue
+        key, alt = p["mail"], users.get(p["mail"])
+        if alt and alt.get("ad") and alt["ad"]["guid"] != guid:
+            hinweise.append(f"{p['name']}: {key} gehört schon zu einem anderen Konto aus dem AD. Ist es gesperrt, "
+                            "den Benutzer im Tab Benutzer entfernen, dann übernimmt der nächste Abgleich das neue Konto.")
+            continue
+        u = dict(alt or {"numbers": []})
+        zurueck = bool(u.pop("gesperrt", False))
+        if zurueck:
+            u["numbers"] = u.pop("numbers_gesperrt", [])
+        u.setdefault("zuordnung", "hand" if u.get("numbers") else "ad")
+        if p["name"]:
+            u["name"] = p["name"]
+        u["ad"] = {"guid": guid, "nummer": p["nummer"]}
+        if u["zuordnung"] == "ad":
+            nr = nummer_finden(p["nummer"], daten)
+            u["numbers"] = [nr] if nr else []
+        u.setdefault("numbers", [])
+        users[key] = u
+        art = "neu" if not alt else "zurueck" if zurueck else "umgezogen" if guid in umgezogen \
+            else "geaendert" if u != alt else ""
+        if art:
+            zeilen.append({"key": key, "art": art, "name": u.get("name", ""), "nummer": p["nummer"],
+                           "anschluss": ", ".join(u["numbers"]), "hand": u["zuordnung"] == "hand",
+                           "vorher": umgezogen.get(guid, "")})
+
+    geschont = {x["guid"] for x in g.uebersprungen}
+    gesperrt = [guid for guid in aktiv if guid not in personen and guid not in geschont]
+    for guid in gesperrt:
+        key = wo[guid]
+        u = users[key]
+        u["gesperrt"], u["numbers_gesperrt"], u["numbers"] = True, u.get("numbers", []), []
+        zeilen.append({"key": key, "art": "gesperrt", "name": u.get("name", ""), "nummer": u["ad"].get("nummer", ""),
+                       "anschluss": "", "hand": False, "vorher": ""})
+    hinweise += [f"{x['name'] or 'Konto ohne Namen'}: übersprungen, {x['grund']}." for x in g.uebersprungen]
+
+    zahl = {a: sum(z["art"] == a for z in zeilen) for a in ("neu", "geaendert", "umgezogen", "gesperrt", "zurueck")}
+    zahl |= {"gelesen": len(g.personen), "uebersprungen": len(g.uebersprungen),
+             "ohne_anschluss": sum(1 for u in users.values() if u.get("ad") and not u.get("gesperrt") and not u["numbers"]),
+             "von_aussen": len(_von_aussen(neu, domains) - _von_aussen(d, domains))}
+    reihenfolge = {a: i for i, a in enumerate(("gesperrt", "zurueck", "umgezogen", "neu", "geaendert"))}
+    zeilen.sort(key=lambda z: (reihenfolge[z["art"]], z["key"]))
+    kennung = hashlib.sha256(json.dumps([d["users"], users], sort_keys=True).encode()).hexdigest()[:32]
+    return Plan(neu, zeilen, hinweise, zahl, len(gesperrt) >= MASSE_MIN and len(gesperrt) * 2 > len(aktiv), kennung)
+
+
+# ---------------- Ausführen ----------------
+
+class Abgleich:
+    def __init__(self, app, einstellungen, daten, lesen=lesen):
+        self.app, self.e, self.daten, self.lesen = app, einstellungen, daten, lesen
+        self.lauf = threading.Lock()
+
+    def _plan(self, g: Gelesen) -> tuple[dict, Plan]:
+        d = portal.laden(self.e.db)
+        f = self.app.config.get("SIP_DOMAINS")
+        return d, planen(d, g, self.daten(), f() if f else [])
+
+    def _allein(self):
+        if not self.lauf.acquire(blocking=False):
+            raise Veraltet("Ein Abgleich läuft gerade.")
+
+    def vorschau(self) -> dict:
+        self._allein()
+        try:
+            _, p = self._plan(self.lesen(self.e.ad_werte()))
+        finally:
+            self.lauf.release()
+        return {"zeilen": p.zeilen, "hinweise": p.hinweise, "zahlen": p.zahlen, "massensperre": p.massensperre,
+                "kennung": p.kennung}
+
+    def ausfuehren(self, kennung: str = "") -> dict:
+        """Abgleichen. Mit Kennung: genau das aus der Vorschau übernehmen, sonst Veraltet."""
+        if not self.e.ad()["an"]:
+            raise AnmeldungFehler("Der Abgleich mit dem AD ist ausgeschaltet.")
+        if not kennung and not self.e.ad()["frei"]:
+            raise AnmeldungFehler("Bitte zuerst die Vorschau ansehen und übernehmen.")
+        self._allein()
+        try:
+            g = self.lesen(self.e.ad_werte())
+            with portal.LOCK:
+                d, p = self._plan(g)
+                if kennung and kennung != p.kennung:
+                    raise Veraltet("Seit der Vorschau hat sich etwas geändert. Bitte die Vorschau neu laden.")
+                if p.massensperre and not kennung:
+                    raise Veraltet(f"Angehalten: {p.zahlen['gesperrt']} Benutzer würden gesperrt. Bitte in der Vorschau "
+                                   "prüfen und dort übernehmen.")
+                if p.neu != d:
+                    portal.speichern(self.app, self.e.db, p.neu)
+            if kennung:
+                self.e.ad_frei_setzen()
+            stand = {"ts": int(time.time()), "ok": True, "fehler": "", "zahlen": p.zahlen, "hinweise": p.hinweise[:200]}
+            self.e.db.put(DOK_STAND, stand)
+            print("AD-Abgleich: " + ", ".join(f"{v} {k}" for k, v in p.zahlen.items()), flush=True)
+            return {"stand": stand}
+        except Exception as f:
+            text = str(f) if isinstance(f, AnmeldungFehler) else f"Unerwarteter Fehler ({type(f).__name__})."
+            if not (kennung and isinstance(f, Veraltet)):
+                self.e.db.put(DOK_STAND, {**self.e.db.get(DOK_STAND, {}), "ts": int(time.time()), "ok": False, "fehler": text})
+                print(f"AD-Abgleich nicht ausgeführt: {text}", flush=True)
+            raise
+        finally:
+            self.lauf.release()

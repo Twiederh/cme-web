@@ -1532,6 +1532,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     import dienste
     agent_url = os.environ.get("AGENT_URL", "").strip()
     abgleichen = modul.register(app, an, dienste.Client(agent_url, os.environ.get("AGENT_TOKEN", "")) if agent_url else None)
+    import anmeldung                     # Benutzer aus dem AD, Anmeldung über Pocket ID (nur mit Einmal-/eigenem Passwort)
+    anmeldung.register(app, an, cfgdir, demo)
     import fax_anlage                    # Faxnummern: Ablage und Versand (Benutzerseite wie mit CME)
     fax_anlage.register(app, an, demo)
     import ki_einstellung                # KI-Empfang: Einstellung, Home Assistant, /api/ki
