@@ -206,7 +206,12 @@ def telefondatei(modell, geraet, leitungen, umgebung):
         zeilen.append(_einsetzen(block, {"TASTE": str(taste), "INDEX": str(i), "NAME": ln["nummer"], "LABEL": ln["nummer"],
                                          "ANZEIGE": ln.get("anzeige", ""),
                                          "AUTHNAME": geraet["name"], "KENNWORT": geraet["password"]}))
-    x = _einsetzen(x[:a], werte) + "\n" + "\n".join(zeilen + zeilen_kw) + "\n" + _einsetzen(x[b:], werte)
+    kopf = _einsetzen(x[:a], werte)
+    if umgebung.get("host2"):            # zweiter Server der Anlage (redundanz.py)
+        m = re.search(r'<member priority="0">.*?</member>\n?', kopf, re.S)
+        kopf = kopf[:m.end()] + m[0].replace('priority="0"', 'priority="1"').replace(
+            f"<processNodeName>{umgebung['host']}<", f"<processNodeName>{umgebung['host2']}<") + kopf[m.end():]
+    x = kopf + "\n" + "\n".join(zeilen + zeilen_kw) + "\n" + _einsetzen(x[b:], werte)
     if max(plan + [i for i, _ in tasten], default=0) > 5:     # rechte Tasten sind sonst Gesprächstasten
         x = x.replace("</vendorConfig>", "<lineMode>1</lineMode>\n</vendorConfig>", 1)
     if umgebung.get("softkeys"):         # eigenes Softkey-Template statt der Standardtasten
@@ -328,7 +333,7 @@ def dateien(geraete, anzeige, umgebung):
         eigene = t.get("firmware") if typ(c) in (t.get("typen") or ()) else None
         text = telefondatei(modell, {"name": name, "password": g["password"], "mac": c["mac"],
                                      "port": c.get("port") or 1}, leit,
-                            {"host": umgebung["host"], "tz": umgebung.get("tz"),
+                            {"host": umgebung["host"], "host2": umgebung.get("host2"), "tz": umgebung.get("tz"),
                              "firmware": eigene or firm.get(typ(c)),
                              "sprache": t.get("sprache") or umgebung.get("sprache"),
                              "kurzwahl": (umgebung.get("kurzwahl") or {}).get(c["mac"]) if modell == "8845" else None,

@@ -349,6 +349,7 @@ class AsteriskAnlage:
         self.leitungen_lock = threading.Lock()
         self.sounds = self.dir / "sounds"   # Ansagen der Menüs, für Asterisk /etc/asterisk/cme/sounds
         self.sprache = menue.Sprache(self.dir / "tts-voices")
+        self.redundanz = None              # register(): redundanz.Redundanz
         self.ami = None if demo else ami_verbindung()
         self.demo = demo
         self.abgelehnt: dict[int, float] = {}   # Leitung -> zuletzt als abgelehnt erkannt (time.monotonic), für zustand()
@@ -365,6 +366,11 @@ class AsteriskAnlage:
         self._ersatz_datei = self.dir / ERSATZ_DATEI
         self._ersatz_gespeichert: dict | None = None
         self._ersatz_laden()
+
+    @property
+    def passiv(self) -> bool:
+        """Zweiter Server: Die Leitungen meldet gerade der andere an"""
+        return bool(self.redundanz and self.redundanz.leitungen_aus)
 
     @staticmethod
     def _ersatz_nach() -> int:
@@ -408,7 +414,7 @@ class AsteriskAnlage:
         pb = self.db.get("phonebook", {})
         buch = [(e.get("number"), e.get("name")) for e in pb.get("entries") or [] if e.get("name")] \
             if (pb.get("settings") or {}).get("ring_names") else []
-        return dataclasses.replace(d, konferenzen=raeume, telefonbuch=buch, aufnahme=self.aufnahme_daten(), ersatz=self.ersatz.angemeldet() | self._direkt,
+        return dataclasses.replace(d, passiv=self.passiv, konferenzen=raeume, telefonbuch=buch, aufnahme=self.aufnahme_daten(), ersatz=self.ersatz.angemeldet() | self._direkt,
                                    jitsi=self.jitsi_raeume(), warteschlangen=ws["queues"], musik=ws["music"], musik_halten=ws["halten"],
                                    umleitungen=umleitung.dokument(self.db, umleitung.DOK), wahlrechte=umleitung.dokument(self.db, umleitung.RECHTE),
                                    menues=[self._menue_zeile(m, namen) for m in alle("SELECT * FROM menue ORDER BY id")])
@@ -508,6 +514,8 @@ class AsteriskAnlage:
         """Leitung -> angemeldet, meldet sich an, abgelehnt, nicht erreichbar, ohne Anmeldung oder "" (unbekannt)"""
         if not leitungen or not self.ami:
             return {}
+        if self.passiv:
+            return {l["id"]: "am anderen Server" if l["anmelden"] else "" for l in leitungen}
         befehl = befehl or self.ami.command
         try:
             an = {int(m[1]): m for m in RE_ANMELDUNG.finditer(befehl("pjsip show registrations"))}
@@ -1523,6 +1531,13 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     import standort_proxy
 
     an = app.config["ANLAGE"] = anlage.create(app, router, cfgdir, demo)
+    import dienste
+    import redundanz                     # zweiter Server; vor dem ersten an.schreiben(): in Bereitschaft keine Leitungen
+    an.redundanz = redundanz.Redundanz(an, cfgdir, Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push")),
+                                       Path(os.environ.get("CISCO_DIR", "").strip() or "/cisco"),
+                                       agent=dienste.Client(url, os.environ.get("AGENT_TOKEN", "").strip())
+                                       if (url := os.environ.get("AGENT_URL", "").strip()) else None, demo=demo)
+    redundanz.register(app, an, an.redundanz)
 
     def nicht(*_a, **_k):
         raise RuntimeError("In diesem Betrieb gibt es keine CME.")
@@ -1637,6 +1652,10 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     @app.get("/static/sperren.js")
     def anlage_sperren_js():            # Tab „Sperren“ (fail2ban, über den Dienste-Agenten)
         return send_file(BASE / "static" / "sperren.js", mimetype="text/javascript", max_age=0)
+
+    @app.get("/static/redundanz.js")
+    def anlage_redundanz_js():          # Tab „Redundanz“
+        return send_file(BASE / "static" / "redundanz.js", mimetype="text/javascript", max_age=0)
 
     @app.get("/static/zugriff.js")
     def anlage_zugriff_js():            # Karte „Anmeldung und Zugriff“; ohne eigenes Passwort gibt es die API nicht (404)
@@ -1840,3 +1859,4 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
             ki_empfang.register(app, an)
     if not demo:
         threading.Thread(target=an.nachholen, daemon=True, name="anlage").start()
+        redundanz.starten(an.redundanz)

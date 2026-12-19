@@ -1,0 +1,815 @@
+"""Redundanz: zwei Server der Anlage ohne CME. Der Zweitserver spiegelt die Einstellungen und Telefondateien des
+Hauptservers und übernimmt die Leitungen der Anbieter, wenn der Hauptserver ausfällt oder aktualisiert wird.
+
+  * Zustand <cfgdir>/redundanz.json (0600), nicht in der Datenbank: Die wird ja gespiegelt.
+  * „aktiv“ = dieser Server meldet die Leitungen an (waehlplan.pjsip, Daten.passiv). Immer nur einer.
+  * Verbindung: POST http://<partner>/client/v1/redundanz/<aktion>, Anfrage und Antwort mit AES-256-GCM versiegelt
+    (gemeinsamer Schlüssel = Kopplungscode). Kein Weg über Traefik, also nur im eigenen Netz.
+  * Der Zweitserver holt (nie der Hauptserver), ersetzt seine Einstellungen und startet cme-web neu.
+
+Die Telefondateien (cisco_web) und /client/v1/info (phoneapp) nennen beide Server, siehe Redundanz.server().
+Jeder Server erzeugt Wählplan, Leitungen und Anmeldedaten der Geräte selbst aus den gespiegelten Einstellungen.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import secrets
+import socket
+import sqlite3
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from flask import Response, jsonify, request
+
+TAKT = 5                 # s zwischen zwei Nachfragen beim Partner
+AUSFALL = 15             # s ohne gesunden aktiven Partner -> übernehmen
+AUSFALL_WEB = 90         # dasselbe, wenn nur cme-web des Partners fehlt, seine Telefonie (Kamailio) aber antwortet
+STABIL = 60              # s gesund, bevor der Hauptserver die Leitungen zurücknimmt
+ABGLEICH = 60            # s mindestens zwischen zwei Übernahmen der Einstellungen
+RUHE = 15                # s unverändert, bevor der Zweitserver eine Änderung holt
+CODE_GILT = 1800
+UHR = 60                 # s, um die die Uhren der beiden Server höchstens abweichen dürfen
+STUECK = 4 << 20
+PFAD = "/client/v1/redundanz/"
+
+# Bleibt je Server: Zertifikat und dessen Zugang, gemeldete Apps, Stand des AD-Abgleichs
+LOKAL = ("cme-acme", "cme-sharedline-apps", "anmeldung-ad-stand")
+FLUECHTIG = {"standort": ("zuletzt",)}       # Spalten, die sich von selbst ändern (nicht im Fingerabdruck)
+CISCO_EIGEN = re.compile(r"(gesehen/.*|(.*/)?\..*|SEP[0-9A-F]+\.cnf\.xml|ATA[0-9A-F]+\.cnf\.xml|dialplan\.xml|softkey_.*\.xml|SIP_Germany/g3-tones\.xml)")
+
+
+class RedundanzFehler(Exception):
+    def __init__(self, text: str, status: int = 400):
+        super().__init__(text)
+        self.status = status
+
+
+class NichtErreichbar(RedundanzFehler):
+    pass
+
+
+# ---------- Versiegeln ----------
+
+def versiegeln(schluessel: bytes, aad: bytes, kopf: dict, roh: bytes = b"") -> bytes:
+    nonce = os.urandom(12)
+    return nonce + AESGCM(schluessel).encrypt(nonce, json.dumps(kopf).encode() + b"\n" + roh, aad)
+
+
+def oeffnen(schluessel: bytes, aad: bytes, daten: bytes) -> tuple[dict, bytes]:
+    if len(daten) < 28:
+        raise InvalidTag
+    kopf, _, roh = AESGCM(schluessel).decrypt(daten[:12], daten[12:], aad).partition(b"\n")
+    return json.loads(kopf), roh
+
+
+def schluessel_aus(code: str) -> bytes:
+    try:
+        roh = base64.urlsafe_b64decode(re.sub(r"\s", "", code) + "=")
+    except ValueError:
+        roh = b""
+    if len(roh) != 32:
+        raise RedundanzFehler("Der Kopplungscode ist unvollständig.")
+    return roh
+
+
+def adresse_pruefen(text: str) -> str:
+    """„192.168.1.5“ oder „192.168.1.5:8080“ -> mit Port; nur private Adressen"""
+    host, _, port = str(text or "").strip().removeprefix("http://").rstrip("/").partition(":")
+    try:
+        ip = ipaddress.IPv4Address(host)
+        p = int(port or 8080)
+        if not (ip.is_private and not ip.is_loopback and 0 < p < 65536) and not os.environ.get("REDUNDANZ_TEST"):
+            raise ValueError
+    except ValueError:
+        raise RedundanzFehler("Adresse des Hauptservers: IP-Adresse im eigenen Netz, zum Beispiel 192.168.1.5 oder 192.168.1.5:8080.")
+    return f"{ip}:{p}"
+
+
+# ---------- Datenbank ----------
+
+def _tabellen(c: sqlite3.Connection) -> list[str]:
+    t = [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+    return t + (["sqlite_sequence"] if c.execute("SELECT 1 FROM sqlite_master WHERE name='sqlite_sequence'").fetchone() else [])
+
+
+def _wert(v):
+    return {"b": base64.b64encode(v).decode()} if isinstance(v, bytes) else v
+
+
+def _zurueck(v):
+    return base64.b64decode(v["b"]) if isinstance(v, dict) else v
+
+
+def db_auszug(c: sqlite3.Connection) -> dict:
+    """Alle Einstellungen: {"version", "tabellen": {name: {"spalten", "zeilen"}}} ohne die Dokumente aus LOKAL"""
+    c.execute("BEGIN")
+    try:
+        out = {"version": c.execute("PRAGMA user_version").fetchone()[0], "tabellen": {}}
+        for t in _tabellen(c):
+            spalten = [r[1] for r in c.execute(f'PRAGMA table_info("{t}")')]
+            zeilen = [[_wert(v) for v in z] for z in c.execute(f'SELECT * FROM "{t}"')]
+            if t == "dokument":
+                i = spalten.index("name")
+                zeilen = [z for z in zeilen if z[i] not in LOKAL]
+            out["tabellen"][t] = {"spalten": spalten, "zeilen": sorted(zeilen, key=lambda z: json.dumps(z))}
+        return out
+    finally:
+        c.execute("COMMIT")
+
+
+def db_abdruck(auszug: dict) -> str:
+    h = hashlib.sha256(str(auszug["version"]).encode())
+    for t, d in sorted(auszug["tabellen"].items()):
+        weg = {i for i, s in enumerate(d["spalten"]) if s in FLUECHTIG.get(t, ()) or (t == "dokument" and s == "stand")}
+        h.update(json.dumps([t, sorted(([v for i, v in enumerate(z) if i not in weg] for z in d["zeilen"]), key=json.dumps)]).encode())
+    return h.hexdigest()
+
+
+def db_ersetzen(c: sqlite3.Connection, auszug: dict) -> None:
+    """Alles außer den Dokumenten aus LOKAL durch den Auszug ersetzen, in einer Transaktion"""
+    if c.execute("PRAGMA user_version").fetchone()[0] != auszug["version"]:
+        raise RedundanzFehler("Beide Server brauchen dieselbe Version.")
+    hier = _tabellen(c)
+    if set(hier) - {"sqlite_sequence"} != set(auszug["tabellen"]) - {"sqlite_sequence"}:
+        raise RedundanzFehler("Beide Server brauchen dieselbe Version.")
+    c.execute("PRAGMA foreign_keys = OFF")
+    c.execute("BEGIN IMMEDIATE")
+    try:
+        for t in hier:
+            d = auszug["tabellen"].get(t, {"spalten": [], "zeilen": []})
+            spalten = [r[1] for r in c.execute(f'PRAGMA table_info("{t}")')]
+            if d["zeilen"] and sorted(d["spalten"]) != sorted(spalten):
+                raise RedundanzFehler("Beide Server brauchen dieselbe Version.")
+            if t == "dokument":
+                c.execute(f"DELETE FROM dokument WHERE name NOT IN ({','.join('?' * len(LOKAL))})", LOKAL)
+            else:
+                c.execute(f'DELETE FROM "{t}"')
+            if d["zeilen"]:
+                c.executemany(f'INSERT INTO "{t}" ({",".join(chr(34) + s + chr(34) for s in d["spalten"])}) '
+                              f'VALUES ({",".join("?" * len(d["spalten"]))})',
+                              [[_zurueck(v) for v in z] for z in d["zeilen"]])
+        c.execute("COMMIT")
+    except BaseException:
+        if c.in_transaction:
+            c.execute("ROLLBACK")
+        raise
+    finally:
+        c.execute("PRAGMA foreign_keys = ON")
+
+
+# ---------- Dateien ----------
+
+class Dateien:
+    """Gespiegelte Dateien: {"<bereich>/<pfad>": [größe, sha256]}; die Prüfsummen bleiben gemerkt"""
+
+    def __init__(self, cfgdir: Path, datadir: Path, cisco: Path, keyfile: Path):
+        self.ordner = {"sounds": cfgdir / "sounds", "moh": cfgdir / "moh", "cisco": cisco,
+                       "apns": datadir / "apns", "fcm": datadir / "fcm"}
+        self.einzeln = {"jitsi-ssh": cfgdir / "cme-jitsi-ssh", "jitsi-hosts": cfgdir / "cme-jitsi-known_hosts",
+                        "aufzeichnung": cfgdir / "cme-recording.json", "konferenzen": datadir / "conferences",
+                        "zentrale": datadir / "zentrale" / "zentrale.json", "schluessel": keyfile}
+        self._summen: dict[str, tuple] = {}
+
+    def pfad(self, name: str) -> Path:
+        bereich, _, rest = name.partition("/")
+        if bereich == "datei" and rest in self.einzeln:
+            return self.einzeln[rest]
+        if bereich not in self.ordner or not rest or rest.startswith("/") or "\\" in rest \
+                or any(t in ("", ".", "..") for t in rest.split("/")) or (bereich == "cisco" and CISCO_EIGEN.fullmatch(rest)):
+            raise RedundanzFehler("Unzulässige Datei.")
+        return self.ordner[bereich] / rest
+
+    def _summe(self, p: Path) -> list | None:
+        try:
+            s = p.stat()
+            alt = self._summen.get(str(p))
+            if not alt or alt[0] != (s.st_mtime_ns, s.st_size, s.st_ino):
+                with p.open("rb") as f:
+                    alt = ((s.st_mtime_ns, s.st_size, s.st_ino), hashlib.file_digest(f, "sha256").hexdigest())
+                self._summen[str(p)] = alt
+            return [s.st_size, alt[1]]
+        except OSError:
+            return None
+
+    def liste(self) -> dict:
+        out = {}
+        for bereich, wurzel in self.ordner.items():
+            for ort, _, namen in os.walk(wurzel):          # folgt keinen Links
+                for n in namen:
+                    p = Path(ort) / n
+                    rest = p.relative_to(wurzel).as_posix()
+                    if p.is_symlink() or n.endswith((".tmp", ".redundanz")) or (bereich == "cisco" and CISCO_EIGEN.fullmatch(rest)):
+                        continue
+                    if x := self._summe(p):
+                        out[f"{bereich}/{rest}"] = x
+        for k, p in self.einzeln.items():
+            if p.is_file() and (x := self._summe(p)):
+                out[f"datei/{k}"] = x
+        return out
+
+
+class Redundanz:
+    def __init__(self, an, cfgdir: Path, datadir: Path, cisco: Path, agent=None, demo: bool = False):
+        self.an, self.agent, self.demo = an, agent, demo
+        self.datei = Path(cfgdir) / "redundanz.json"
+        self.dateien = Dateien(Path(cfgdir), datadir, cisco, an.geheim.datei)
+        self.lock = threading.RLock()
+        self.umschaltsperre = threading.RLock()
+        self.z: dict = {}
+        try:
+            self.z = json.loads(self.datei.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        self.start = time.monotonic()
+        self.gut = self.start                 # zuletzt: Partner gesund und aktiv
+        self.gesund_seit: float | None = None
+        self.partner: dict = {}               # letzte Antwort
+        self.partner_zeit = 0.0
+        self.partner_fehler = ""
+        self._nonces: dict[bytes, float] = {}
+        self._stand, self._stand_zeit, self._manifest = "", 0.0, None
+        self._neu: tuple[str, float] = ("", 0.0)
+        self._gesund = (0.0, False)
+        self._abgleich_versuch = -1e9
+        self.laeuft = ""                      # was gerade geschieht (Oberfläche)
+        self.neustart = lambda: os._exit(0)   # Container startet neu (restart: unless-stopped)
+        if self.gekoppelt and not demo:
+            self._start()
+
+    # ---------- Zustand ----------
+
+    @property
+    def rolle(self) -> str:
+        return self.z.get("rolle", "")
+
+    @property
+    def gekoppelt(self) -> bool:
+        return bool(self.z.get("gekoppelt"))
+
+    @property
+    def passiv(self) -> bool:
+        return self.gekoppelt and not self.z.get("aktiv")
+
+    def merken(self, **neu) -> None:
+        with self.lock:
+            z = {**self.z, **neu}
+            tmp = self.datei.with_suffix(".tmp")
+            tmp.unlink(missing_ok=True)
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+                json.dump(z, f)
+            tmp.replace(self.datei)
+            self.z = z
+
+    def loeschen(self) -> None:
+        with self.lock:
+            self.datei.unlink(missing_ok=True)
+            self.z, self.partner, self.partner_fehler = {}, {}, ""
+
+    def eigen(self) -> dict:
+        """Was der andere Server für Telefone und Apps wissen muss"""
+        return {"host": self.an.host_ip, "domain": os.environ.get("SIP_DOMAIN", "").strip() or self.an.host_ip,
+                "web": f"http://{self.z['eigene']}" if self.z.get("eigene") else "",
+                "public_url": os.environ.get("CME_PUBLIC_URL", "").strip().rstrip("/"),
+                "port": int(os.environ.get("SIP_GW_PORT", "5062") or 5062),
+                "mail": bool(os.environ.get("VM_SMTP_HOST", "").strip())}
+
+    def server(self) -> list[dict]:
+        """[Hauptserver, Zweitserver], auf beiden Servern gleich; leer ohne Kopplung"""
+        p = self.z.get("partner_info") or {}
+        if not self.gekoppelt or not p.get("host") or not self.an.host_ip:
+            return []
+        return [self.eigen(), p] if self.rolle == "haupt" else [p, self.eigen()]
+
+    def gesund(self) -> bool:
+        """Antwortet das eigene Asterisk?"""
+        if self.demo:
+            return True
+        zeit, gut = self._gesund
+        if time.monotonic() - zeit > 4:
+            try:
+                gut = bool(self.an.ami) and "uptime" in self.an.ami.command("core show uptime").lower()
+            except Exception:  # noqa: BLE001
+                gut = False
+            self._gesund = (time.monotonic(), gut)
+        return gut
+
+    def stand(self, frisch: bool = False) -> tuple[str, dict]:
+        """(Fingerabdruck von Einstellungen und Dateien, Dateiliste), höchstens alle 15 s neu"""
+        with self.lock:
+            if frisch or self._manifest is None or time.monotonic() - self._stand_zeit > 15:
+                abdruck = db_abdruck(db_auszug(self.an.db.anlage()))
+                self._manifest = self.dateien.liste()
+                self._stand = hashlib.sha256((abdruck + json.dumps(self._manifest, sort_keys=True)).encode()).hexdigest()
+                self._stand_zeit = time.monotonic()
+            return self._stand, self._manifest
+
+    def status(self) -> dict:
+        return {"rolle": self.rolle, "aktiv": bool(self.z.get("aktiv")), "gehalten": bool(self.z.get("gehalten")),
+                "gesund": self.gesund(), "version": os.environ.get("IMAGE_TAG", "").strip(),
+                "db": self.an.db.anlage().execute("PRAGMA user_version").fetchone()[0],
+                "stand": self.stand()[0] if self.rolle == "haupt" else self.z.get("stand", ""), "info": self.eigen()}
+
+    # ---------- Verbindung ----------
+
+    def rufen(self, aktion: str, daten: dict | None = None, zeitlimit: float = 4) -> tuple[dict, bytes]:
+        return _rufen(self.z["partner"], base64.b64decode(self.z["schluessel"]), aktion, daten, zeitlimit)
+
+    def annehmen(self, aktion: str, koerper: bytes) -> bytes:
+        """Anfrage des Partners prüfen und beantworten"""
+        if not self.z.get("schluessel"):
+            raise RedundanzFehler("Nicht gekoppelt.", 403)
+        key, pfad = base64.b64decode(self.z["schluessel"]), (PFAD + aktion).encode()
+        if not self.gekoppelt and (aktion != "koppeln" or time.time() > self.z.get("code_bis", 0)):
+            raise RedundanzFehler("Nicht gekoppelt.", 403)
+        try:
+            kopf, _ = oeffnen(key, pfad, koerper)
+        except (InvalidTag, ValueError):
+            raise RedundanzFehler("Der Kopplungscode passt nicht.", 403)
+        if abs(time.time() - kopf.get("t", 0)) > UHR:
+            raise RedundanzFehler("Die Uhren der beiden Server gehen mehr als eine Minute auseinander.", 403)
+        nonce, jetzt = koerper[:12], time.monotonic()
+        with self.lock:
+            self._nonces = {n: t for n, t in self._nonces.items() if jetzt - t < 2 * UHR + 10}
+            if nonce in self._nonces:
+                raise RedundanzFehler("Anfrage schon bearbeitet.", 403)
+            self._nonces[nonce] = jetzt
+        try:
+            antwort = self._bearbeiten(aktion, kopf.get("d") or {})
+        except RedundanzFehler as e:
+            antwort = {"fehler": str(e)}
+        roh = antwort.pop("_roh", b"")
+        return versiegeln(key, pfad + nonce, antwort, roh)
+
+    def _bearbeiten(self, aktion: str, d: dict) -> dict:
+        if aktion == "koppeln":
+            if self.rolle != "haupt" or self.gekoppelt:
+                raise RedundanzFehler("Dieser Server wartet nicht auf eine Kopplung.")
+            meins = self.status()
+            if d.get("db") != meins["db"]:
+                raise RedundanzFehler("Beide Server brauchen dieselbe Version. Erst den anderen Server aktualisieren.")
+            self.merken(gekoppelt=True, partner=adresse_pruefen(d.get("adresse")), partner_info=_info(d.get("info")),
+                        aktiv=True, gehalten=False, code_bis=0, eigene=str(d.get("ziel") or "")[:60])
+            self.start = self.gut = time.monotonic()
+            print(f"Redundanz: Zweitserver {self.z['partner']} gekoppelt", flush=True)
+            return {**self.status()}
+        if aktion == "status":
+            return self.status()
+        if aktion == "db" and self.rolle == "haupt":
+            stand, liste = self.stand(frisch=True)
+            auszug = db_auszug(self.an.db.anlage())
+            return {"stand": stand, "dateien": liste, "_roh": json.dumps(auszug).encode()}
+        if aktion == "datei" and self.rolle == "haupt":
+            p, ab = self.dateien.pfad(str(d.get("name"))), int(d.get("ab") or 0)
+            try:
+                with p.open("rb") as f:
+                    f.seek(ab)
+                    return {"_roh": f.read(STUECK)}
+            except OSError:
+                raise RedundanzFehler("Datei nicht gefunden.")
+        if aktion == "uebernehmen":
+            if not self.gesund():
+                raise RedundanzFehler("Asterisk antwortet auf dem anderen Server nicht.")
+            self.umschalten(True, "der andere Server gibt ab", gehalten=bool(d.get("gehalten")))
+            return {"aktiv": True}
+        if aktion == "abgeben":
+            self.umschalten(False, "der andere Server übernimmt", gehalten=False)
+            return {"aktiv": False}
+        if aktion == "entkoppeln":
+            self._entkoppelt()
+            return {}
+        raise RedundanzFehler("Unbekannt.")
+
+    # ---------- Kopplung ----------
+
+    def code_erzeugen(self) -> str:
+        if self.gekoppelt:
+            raise RedundanzFehler("Es ist schon ein Server gekoppelt.", 409)
+        key = secrets.token_bytes(32)
+        self.merken(rolle="haupt", gekoppelt=False, schluessel=base64.b64encode(key).decode(), code_bis=time.time() + CODE_GILT)
+        return base64.urlsafe_b64encode(key).decode().rstrip("=")
+
+    def koppeln(self, adresse: str, code: str, eigene: str) -> None:
+        if self.gekoppelt:
+            raise RedundanzFehler("Es ist schon ein Server gekoppelt.", 409)
+        partner, key = adresse_pruefen(adresse), schluessel_aus(code)
+        if partner == eigene or partner.split(":")[0] == self.an.host_ip and partner.split(":")[1] == eigene.split(":")[-1]:
+            raise RedundanzFehler("Das ist die Adresse dieses Servers. Hier gehört die des Hauptservers hin.")
+        sicherung = ""
+        if self.agent:                        # vorher sichern: Gleich wird hier alles ersetzt
+            try:
+                sicherung = self.agent.aufruf("POST", "/sicherung", {}).get("auftrag", "")
+            except Exception as e:  # noqa: BLE001
+                raise RedundanzFehler(f"Die Sicherung vor dem Koppeln ist gescheitert: {e}")
+        antwort, _ = _rufen(partner, key, "koppeln", {"adresse": eigene, "ziel": partner, "db": self.status()["db"], "info": {
+            **self.eigen(), "web": f"http://{eigene}"}}, 15)
+        self.merken(rolle="zweit", gekoppelt=True, partner=partner, schluessel=base64.b64encode(key).decode(), eigene=eigene,
+                    partner_info=_info(antwort.get("info")), aktiv=False, gehalten=False, stand="", abgleich=0, sicherung=sicherung)
+        self.start = self.gut = time.monotonic()
+        self.partner, self.partner_zeit = antwort, time.time()
+        self.anwenden(False)
+        print(f"Redundanz: mit Hauptserver {partner} gekoppelt", flush=True)
+
+    def entkoppeln(self) -> str:
+        """Beide Server behalten ihre Einstellungen. Der Zweitserver meldet die Leitungen danach nicht an."""
+        warnung = ""
+        try:
+            self.rufen("entkoppeln")
+        except RedundanzFehler as e:
+            warnung = f"Der andere Server weiß davon noch nichts ({e}). Dort ebenfalls entkoppeln."
+        self._entkoppelt()
+        return warnung
+
+    def _entkoppelt(self) -> None:
+        rolle = self.rolle
+        if rolle == "zweit":
+            # Nicht löschen: Ohne Merker meldeten sich die gespiegelten Leitungen doppelt an
+            self.merken(gekoppelt=False, rolle="getrennt", aktiv=False, schluessel="", partner="", partner_info={})
+            self.partner, self.partner_fehler = {}, ""
+        else:
+            self.loeschen()
+        print("Redundanz: Kopplung gelöst", flush=True)
+        self.anwenden(rolle != "zweit")
+
+    def allein(self) -> None:
+        """Getrennter Zweitserver: Leitungen hier wieder selbst anmelden"""
+        if self.rolle != "getrennt":
+            raise RedundanzFehler("Dieser Server ist nicht getrennt.")
+        self.loeschen()
+        self.anwenden(True)
+
+    @property
+    def leitungen_aus(self) -> bool:
+        return self.passiv or self.rolle == "getrennt"
+
+    # ---------- Umschalten ----------
+
+    def umschalten(self, aktiv: bool, grund: str, gehalten: bool | None = None) -> None:
+        with self.umschaltsperre:
+            vorher = bool(self.z.get("aktiv"))
+            self.merken(aktiv=aktiv, seit=time.time(), **({} if gehalten is None else {"gehalten": gehalten}))
+            self.gut = time.monotonic()
+            if vorher != aktiv:
+                print(f"Redundanz: {'aktiv' if aktiv else 'in Bereitschaft'} ({grund})", flush=True)
+                self.merken(grund=grund)
+                self.anwenden(aktiv)
+
+    def anwenden(self, aktiv: bool) -> None:
+        """Leitungen an- oder abmelden; laufende Gespräche bleiben"""
+        an = self.an
+        try:
+            ids = [l["id"] for l in an.daten().leitungen if l["anmelden"]]
+        except (sqlite3.Error, OSError):
+            ids = []
+        def alle(befehl):
+            for i in ids if an.ami else []:
+                try:
+                    an.ami.command(f"pjsip send {befehl} leitung-{i}")
+                except OSError as e:
+                    print(f"Redundanz: {befehl} Leitung {i}: {e}", flush=True)
+        if not aktiv:
+            alle("unregister")                # der Abschnitt registration muss dafür noch da sein
+        an.schreiben()
+        if aktiv:
+            alle("register")
+
+    def von_hand(self) -> None:
+        """Jetzt umschalten; der Zustand bleibt, bis wieder von Hand umgeschaltet wird oder ein Server ausfällt"""
+        zu_mir = not self.z.get("aktiv")
+        zurueck = zu_mir == (self.rolle == "haupt")      # Ziel ist der Hauptserver: normaler Zustand
+        if zu_mir:
+            self.uebernehmen("von Hand", gehalten=not zurueck)
+        else:
+            self.abgeben("von Hand", gehalten=not zurueck)
+
+    def abgeben(self, grund: str, gehalten: bool) -> None:
+        with self.umschaltsperre:
+            self.umschalten(False, grund, gehalten=gehalten)
+            try:
+                a, _ = self.rufen("uebernehmen", {"gehalten": gehalten}, 20)
+                if not a.get("aktiv"):
+                    raise RedundanzFehler("Der andere Server hat nicht übernommen.")
+            except RedundanzFehler:
+                self.umschalten(True, "der andere Server hat nicht übernommen", gehalten=False)
+                raise
+
+    def uebernehmen(self, grund: str, gehalten: bool = False) -> None:
+        with self.umschaltsperre:
+            if not self.gesund():
+                raise RedundanzFehler("Asterisk antwortet auf diesem Server nicht.")
+            self.rufen("abgeben", {}, 20)
+            self.umschalten(True, grund, gehalten=gehalten)
+
+    def vor_eingriff(self) -> None:
+        """Vor Update, Zurück oder Einspielen auf diesem Server: Leitungen an den anderen geben, wenn er gesund ist"""
+        if self.gekoppelt and self.z.get("aktiv"):
+            try:
+                a, _ = self.rufen("status")
+                if a.get("gesund"):
+                    self.abgeben("Wartung", gehalten=False)
+                    self.start = time.monotonic()
+            except RedundanzFehler as e:
+                print(f"Redundanz: vor der Wartung nicht übergeben ({e})", flush=True)
+
+    # ---------- Takt ----------
+
+    def _start(self) -> None:
+        """Beim Start den Partner kurz fragen: Ist er aktiv, bleibt dieser Server in Bereitschaft"""
+        try:
+            a, _ = self.rufen("status", zeitlimit=2)
+        except RedundanzFehler:
+            a = {}
+        if a.get("aktiv") and a.get("gesund") and self.z.get("aktiv"):
+            self.merken(aktiv=False, grund="nach dem Start: der andere Server ist aktiv")
+        elif not a.get("aktiv") and self.rolle == "haupt" and not self.z.get("aktiv"):
+            self.merken(aktiv=True, gehalten=False, grund="nach dem Start: der andere Server ist nicht aktiv")
+
+    def _agent_frei(self) -> bool:
+        if not self.agent:
+            return True
+        try:
+            return not self.agent.aufruf("GET", "/status").get("auftrag")
+        except Exception:  # noqa: BLE001
+            return True
+
+    def takt(self) -> None:
+        if not self.gekoppelt:
+            return
+        jetzt = time.monotonic()
+        try:
+            p, _ = self.rufen("status")
+            self.partner, self.partner_zeit, self.partner_fehler = p, time.time(), ""
+            if p.get("info") and _info(p["info"]) != self.z.get("partner_info"):
+                self.merken(partner_info=_info(p["info"]))
+        except RedundanzFehler as e:
+            p = {}
+            self.partner_fehler = str(e)
+            if not isinstance(e, NichtErreichbar):
+                self.gut = jetzt              # er antwortet, versteht uns aber nicht: kein Ausfall
+                return
+        if not self.gekoppelt:
+            return
+        ich = self.gesund()
+        self.gesund_seit = (self.gesund_seit or jetzt) if ich else None
+        if p.get("aktiv") and p.get("gesund"):
+            self.gut = jetzt
+        if self.z.get("aktiv"):
+            if p.get("aktiv") and p.get("gesund") and not ich:
+                self.umschalten(False, "Asterisk antwortet hier nicht, der andere Server hat übernommen", gehalten=False)
+            elif p.get("aktiv") and p.get("gesund") and self.rolle == "zweit":
+                self.umschalten(False, "der Hauptserver ist wieder aktiv", gehalten=False)
+            return
+        if ich and jetzt - self.gut > self._frist(p):
+            self.umschalten(True, "der andere Server ist ausgefallen", gehalten=False)
+            return
+        if self.rolle == "haupt" and p.get("aktiv") and not self.z.get("gehalten") and ich \
+                and jetzt - max(self.gesund_seit, self.start) > STABIL and self._agent_frei():
+            self.uebernehmen("wieder bereit")
+            return
+        if self.rolle == "zweit" and p:
+            self.abgleich_pruefen(p, jetzt)
+
+    def _frist(self, p: dict) -> float:
+        if p:                                 # antwortet, ist aber nicht aktiv oder nicht gesund: der Hauptserver zuerst
+            return AUSFALL + (0 if self.rolle == "haupt" or p.get("aktiv") else AUSFALL)
+        try:
+            host = self.z["partner"].split(":")[0]
+            with socket.create_connection((host, int((self.z.get("partner_info") or {}).get("port") or 5062)), 1.5):
+                return AUSFALL_WEB
+        except OSError:
+            return AUSFALL
+
+    def schleife(self) -> None:
+        while True:
+            try:
+                self.takt()
+            except Exception as e:  # noqa: BLE001
+                print(f"Redundanz: {type(e).__name__}: {e}", flush=True)
+            time.sleep(TAKT)
+
+    # ---------- Abgleich (nur am Zweitserver) ----------
+
+    def abgleich_pruefen(self, p: dict, jetzt: float, sofort: bool = False) -> None:
+        stand = p.get("stand") or ""
+        if p.get("db") != self.status()["db"]:
+            self.merken_fehler("Die Server laufen mit verschiedenen Versionen. Bis beide gleich sind, wird nicht abgeglichen.")
+            return
+        if not stand or (stand == self.z.get("stand") and not sofort):
+            self.merken_fehler("")
+            return
+        if stand != self._neu[0]:
+            self._neu = (stand, jetzt)
+        if not sofort and self.z.get("stand") and (jetzt - self._neu[1] < RUHE or jetzt - self._abgleich_versuch < ABGLEICH
+                                                   or time.time() - self.z.get("abgleich", 0) < ABGLEICH):
+            return
+        if not sofort and not self.z.get("stand") and jetzt - self._abgleich_versuch < 20:
+            return
+        if not self._gesichert():
+            return
+        self._abgleich_versuch = jetzt
+        self.abgleichen()
+
+    def merken_fehler(self, text: str) -> None:
+        if self.z.get("fehler", "") != text:
+            self.merken(fehler=text)
+
+    def _gesichert(self) -> bool:
+        """Sicherung von vor dem Koppeln fertig? Erst danach wird etwas ersetzt."""
+        aid = self.z.get("sicherung")
+        if not aid or not self.agent:
+            return True
+        try:
+            a = self.agent.aufruf("GET", f"/auftrag/{aid}")
+        except Exception as e:  # noqa: BLE001
+            self.merken_fehler(f"Sicherung vor dem ersten Abgleich: {e}")
+            return False
+        if a.get("zustand") == "fertig":
+            self.merken(sicherung="")
+            return True
+        if a.get("zustand") == "fehler":
+            self.merken_fehler(f"Die Sicherung vor dem ersten Abgleich ist gescheitert: {a.get('meldung')}")
+        else:
+            self.laeuft = "Sicherung der bisherigen Einstellungen"
+        return False
+
+    def abgleichen(self) -> None:
+        self.laeuft = "Einstellungen und Telefondateien werden geholt"
+        try:
+            kopf, roh = self.rufen("db", zeitlimit=60)
+            auszug, soll = json.loads(roh), kopf["dateien"]
+            ist = self.dateien.liste()
+            holen = [n for n, x in soll.items() if ist.get(n) != x]
+            fertig: list[tuple[Path, Path]] = []
+            try:
+                for i, n in enumerate(holen, 1):
+                    self.laeuft = f"Datei {i} von {len(holen)} wird geholt"
+                    ziel = self.dateien.pfad(n)
+                    ziel.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = ziel.with_name(ziel.name + ".redundanz")
+                    fertig.append((tmp, ziel))
+                    self._holen(n, soll[n], tmp)
+                c = self.an.db.anlage()
+                with self.an.lock:
+                    db_ersetzen(c, auszug)
+                    for tmp, ziel in fertig:
+                        tmp.replace(ziel)
+                    fertig = []
+                    for n in ist.keys() - soll.keys():
+                        if n != "datei/schluessel":
+                            self.dateien.pfad(n).unlink(missing_ok=True)
+                    self.merken(stand=kopf["stand"], abgleich=time.time(), fehler="")
+            finally:
+                for tmp, _ in fertig:
+                    tmp.unlink(missing_ok=True)
+            print(f"Redundanz: Einstellungen übernommen ({len(holen)} Dateien), cme-web startet neu", flush=True)
+            self.neustart()
+        except (RedundanzFehler, OSError, sqlite3.Error, ValueError, KeyError) as e:
+            self.merken_fehler(f"Abgleich gescheitert: {e}")
+            print(f"Redundanz: Abgleich gescheitert: {type(e).__name__}: {e}", flush=True)
+        finally:
+            self.laeuft = ""
+
+    def _holen(self, name: str, soll: list, tmp: Path) -> None:
+        tmp.unlink(missing_ok=True)
+        geheim = name.startswith(("datei/", "apns/", "fcm/"))
+        rechte = 0o600 if geheim and name not in ("datei/aufzeichnung", "datei/konferenzen") else 0o644
+        h, ab = hashlib.sha256(), 0
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, rechte), "wb") as f:
+            while ab < soll[0]:
+                _, roh = self.rufen("datei", {"name": name, "ab": ab}, 60)
+                if not roh:
+                    break
+                f.write(roh)
+                h.update(roh)
+                ab += len(roh)
+        if [ab, h.hexdigest()] != list(soll):
+            raise RedundanzFehler(f"{name} hat sich beim Übertragen geändert")
+
+
+def _info(d) -> dict:
+    d = d if isinstance(d, dict) else {}
+    return {k: (d.get(k) if isinstance(d.get(k), (int, bool)) else str(d.get(k) or "")[:200])
+            for k in ("host", "domain", "web", "public_url", "port", "mail")}
+
+
+_OHNE_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _rufen(partner: str, key: bytes, aktion: str, daten: dict | None, zeitlimit: float) -> tuple[dict, bytes]:
+    pfad = PFAD + aktion
+    koerper = versiegeln(key, pfad.encode(), {"t": time.time(), "d": daten or {}})
+    req = urllib.request.Request(f"http://{partner}{pfad}", data=koerper, method="POST",
+                                 headers={"Content-Type": "application/octet-stream"})
+    try:
+        with _OHNE_PROXY.open(req, timeout=zeitlimit) as r:
+            kopf, roh = oeffnen(key, pfad.encode() + koerper[:12], r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            text = json.loads(e.read()).get("error")
+        except (ValueError, AttributeError, OSError):
+            text = ""
+        if e.code >= 500:                     # cme-web startet gerade oder ist kaputt
+            raise NichtErreichbar(f"Der andere Server antwortet mit einem Fehler (HTTP {e.code}).")
+        raise RedundanzFehler(text or f"Der andere Server lehnt ab (HTTP {e.code}).")
+    except (OSError, urllib.error.URLError):
+        raise NichtErreichbar("Der andere Server ist nicht erreichbar.")
+    except (InvalidTag, ValueError):
+        raise RedundanzFehler("Die Antwort des anderen Servers ist unlesbar.")
+    if kopf.get("fehler"):
+        raise RedundanzFehler(str(kopf["fehler"]))
+    return kopf, roh
+
+
+EINGRIFFE = ("/api/dienste/update", "/api/dienste/zurueck", "/api/dienste/einspielen")
+
+
+def register(app, an, red: Redundanz) -> None:
+    import auth
+    app.config["REDUNDANZ"] = red
+
+    @app.errorhandler(RedundanzFehler)
+    def fehler(e):
+        return jsonify(ok=False, error=str(e)), e.status
+
+    @app.post(PFAD + "<aktion>")
+    def redundanz_partner(aktion):
+        if request.environ.get(auth.UEBER_TRAEFIK):
+            return jsonify(ok=False, error="Nur im eigenen Netz."), 403
+        return Response(red.annehmen(aktion, request.get_data(cache=False)), mimetype="application/octet-stream")
+
+    @app.before_request
+    def redundanz_wartung():
+        if request.method == "POST" and request.path in EINGRIFFE and red.gekoppelt \
+                and (request.get_json(silent=True) or request.path.endswith("zurueck")):
+            red.vor_eingriff()
+
+    def eigene() -> str:
+        host = request.host
+        return host if an.host_ip and host.split(":")[0] == an.host_ip and ":" in host else \
+            f"{an.host_ip}:{os.environ.get('WEB_PORT', '').strip() or 8080}"
+
+    @app.get("/api/redundanz")
+    def redundanz_stand():
+        p = red.partner
+        return jsonify(ok=True, rolle=red.rolle, gekoppelt=red.gekoppelt, eigene=eigene(), aktiv=bool(red.z.get("aktiv")),
+                       gehalten=bool(red.z.get("gehalten")), gesund=red.gesund(), partner=red.z.get("partner", ""),
+                       partner_da=bool(p) and not red.partner_fehler, partner_fehler=red.partner_fehler,
+                       partner_gesund=bool(p.get("gesund")), partner_aktiv=bool(p.get("aktiv")),
+                       partner_zeit=red.partner_zeit, partner_mail=bool((p.get("info") or {}).get("mail")),
+                       mail=red.eigen()["mail"], gleiche_version=not p or p.get("version") == os.environ.get("IMAGE_TAG", "").strip(),
+                       code_bis=red.z.get("code_bis", 0) if not red.gekoppelt else 0, seit=red.z.get("seit", 0),
+                       grund=red.z.get("grund", ""), fehler=red.z.get("fehler", ""), abgleich=red.z.get("abgleich", 0),
+                       laeuft=red.laeuft, server=[s["host"] for s in red.server()],
+                       abgeglichen=bool(p) and (red.z if red.rolle == "zweit" else p).get("stand") ==
+                       (p.get("stand") if red.rolle == "zweit" else red.stand()[0]))
+
+    @app.post("/api/redundanz/code")
+    def redundanz_code():
+        return jsonify(ok=True, code=red.code_erzeugen(), adresse=eigene(), gilt=CODE_GILT)
+
+    @app.post("/api/redundanz/koppeln")
+    def redundanz_koppeln():
+        d = request.get_json(silent=True) or {}
+        red.koppeln(d.get("adresse"), str(d.get("code") or ""), eigene())
+        return jsonify(ok=True)
+
+    @app.post("/api/redundanz/entkoppeln")
+    def redundanz_entkoppeln():
+        if not red.gekoppelt:
+            red.loeschen()                    # offener Code
+            return jsonify(ok=True, warnung="")
+        return jsonify(ok=True, warnung=red.entkoppeln())
+
+    @app.post("/api/redundanz/allein")
+    def redundanz_allein():
+        red.allein()
+        return jsonify(ok=True)
+
+    @app.post("/api/redundanz/umschalten")
+    def redundanz_umschalten():
+        if not red.gekoppelt:
+            raise RedundanzFehler("Nicht gekoppelt.", 409)
+        red.von_hand()
+        return jsonify(ok=True)
+
+    @app.post("/api/redundanz/abgleichen")
+    def redundanz_abgleichen():
+        if red.rolle != "zweit" or not red.gekoppelt or red.z.get("aktiv"):
+            raise RedundanzFehler("Abgleichen geht nur am Zweitserver, solange er in Bereitschaft ist.", 409)
+        red.merken(stand="")                  # der nächste Takt holt alles neu
+        red._abgleich_versuch = -1e9
+        return jsonify(ok=True)
+
+
+def starten(red: Redundanz) -> None:
+    if not red.demo:
+        threading.Thread(target=red.schleife, name="redundanz", daemon=True).start()

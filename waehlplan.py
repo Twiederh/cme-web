@@ -55,6 +55,7 @@ class Daten:
     wahlrechte: dict = field(default_factory=dict)      # Wahlberechtigung je Anschluss, fehlt = unbeschränkt
     telefonbuch: list | tuple = ()  # (Rufnummer, Name) aus dem Telefonbuch für „Namen beim Klingeln“
     ki_rueckfall: str = ""          # Anschluss der Rückfall-Person (Postfach, auch wenn cme-web nicht antwortet)
+    passiv: bool = False            # Redundanz (redundanz.py): Der andere Server meldet die Leitungen an
 
 
 def ki_ziel(ziel: str) -> tuple[bool, str]:
@@ -657,7 +658,7 @@ def pjsip(d: Daten, host_ip: str, medien_ip: str | None = None) -> str:
         if auth:
             out.append(_abschnitt(n, type="auth", auth_type="userpass", username=l["benutzer"], password=l["kennwort"]))
         # Am Rand meldet der Rand an (uac_reg), nicht Asterisk; mit Mehrfachanmeldung zusätzlich die Zentrale direkt
-        if l["anmelden"] and (not rand or direkt_anmelden(d, l)):
+        if l["anmelden"] and not d.passiv and (not rand or direkt_anmelden(d, l)):
             r_transport, r_proxy = ("transport-leitung", zentral_weg(host_ip, l)) if rand else (transport, proxy)
             # Asterisk gäbe sonst nach 10 Versuchen für immer auf, nach einer Ablehnung sofort. Mit fatal_retry_interval
             # versucht es auch nach 401 weiter, auth_rejection_permanent macht daraus die lange Pause (zustand()).

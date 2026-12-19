@@ -1019,8 +1019,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
 
     @app.before_request
     def client_guard():
-        # /client/v1/standort/: eigener Token je Standort-Proxy (standort_proxy.py), kein App-Schlüssel
-        if not request.path.startswith("/client/") or request.path.startswith("/client/v1/standort/"):
+        # /client/v1/standort/: eigener Token je Standort-Proxy (standort_proxy.py), redundanz/: versiegelt (redundanz.py); kein App-Schlüssel
+        if not request.path.startswith("/client/") or request.path.startswith(("/client/v1/standort/", "/client/v1/redundanz/")):
             return None
         try:
             client_auth()
@@ -1085,6 +1085,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                        cme_ip=cme_host,
                        # TLS nur für Apps, die es können (ab Build 322: Parameter tls=1)
                        gateway=gateway_info(s, request.args.get("tls") == "1"),
+                       **zweiter_server(),
                        localpush={"host": s["gateway_host"], "port": s["localpush_port"], "secret": lp_secret(),
                                   "ssids": [x for x in s.get("ssids", "").split(",") if x]},
                        voicemail=pilot(),
@@ -1113,6 +1114,13 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         on = bool(d.get("on"))
         rec()["set"](rid, on)
         return jsonify(ok=True, on=on)
+
+    def zweiter_server() -> dict:
+        """Redundanz: die Adressen beider Server, erst der Hauptserver. Apps melden sich im eigenen Netz an beiden
+        per TCP an und telefonieren über den ersten, der antwortet. Fehlt ohne zweiten Server."""
+        red = app.config.get("REDUNDANZ")
+        server = red.server() if red else []
+        return {"server": [{k: x[k] for k in ("host", "port", "domain", "web")} for x in server]} if server else {}
 
     def gateway_info(s: dict, app_tls: bool = True) -> dict:
         """Gateway für die Apps: TLS (Kamailio, EXT_TLS_PORT), wenn der Zugang von außen an ist und die Apps den

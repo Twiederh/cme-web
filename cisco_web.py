@@ -239,7 +239,8 @@ def register(app, an) -> dict:
 
     def umgebung(regeln=True) -> dict:
         doc = db.get("cisco", {})
-        return {"host": os.environ.get("VM_HOST_IP", "").strip(), "tz": os.environ.get("TZ", ""),
+        server = [s["host"] for s in an.redundanz.server()] if an.redundanz else []
+        return {"host": server[0] if server else os.environ.get("VM_HOST_IP", "").strip(), "host2": server[1] if server else "", "tz": os.environ.get("TZ", ""),
                 "templates": cisco_templates.umgebung(doc, cisco_dir()),
                 "firmware": firmware(), "sprache": sprache(), "kurzwahl": doc.get("kurzwahl", {}),
                 "softkeys": cisco_softkeys.umgebung(doc), "tasten": cisco_tasten.umgebung(doc),
