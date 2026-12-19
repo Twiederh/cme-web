@@ -150,12 +150,16 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         let fp = s.settingsBundleFingerprint
         guard fp != lastBundle else { return }
         lastBundle = fp
-        let before = (s.cmeWebURL, s.appToken)
-        if s.readSettingsBundle() {
+        let before = (s.cmeWebURL, s.appToken, s.extensionNumber, s.deviceLabel)
+        let konto = s.readSettingsBundle()
+        // Zugang, Nummer oder Gerätename geändert: erst von cme-web holen, dann anmelden (sonst mit den alten Daten)
+        let neuHolen = (s.cmeWebURL, s.appToken, s.extensionNumber, s.deviceLabel) != before
+            && s.hasCmeWeb && !s.extensionNumber.isEmpty
+        if konto {
             SIPManager.shared.applyMediaSettings()
-            SIPManager.shared.applyAccount()
+            if !neuHolen { SIPManager.shared.applyAccount() }
         }
-        if (s.cmeWebURL, s.appToken) != before { Provisioning.refresh() }
+        if neuHolen { Provisioning.anmelden() }
         LocalPushController.shared.apply()
     }
 }

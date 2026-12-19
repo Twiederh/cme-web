@@ -266,7 +266,7 @@ final class PhoneSettings: ObservableObject {
     /// Werte der Einstellungen-App als Text – ändert sich nur, wenn dort etwas geändert wurde
     /// (UserDefaults.didChangeNotification kommt auch bei eigenen Schreibzugriffen).
     var settingsBundleFingerprint: String {
-        let keys = ["cmeWebURL", "appToken", "extensionNumber", "displayName", "cmeHost", "gatewayHost", "gatewayPort",
+        let keys = ["cmeWebURL", "appToken", "extensionNumber", "deviceLabel", "displayName", "cmeHost", "gatewayHost", "gatewayPort",
                     "useGateway", "videoEnabled", "localPushEnabled"] + Self.codecSwitches.values.sorted()
         return keys.map { "\(defaults.object(forKey: $0) ?? "")" }.joined(separator: "|")
     }

@@ -68,8 +68,8 @@ private struct AccountTab: View {
                             settings.provisioningStatus = "Bitte cme-web-Adresse, App-Schlüssel und Nebenstelle eintragen"
                             return
                         }
-                        Provisioning.refresh()
-                        sip.applyAccount()
+                        settings.deviceLabel = settings.deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Provisioning.anmelden()
                     }
                 }
             } header: { Text("cme-web") } footer: {
@@ -81,6 +81,7 @@ private struct AccountTab: View {
                     MacRegistrationBadge(status: sip.registration)
                     Spacer()
                     Text(settings.jabberMode ? "direkt an \(settings.cmeIP) (\(settings.transport == .tcp ? "TCP" : "UDP"), wie Jabber)"
+                         : settings.useGateway && settings.gatewayHost.isEmpty ? "noch nichts von cme-web geholt"
                          : settings.useGateway ? "über \(settings.gatewayHost):\(String(settings.gatewayPort))" : "direkt an \(settings.cmeHost)")
                         .font(.caption).foregroundStyle(.secondary)
                 }

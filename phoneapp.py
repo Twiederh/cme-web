@@ -29,6 +29,7 @@ import secrets
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from flask import Response, jsonify, request, send_file
 
@@ -489,7 +490,15 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         return m
 
     def cme_url() -> str:
-        return os.environ.get("CME_PUBLIC_URL", "").strip().rstrip("/") or request.host_url.rstrip("/")
+        url = os.environ.get("CME_PUBLIC_URL", "").strip().rstrip("/") or request.host_url.rstrip("/")
+        # Ohne Zertifikat (nur ohne CME): iOS und macOS lassen http nur zu IP-Adressen, .local und Namen ohne Punkt zu
+        # (NSAllowsLocalNetworking). Ein Link mit http://telefon.example.com:8080 scheitert dort schon vor dem Abruf.
+        u = urlsplit(url)
+        name = u.hostname or ""
+        if ohne_cme and host_ip and u.scheme == "http" and "." in name and not name.endswith(".local") \
+                and not re.fullmatch(r"[0-9.]+", name):
+            url = f"http://{host_ip}" + (f":{u.port}" if u.port else "") + u.path
+        return url
 
     def auth_url() -> str:
         """Authentication URL fuer die Tischtelefone (Port, unter dem die Telefone cme-web erreichen)."""
@@ -884,18 +893,44 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
                 raise AppError("Unbekanntes Gerät.")
             m[key]["password"] = new_pw()
             m[key]["set"] = time.strftime("%Y-%m-%d %H:%M")
-            m[key].pop("gezeigt", None)
+            if ohne_cme and m[key].get("art") != "telefon":
+                m[key]["gezeigt"] = False       # Fremdgerät, das als App angelegt ist: Zugangsdaten einmal abrufbar
+            else:
+                m[key].pop("gezeigt", None)
             mobile_save(m, (key,))
+        return jsonify(ok=True)
+
+    @app.post("/api/phoneapp/mobiles/<name>/art")
+    def admin_mobile_art(name):
+        """{"art": "app"|"telefon"} - falsch angelegtes Gerät umstellen (nur ohne CME)"""
+        art = str((request.get_json(force=True) or {}).get("art") or "")
+        with lock:
+            m = mobiles()
+            key = next((k for k in m if k.lower() == name.lower()), None)
+            if key is None:
+                raise AppError("Unbekanntes Gerät.")
+            if not ohne_cme or art not in ("app", "telefon") or m[key].get("cisco"):
+                raise AppError("Die Art dieses Geräts lässt sich nicht ändern.")
+            if m[key].get("art", "app") != art:
+                # Kennwort nur nach einem neuen Kennwort wieder zeigen, die Art allein gibt es nicht heraus
+                offen = m[key].get("gezeigt") is False or (art == "app" and not m[key].get("gezeigt"))
+                m[key]["gezeigt"] = not offen
+                if art == "telefon":
+                    m[key]["art"] = art
+                else:
+                    m[key].pop("art", None)
+                mobile_save(m)
         return jsonify(ok=True)
 
     @app.get("/api/phoneapp/mobiles/<name>/zugang")
     def admin_mobile_zugang(name):
-        """Zugangsdaten eines Telefons zum Abtippen, nur einmal nach dem Anlegen oder nach einem neuen Kennwort"""
+        """Zugangsdaten zum Abtippen, nur einmal: bei Telefonen nach dem Anlegen oder nach einem neuen Kennwort, bei als App
+        angelegten Geräten nur nach einem neuen Kennwort (gezeigt = False; Apps holen sich das Kennwort selbst)"""
         with lock:
             m = mobiles()
             key = next((k for k in m if k.lower() == name.lower()), None)
-            if key is None or m[key].get("art") != "telefon":
-                raise AppError("Zugangsdaten gibt es nur für Telefone.")
+            if key is None or (m[key].get("art") != "telefon" and "gezeigt" not in m[key]):
+                raise AppError("Zugangsdaten gibt es nur für Telefone und nach einem neuen Kennwort.")
             v = m[key]
             if v.get("gezeigt"):
                 raise AppError("Das Kennwort wurde schon angezeigt. Bei Bedarf ein neues Kennwort erzeugen.")

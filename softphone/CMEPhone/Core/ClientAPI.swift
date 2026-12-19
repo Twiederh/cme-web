@@ -134,9 +134,13 @@ enum ClientAPI {
         do {
             return try await s.data(for: first)
         } catch let e as URLError where alt != nil && fallbackErrors.contains(e.code) {
-            let r = try await s.data(for: second)
-            viaGateway.withLock { $0 = second.url == alt }
-            return r
+            do {
+                let r = try await s.data(for: second)
+                viaGateway.withLock { $0 = second.url == alt }
+                return r
+            } catch where e.code == .appTransportSecurityRequiresSecureConnection {
+                throw e     // die Ursache nennen, nicht den ebenfalls gescheiterten Weg über das Gateway
+            }
         }
     }
 
@@ -323,16 +327,49 @@ enum ClientAPI {
 @MainActor
 enum Provisioning {
     private static var running = false
+    /// Während eines Abrufs kam „anmelden“ mit neuen Angaben: dessen Antwort verwerfen und danach neu holen
+    private static var nochmal = false
+    /// Neuanmeldung verlangt, aber der Abruf gelang noch nicht: beim nächsten erfolgreichen nachholen
+    private static var ausstehend = false
+    /// cme-web-Adresse, von der die jetzigen Einstellungen stammen
+    private static let quelleKey = "provisionedFrom"
+
+    /// Nach geänderten Angaben (Adresse, Schlüssel, Nummer, Gerätename): erst von cme-web holen, dann anmelden.
+    /// Scheitert der Abruf, bleibt es bei der alten Anmeldung, und provisioningStatus nennt den Grund.
+    static func anmelden() {
+        let s = PhoneSettings.shared
+        if let alt = UserDefaults.standard.string(forKey: quelleKey), alt != s.cmeWebURL {
+            s.gatewayHost = ""          // anderer Server: das alte Gateway nicht mehr fragen
+            ClientAPI.wegVergessen()
+        }
+        s.provisioningStatus = "Wird von cme-web geholt …"
+        refresh(forceApply: true)
+    }
+
+    private static func text(_ error: Error) -> String {
+        if (error as? URLError)?.code == .appTransportSecurityRequiresSecureConnection {
+            return "Über http geht nur die IP-Adresse des Servers, kein Name. Bitte z. B. http://192.168.1.10:8080 eintragen."
+        }
+        return "cme-web: \(error.localizedDescription)"
+    }
 
     /// forceApply: Konto auch dann neu anmelden, wenn cme-web nichts Neues liefert (Einrichtungs-Link: andere Nummer)
     static func refresh(forceApply: Bool = false) {
         let s = PhoneSettings.shared
-        guard s.hasCmeWeb, !s.extensionNumber.isEmpty, !running else { return }
+        guard s.hasCmeWeb, !s.extensionNumber.isEmpty else { return }
+        if forceApply { ausstehend = true }
+        if running { nochmal = nochmal || forceApply; return }
         running = true
         Task { @MainActor in
-            defer { running = false }
+            defer {
+                running = false
+                if nochmal { nochmal = false; refresh(forceApply: true) }
+            }
+            let quelle = s.cmeWebURL
             do {
                 let info = try await ClientAPI.info(ext: s.extensionNumber, device: s.deviceLabel)
+                if nochmal { return }
+                UserDefaults.standard.set(quelle, forKey: quelleKey)
                 #if os(iOS)
                 let hatteSchluessel = PushSchluessel.vorhanden
                 #endif
@@ -349,20 +386,28 @@ enum Provisioning {
                 HeldCallNotifications.shared.sendToken()
                 #endif
                 s.provisioningStatus = "Von cme-web übernommen (\(Date().formatted(date: .omitted, time: .shortened)))"
-                if !s.jabberMode, (info.mobileAuth?.password ?? "").isEmpty {
+                let ohneZugang = !s.jabberMode && (info.mobileAuth?.password ?? "").isEmpty
+                if ohneZugang {
                     // Über das Push-Gateway braucht jedes Gerät einen eigenen Namen in cme-web
                     s.provisioningStatus = s.deviceLabel.isEmpty
-                        ? "Gerätename fehlt – in cme-web (Tab Softphone → Mobilgeräte) anlegen und hier eintragen"
-                        : "\(s.deviceLabel) ist in cme-web nicht als Mobilgerät angelegt (Tab Softphone → Mobilgeräte)"
+                        ? "Gerätename fehlt – das Gerät in cme-web anlegen (Tab Anlage bzw. Softphone) und den Namen hier eintragen"
+                        : "\(s.deviceLabel) gibt es in cme-web nicht als App (Tab Anlage bzw. Softphone) – nicht angemeldet"
                 }
                 SIPManager.shared.log("cme-web: Einstellungen übernommen, Gateway \(info.gateway.host):\(info.gateway.port)")
-                if changed || forceApply { SIPManager.shared.applyAccount() }
+                // Ohne Zugang dieses Geräts nicht mit den alten Daten anmelden (gäbe nur „unauthorized“)
+                if ohneZugang && (info.auth?.password ?? "").isEmpty {
+                    SIPManager.shared.log(s.provisioningStatus)
+                } else if changed || ausstehend {
+                    ausstehend = false
+                    SIPManager.shared.applyAccount()
+                }
                 #if os(iOS)
                 LocalPushController.shared.apply()
                 #endif
             } catch {
-                s.provisioningStatus = "cme-web: \(error.localizedDescription)"
-                SIPManager.shared.log("cme-web: \(error.localizedDescription)")
+                if nochmal { return }
+                s.provisioningStatus = text(error)
+                SIPManager.shared.log(s.provisioningStatus)
             }
         }
     }
