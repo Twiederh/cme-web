@@ -323,7 +323,7 @@ async function api(path, opts = {}) {
 
   const formRufnummer = (r) => `<form data-form="rufnummer" data-key="${esc(r ? r.e164 : "")}">
       <div class="row"><div><label>Rufnummer mit Vorwahl</label><input name="nummer" required inputmode="tel" placeholder="06187 1111"
-          value="${esc(r ? r.e164 : "")}" ${r ? "disabled" : ""}></div>
+          value="${esc(r ? r.e164 : "")}">${r ? '<div class="hint">Anschlüsse und Faxnummern, die unter dieser Nummer nach draußen anrufen, übernehmen die Änderung.</div>' : ""}</div>
         <div><label>Leitung</label><select name="leitung">${wahl(D.leitungen.map(l => [l.id, l.name]), r && r.leitung)}</select></div></div>
       <div class="row"><div><label>Klingelt bei</label><select name="ziel">${[["Anschlüsse", D.anschluesse], ["Gruppen", D.gruppen],
           ["Ansagemenüs", D.menues.map(m => ({ nummer: m.number, name: m.name }))],
@@ -801,7 +801,7 @@ async function api(path, opts = {}) {
         ...(f.elements.sekunden ? { sekunden: v("sekunden") } : {}) });
       if (art === "konferenz") Object.assign(b, { number: v("nummer"), pin: v("pin"), mpin: v("mpin"), max: v("max"),
         music: f.elements.music.checked ? "default" : "", announce: f.elements.announce.checked, aufzeichnen: f.elements.aufzeichnen.checked });
-      if (art === "rufnummer") Object.assign(b, { leitung: v("leitung"), ziel: v("ziel"),
+      if (art === "rufnummer") Object.assign(b, { nummer: e164(v("nummer")), leitung: v("leitung"), ziel: v("ziel"),
         ...(f.elements.notbetrieb_an ? { notbetrieb_an: v("notbetrieb_an") } : {}) });
       if (art === "fax") Object.assign(b, { mail: v("mail"), abgehend: v("abgehend") || null });
       r = await api(url(art, key), { method: "PUT", body: JSON.stringify(b) });

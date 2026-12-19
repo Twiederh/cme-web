@@ -382,6 +382,17 @@ check(anschl("286")["rufnummer"] == "", "zeigt die Rufnummer auf etwas anderes, 
 ok("anschluss", "286", name="Wiederhold", standort=1, rufnummer="+4961874191286", leitung=1)
 check(ruf("+4961874191287")["ziel"] == "30", "Wechsel: Zeile, die auf die Gruppe zeigt, bleibt")
 check(c.delete("/api/anlage/rufnummer/+4961874191287").get_json()["ok"], "Hilfsnummer weg")
+# Rufnummer berichtigen (Feld nummer): die Anschlüsse darunter ziehen mit, im Wählplan steht nur die neue
+nein("rufnummer", "+4961874191286", "schon", nummer="+4961872222", leitung=1, ziel="286")
+nein("rufnummer", "+4961874191286", "+49", nummer="0618", leitung=1, ziel="286")
+nein("rufnummer", "+4961874191286", "eine Rufnummer", nummer="+4961874191289", leitung=2, ziel="286")
+check(ruf("+4961874191286") and ruf("+4961874191289") is None, "abgelehnt: nichts geändert")
+ok("rufnummer", "+4961872222", nummer="+4961872223", leitung=2, ziel="30")
+ok("rufnummer", "+4961872223", nummer="+4961872222", leitung=2, ziel="30")
+ok("rufnummer", "+4961874191286", nummer="+4961874191289", leitung=1, ziel="286")
+check(ruf("+4961874191286") is None and anschl("286")["rufnummer"] == anschl("286")["abgehend"] == "+4961874191289"
+      and "+4961874191286" not in f.read_text() and "exten => +4961874191289," in f.read_text(), "Rufnummer berichtigt")
+ok("rufnummer", "+4961874191289", nummer="+4961874191286", leitung=1, ziel="286")
 ok("anschluss", "286", name="Wiederhold", standort=1, rufnummer="", abgehend="")
 check(ruf("+4961874191286") is None and anschl("286")["abgehend"] is None, "Rufnummer geleert: Zeile weg, abgehend leer")
 ok("anschluss", "286", name="Wiederhold", standort=1, abgehend="+4961872222")
