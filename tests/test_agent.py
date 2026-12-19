@@ -176,7 +176,7 @@ check(agent.MODULE == {"sprache": "sprache", "aufzeichnung": "recorder", "abschr
 check(agent.UMGEBUNG_ERLAUBT == ("SIP_DOMAIN", "CME_PUBLIC_URL", "SMTP_HOST", "SMTP_PORT", "SMTP_USER",
                                  "SMTP_PASSWORD", "SMTP_FROM", "WHISPER_URL", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN",
                                  "VERWALTUNG_NETZE", "HOST_IP", "WEB_PORT", "SIP_PUBLIC_IP", "PUSH_ZENTRALE_URL",
-                                 "KAMAILIO_LOG_LEVEL", "VM_WHISPER_MODEL", "STANDORTE", "WG_NETZ"),
+                                 "KAMAILIO_LOG_LEVEL", "VM_WHISPER_MODEL", "STANDORTE", "WG_NETZ", "UPDATE_BRANCH"),
       "UMGEBUNG_ERLAUBT (ab B2 mit Gateway und Netzen, seit Einstellungen-GUI alles aus der Oberfläche, Standort-Proxys)")
 check(agent.UMGEBUNG_DIENSTE["STANDORTE"] == ("kamailio", "rtpengine", "wg")
       and agent.UMGEBUNG_DIENSTE["WG_NETZ"] == ("web", "kamailio", "rtpengine", "wg"), "UMGEBUNG_DIENSTE: Standort-Proxys")
@@ -189,9 +189,10 @@ check(agent.UMGEBUNG_DIENSTE["HOST_IP"] == ("web", "asterisk", "kamailio", "rtpe
 # Compose-Datei der Installation: jeder Schlüssel kommt dort vor, die Vorgaben stimmen
 _compose = (Path(ROOT) / "installation" / "docker-compose.yml").read_text()
 for k in agent.UMGEBUNG_ERLAUBT:
-    check("${" + k in _compose, f"{k} kommt in installation/docker-compose.yml vor")
+    check(k == "UPDATE_BRANCH" or "${" + k in _compose,   # UPDATE_BRANCH liest der Agent selbst aus der .env
+          f"{k} kommt in installation/docker-compose.yml vor")
 for k, v in agent.UMGEBUNG_STANDARD.items():
-    check("${" + k + ":-" + v + "}" in _compose, f"Vorgabe {k}={v} wie in der Compose-Datei")
+    check(k == "UPDATE_BRANCH" or "${" + k + ":-" + v + "}" in _compose, f"Vorgabe {k}={v} wie in der Compose-Datei")
 
 # --- umgebung_pruefen ---
 for k, v in (("HOST_IP", "0.0.0.0"), ("HOST_IP", "127.0.0.1"), ("HOST_IP", "abc"), ("HOST_IP", ""),
@@ -395,6 +396,13 @@ w.fehlende = {("cme-recorder", "d" * 40)}
 v = agent.versionen(w.github, w.registry, agent.BILDER)
 check([x["sha"] for x in v] == ["c" * 40, "e" * 40], "versionen: Commit mit fehlendem Image übersprungen")
 check(v[1] == {"sha": "e" * 40, "datum": "1", "titel": "eins"}, "versionen: Datum und Titel")
+check(agent.versionen_adresse("telefon").endswith("commits?sha=telefon&per_page=30"), "versionen: Branch telefon")
+check(agent.umgebung_pruefen("UPDATE_BRANCH", "telefon") == "telefon", "UPDATE_BRANCH: telefon erlaubt")
+try:
+    agent.umgebung_pruefen("UPDATE_BRANCH", "fremd")
+    check(False, "UPDATE_BRANCH: fremder Branch abgelehnt")
+except ValueError:
+    check(True, "UPDATE_BRANCH: fremder Branch abgelehnt")
 check(w.liste_abrufe()[-1][1] == "https://api.github.com/repos/Twiederh/cme-web/commits?sha=main&per_page=30", "versionen: GitHub-API")
 w.commits = [{"sha": f"{i:040x}", "commit": {"message": str(i)}} for i in range(1, 31)]
 check(len(agent.versionen(w.github, w.registry, agent.BILDER)) == 20, "versionen: höchstens 20")

@@ -40,6 +40,7 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 **Deployment:**
 - GitHub Actions bauen die Images nach `ghcr.io/twiederh/...`.
 - Auf docker01 (192.168.1.110) wird per Portainer gepullt und neu gestartet.
+- **Branch `telefon`** (19.12., Vorgabe Thomas): Änderungen für die Anlage ohne CME auf dem Host „telefon“ (192.168.11.111) kommen nach `telefon`, nicht nach `main`, damit docker01 nicht neu startet. `images.yml` baut beide Branches; `:latest` (docker01) gibt es nur aus `main`, aus `telefon` nur der Commit-SHA. Der Agent nimmt Versionen aus dem Branch `UPDATE_BRANCH` (`.env`, Standard `main`, erlaubt `main` und `telefon`; Feld „Updates aus Branch“ in der Karte „Dienste und Updates“). `main` regelmäßig nach `telefon` mergen, `telefon` nach `main` nur, wenn Thomas es sagt.
 - Portainer deployt den Stack nach jedem Push auf `main` automatisch neu. Laufende Gespräche brechen dabei ab, also nicht während eines Tests pushen.
 - Watchtower ist für alle Stack-Dienste per Label `com.centurylinklabs.watchtower.enable=false` ausgeschlossen (inzwischen ganz gelöscht).
 - Der Stack `cmeconfig` läuft mit `docker-compose.traefik.yml`, nicht mit `docker-compose.yml`. Neue Dienste und Variablen in beide eintragen (15.12.: `sprache` fehlte dort, kein `cme-sprache` nach dem Ausrollen).

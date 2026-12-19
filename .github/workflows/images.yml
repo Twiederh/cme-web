@@ -1,11 +1,13 @@
-# Baut die Container-Images bei jedem Push auf main und legt sie in die GitHub Container Registry (ghcr.io).
+# Baut die Container-Images bei jedem Push auf main oder telefon und legt sie in die GitHub Container Registry (ghcr.io).
+# main: Tags latest und Commit-SHA. telefon (Anlage ohne CME, Host telefon): nur der Commit-SHA, nie latest -
+# latest holt der Stack auf docker01.
 # Portainer (oder docker compose) holt sie dann nur noch: Stack → "Pull and redeploy" mit "Re-pull image".
 # Eigene Kopie (Fork): Images landen unter ghcr.io/<account>/…; im Stack IMAGE_PREFIX=ghcr.io/<account> setzen.
 name: Images
 
 on:
   push:
-    branches: [main]
+    branches: [main, telefon]
     paths-ignore:
       - "softphone/**"
       - "**.md"
@@ -61,7 +63,7 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: |
-            ${{ steps.reg.outputs.prefix }}/${{ matrix.name }}:latest
+            ${{ github.ref == 'refs/heads/main' && format('{0}/{1}:latest', steps.reg.outputs.prefix, matrix.name) || '' }}
             ${{ steps.reg.outputs.prefix }}/${{ matrix.name }}:${{ github.sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
