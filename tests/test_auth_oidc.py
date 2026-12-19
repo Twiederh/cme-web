@@ -177,6 +177,10 @@ with redirect_stdout(protokoll):
     check(w and w["email"] == "anna@example.com" and w["key"] == "anna@example.com" and w["admin"] is False, f"Benutzer {w}")
     check(w and "sub" not in w and "oidc" not in w, "sub und Stand bleiben intern")
     check(db.get("cme-users", {})["users"]["anna@example.com"] == {"numbers": [], "sub": {"issuer": ISS, "sub": "s-anna"}}, "gebunden")
+    for boese in ("/%5Cevil.example", "/%09/evil.example", "//evil.example"):
+        f = innen(app)
+        anmelden(f, ANNA, weiter=boese)
+        check(f.ziel == "/", f"keine fremde Seite: {f.ziel!r}")
     b = innen(app)
     check(anmelden(b, BERT) == "" and wer(b)["admin"] is True, "Admin über die Gruppe")
     check(anmelden(innen(app), {**ANNA, "sub": "fremd"}) != "", "gleiche Adresse, anderes Konto")
@@ -279,6 +283,24 @@ with redirect_stdout(protokoll):
     r = t.get("/auth/login/oidc")
     check("nicht erreichbar" in meldung(r), f"Pocket ID tot: {r.status_code}")
     check(t.post("/auth/local", json={"username": "admin", "password": PW}).status_code == 200 and wer(t)["admin"], "admin geht immer")
+
+# Endet die Sitzung genau zwischen require_login und der Rollenprüfung (Sperre durch den Abgleich): nie durchlassen
+app3 = Flask("t3", static_folder=None)
+app3.config["AUTH"] = auth.setup_auth(app3, Path(ROOT), "admin", "x", einmal_dir=None)
+app3.config["AUTH"]["whoami"] = lambda: None
+portal.register(app3, None, True, Path(tempfile.mkdtemp()))
+k = app3.test_client()
+with k.session_transaction() as s:
+    s["user"] = {"name": "Anna", "email": "anna@example.com", "provider": "x", "admin": False}
+check(k.get("/api/users").status_code == 401 and k.get("/").status_code == 302, "Sitzung endet zwischen den Prüfungen")
+check(k.get("/login").status_code == 200, "Anmeldeseite bleibt offen")
+# Wechsel auf CME_WEB_PASS mit altem Cookie von Pocket ID: abmelden statt Fehler 500
+app4 = Flask("t4", static_folder=None)
+app4.config["AUTH"] = auth.setup_auth(app4, Path(ROOT), "admin", "x", einmal_dir=None)
+k = app4.test_client()
+with k.session_transaction() as s:
+    s["user"] = {"name": "Anna", "email": "anna@example.com", "provider": "Pocket ID", "oidc": "x"}
+check(k.get("/api/users").status_code == 401, "altes Cookie")
 
 alles = protokoll.getvalue()
 check(SECRET not in alles and "@" not in alles and "s-anna" not in alles, f"Protokoll ohne Geheimnis und Adressen: {alles}")

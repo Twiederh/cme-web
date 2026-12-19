@@ -54,6 +54,8 @@
         : A.frei ? badge("ok", "an") : badge("warn", "wartet auf die erste Übernahme")}</span></h2>
       <div class="body"><div class="hint">Übernimmt Name, E-Mail-Adresse und Telefonnummer und ordnet jedem Benutzer den Anschluss mit dieser Nummer zu,
         nach der ersten Übernahme jede Stunde von selbst. Wer im AD fehlt oder deaktiviert ist, wird gesperrt. Das AD wird nur gelesen.
+        Im AD darf jeder seine Telefonnummer ab Werk selbst ändern: Ein Anschluss, den schon ein anderer Benutzer hat, wird deshalb
+        nie von selbst zugeordnet. Einen freien Anschluss bekommt, wer dessen Nummer einträgt; wer das nicht will, nimmt das Recht im AD weg.
         Anmelden dürfen sich dann nur Benutzer aus dem AD, auch Administratoren.</div>
       <form autocomplete="off">
         <label class="check"><input type="checkbox" name="an" ${A.an ? "checked" : ""}> Abgleich einschalten</label>

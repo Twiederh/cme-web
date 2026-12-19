@@ -86,6 +86,22 @@ check(u["a@example.com"]["numbers"] == ["23"] and u["a@example.com"]["zuordnung"
 check(u["b@example.com"]["numbers"] == ["22"] and u["b@example.com"]["zuordnung"] == "ad", "ohne Nummern übernimmt das AD")
 check(plan(r.neu, p("a", nummer="22"), p("b", nummer="22")).neu["users"]["a@example.com"]["numbers"] == ["23"], "Hand bleibt dauerhaft")
 
+# fremder Anschluss: Seine Telefonnummer kann im AD jeder selbst ändern
+r = plan(A, p("a", nummer="21"), p("b", nummer="21"))
+u = r.neu["users"]
+check(u["a@example.com"]["numbers"] == ["21"] and u["b@example.com"]["numbers"] == [] and "Anschluss 21" in r.hinweise[0], f"fremd: {u}")
+check(plan(r.neu, p("a", nummer="21"), p("b", nummer="21")).neu == r.neu, "bleibt so")
+check(plan(r.neu, p("a", nummer="22"), p("b", nummer="21")).neu["users"]["b@example.com"]["numbers"] == ["21"], "frei geworden")
+r = plan({}, p("a", nummer="21"), p("b", nummer="21"))
+check(all(not x["numbers"] for x in r.neu["users"].values()) and len(r.hinweise) == 2, "zwei zugleich: keiner")
+r = plan({"users": {"h@example.com": {"numbers": ["21"]}}}, p("a", nummer="21"))
+check(r.neu["users"]["a@example.com"]["numbers"] == [], "gehört einem von Hand Eingetragenen")
+D = plan({}, p("a", nummer="21"), p("b", nummer="22")).neu
+r = plan(D, p("a", nummer="22"), p("b", nummer="21"))
+check(r.neu["users"]["a@example.com"]["numbers"] == ["22"] and r.neu["users"]["b@example.com"]["numbers"] == ["21"], "Tausch geht")
+r = plan(D, p("a", "neu@example.com", "21"), p("b", nummer="21"))
+check(r.neu["users"]["neu@example.com"]["numbers"] == ["21"] and r.neu["users"]["b@example.com"]["numbers"] == [], "Umzug behält")
+
 # geänderte E-Mail-Adresse
 B = copy.deepcopy(A)
 B["users"]["a@example.com"].update(sub={"issuer": "i", "sub": "s"}, sip_domain="x.example")

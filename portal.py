@@ -27,6 +27,7 @@ from pathlib import Path
 
 from flask import jsonify, redirect, request, send_file
 
+from auth import OPEN_PATHS
 from db import open_db
 from praesenz import normal as praesenz_normal
 
@@ -195,7 +196,13 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             return None
         u = me()
         if u is None:
-            return None             # nicht angemeldet: auth.require_login hat schon umgeleitet
+            # Nicht angemeldet: auth.require_login hat schon abgewiesen. Endet die Sitzung genau zwischen beiden
+            # Prüfungen (Sperre durch den AD-Abgleich), darf die Anfrage nicht ungeprüft weiterlaufen.
+            if path.startswith(OPEN_PATHS):
+                return None
+            if path.startswith("/api/"):
+                return jsonify(ok=False, error="Nicht angemeldet", login="/login"), 401
+            return redirect("/login")
         try:
             remember(u)
         except Exception:

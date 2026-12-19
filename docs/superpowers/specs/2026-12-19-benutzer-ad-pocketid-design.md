@@ -76,7 +76,9 @@ erst von selbst, nachdem eine Vorschau einmal übernommen wurde.
    die eigene Rufnummer eines Anschlusses, dann eine Rufnummer mit diesem Anschluss als Ziel, dann die interne Nummer.
    Eine Nummer ohne `+` und ohne führende 0
    gilt nur als interne Nummer: Die Vorwahl hängt am Standort und wäre geraten. Rufnummern, die auf Gruppen, Menüs oder
-   Fax zeigen, ergeben keine Zuordnung.
+   Fax zeigen, ergeben keine Zuordnung. Hat den Anschluss schon ein anderer Benutzer oder wollen ihn zwei zugleich, wird
+   er nicht zugeordnet, sondern als Hinweis gemeldet (im AD darf jeder seine Telefonnummer selbst ändern); wer ihn schon
+   hatte, behält ihn. Gewollte Doppelbelegung von Hand.
 4. **Von Hand geht vor:** Speichert der Administrator Rufnummern, gilt `zuordnung=hand`, und der Abgleich ändert
    `numbers` nicht mehr. Vorhandene Einträge mit Nummern zählen als von Hand gesetzt, solche ohne übernehmen das AD.
 5. **Sperren:** Wer im AD fehlt, deaktiviert ist oder nicht mehr zur Gruppe gehört, bekommt `gesperrt`. Seine Nummern

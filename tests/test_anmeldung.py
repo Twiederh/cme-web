@@ -191,6 +191,11 @@ check("a@example.com" in db.get("cme-users", {})["users"], "ohne Nummern bleibt 
 ruf("delete", "/api/users/a@example.com/zuordnung")
 ruf("delete", "/api/users/a@example.com", 400)
 ruf("delete", "/api/users/fehlt@example.com/zuordnung", 400)
+ruf("put", "/api/users/b@example.com", numbers=["21"])
+ruf("put", "/api/users/a@example.com", numbers=[])
+ruf("delete", "/api/users/a@example.com/zuordnung", 400)       # 21 gehört jetzt b
+ruf("delete", "/api/users/b@example.com/zuordnung")
+ruf("delete", "/api/users/a@example.com/zuordnung")
 
 # gesperrt
 personen = [person("b", "22")]

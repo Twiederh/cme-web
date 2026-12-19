@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import secrets
 import time
 from datetime import timedelta
@@ -332,7 +333,7 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
             if not zugriff.extern_an(einmal_dir) or not u.get("zwei") \
                     or u.get("totp_gen") != zugriff.totp_gen(einmal_dir):
                 return None
-        if u and "oidc" in u and pocketid.grund(u):
+        if u and "oidc" in u and (not pocketid or pocketid.grund(u)):
             return None
         return u
 
@@ -397,7 +398,8 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
 
     def safe_next(target: str | None) -> str:
         # nur relative Pfade innerhalb der App zulassen
-        if not target or not target.startswith("/") or target.startswith("//"):
+        # (Browser lesen \ wie / und überspringen Tab und Zeilenumbruch: /\x.de wäre eine fremde Seite)
+        if not target or not target.startswith("/") or target.startswith("//") or re.search(r"[\\\x00-\x1f]", target):
             return "/"
         return target
 

@@ -363,6 +363,9 @@ def register(app, an, cfgdir: Path, demo: bool) -> None:
             if not u.get("ad") or u.get("gesperrt"):
                 raise AnmeldungFehler("Das geht nur bei einem nicht gesperrten Benutzer aus dem AD.")
             nr = adsync.nummer_finden(u["ad"].get("nummer", ""), daten)
+            wem = adsync.inhaber(portal.laden(e.db)["users"], nr, key.strip().lower()) if nr else ""
+            if wem and nr not in u.get("numbers", []):
+                raise AnmeldungFehler(f"Anschluss {nr} gehört schon zu {wem}. Ist das gewollt, bitte von Hand zuordnen.")
             u["zuordnung"], u["numbers"] = "ad", [nr] if nr else []
         eintrag(key, aendern)
         return jsonify(ok=True)

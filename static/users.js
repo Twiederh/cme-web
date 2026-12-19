@@ -25,7 +25,7 @@
   const herkunft = (u) => !D.anmeldung ? "" : `<br>${u.ad ? badge("neutral", "AD") : D.ad_an ? '<span class="muted" style="font-size:12px">nicht aus dem AD</span>' : ""}
     ${u.gesperrt ? badge("bad", "gesperrt") : ""}`;
   const adNummer = (u) => !u.ad ? "" : `<br><span class="muted" style="font-size:12px">im AD: ${esc(u.ad_nummer) || "keine Nummer"}${u.hand ? ", von Hand zugeordnet" : ""}</span>
-    ${u.kein_anschluss ? "<br>" + badge("warn", "kein passender Anschluss") : ""}`;
+    ${u.kein_anschluss ? "<br>" + badge("warn", "kein Anschluss zugeordnet") : ""}`;
   const entfernbar = (u) => u.key !== D.me && !(u.ad && D.ad_an && !u.gesperrt);
 
   function render() {

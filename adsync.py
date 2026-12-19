@@ -242,6 +242,11 @@ def nummer_finden(roh: str, daten) -> str:
     return nr if nr in intern else ""
 
 
+def inhaber(users: dict, nr: str, ausser: str) -> str:
+    """Schlüssel eines anderen Benutzers, dem der Anschluss gehört, oder "" """
+    return next((k for k, u in sorted(users.items()) if k != ausser and nr in u.get("numbers", [])), "")
+
+
 def _von_aussen(d: dict, domains: list[str]) -> set[str]:
     return {k for k, u in d["users"].items() if u.get("numbers") and k.rpartition("@")[2] in domains}
 
@@ -275,6 +280,7 @@ def planen(d: dict, g: Gelesen, daten, domains: list[str]) -> Plan:
         hinweise.append(f"{p['name']}: Die neue E-Mail-Adresse {p['mail']} gehört schon zu einem anderen Benutzer, "
                         f"der Eintrag {wo[guid]} bleibt unverändert.")
 
+    fertig, will = [], {}                       # will: Schlüssel -> Anschluss, den die Nummer im AD ergibt
     for guid, p in personen.items():
         if guid in fest:
             continue
@@ -292,10 +298,23 @@ def planen(d: dict, g: Gelesen, daten, domains: list[str]) -> Plan:
             u["name"] = p["name"]
         u["ad"] = {"guid": guid, "nummer": p["nummer"]}
         if u["zuordnung"] == "ad":
-            nr = nummer_finden(p["nummer"], daten)
-            u["numbers"] = [nr] if nr else []
+            will[key] = nummer_finden(p["nummer"], daten)
+            u["numbers"] = [will[key]] if will[key] else []
         u.setdefault("numbers", [])
         users[key] = u
+        fertig.append((guid, p, key, alt, zurueck))
+
+    # Seine Telefonnummer darf im AD jeder selbst ändern. Ein Anschluss, der einem anderen gehört (oder den zwei zugleich
+    # wollen), wird deshalb nie von selbst zugeordnet; wer ihn schon hatte, behält ihn.
+    for key, (nr, wem) in {k: (nr, inhaber(users, nr, k)) for k, nr in will.items() if nr}.items():
+        guid = users[key]["ad"]["guid"]
+        if wem and nr not in d["users"].get(umgezogen.get(guid, key), {}).get("numbers", []):
+            users[key]["numbers"] = []
+            hinweise.append(f"{users[key].get('name') or key}: Anschluss {nr} nicht zugeordnet, ihn hat oder will auch {wem}. "
+                            "Ist das gewollt, im Tab Benutzer von Hand zuordnen.")
+
+    for guid, p, key, alt, zurueck in fertig:
+        u = users[key]
         art = "neu" if not alt else "zurueck" if zurueck else "umgezogen" if guid in umgezogen \
             else "geaendert" if u != alt else ""
         if art:
