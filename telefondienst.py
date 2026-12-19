@@ -31,11 +31,20 @@ def eigene_adresse(ziel: str) -> str:
             return ""
 
 
+def gateways(datei: str = "/proc/net/route") -> set[str]:
+    """Standard-Gateway dieses Containers. Mit ip_range vergibt Docker die erste Adresse daraus (.128), nicht .1"""
+    try:
+        felder = [z.split() for z in Path(datei).read_text().splitlines()[1:]]
+    except OSError:
+        return set()
+    return {socket.inet_ntoa(bytes.fromhex(f[2])[::-1]) for f in felder if len(f) > 3 and f[1] == "00000000" and f[2] != "00000000"}
+
+
 def vertraut(host_ip: str, eigene: str) -> set[str]:
     out = {"127.0.0.1", host_ip, eigene} - {""}
     if eigene.count(".") == 3:
         out.add(eigene.rsplit(".", 1)[0] + ".1")        # Docker-Gateway: der Dienst läuft im Netz des Hosts
-    return out
+    return out | gateways()
 
 
 class NurTelefone:
