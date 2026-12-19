@@ -153,6 +153,20 @@ def register(app, db, cfgdir, demo: bool = False) -> Praesenz:
             return jsonify(ok=False, error=str(ex)), 400
         return jsonify(ok=True, quelle=q)
 
+    @app.put("/api/praesenz/mein/<nr>/quellen/<qid>")
+    def praesenz_quelle_aendern(nr, qid):
+        """Leere Adresse oder leeres Kennwort = unverändert"""
+        n, _e = ziel(nr)
+        if not RE_ID.match(qid):
+            raise AppError("Ungültige Quelle.")
+        b = json_body()
+        try:
+            p.kalender_quelle_aendern(n, qid, str(b.get("url") or ""), str(b.get("benutzer") or ""),
+                                      str(b.get("kennwort") or ""))
+        except (ValueError, KalenderFehler) as ex:
+            return jsonify(ok=False, error=str(ex)), 400
+        return jsonify(ok=True, quelle=next((q for q in p.kalender_status(n) if q["id"] == qid), None))
+
     @app.delete("/api/praesenz/mein/<nr>/quellen/<qid>")
     def praesenz_quelle_weg(nr, qid):
         n, _e = ziel(nr)

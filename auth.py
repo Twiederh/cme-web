@@ -446,6 +446,10 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
             return redirect("/")
         return send_from_directory(base_dir / "static", "login.html")
 
+    @app.get("/login/kennwort.js")
+    def login_kennwort_js():     # unter /login, weil /static/ erst nach der Anmeldung geht
+        return send_from_directory(base_dir / "static", "kennwort.js", mimetype="text/javascript", max_age=0)
+
     @app.get("/api/auth/info")
     def auth_info():
         return jsonify(enabled=enabled, local=bool(web_user),

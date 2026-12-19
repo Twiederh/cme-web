@@ -319,12 +319,8 @@ class Praesenz:
         except Exception:
             return set()
 
-    def kalender_quelle_neu(self, nummer: str, art: str, url: str, benutzer: str = "",
-                            kennwort: str = "") -> dict:
-        if art == "geraet":
-            raise ValueError("Quelle nicht unterstützt.")
-        if art not in ("ics", "caldav"):
-            raise ValueError("Unbekannte Art.")
+    @staticmethod
+    def _kalender_url(url: str) -> tuple[str, str]:
         url = (url or "").strip()
         sp = urlsplit(url)
         erlaubt = ("https", "http") if os.environ.get("KALENDER_HTTP_ERLAUBT") == "1" else ("https",)
@@ -332,8 +328,17 @@ class Praesenz:
             raise ValueError("Nur https-Links.")
         if not sp.hostname:
             raise ValueError("Ungültiger Link.")
+        return url, sp.hostname
+
+    def kalender_quelle_neu(self, nummer: str, art: str, url: str, benutzer: str = "",
+                            kennwort: str = "") -> dict:
+        if art == "geraet":
+            raise ValueError("Quelle nicht unterstützt.")
+        if art not in ("ics", "caldav"):
+            raise ValueError("Unbekannte Art.")
+        url, host = self._kalender_url(url)
         q = {"id": secrets.token_hex(4), "art": art,
-             "url": self.geheim.zu(url).decode(), "host": sp.hostname,
+             "url": self.geheim.zu(url).decode(), "host": host,
              "benutzer": (benutzer or "").strip(),
              "kennwort": self.geheim.zu(kennwort).decode() if kennwort else ""}
         with self._lock:
@@ -345,6 +350,28 @@ class Praesenz:
         return {"id": q["id"], "art": art, "host": q["host"], "benutzer": q["benutzer"],
                 "kennwort_gesetzt": bool(q["kennwort"]),
                 "status": "ok" if s.get("ok") else s.get("fehler", "")}
+
+    def kalender_quelle_aendern(self, nummer: str, quelle_id: str, url: str, benutzer: str, kennwort: str) -> None:
+        """Zugang ändern und gleich abrufen. Leere Adresse und leeres Kennwort bleiben, wie sie sind; auf einen
+        anderen Server geht das gespeicherte Kennwort nicht mit."""
+        neu = self._kalender_url(url) if (url or "").strip() else None
+        with self._lock:
+            d = self._doc()
+            q = next((x for x in self._anschluss(d, nummer)["kalender"]["quellen"] if x["id"] == quelle_id), None)
+            if q is None:
+                raise ValueError("Kalender nicht gefunden.")
+            benutzer = (benutzer or "").strip()
+            if neu and neu[1] != q["host"] and q.get("kennwort") and benutzer and not kennwort:
+                raise ValueError("Neuer Server: bitte auch das Kennwort neu eingeben.")
+            if neu:
+                q["url"], q["host"] = self.geheim.zu(neu[0]).decode(), neu[1]
+            q["benutzer"] = benutzer
+            if kennwort:
+                q["kennwort"] = self.geheim.zu(kennwort).decode()
+            elif not benutzer:
+                q["kennwort"] = ""
+            self.db.put("praesenz", d)
+        self._kalender_abruf(nummer, dict(q))
 
     def kalender_quelle_weg(self, nummer: str, quelle_id: str) -> None:
         with self._lock:
