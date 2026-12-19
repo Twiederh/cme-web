@@ -26,4 +26,16 @@ def alaw(x):
     return (sign | exp << 4 | man) ^ 0x55
 open("/tmp/ton400.alaw", "wb").write(bytes(alaw(int(6000 * math.sin(2 * math.pi * 400 * i / 8000))) for i in range(480000)))
 PY
+# Abläufe F (Fax): eine Testseite als Fax-TIFF (G4, 1728 Punkte breit, 204x196 dpi) mit Balken am linken Rand
+python3 - <<'PY2'
+w, h = 1728, 1100
+seite = bytearray()
+for y in range(h):
+    zeile = bytearray(w // 8)
+    if (y // 40) % 3 == 0:
+        zeile[20:100] = b"\xff" * 80
+    seite += zeile
+open("/tmp/seite.pbm", "wb").write(b"P4\n%d %d\n" % (w, h) + bytes(seite))
+PY2
+ppm2tiff -c g4 -R 204,196 /tmp/seite.pbm /tmp/seite.tif && tiffset -s 283 196 /tmp/seite.tif
 exec asterisk -f -vv

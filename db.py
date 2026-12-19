@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 DATEI = "cme-web.db"
-VERSION = 10                # höchster Stand, den diese Fassung kennt
+VERSION = 13                # höchster Stand, den diese Fassung kennt
 VERSION_CME = 1             # reicht für den Betrieb mit der CME, siehe Db.anlage
 NAMEN = ("cme-acme", "cme-apps", "cme-conf", "cme-jitsi", "cme-phoneapp", "cme-phoneapp-creds",
          "cme-phoneapp-mobile", "cme-queues", "cme-recording", "cme-sharedline", "cme-sharedline-apps",
@@ -114,7 +114,22 @@ SCHEMA = [
     # öffentliche vorläufige Schlüssel aus dem offenen Code (standort_proxy.vorlaeufig_pub; der Code selbst nirgends)
     ["ALTER TABLE standort ADD COLUMN proxy_adresse TEXT",
      "ALTER TABLE standort ADD COLUMN kopplung_pub TEXT"],
-    # Rand-Proxy (R1): Standortart (standort | rand, höchstens ein Rand), Leitungen mit Mehrfachanmeldung beim Anbieter,
+    # Stand 10. Fax ohne CME (fax_anlage.py): Faxnummern im Nummernraum der Anlage, T.38 je Leitung
+    ["""CREATE TABLE IF NOT EXISTS fax (
+        nummer   TEXT PRIMARY KEY,
+        name     TEXT NOT NULL,
+        mail     TEXT NOT NULL DEFAULT '',             -- Empfangene Faxe gehen als PDF dorthin
+        abgehend TEXT                                  -- Rufnummer (e164), unter der gesendet wird; leer: kein Versand
+    )""",
+     "ALTER TABLE leitung ADD COLUMN t38 INTEGER NOT NULL DEFAULT 0"],
+    # Stand 11. Kurznummern (kurznummer.py): interne Zweitnummer einer Rufnummer, NULL = keine
+    ["ALTER TABLE rufnummer ADD COLUMN kurz TEXT"],
+    # Stand 12. Rufnummer am Anschluss statt Kurznummer: kurz bleibt ungenutzt (Zurück auf 11 geht), ein Anschluss, auf den
+    # genau eine Rufnummer zeigt, bekommt sie als eigene (abgehend)
+    ["UPDATE rufnummer SET kurz = NULL",
+     "UPDATE anschluss SET abgehend = (SELECT e164 FROM rufnummer r WHERE r.ziel = anschluss.nummer) "
+     "WHERE abgehend IS NULL AND (SELECT count(*) FROM rufnummer r WHERE r.ziel = anschluss.nummer) = 1"],
+    # Stand 13. Rand-Proxy (R1): Standortart (standort | rand, höchstens ein Rand), Leitungen mit Mehrfachanmeldung beim Anbieter,
     # „Ersatz Zentrale“ und „Reserve“, Rufnummern mit Ersatzziel im Notbetrieb des Rands (nur ein Anschluss)
     ["ALTER TABLE standort ADD COLUMN art TEXT NOT NULL DEFAULT 'standort'",
      "ALTER TABLE leitung ADD COLUMN mehrfach INTEGER NOT NULL DEFAULT 0",

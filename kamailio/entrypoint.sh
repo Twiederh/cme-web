@@ -408,6 +408,8 @@ case "$ANLAGE" in
   asterisk) CME_PORT="${CME_PORT:-5080}" ;;
   *) echo "kamailio: ANLAGE=$ANLAGE unbekannt (cme oder asterisk)" >&2; exit 1 ;;
 esac
+# SIP-Trace (nur ohne CME): HEP an cme-web, feste IP .11 im Netz von Asterisk (CME_IP = .10)
+if [ "$ANLAGE" = asterisk ]; then TRACE_ZIEL="${TRACE_ZIEL:-${CME_IP%.*}.11:9060}"; else TRACE_ZIEL="127.0.0.1:9"; fi
 SIP_DOMAIN="${SIP_DOMAIN:-cme.local}"
 # Port der Apps (wie bisher Flexisip) und Port zur CME (Contact des Pools MOB<Nummer>, cme-web: B2BUA_PORT)
 APP_PORT="${SIP_PORT:-5062}"
@@ -450,6 +452,30 @@ STANDORTE_DATEI="${STANDORTE_FILE:-/data/push/standorte}"
 # cme-web schreibt die Adressen der Leitungen ohne Anmeldung ("<ip> <leitung>", htable lip)
 LEITUNG_PORT="${LEITUNG_PORT:-5080}"
 LEITUNGEN_DATEI="${LEITUNGEN_FILE:-/data/push/leitungen}"
+# Leitungen vor der CME (nur ANLAGE=cme, cme-web Tab Leitungen): Anbieter auf HOST_IP:LEITUNG_PORT (UDP/TCP), zur CME
+# über den SIP-Trunk HOST_IP:TRUNK_PORT (UDP, nur von CME_IP). trunk = htable tk, trunk-uacreg = Anmeldungen und
+# Kennwörter (0600). Ein nur, wenn eine Leitung eingetragen ist und die öffentliche Adresse bekannt ist.
+TRUNK_PORT="${TRUNK_PORT:-5065}"
+TRUNK_DATEI="${TRUNK_FILE:-/data/push/trunk}"
+TRUNK_UACREG="${TRUNK_UACREG_FILE:-/data/push/trunk-uacreg}"
+# Öffentliche Adresse (Contact der Anmeldung, advertise am Port der Leitungen): gleich wie rtpengine
+# (rtpengine/entrypoint.sh): fest (SIP_PUBLIC_IP) oder SIP_GW_NAME über einen öffentlichen DNS-Server
+public_ip() {
+  if [ -n "${SIP_PUBLIC_IP:-}" ]; then echo "$SIP_PUBLIC_IP"; return; fi
+  [ -n "${SIP_GW_NAME:-}" ] && [ -n "${SIP_PUBLIC_DOMAIN:-}" ] && command -v dig >/dev/null || return 0
+  dig +short +time=3 +tries=2 @"${PUBLIC_DNS:-1.1.1.1}" A "$SIP_GW_NAME" 2>/dev/null \
+    | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true
+}
+TRUNK=0
+TRUNK_PUB=""
+if [ "$ANLAGE" = cme ] && grep -q '^L' "$TRUNK_DATEI" 2>/dev/null; then
+  TRUNK_PUB=$(public_ip)
+  if [ -n "$TRUNK_PUB" ]; then
+    TRUNK=1
+  else
+    echo "kamailio: WARNUNG Leitungen eingetragen, aber keine öffentliche Adresse (SIP_PUBLIC_IP oder SIP_GW_NAME) - Leitungen aus" >&2
+  fi
+fi
 
 # Standorte: Tunnel cme-wg (Dienst wg) mit ${WG_NETZ}.1. Kamailio hört dort auf TCP 5060 (Geräte und Leitungen hinter
 # den Standort-Proxys) und braucht die Adresse schon beim Start: bis WG_WARTEN (30) s warten. Kommt sie nicht, startet
@@ -519,6 +545,11 @@ python3 /usr/local/bin/passwd2htable.py --leitungen "$LEITUNGEN_DATEI" "$DBDIR" 
   { [ -f "$DBDIR/leitung_ip" ] || printf 'key_name(str) key_type(int) value_type(int) key_value(str) expires(int)\n' > "$DBDIR/leitung_ip"; }
 python3 /usr/local/bin/passwd2htable.py --standorte "$STANDORTE_DATEI" "$DBDIR" >/dev/null || \
   { [ -f "$DBDIR/standort_wg" ] || printf 'key_name(str) key_type(int) value_type(int) key_value(str) expires(int)\n' > "$DBDIR/standort_wg"; }
+# Leitungen vor der CME: Tabellen trunk (tk), trunk_auth (tka) und uacreg (uac_reg) immer anlegen
+if [ "$TRUNK" = 1 ]; then
+  python3 /usr/local/bin/passwd2htable.py --trunk "$TRUNK_DATEI" "$DBDIR" >/dev/null || true
+  python3 /usr/local/bin/passwd2htable.py --uacreg "$TRUNK_UACREG" "$DBDIR" "$HOST_IP" >/dev/null || true
+fi
 # Rückruf-Kürzel für Anrufer draußen (htable xn): "XN:"-Zeilen aus dem Protokoll (siehe unten), 90 Tage
 CALLBACKS="$DATA/callbacks"
 python3 /usr/local/bin/passwd2htable.py --callbacks "$CALLBACKS" "$DBDIR" >/dev/null || \
@@ -581,6 +612,7 @@ sed -e "s|\${HOST_IP}|${HOST_IP}|g" -e "s|\${HOST_IP_RE}|${HOST_IP_RE}|g" -e "s|
     -e "s|\${EXT_ADV_TCP}|${EXT_ADV_TCP}|g" -e "s|\${EXT_ADV_TLS}|${EXT_ADV_TLS}|g" -e "s|\${CME_EXT_PORT}|${CME_EXT_PORT}|g" \
     -e "s|\${EXT_UDP_PORT}|${EXT_UDP_PORT}|g" -e "s|\${EXT_ADV_UDP}|${EXT_ADV_UDP}|g" -e "s|\${CONF_PORT}|${CONF_PORT}|g" -e "s|\${ASTERISK_SIP}|${ASTERISK_SIP}|g" \
     -e "s|\${WG_IP}|${WG_IP}|g" -e "s|\${WG_NETZ_RE}|${WG_NETZ_RE}|g" -e "s|\${LEITUNG_PORT}|${LEITUNG_PORT}|g" \
+    -e "s|\${TRACE_ZIEL}|${TRACE_ZIEL}|g" -e "s|\${TRUNK_PORT}|${TRUNK_PORT}|g" -e "s|\${TRUNK_PUB}|${TRUNK_PUB:-invalid}|g" \
     "$VORLAGE" > /run/kamailio/kamailio.cfg
 # Zugang von außen einschalten (Präprozessor: #!ifdef WITH_EXT)
 [ "$EXT" = 1 ] && sed -i '1a #!define WITH_EXT' /run/kamailio/kamailio.cfg
@@ -593,6 +625,16 @@ sed -e "s|\${HOST_IP}|${HOST_IP}|g" -e "s|\${HOST_IP_RE}|${HOST_IP_RE}|g" -e "s|
 [ "$STANDORT" = 1 ] && sed -i -e '1a #!define WITH_STANDORTE' -e "1a listen=tcp:${WG_IP}:5060" /run/kamailio/kamailio.cfg
 # Rand-Proxy (Präprozessor: #!ifdef WITH_RAND, nur zusammen mit WITH_STANDORTE)
 [ "$RAND" = 1 ] && sed -i '1a #!define WITH_RAND' /run/kamailio/kamailio.cfg
+# Leitungen vor der CME (Präprozessor: #!ifdef WITH_TRUNK): Anbieter mit öffentlicher Adresse im Via/Record-Route,
+# Trunk zur CME nur im LAN
+[ "$TRUNK" = 1 ] && sed -i -e '1a #!define WITH_TRUNK' \
+  -e "1a listen=udp:${HOST_IP}:${LEITUNG_PORT} advertise ${TRUNK_PUB}:${LEITUNG_PORT}" \
+  -e "1a listen=tcp:${HOST_IP}:${LEITUNG_PORT} advertise ${TRUNK_PUB}:${LEITUNG_PORT}" \
+  -e "1a listen=udp:${HOST_IP}:${TRUNK_PORT}" /run/kamailio/kamailio.cfg
+# Mit Leitungen auch mit CME server_id je Start neu (siehe oben): Kamailio startet beim Ein-/Ausschalten der Leitungen
+# von selbst neu, rtpengine hielt "answer" danach für die Wiederholung eines alten Befehls (Ablauf TK4)
+[ "$TRUNK" = 1 ] && [ "$ANLAGE" != asterisk ] && \
+  sed -i "1a server_id=$(( $(od -An -N4 -tu4 /dev/urandom) % 2000000000 + 1 ))" /run/kamailio/kamailio.cfg
 if grep -n '\${' /run/kamailio/kamailio.cfg; then
   echo "kamailio: Platzhalter nicht ersetzt (siehe oben)" >&2
   exit 1
@@ -600,6 +642,7 @@ fi
 [ "$EXT" = 1 ] && echo "kamailio: von außen ${EXT_NAME} TCP ${EXT_TCP_PORT}/TLS ${EXT_TLS_PORT}/UDP ${EXT_UDP_PORT} (hier ${HOST_IP}), Adressen @${PUBLIC_DOMAIN}, zur CME über ${HOST_IP}:${CME_EXT_PORT}"
 [ "$STANDORT" = 1 ] && echo "kamailio: Standorte über den Tunnel ${WG_IP} TCP 5060"
 [ "$RAND" = 1 ] && echo "kamailio: Rand-Proxy gekoppelt (Apps, Leitungen und Adressen über den Tunnel)"
+[ "$TRUNK" = 1 ] && echo "kamailio: Leitungen vor der CME: Anbieter ${HOST_IP}:${LEITUNG_PORT} (draußen ${TRUNK_PUB}), Trunk zur CME über ${HOST_IP}:${TRUNK_PORT}"
 echo "kamailio: Apps ${HOST_IP}:${APP_PORT}, CME ${CME_IP}:${CME_PORT} über ${HOST_IP}:${CME_SIDE_PORT}, Konferenzen (Jitsi) über ${HOST_IP}:${CONF_PORT}, Medien zu den Apps: ${APP_MEDIA%% *}, Anmeldungen ${USRLOC_DB_MODE:+gespeichert (db_mode $USRLOC_DB_MODE)}"
 
 # Privater Speicher je Prozess (pkg): Der Standard von 8 MB reicht ohne CME kaum noch für die Konfiguration (mit
@@ -657,6 +700,8 @@ F2B_TCP="${EXT_TCP_PORT},${EXT_TLS_PORT}"
 F2B_UDP="${EXT_UDP_PORT}"
 # ohne CME kommen auch die Leitungen von draußen (Anrufe mit unbekanntem Kürzel: route VON_LEITUNG)
 [ "$ANLAGE" = asterisk ] && F2B_TCP="${F2B_TCP},${LEITUNG_PORT}" && F2B_UDP="${F2B_UDP},${LEITUNG_PORT}"
+# mit CME und Leitungen vor der CME ebenso (route TRUNK_VON_ANBIETER)
+[ "$TRUNK" = 1 ] && F2B_TCP="${F2B_TCP},${LEITUNG_PORT}" && F2B_UDP="${F2B_UDP},${LEITUNG_PORT}"
 if [ "$F2B_ON" = 1 ]; then
   : > "$F2BLOG"
   rm -f /etc/fail2ban/jail.d/*.conf /etc/fail2ban/jail.d/*.local
@@ -763,6 +808,35 @@ while kill -0 $KPID 2>/dev/null; do
     if rand_da; then r_jetzt=1; else r_jetzt=0; fi
     if [ "$r_jetzt" != "$RAND" ]; then
       echo "kamailio: Rand-Proxy $( [ "$r_jetzt" = 1 ] && echo gekoppelt || echo entkoppelt ) - Neustart"
+      db_dump
+      kill -TERM $KPID 2>/dev/null || true
+      wait $KPID || true
+      [ "$F2B_ON" = 1 ] && fail2ban-client stop >/dev/null 2>&1 || true
+      exit 1
+    fi
+  fi
+  # Leitungen vor der CME: Tabellen neu laden; Anmeldungen per uac.reg_reload
+  if [ "$TRUNK" = 1 ]; then
+    if out=$(python3 /usr/local/bin/passwd2htable.py --trunk "$TRUNK_DATEI" "$DBDIR" 2>/dev/null) && [ "$out" = "changed" ]; then
+      kamcmd -s unix:/run/kamailio/kamailio_ctl htable.reload tk >/dev/null 2>&1 || true
+      echo "kamailio: Leitungen vor der CME aktualisiert"
+    fi
+    if out=$(python3 /usr/local/bin/passwd2htable.py --uacreg "$TRUNK_UACREG" "$DBDIR" "$HOST_IP" 2>/dev/null) && [ "$out" = "changed" ]; then
+      kamcmd -s unix:/run/kamailio/kamailio_ctl htable.reload tka >/dev/null 2>&1 || true
+      kamcmd -s unix:/run/kamailio/kamailio_ctl uac.reg_reload >/dev/null 2>&1 || true
+      echo "kamailio: Anmeldungen der Leitungen aktualisiert"
+    fi
+  fi
+  # Erste Leitung eingetragen, alle weg oder neue öffentliche Adresse: neu starten (Docker), Ports und Contact neu
+  if [ "$ANLAGE" = cme ]; then
+    T_NEU=0
+    grep -q '^L' "$TRUNK_DATEI" 2>/dev/null && T_NEU=1
+    if [ "$T_NEU" = 1 ] && [ "$TRUNK" = 1 ] && [ -z "${SIP_PUBLIC_IP:-}" ]; then
+      P_NEU=$(public_ip)
+      [ -n "$P_NEU" ] && [ "$P_NEU" != "$TRUNK_PUB" ] && T_NEU=2
+    fi
+    if [ "$T_NEU" = 2 ] || { [ "$T_NEU" = 1 ] && [ "$TRUNK" = 0 ] && [ -n "$(public_ip)" ]; } || { [ "$T_NEU" = 0 ] && [ "$TRUNK" = 1 ]; }; then
+      echo "kamailio: Leitungen vor der CME geändert (ein/aus oder öffentliche Adresse) - Neustart"
       db_dump
       kill -TERM $KPID 2>/dev/null || true
       wait $KPID || true

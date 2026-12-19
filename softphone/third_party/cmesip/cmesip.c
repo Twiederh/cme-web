@@ -732,6 +732,7 @@ struct dial_args {
 	bool video;
 	char *cid_out;
 	size_t cid_size;
+	bool video_idle;   /* Video mit a=inactive anbieten */
 };
 
 static bool conn_lost(int err)
@@ -752,7 +753,9 @@ static int do_dial(void *p)
 		err = re_sdprintf(&target, "<%s?Replaces=%H>", a->uri, print_escaped, a->replaces);
 	else
 		err = re_sdprintf(&target, "%s", a->uri);
-	if (!err)
+	if (!err && a->video_idle)
+		err = ua_connect_dir(g.ua, &call, a->from_uri, target, VIDMODE_ON, SDP_SENDRECV, SDP_INACTIVE);
+	else if (!err)
 		err = ua_connect(g.ua, &call, a->from_uri, target, a->video ? VIDMODE_ON : VIDMODE_OFF);
 	if (conn_lost(err)) {
 		/* Nach dem Ruhezustand ist die Verbindung der Anmeldung tot, ohne dass baresip es merkt: erst das
@@ -772,24 +775,43 @@ static int do_dial(void *p)
 int cmesip_dial(const char *uri, const char *from_uri, const char *replaces, bool video,
 		char *cid_out, size_t cid_size)
 {
-	struct dial_args a = { uri, from_uri, replaces, video, cid_out, cid_size };
+	struct dial_args a = { uri, from_uri, replaces, video, cid_out, cid_size, false };
+	if (!uri)
+		return EINVAL;
+	return run(do_dial, &a);
+}
+
+int cmesip_dial_idle_video(const char *uri, const char *from_uri, char *cid_out, size_t cid_size)
+{
+	struct dial_args a = { uri, from_uri, NULL, true, cid_out, cid_size, true };
 	if (!uri)
 		return EINVAL;
 	return run(do_dial, &a);
 }
 
 
+struct answer_args { const char *call_id; bool video; };
+
 static int do_answer(void *p)
 {
-	struct call *call = find_call(p);
+	const struct answer_args *a = p;
+	struct call *call = find_call(a->call_id);
 	/* mit Video nur, wenn die Gegenstelle es anbietet (sonst bliebe ein m=video im Angebot) */
-	return call ? ua_answer(call_get_ua(call), call, call_has_video(call) ? VIDMODE_ON : VIDMODE_OFF)
+	return call ? ua_answer(call_get_ua(call), call,
+				a->video && call_has_video(call) ? VIDMODE_ON : VIDMODE_OFF)
 		: ENOENT;
 }
 
 int cmesip_answer(const char *call_id)
 {
-	return run(do_answer, (void *)call_id);
+	struct answer_args a = { call_id, true };
+	return run(do_answer, &a);
+}
+
+int cmesip_answer_video(const char *call_id, bool video)
+{
+	struct answer_args a = { call_id, video };
+	return run(do_answer, &a);
 }
 
 
@@ -1322,6 +1344,20 @@ static int do_call_video(void *p)
 bool cmesip_call_video(const char *call_id)
 {
 	return 1 == run(do_call_video, (void *)call_id);
+}
+
+static int do_call_video_active(void *p)
+{
+	struct call *call = find_call(p);
+	struct video *v = call ? call_video(call) : NULL;
+	if (!v || !call_has_video(call))
+		return 0;
+	return sdp_media_dir(stream_sdpmedia(video_strm(v))) != SDP_INACTIVE ? 1 : 0;
+}
+
+bool cmesip_call_video_active(const char *call_id)
+{
+	return 1 == run(do_call_video_active, (void *)call_id);
 }
 
 

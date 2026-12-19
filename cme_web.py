@@ -879,8 +879,12 @@ def _einmal_dir(web_pass: str, demo: bool = False) -> Path | None:
     return Path(os.environ.get("VM_CONFIG_DIR", "/data/asterisk"))
 
 
-# Threads je waitress-Server (WEB_PORT und Tunnelport gleich): Long-Polls der Apps (/client/v1/events) halten je einen
-WAITRESS_THREADS = 16
+# Threads je waitress-Server (WEB_PORT und Tunnelport gleich): Jeder Long-Poll /client/v1/events (Mac, Windows, iOS mit
+# offener Liste) hält einen Thread bis zu 25 s fest. Mit 16 Threads hing cme-web ab etwa 15 offenen Desktop-Apps. Ein
+# wartender Thread schläft nur in events_cv.wait_for; 128 reichen für rund 100 Apps. connection_limit (Standard 100) muss
+# darüber liegen, sonst nimmt waitress weitere Verbindungen gar nicht erst an.
+WAITRESS_THREADS = 128
+WAITRESS_VERBINDUNGEN = 1000
 
 
 def listen_adressen(host: str, port: int) -> str:
@@ -898,7 +902,7 @@ def tunnel_server(app, host: str, port: int | None = None):
     from standort_proxy import TUNNEL_WEB_PORT
     # über den Rand-Proxy auch /client/v1/ mit Long-Polls der Apps: so viele Threads wie WEB_PORT
     return create_server(app, listen=listen_adressen(host, port or TUNNEL_WEB_PORT), threads=WAITRESS_THREADS,
-                         clear_untrusted_proxy_headers=False)
+                         connection_limit=WAITRESS_VERBINDUNGEN, clear_untrusted_proxy_headers=False)
 
 
 def create_app(router, web_user: str = "", web_pass: str = "") -> Flask:
@@ -1048,6 +1052,17 @@ def create_app(router, web_user: str = "", web_pass: str = "") -> Flask:
     media.register(app, router, apply, isinstance(router, DemoRouter))
     translation.register(app, router, apply)
     voicemail.register(app, router, apply, isinstance(router, DemoRouter))
+    # Leitungen vor der CME (Tab Leitungen): Anbieter enden an Kamailio, Trunk zur CME
+    import standort_status
+    import trunk_web
+    if demo:
+        # Konfiguration wie voicemail.register im Demo-Betrieb: Tab Einrichtung sieht die Leitungen
+        trunk_web.register(app, Path(tempfile.gettempdir()) / "cme-web-demo-vm" / "config",
+                           Path(tempfile.gettempdir()) / "cme-web-demo-trunk" / "push", standort_status.rpc_url(),
+                           hintergrund=False)
+    else:
+        trunk_web.register(app, Path(os.environ.get("VM_CONFIG_DIR", "/data/asterisk")),
+                           Path(os.environ.get("PHONEAPP_DATA_DIR", "/data/push")), standort_status.rpc_url())
 
     # Oberflaechen-Module, die in index.html eingehaengt werden
     extra_scripts = ["/static/voicemail.js", "/static/translation.js", "/static/softphone.js"]
@@ -1786,8 +1801,8 @@ def main():
         # eigenem Server: dort bleiben X-Forwarded-* stehen, TunnelWeg prüft sie selbst
         if not args.demo and anlage.betrieb() == "asterisk":
             threading.Thread(target=tunnel_server(app, args.listen).run, name="tunnelport", daemon=True).start()
-        serve(app, listen=listen_adressen(args.listen, args.web_port), threads=WAITRESS_THREADS,   # + Long-Polls der Mac-Apps
-              **waitress_optionen(auth))
+        serve(app, listen=listen_adressen(args.listen, args.web_port), threads=WAITRESS_THREADS,
+              connection_limit=WAITRESS_VERBINDUNGEN, **waitress_optionen(auth))
     except ImportError:
         app.run(host=args.listen, port=args.web_port, threaded=True, debug=False)
 

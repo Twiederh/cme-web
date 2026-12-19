@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -748,6 +749,12 @@ def gesehen() -> list[list[str]]:
     """Anrufe, die beim Amt ankamen: [gerufene Nummer, From, PAI, Konto]"""
     zeilen = [z.partition(": /amt/")[2] or z.partition("/amt/")[2] for z in amt_befehl("database show amt").splitlines()]
     return [w.split("|") for _, w in sorted((int(k), w.strip()) for k, _, w in (z.partition(":") for z in zeilen if z))]
+
+
+def amt_bindung() -> str:
+    """Ablauf der Anmeldung von konto1 beim Amt (Registrar in der AstDB), "" ohne Bindung"""
+    x = re.search(r'contact/konto1;.*"expiration_time":"(\d+)"', amt_befehl("database show registrar/contact"))
+    return x[1] if x else ""
 
 
 def amt_gespraeche() -> int:
@@ -5698,6 +5705,923 @@ def bereit() -> None:
                 time.sleep(1)
     finally:
         lab.close()
+
+
+# ---- Abläufe F: Fax ohne CME (Empfang, Senden über [raus], Grenzen) und J: Jitsi-Räume mit der Jigasi-Attrappe ----
+
+FAX_AMT = "06187995"                      # Faxgerät beim Amt (amt/extensions.conf, ReceiveFAX), E.164 +496187995
+JIGASI = os.environ.get("JIGASI", "")     # Jigasi-Attrappe (jigasi/jigasi.py): SIP 5060, Steuerung HTTP 8099
+JIGASI_TON = 0x5B                         # Ton, den die Attrappe schickt
+RAUM_JID = "testraum@conference.jitsi.test"
+
+
+def faxe_anlegen() -> None:
+    """Faxnummer 8100 mit abgehender Rufnummer NR1, 8101 ohne"""
+    da = {f["nummer"] for f in ruf("GET", "/api/anlage").get("faxe", [])}
+    for nr, abgehend in (("8100", NR1), ("8101", None)):
+        ruf("PUT", f"/api/anlage/fax/{nr}", {"neu": nr not in da, "name": f"Fax {nr}", "mail": "", "abgehend": abgehend})
+
+
+def faxlauf(f):
+    """Abläufe F: Leitungen wie in den Abläufen A, Faxnummern 8100/8101, Aufzeichnung danach aus, NR1 wieder auf 21"""
+    def lauf(lab):
+        leitungen_anlegen()
+        faxe_anlegen()
+        amt_befehl("database deltree fax")
+        try:
+            return f(lab)
+        finally:
+            ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "21"})
+            ruf("DELETE", "/api/recording/notice")
+            aufzeichnung(enabled=False, leitungen=[])
+    lauf.__name__ = f.__name__
+    return scenario(lauf)
+
+
+def faxe() -> dict:
+    return ruf("GET", "/api/fax")
+
+
+def fax_senden(to: str, von: str) -> tuple[int, dict]:
+    """POST /api/vmapps/fax/send mit einer einseitigen Test-PDF (multipart wie der Tab Fax), Ergebnis (Status, Antwort)"""
+    pdf = minimal_pdf()
+    grenze = "----cmetest" + os.urandom(6).hex()
+    teile = [f'--{grenze}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+             for k, v in (("to", to), ("from", von), ("header", "Testanlage"))]
+    teile.append(f'--{grenze}\r\nContent-Disposition: form-data; name="file"; filename="test.pdf"\r\n'
+                 f"Content-Type: application/pdf\r\n\r\n".encode() + pdf + b"\r\n")
+    r = urllib.request.Request(WEB + "/api/vmapps/fax/send", method="POST", data=b"".join(teile) + f"--{grenze}--\r\n".encode(),
+                               headers={"Content-Type": f"multipart/form-data; boundary={grenze}", "X-CME-Request": "1"})
+    try:
+        with urllib.request.urlopen(r, timeout=60) as a:
+            return a.status, json.loads(a.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+
+
+def minimal_pdf() -> bytes:
+    """Eine Seite A4 mit einer Zeile Text"""
+    inhalt = b"BT /F1 24 Tf 72 720 Td (Testfax der Testanlage) Tj ET"
+    objekte = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+               b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R "
+               b"/Resources << /Font << /F1 5 0 R >> >> >>",
+               b"<< /Length %d >>\nstream\n" % len(inhalt) + inhalt + b"\nendstream",
+               b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    out, stellen = b"%PDF-1.4\n", []
+    for i, o in enumerate(objekte, 1):
+        stellen.append(len(out))
+        out += b"%d 0 obj\n" % i + o + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objekte) + 1) + b"".join(b"%010d 00000 n \n" % s for s in stellen)
+    return out + b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objekte) + 1, xref)
+
+
+def auftrag(jid: str) -> dict:
+    return next((j for j in faxe()["sent"] if j["id"] == jid), {})
+
+
+def auftrag_fertig(jid: str, sekunden: float = 120) -> dict:
+    warten(lambda: auftrag(jid).get("status") not in (None, "calling"), f"Fax {jid} bleibt beim Senden", sekunden)
+    return auftrag(jid)
+
+
+def amt_faxe() -> list[list[str]]:
+    """Faxe, die beim Amt ankamen: [Status, Seiten, Kennung]"""
+    zeilen = [z.partition("/fax/")[2] for z in amt_befehl("database show fax").splitlines()]
+    return [w.strip().split("|") for _, _, w in (z.partition(":") for z in zeilen if z)]
+
+
+def ansage_spielt() -> bool:
+    k = menue_kanal()
+    return bool(k) and k[5] == "Playback" and "rec-notice" in k[6]
+
+
+@faxlauf
+def f1_fax_empfang(lab):
+    """Amt faxt an die Rufnummer der Faxnummer 8100 über die aufgezeichnete Leitung (Ansage da): Fax kommt an, ohne
+    Ansage, ohne MixMonitor, ohne Aufnahme"""
+    ruf("POST", "/api/recording/notice/tts", {"text": "Dieses Gespräch wird aufgezeichnet.", "voice": "de_DE-thorsten-medium"})
+    aufzeichnung(notice=True)
+    ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "8100"})
+    vorher, alt = aufnahmen(), {f["id"] for f in faxe()["received"]}
+    amt(f"Action: Originate\r\nChannel: PJSIP/{NR1}@konto1\r\nApplication: SendFAX\r\nData: /tmp/seite.tif\r\n"
+        "Async: true\r\nTimeout: 30000\r\nCallerID: \"Amtsfax\" <+491701234567>")
+    warten(menue_kanal, "der Faxanruf kommt nicht in der Anlage an", 15)
+    ansage = False
+    while menue_kanal():                           # solange der Anruf läuft: nie die Ansage, nie eine Aufnahme
+        ansage |= ansage_spielt()
+        check(laufende() == [], f"Fax wird aufgezeichnet: {laufende()}")
+        time.sleep(0.3)
+    check(not ansage, "die Ansage „wird aufgezeichnet“ lief vor dem Fax")
+    warten(lambda: {f["id"] for f in faxe()["received"]} - alt, "kein Fax in der Ablage", 30)
+    neu = [f for f in faxe()["received"] if f["id"] not in alt]
+    check(len(neu) == 1, f"{len(neu)} Faxe statt einem")
+    fx = neu[0]
+    check(fx["status"] == "SUCCESS" and fx["pages"] >= 1 and fx["number"] == "8100" and fx["pdf"],
+          f"Fax: {fx['status']}, {fx['pages']} Seiten, an {fx['number']}, PDF {fx['pdf']}")
+    keine_aufnahme(vorher)
+    return f"ok, {fx['pages']} Seite(n), Kennung {fx.get('station')!r}"
+
+
+@faxlauf
+def f2_fax_senden(lab):
+    """8100 faxt an das Faxgerät des Amts über [raus] mit NR1: SUCCESS, das Amt hat die Seite, Minuten der Leitung
+    gezählt, keine Aufnahme"""
+    aufzeichnung()
+    vorher, minuten = aufnahmen(), verbraucht(1)
+    status, r = fax_senden(FAX_AMT, "8100")
+    check(status == 200 and r.get("ok"), f"Senden: {status} {r}")
+    job = auftrag_fertig(r["job"]["id"])
+    check(job["status"] == "SUCCESS" and job["sent"] >= 1, f"Auftrag: {job['status']} {job.get('error')}, {job['sent']} Seiten")
+    g = gesehen()
+    check(len(g) == 1 and g[0][0] == "+496187995" and NR1 in g[0][2] and g[0][3] == "konto1", f"beim Amt: {g}")
+    warten(lambda: amt_faxe(), "das Amt meldet kein Fax", 10)
+    st, seiten, _ = amt_faxe()[0]
+    check(st == "SUCCESS" and int(seiten or 0) >= 1, f"Amt: {st}, {seiten} Seiten")
+    warten(lambda: verbraucht(1) > minuten, "Minuten der Leitung nicht gezählt", 10)
+    keine_aufnahme(vorher)
+    return f"ok, {job['sent']} Seite(n), Leitung 1: {verbraucht(1)} s"
+
+
+def verbraucht(lid: int) -> int:
+    return next(x["verbraucht"] for x in ruf("GET", "/api/anlage")["leitungen"] if x["id"] == lid)
+
+
+@faxlauf
+def f3_fax_grenzen(lab):
+    """Ausland ohne Freigabe und 110 scheitern ohne Anruf beim Amt, 8101 ohne abgehende Rufnummer: 400"""
+    for ziel in ("+15551234567", "110"):
+        status, r = fax_senden(ziel, "8100")
+        check(status == 200, f"{ziel}: {status} {r}")
+        job = auftrag_fertig(r["job"]["id"], 30)
+        check(job["status"] == "FAILED", f"{ziel}: {job['status']}")
+    time.sleep(2)
+    check(gesehen() == [] and amt_gespraeche() == 0, f"beim Amt angekommen: {gesehen()}")
+    status, r = fax_senden(FAX_AMT, "8101")
+    check(status == 400 and "keine Rufnummer nach draußen" in r.get("error", ""), f"8101: {status} {r}")
+    check(gesehen() == [], f"beim Amt angekommen: {gesehen()}")
+    return "ok"
+
+
+def jigasi(methode: str, pfad: str):
+    r = urllib.request.Request(f"http://{JIGASI}:8099{pfad}", method=methode, data=b"" if methode == "POST" else None)
+    with urllib.request.urlopen(r, timeout=10) as a:
+        return json.loads(a.read())
+
+
+def jigasi_anrufe() -> list[dict]:
+    return jigasi("GET", "/anrufe")
+
+
+def jitsi_anlegen() -> None:
+    """Jitsi-Server = Attrappe (jigasi_ip aus der IP), Raum 8888; warten, bis Kamailio die Attrappe kennt"""
+    ruf("POST", "/api/jitsi/settings", {"host": JIGASI, "user": "jitsi", "port": 22})
+    ruf("POST", "/api/jitsi/rooms", {"rooms": [{"number": "8888", "room": RAUM_JID}], "moh": ""})
+
+    def bekannt() -> bool:
+        try:
+            ip = (kamailio_rpc("htable.get", "conf", "@ip") or {}).get("item", {}).get("value")
+            raum = (kamailio_rpc("htable.get", "conf", "8888") or {}).get("item", {}).get("value")
+            return ip == JIGASI and raum == RAUM_JID
+        except OSError:
+            return False
+    warten(bekannt, "Kamailio kennt die Attrappe oder den Raum nicht", 45)
+
+
+def jitsilauf(f):
+    """Abläufe J: Leitungen wie in den Abläufen A, Raum 8888 bei der Attrappe, danach NR1 wieder auf 21"""
+    def lauf(lab):
+        leitungen_anlegen()
+        jitsi_anlegen()
+        jigasi("POST", "/auflegen")
+        try:
+            return f(lab)
+        finally:
+            jigasi("POST", "/auflegen")
+            ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "21"})
+    lauf.__name__ = f.__name__
+    return scenario(lauf)
+
+
+def jigasi_angenommen(text: str, sekunden: float = 15) -> dict:
+    warten(lambda: [a for a in jigasi_anrufe() if a["zustand"] == "angenommen"], f"{text}: kein Anruf bei Jigasi", sekunden)
+    return [a for a in jigasi_anrufe() if a["zustand"] == "angenommen"][-1]
+
+
+def jigasi_hoert(cid: str, ton: int, text: str) -> None:
+    got = jigasi("GET", f"/hoeren/{cid}")
+    check(got == [ton], f"{text}: Jigasi hört {got} statt {ton}")
+
+
+@jitsilauf
+def j1_raum_vom_amt(lab):
+    """Amt ruft NR1 → Raum 8888: Jigasi bekommt den Raum in Jitsi-Conference-Room, Ton beidseitig (Echo des Amts)"""
+    ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "8888"})
+    amt_ruft()
+    a = jigasi_angenommen("Anruf vom Amt")
+    check(a["raum"] == RAUM_JID, f"Raum {a['raum']!r} statt {RAUM_JID}")
+    check(not a["kopf"], f"Kopfzeilen der Anlage bei Jigasi: {a['kopf']}")
+    jigasi_hoert(a["cid"], JIGASI_TON, "Echo vom Amt")
+    amt_legt_auf()
+    return f"ok, {a['raum']}"
+
+
+@jitsilauf
+def j2_warteraum(lab):
+    """Jigasi lehnt den ersten Versuch ab (kein Gastgeber): Asterisk nimmt an, meldet den Hook, spielt die Ansage und
+    verbindet beim nächsten Versuch"""
+    jigasi("POST", "/ablehnen/1")
+    ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "8888"})
+    amt_ruft()
+    warten(lambda: [a for a in jigasi_anrufe() if a["zustand"] == "abgelehnt"], "Jigasi bekommt keinen Versuch", 15)
+    warten(lambda: (k := menue_kanal()) and k[5] == "Playback" and "conf-waitforleader" in k[6],
+           "keine Ansage im Warteraum", 15)
+    a = jigasi_angenommen("zweiter Versuch", 30)
+    check(a["raum"] == RAUM_JID, f"Raum {a['raum']!r}")
+    jigasi_hoert(a["cid"], JIGASI_TON, "nach dem Warteraum")
+    amt_legt_auf()
+    datei = STANDORT_WG / "web.log"
+    datei.unlink(missing_ok=True)
+    print("WEBLOG", flush=True)
+    warten(datei.exists, "los.sh beantwortet WEBLOG nicht", 15)
+    zeilen = [z for z in datei.read_text(errors="replace").splitlines() if "wartet am Telefon" in z]
+    check(zeilen and RAUM_JID.split("@")[0] in zeilen[-1], f"Hook nicht im Protokoll: {zeilen[-1:]}")
+    return "ok, zweiter Versuch verbunden"
+
+
+def jigasi_ruft(nummer: str) -> str:
+    return jigasi("POST", f"/ruf/{urllib.parse.quote(nummer, safe='')}")["cid"]
+
+
+def jigasi_ruf(cid: str) -> dict:
+    return jigasi("GET", f"/ruf/{cid}")
+
+
+@jitsilauf
+def j3_jigasi_ruft_anschluss(lab):
+    """Jigasi lädt 21 ein: LABa klingelt mit „Jitsi“, Ton beidseitig"""
+    a = lab.phone("LABa")
+    cid = jigasi_ruft("21")
+    d = a.wait_incoming(10)
+    check(d, "LABa klingelt nicht")
+    name = d.invite.header("from")
+    check(name.startswith('"Jitsi"') or name.startswith("Jitsi"), f"From {name!r} statt Jitsi")
+    d.answer()
+    warten(lambda: jigasi_ruf(cid)["zustand"] == "up", "Jigasi nicht verbunden", 5)
+    got = d.hears()
+    check(got == {JIGASI_TON}, f"LABa hört {sorted(got)} statt Jigasi")
+    jigasi_hoert(cid, a.tone, "von LABa")
+    d.hangup()
+    return f"ok, {name}"
+
+
+@jitsilauf
+def j4_jigasi_nur_intern(lab):
+    """Jigasi wählt 110, *98, 0049…, ein Menü, Raum 300, die Faxnummer: alles abgelehnt, nichts beim Amt, kein Gerät
+    klingelt; REFER im Gespräch mit 21 → 403"""
+    a, b, c = lab.phone("LABa"), lab.phone("LABb"), lab.phone("LABc")
+    menues_weg()
+    raeume_weg()
+    faxe_anlegen()
+    menue = menue_anlegen(number="200")
+    raum_anlegen()
+    try:
+        ergebnisse = {}
+        for nummer in ("110", "112", "*98", "004930123456", "06187999", "200", "300", "8100", "8888"):
+            cid = jigasi_ruft(nummer)
+            warten(lambda: jigasi_ruf(cid)["zustand"] == "ended", f"{nummer}: nicht abgelehnt", 10)
+            r = jigasi_ruf(cid)
+            ergebnisse[nummer] = r["status"]
+            check(r["status"] >= 400, f"{nummer}: Status {r['status']}")
+        niemand_klingelt(a, b, c, sekunden=1)
+        check(gesehen() == [] and amt_gespraeche() == 0, f"beim Amt angekommen: {gesehen()}")
+        cid = jigasi_ruft("21")
+        d = a.wait_incoming(10)
+        check(d, "LABa klingelt nicht")
+        d.answer()
+        warten(lambda: jigasi_ruf(cid)["zustand"] == "up", "Jigasi nicht verbunden", 5)
+        status = jigasi("POST", f"/refer/{cid}/06187999")["status"]
+        check(status == 403, f"REFER: {status} statt 403")
+        check("REFER" not in d.anfragen and d.state == "up", f"LABa: {d.state}, {d.anfragen}")
+        check(gesehen() == [], f"beim Amt angekommen: {gesehen()}")
+        d.hangup()
+        return f"ok, {ergebnisse}"
+    finally:
+        menues_weg()
+        raeume_weg()
+
+
+@jitsilauf
+def j5_gefaelschte_kopfzeilen(lab):
+    """LABa wählt 8888 mit gefälschtem X-CME-Room und X-CME-Ziel: Jigasi bekommt den Raum von 8888; LABa wählt jitsi:
+    kein Anruf bei Jigasi"""
+    a = lab.phone("LABa")
+    d = a.call("8888", extra=("X-CME-Room: anderer@conference.jitsi.test", "X-CME-Ziel: 110"))
+    j = jigasi_angenommen("8888")
+    check(j["raum"] == RAUM_JID, f"Raum {j['raum']!r} statt {RAUM_JID}")
+    check(d.wait_state("up", 10), f"LABa nicht verbunden: {d.state} {d.status}")
+    d.hangup()
+    jigasi("POST", "/auflegen")
+    d = a.call("jitsi")
+    check(d.wait_state("ended", 10), f"jitsi nicht aufgelegt: {d.state}")
+    check(d.status >= 400 or d.status == 0, f"jitsi: Status {d.status}")
+    time.sleep(1)
+    check(jigasi_anrufe() == [], f"Jigasi bekam {jigasi_anrufe()}")
+    check(gesehen() == [], f"beim Amt angekommen: {gesehen()}")
+    return f"ok, jitsi: {d.status}"
+
+
+@jitsilauf
+def j6_raum_ueber_aufgezeichnete_leitung(lab):
+    """Wie R9 für einen Jitsi-Raum: Ansage spielt, die Aufnahme der Leitung endet vor dem Warteraum, keine Aufnahme mit
+    dem Ton der Konferenz"""
+    ruf("POST", "/api/recording/notice/tts", {"text": "Dieses Gespräch wird aufgezeichnet.", "voice": "de_DE-thorsten-medium"})
+    aufzeichnung(notice=True)
+    try:
+        vorher = aufnahmen()
+        ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "8888"})
+        amt_spielt()
+        warten(ansage_spielt, "keine Ansage „wird aufgezeichnet“", 10)
+        a = jigasi_angenommen("nach der Ansage", 30)
+        check(a["raum"] == RAUM_JID, f"Raum {a['raum']!r}")
+        warten(lambda: len(laufende()) == 1, "cme-web kennt das Gespräch der Leitung nicht", 5)
+        check(not laufende()[0]["recording"], f"im Raum läuft die Aufnahme der Leitung: {laufende()}")
+        time.sleep(6)
+        amt_legt_auf()
+        time.sleep(8)                              # der Recorder wartet bis 5 s auf info.json
+        for rid in aufnahmen() - vorher:
+            m = json.loads((AUFNAHMEN / f"{rid}.json").read_text())
+            check(m["duration"] < 3, f"Aufnahme {rid} mit {m['duration']} s: die Konferenz ist drin")
+        eingang_leer()
+        return f"ok, {len(aufnahmen() - vorher)} Aufnahme(n) vor dem Raum"
+    finally:
+        ruf("DELETE", "/api/recording/notice")
+        aufzeichnung(enabled=False, leitungen=[])
+
+
+@jitsilauf
+def j7_adressen(lab):
+    """konferenz@anlage.test zeigt auf 8888: die Gegenstelle landet bei Jigasi im Raum; faxnr@anlage.test auf 8100: kein
+    Fax über Adressen (phoneapp lässt Faxnummern aus der Alias-Tabelle), abgewiesen, nichts beim Amt"""
+    faxe_anlegen()
+    for adresse, nr in (("konferenz@anlage.test", "8888"), ("faxnr@anlage.test", "8100")):
+        ruf("PUT", f"/api/users/{adresse}", {"numbers": [nr]})
+    warten(lambda: "konferenz" in alias_tabelle(), "Kamailio kennt konferenz@anlage.test nicht", 45)
+    check("faxnr" not in alias_tabelle(), "Adresse auf eine Faxnummer steht in der Alias-Tabelle")
+    warten(lambda: gegen_gespraeche() == 0, "bei der Gegenstelle läuft noch ein Gespräch")
+    gegen_befehl("database deltree ruf")
+    try:
+        gegen_ruft("konferenz")
+        j = jigasi_angenommen("Anruf über die Adresse", 20)
+        check(j["raum"] == RAUM_JID, f"Raum {j['raum']!r}")
+        jigasi("POST", "/auflegen")
+        warten(lambda: gegen_gespraeche() == 0, "Gegenstelle legt nicht auf", 10)
+        gegen_befehl("database deltree ruf")
+        gegen_ruft("faxnr")
+        warten(lambda: gegen_wert("ende"), "die Gegenstelle bekommt keine Antwort", 10)
+        check("ANSWER" not in gegen_wert("ende"), f"Gegenstelle: {gegen_wert('ende')!r}")
+        check(gesehen() == [] and amt_gespraeche() == 0, f"beim Amt angekommen: {gesehen()}")
+        return f"ok, faxnr: {gegen_wert('ende')}"
+    finally:
+        for adresse in ("konferenz@anlage.test", "faxnr@anlage.test"):
+            ruf("DELETE", f"/api/users/{adresse}")
+
+
+# ---------- Rufnummer am Anschluss (N) ----------
+NR22 = "+4961871122"
+
+
+@amtslauf
+def n1_rufnummer_am_anschluss(lab):
+    """21 hat NR1 als eigene Rufnummer. 22 bekommt +4961871122 auf Leitung 1: das Amt ruft sie an, nur 22 klingelt;
+    22 ruft hinaus mit ihr als Absender. Die Nummer der Gruppe 30 kann 22 nicht bekommen. Leer nimmt sie wieder weg."""
+    a, c = lab.phone("LABa"), lab.phone("LABc")
+    anschl = lambda nr: next(x for x in ruf("GET", "/api/anlage")["anschluesse"] if x["nummer"] == nr)
+    check(anschl("21")["rufnummer"] == NR1 and anschl("21")["leitung"] == 1, f"21: {anschl('21')}")
+    try:
+        ruf("PUT", "/api/anlage/anschluss/22", {"name": "Küche", "standort": 1, "rufnummer": NR2, "leitung": 2})
+        check(False, "Nummer der Gruppe 30 an 22 angenommen")
+    except RuntimeError as e:
+        check("schon zu 30" in str(e), f"Ablehnung: {e}")
+    try:
+        ruf("PUT", "/api/anlage/anschluss/22", {"name": "Küche", "standort": 1, "rufnummer": NR22, "leitung": 1})
+        check(anschl("22")["rufnummer"] == NR22 and anschl("22")["abgehend"] == NR22, f"22: {anschl('22')}")
+        amt_ruft(NR22)
+        rc = c.wait_incoming()
+        check(rc is not None, "22 klingelt nicht")
+        niemand_klingelt(a, sekunden=1)
+        rc.answer()
+        echo(rc)
+        rc.hangup()
+        warten(lambda: amt_gespraeche() == 0, "das Amt hat das Gespräch noch", 5)
+        d = waehlen(c, ECHO)
+        g = gesehen()[-1]
+        check(f"sip:{NR22}@" in g[2], f"Absender beim Amt: {g}")
+        d.hangup()
+        ruf("PUT", "/api/anlage/anschluss/22", {"name": "Küche", "standort": 1, "rufnummer": "", "leitung": 1})
+        check(anschl("22")["rufnummer"] == "" and anschl("22")["abgehend"] is None, f"22 danach: {anschl('22')}")
+        check(NR22 not in {x["e164"] for x in ruf("GET", "/api/anlage")["rufnummern"]}, "Rufnummer von 22 bleibt stehen")
+        return "ok"
+    finally:
+        ruf("PUT", "/api/anlage/anschluss/22", {"name": "Küche", "standort": 1, "abgehend": "", "rufnummer": "", "leitung": 1})
+
+
+# ---------- SIP-Trace (T) ----------
+def trace_start(art: str, ziel: str, minuten: int = 5) -> str:
+    trace_aus()
+    return ruf("POST", "/api/sip-trace", {"art": art, "id": ziel, "minuten": minuten})["trace"]["id"]
+
+
+def trace_aus() -> None:
+    a = ruf("GET", "/api/sip-trace")["aktiv"]
+    if a:
+        ruf("POST", f"/api/sip-trace/{a['id']}/stopp", {})
+
+
+def trace_meta(tid: str) -> dict:
+    return next(m for m in ruf("GET", "/api/sip-trace")["traces"] if m["id"] == tid)
+
+
+def trace_gespraeche(tid: str, options: int = 0) -> list[dict]:
+    return ruf("GET", f"/api/sip-trace/{tid}/gespraeche?options={options}")["gespraeche"]
+
+
+def trace_nachrichten(tid: str, call_id: str) -> list[dict]:
+    return ruf("GET", f"/api/sip-trace/{tid}/gespraech?callid={urllib.parse.quote(call_id)}")["nachrichten"]
+
+
+def trace_kamailio() -> str:
+    return str(kamailio_rpc("siptrace.status", "check"))
+
+
+def warte_trace(tid: str, f, text: str, sekunden: float = 8) -> list[dict]:
+    """HEP kommt per UDP und wird im Hintergrund gespeichert: bis f(gespraeche) passt"""
+    ende = time.time() + sekunden
+    while True:
+        g = trace_gespraeche(tid)
+        if f(g):
+            return g
+        check(time.time() < ende, f"{text}: {[(x['methode'], x['von'], x['an'], x['status']) for x in g]}")
+        time.sleep(0.5)
+
+
+@amtslauf
+def t1_trace_geraet(lab):
+    """Trace auf LABa, Anruf zum Amt: INVITE mit 200 und der Abschnitt zwischen Asterisk und Amt; OPTIONS ausgeblendet"""
+    a = lab.phone("LABa")
+    tid = trace_start("geraet", "laba")
+    try:
+        check("Enabled" in trace_kamailio(), f"Kamailio spiegelt nicht: {trace_kamailio()}")
+        d = waehlen(a, ECHO)
+        echo(d)
+        d.hangup()
+        g = warte_trace(tid, lambda g: any(x["methode"] == "INVITE" and x["status"] == 200 and not x["bezug"]
+                                           and x["call_id"] == d.call_id for x in g)
+                        and any(x["bezug"] == d.call_id for x in g), "INVITE von LABa samt Abschnitt zum Amt fehlt")
+        abschnitte = [x for x in g if x["bezug"] == d.call_id]
+        texte = [n for x in abschnitte for n in trace_nachrichten(tid, x["call_id"])]
+        check(any(AMT in n["quelle"] or AMT in n["ziel"] for n in texte),
+              f"Abschnitt erreicht das Amt nicht: {[(n['quelle'], n['ziel']) for n in texte][:6]}")
+        eigene = trace_nachrichten(tid, d.call_id)
+        check(any(n["erste"].startswith("BYE ") for n in eigene), "BYE fehlt im Gespräch")
+        check(all(x["methode"] != "OPTIONS" for x in g), "OPTIONS trotz Filter")
+        mit = trace_gespraeche(tid, 1)
+        check(len(mit) >= len(g), f"mit OPTIONS weniger Gespräche: {len(mit)} < {len(g)}")
+        fremd = [x for x in g if x["methode"] == "REGISTER" and x["von"] not in ("21", "")]
+        check(not fremd, f"fremde Anmeldungen im Trace: {fremd}")
+        return f"ok, {len(g)} Gespräche ({len(mit)} mit OPTIONS), {len(abschnitte)} Abschnitt(e) zum Amt"
+    finally:
+        trace_aus()
+
+
+@amtslauf
+def t2_trace_leitung(lab):
+    """Trace auf Leitung 1: ihr REGISTER und ein Anruf vom Amt sind drin, ein gleichzeitiger interner Anruf nicht"""
+    a, c, dd = lab.phone("LABa"), lab.phone("LABc"), lab.phone("LABd")
+    tid = trace_start("leitung", "1")
+    try:
+        alt = amt_bindung()
+        ami("Command", Command="pjsip send register leitung-1")
+        # neu anmelden löscht beim Amt kurz die Bindung, ein Anruf in der Lücke scheitert
+        warten(lambda: amt_bindung() not in ("", alt), "Leitung 1 meldet sich beim Amt nicht neu an", 30)
+        x1, x2 = connect(c, dd)                 # 22 -> 23 intern, gleichzeitig
+        amt_ruft()
+        r = a.wait_incoming()
+        check(r, "LABa klingelt nicht")
+        r.answer()
+        echo(r)
+        r.hangup()
+        x1.hangup()
+        g = warte_trace(tid, lambda g: any(x["methode"] == "REGISTER" for x in g)
+                        and any(x["methode"] == "INVITE" and x["status"] == 200 for x in g),
+                        "REGISTER der Leitung oder Anruf vom Amt fehlt")
+        check(all(x["call_id"] != x1.call_id and x["bezug"] != x1.call_id for x in g), "interner Anruf 22 -> 23 im Trace")
+        mit = trace_gespraeche(tid, 1)
+        return f"ok, {len(g)} Gespräche ({len(mit)} mit OPTIONS)"
+    finally:
+        trace_aus()
+
+
+@scenario
+def t3_trace_aus(lab):
+    """Beenden schaltet Kamailio aus; Neustart von cme-web während eines Trace: Trace unterbrochen, Kamailio aus"""
+    lab.phone("LABa")
+    tid = trace_start("geraet", "laba")
+    check("Enabled" in trace_kamailio(), f"an: {trace_kamailio()}")
+    ruf("POST", f"/api/sip-trace/{tid}/stopp", {})
+    check("Disabled" in trace_kamailio(), f"nach Beenden: {trace_kamailio()}")
+    check(trace_meta(tid)["grund"] == "knopf", f"Grund: {trace_meta(tid)}")
+    tid = trace_start("geraet", "laba")
+    print("WEBAUS", flush=True)
+    time.sleep(3)
+    print("WEBAN", flush=True)
+    for _ in range(60):
+        try:
+            ruf("GET", "/api/sip-trace")
+            break
+        except (OSError, RuntimeError):
+            time.sleep(1)
+    m = trace_meta(tid)
+    check(m["zustand"] != "laeuft" and m["grund"] == "unterbrochen", f"nach dem Neustart: {m}")
+    check(ruf("GET", "/api/sip-trace")["aktiv"] is None, "noch ein Trace aktiv")
+    check("Disabled" in trace_kamailio(), f"Kamailio nach dem Neustart von cme-web: {trace_kamailio()}")
+
+
+@scenario
+def t4_trace_kamailio_neu(lab):
+    """Kamailio startet während eines Trace neu: Lücke vermerkt, Spiegeln wieder an, REGISTER danach im Trace"""
+    a = lab.phone("LABa")
+    tid = trace_start("geraet", "laba")
+    try:
+        vorher = kamailio_rpc("core.uptime")["uptime"]
+        print("KAMAILIONEU", flush=True)
+
+        def neu():
+            try:
+                return kamailio_rpc("core.uptime")["uptime"] < vorher
+            except OSError:
+                return False
+        warten(neu, "Kamailio startet nicht neu", 60)
+        warten(lambda: trace_meta(tid)["luecken"] and "Enabled" in trace_kamailio(),
+               "keine Lücke vermerkt oder Spiegeln nicht wieder an", 30)
+        warten(lambda: a.register() == 200, "LABa meldet sich nach dem Neustart nicht an", 20)
+        g = warte_trace(tid, lambda g: any(x["methode"] == "REGISTER" and x["beginn"] > trace_meta(tid)["luecken"][0][0]
+                                           for x in g), "REGISTER nach dem Neustart fehlt")
+        return f"ok, Lücke {trace_meta(tid)['luecken']}"
+    finally:
+        trace_aus()
+
+
+@scenario
+def t5_trace_gleiche_ip(lab):
+    """LABa und LABb: gleiche IP, andere Ports, gleiche Nummer: Trace auf LABa sieht nur LABa"""
+    a, b = lab.phone("LABa"), lab.phone("LABb")
+    tid = trace_start("geraet", "laba")
+    try:
+        check(a.register() == 200 and b.register() == 200, "Anmeldung")
+        time.sleep(1.5)
+        g = trace_gespraeche(tid)
+        regs = [x for x in g if x["methode"] == "REGISTER"]
+        check(regs, "REGISTER von LABa fehlt")
+        quellen = {n["quelle"] for x in regs for n in trace_nachrichten(tid, x["call_id"]) if n["erste"].startswith("REGISTER")}
+        check(quellen and all(q.endswith(f":{a.port}") for q in quellen), f"Quellen {quellen}, LABa {a.port}, LABb {b.port}")
+        return f"ok, {len(regs)} REGISTER von {sorted(quellen)}"
+    finally:
+        trace_aus()
+
+
+# ---------- KI-Empfang (Abläufe KE): Agent und Home Assistant sind Attrappen (ki/attrappe.py) ----------
+
+KI = os.environ.get("KI", "")             # Attrappe: Agent WS 9092, Home Assistant 8123, Steuerung 8097
+KI_TON = 0x5B                             # μ-law, den die Attrappe als Agent schickt
+FREMDE_NR = "+491709999999"               # Anrufer vom Amt, der nicht in der Liste steht
+APP = ";cme-srtp=1"                       # LABa und LABb melden sich als App (sonst gelten sie als Tischtelefone)
+
+
+def ki(methode: str, pfad: str, daten=None):
+    roh = None if daten is None else json.dumps(daten).encode()
+    if methode == "POST" and roh is None:
+        roh = b""
+    r = urllib.request.Request(f"http://{KI}:8097{pfad}", method=methode, data=roh,
+                               headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(r, timeout=10) as a:
+        return json.loads(a.read())
+
+
+def ulaw_lin(u: int) -> int:
+    u = ~u & 0xFF
+    x = (((u & 0x0F) << 3) + 0x84) << ((u >> 4) & 7)
+    return -(x - 0x84) if u & 0x80 else x - 0x84
+
+
+def alaw_lin(a: int) -> int:
+    a ^= 0x55
+    e, m = (a >> 4) & 7, a & 0x0F
+    x = (m << 4) + 8 if e == 0 else ((m << 4) + 0x108) << (e - 1)
+    return x if a & 0x80 else -x
+
+
+def nahe(x: int, y: int) -> bool:
+    """zwei Pegel nach G.711-Umrechnung (μ-law ↔ A-law, Rundung in Asterisk): höchstens 7 % auseinander"""
+    return (x >= 0) == (y >= 0) and abs(x - y) <= max(abs(x), abs(y)) * 0.07 + 16
+
+
+def hoert_agent(d, text: str = "") -> None:
+    """Das Gerät hört den Ton der Attrappe (μ-law → A-law in Asterisk) und nur den"""
+    got = d.hears()
+    check(len(got) == 1 and nahe(alaw_lin(next(iter(got))), ulaw_lin(KI_TON)),
+          f"{text}{d.phone.device} hört {sorted(got)} statt des Agenten")
+
+
+def agent_hoert(lin: int, text: str = "") -> None:
+    ende, got = time.time() + 3, []
+    while time.time() < ende and not got:
+        time.sleep(0.5)
+        got = ki("GET", "/hoeren")
+    check(len(got) == 1 and nahe(ulaw_lin(got[0]), lin), f"{text}der Agent hört {got}")
+
+
+def ki_stand() -> dict:
+    return ki("GET", "/stand")
+
+
+def ki_sitzung(sekunden: float = 10) -> dict:
+    warten(lambda: ki_stand()["sitzungen"], "keine Sitzung beim Agenten", sekunden)
+    return ki_stand()["sitzungen"][-1]
+
+
+def ki_ergebnis(nr: int, sekunden: float = 30) -> dict:
+    """Ergebnis des nr-ten Werkzeugaufrufs (ab 1) der letzten Sitzung"""
+    def da():
+        s = ki_stand()["sitzungen"]
+        e = s[-1]["ergebnisse"] if s else []
+        return len(e) >= nr and e[nr - 1]["ergebnis"]
+    warten(da, f"kein Ergebnis für Werkzeug {nr}: {ki_stand()['sitzungen'][-1:]}", sekunden)
+    return ki_stand()["sitzungen"][-1]["ergebnisse"][nr - 1]["ergebnis"]
+
+
+def ki_einrichten(**w) -> None:
+    e = {"an": True, "modell": "openai", "schluessel_openai": "sk-test-anlage", "ha_url": f"http://{KI}:8123",
+         "ha_token": "ha-test-token", "rueckfall_person": "Thomas", "gleichzeitig": 2,
+         "personen": [{"name": "Thomas", "anschluss": "21", "entitaet": "person.thomas", "ankuendigen": True},
+                      {"name": "Petra", "anschluss": "22", "entitaet": "person.petra", "ankuendigen": False}],
+         "liste": [{"nummer": "+491701234567", "name": "Mutti", "person": "Thomas", "ziel": "zu_hause", "nachts": False}],
+         "nacht": {"an": False, "werktag": ["22:00", "07:00"], "wochenende": ["23:00", "08:00"]}, **w}
+    r = ruf("PUT", "/api/ki", e)
+    check(r.get("ok"), f"KI-Empfang nicht gespeichert: {r}")
+
+
+def kilauf(f):
+    """Abläufe KE: Leitungen wie in A, NR1 → KI-Empfang, Postfach 21 leer, Attrappe frisch; danach NR1 wieder auf 21"""
+    def lauf(lab):
+        leitungen_anlegen()
+        leeren("21")
+        postfach("21")
+        ki("POST", "/lebt")
+        ki("POST", "/reset")
+        ki("POST", "/ha", {"person.thomas": "home", "person.petra": "home"})
+        ki_einrichten()
+        ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "ki"})
+        try:
+            return f(lab)
+        finally:
+            ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "21"})
+            ki_einrichten(an=False)
+            ki("POST", "/lebt")
+            postfach("21", eingeschaltet=False)
+            leeren("21")
+    lauf.__name__ = f.__name__
+    return scenario(lauf)
+
+
+def ki_anrufen(p: Phone, text: str = ""):
+    """p wählt NR1 (eigene Rufnummer von innen → KI-Empfang): angenommen, sobald der Agent bereit ist"""
+    d = p.call(NR1)
+    check(d.wait_state("up", 10), f"{text}KI-Empfang nimmt nicht an ({d.state}, Status {d.status})")
+    return d
+
+
+def zu_hause_verbinden(lab):
+    """LABc ruft den KI-Empfang, Agent: verfuegbar und zu_hause Thomas → nur das Tischtelefon klingelt, nimmt an"""
+    a, b, c, g = lab.phone("LABa", app=APP), lab.phone("LABb", app=APP), lab.phone("LABc"), lab.phone("LABgig")
+    ki("POST", "/skript", [{"name": "verfuegbar", "args": {"person": "thomas"}, "warten": 3},
+                           {"name": "zu_hause", "args": {"person": "Thomas"}, "warten": 0.5}])
+    dc = ki_anrufen(c)
+    hoert_agent(dc, "vor dem Durchstellen: ")
+    agent_hoert(alaw_lin(c.tone), "vor dem Durchstellen: ")
+    check(ki_ergebnis(1) == {"ok": True, "verfuegbar": True}, f"verfuegbar: {ki_ergebnis(1)}")
+    dg = g.wait_incoming(10)
+    check(dg, "das Tischtelefon klingelt nicht")
+    niemand_klingelt(a, b, sekunden=1)
+    dg.answer()
+    check(ki_ergebnis(2) == {"ok": True, "verbunden": True}, f"zu_hause: {ki_ergebnis(2)}")
+    hoeren_sich(dc, dg, "durchgestellt: ")
+    return dc, dg
+
+
+@kilauf
+def ke1_liste(lab):
+    """Anrufer aus der Liste (Mutti → Thomas zu Hause): nur das Tischtelefon von 21 klingelt, kein Agent"""
+    a, b, g = lab.phone("LABa", app=APP), lab.phone("LABb", app=APP), lab.phone("LABgig")
+    amt_ruft(von="+491701234567")
+    dg = g.wait_incoming(15)
+    check(dg, "das Tischtelefon klingelt nicht")
+    niemand_klingelt(a, b, sekunden=1)
+    dg.answer()
+    echo(dg, "Liste: ")
+    check(ki_stand()["verbindungen"] == 0, f"der Agent wurde gefragt: {ki_stand()}")
+    dg.hangup()
+    warten(lambda: amt_gespraeche() == 0, "das Amt hat das Gespräch noch", 5)
+
+
+@kilauf
+def ke2_nacht(lab):
+    """Nachts (Fenster um jetzt): Sitzung im Modus nacht, Agent nimmt nachricht Thomas → Postfach 21"""
+    import datetime
+    import zoneinfo
+    jetzt = datetime.datetime.now(zoneinfo.ZoneInfo("Europe/Berlin"))
+    fenster = [(jetzt - datetime.timedelta(hours=1)).strftime("%H:%M"), (jetzt + datetime.timedelta(hours=1)).strftime("%H:%M")]
+    ki_einrichten(nacht={"an": True, "werktag": fenster, "wochenende": fenster})
+    ki("POST", "/skript", [{"name": "zu_hause", "args": {"person": "Thomas"}, "warten": 1},
+                           {"name": "nachricht", "args": {"person": "Thomas"}, "warten": 0.5}])
+    c = lab.phone("LABc")
+    dc = ki_anrufen(c)
+    s = ki_sitzung()
+    check(s["parameter"].get("modus") == "nacht", f"Modus {s['parameter']}")
+    check(ki_ergebnis(1) == {"ok": False, "grund": "nacht"}, f"zu_hause nachts: {ki_ergebnis(1)}")
+    check(ki_ergebnis(2) == {"ok": True}, f"nachricht: {ki_ergebnis(2)}")
+    aufsprechen(dc)
+    stand_wird("21", (1, 0))
+
+
+@kilauf
+def ke3_zu_hause(lab):
+    """verfuegbar, zu_hause: nur das Tischtelefon klingelt, Ton beidseitig; ein normaler Anruf an 21 erreicht die App"""
+    a, b, d = lab.phone("LABa", app=APP), lab.phone("LABb", app=APP), lab.phone("LABd")
+    dc, dg = zu_hause_verbinden(lab)
+    dd = d.call("21")
+    da = a.wait_incoming(10)
+    check(da, "ein normaler Anruf an 21 erreicht die App nicht")
+    dd.hangup()
+    check(da.wait_state("ended"), "LABa klingelt weiter")
+    db = b.wait_incoming(1)
+    if db:
+        db.wait_state("ended")
+    dc.hangup()
+    check(dg.wait_state("ended"), "das Tischtelefon spricht weiter")
+    s = ki_stand()["sitzungen"][-1]
+    check(s["konfig"].get("schluessel") is True and s["parameter"].get("modus") == "normal", f"Sitzung {s}")
+
+
+def handy_rufen(lab, taste: bool):
+    """Thomas nicht zu Hause: verfuegbar (nein), handy mit Ankündigung → nur die Apps klingeln"""
+    a, b, c, g = lab.phone("LABa", app=APP), lab.phone("LABb", app=APP), lab.phone("LABc"), lab.phone("LABgig")
+    ki("POST", "/ha", {"person.thomas": "not_home"})
+    schritte = [{"name": "verfuegbar", "args": {"person": "Thomas"}, "warten": 1},
+                {"name": "handy", "args": {"person": "Thomas", "ansage": "Frau Test wegen der Rechnung"}, "warten": 0.5}]
+    if not taste:
+        schritte.append({"name": "nachricht", "args": {"person": "Thomas"}, "warten": 0.5})
+    ki("POST", "/skript", schritte)
+    dc = ki_anrufen(c)
+    check(ki_ergebnis(1) == {"ok": True, "verfuegbar": False}, f"verfuegbar: {ki_ergebnis(1)}")
+    da = a.wait_incoming(15)
+    check(da, "die App klingelt nicht")
+    da.answer()
+    db = b.wait_incoming(2)
+    if db:
+        check(db.wait_state("ended"), "LABb klingelt weiter")
+    niemand_klingelt(g)
+    return dc, da
+
+
+@kilauf
+def ke4_handy_taste(lab):
+    """Handy mit Ankündigung, Taste 1: verbunden, Ton beidseitig, Tischtelefon klingelte nie"""
+    dc, da = handy_rufen(lab, taste=True)
+    time.sleep(1)
+    da.dtmf("1")
+    check(ki_ergebnis(2, 20) == {"ok": True, "verbunden": True}, f"handy: {ki_ergebnis(2)}")
+    hoeren_sich(dc, da, "angekündigt verbunden: ")
+    niemand_klingelt(lab.phone("LABgig"))
+    dc.hangup()
+    check(da.wait_state("ended"), "die App spricht weiter")
+
+
+@kilauf
+def ke5_handy_ohne_taste(lab):
+    """Handy, keine Taste: nach 10 s abgelehnt (App legt auf), Agent nimmt nachricht → Postfach 21"""
+    dc, da = handy_rufen(lab, taste=False)
+    check(da.wait_state("ended", 30), f"die App spricht nach der Ankündigung weiter ({da.state})")
+    check(ki_ergebnis(2, 10) == {"ok": False, "grund": "abgelehnt"}, f"handy: {ki_ergebnis(2)}")
+    hoert_agent(dc, "zurück beim Agenten: ")
+    check(ki_ergebnis(3) == {"ok": True}, f"nachricht: {ki_ergebnis(3)}")
+    aufsprechen(dc)
+    stand_wird("21", (1, 0))
+
+
+@kilauf
+def ke6_agent_tot(lab):
+    """Agent nimmt keine Verbindung an: Rückfall-Ansage und Postfach der Rückfall-Person (21), binnen 5 s"""
+    ki("POST", "/tot")
+    c = lab.phone("LABc")
+    t = time.time()
+    dc = c.call(NR1)
+    check(dc.wait_state("up", 5), f"Rückfall nicht binnen 5 s ({dc.state}, Status {dc.status})")
+    warten(dc.packets_recent, "keine Ansage zu hören", 5 - (time.time() - t) + 1)
+    aufsprechen(dc)
+    stand_wird("21", (1, 0))
+    check(ki_stand()["verbindungen"] == 0, f"Verbindung zum toten Agenten: {ki_stand()}")
+
+
+@kilauf
+def ke7_keine_aufnahme(lab):
+    """Aufgezeichnete Leitung mit Ansage: zum KI-Empfang und durchgestellt weder Ansage noch Aufnahme"""
+    g = lab.phone("LABgig")
+    ruf("POST", "/api/recording/notice/tts", {"text": "Dieses Gespräch wird aufgezeichnet.", "voice": "de_DE-thorsten-medium"})
+    aufzeichnung(notice=True)
+    try:
+        ki("POST", "/skript", [{"name": "zu_hause", "args": {"person": "Thomas"}, "warten": 3}])
+        vorher = aufnahmen()
+        amt_ruft(von=FREMDE_NR)
+        warten(menue_kanal, "der Anruf kommt nicht in der Anlage an", 15)
+        ansage, dg = False, None
+        ende = time.time() + 20
+        while time.time() < ende and dg is None:
+            ansage |= ansage_spielt()
+            check(laufende() == [], f"wird aufgezeichnet: {laufende()}")
+            dg = g.wait_incoming(0.3)
+        check(dg, "das Tischtelefon klingelt nicht")
+        dg.answer()
+        for _ in range(10):
+            ansage |= ansage_spielt()
+            check(laufende() == [], f"durchgestellt wird aufgezeichnet: {laufende()}")
+            time.sleep(0.3)
+        check(not ansage, "die Ansage „wird aufgezeichnet“ lief")
+        echo(dg, "durchgestellt: ")
+        dg.hangup()
+        warten(lambda: amt_gespraeche() == 0, "das Amt hat das Gespräch noch", 5)
+        keine_aufnahme(vorher)
+    finally:
+        ruf("DELETE", "/api/recording/notice")
+        aufzeichnung(enabled=False, leitungen=[])
+
+
+@kilauf
+def ke8_regeln(lab):
+    """Thomas im Termin: zu_hause ohne verfuegbar → nicht_verfuegbar, handy für Klaus → unbekannte_person; nichts
+    klingelt, nichts geht zum Amt"""
+    a, b, g = lab.phone("LABa", app=APP), lab.phone("LABb", app=APP), lab.phone("LABgig")
+    jetzt = time.time()
+
+    def f(t):
+        return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(t))
+    ics = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//\r\nBEGIN:VEVENT\r\nUID:ke8@test\r\n"
+           f"DTSTAMP:{f(jetzt)}\r\nDTSTART:{f(jetzt - 60)}\r\nDTEND:{f(jetzt + 1800)}\r\nSUMMARY:Termin\r\n"
+           "END:VEVENT\r\nEND:VCALENDAR\r\n")
+    server, url = kalender_server(ics)
+    q = None
+    try:
+        q = ruf("POST", "/api/praesenz/mein/21/quellen", {"art": "ics", "url": url})["quelle"]
+        check(q["status"] == "ok", f"Kalender nicht abgerufen: {q}")
+        pz_ist("21", "termin", ext="22")
+        ki("POST", "/skript", [{"name": "zu_hause", "args": {"person": "Thomas"}, "warten": 1},
+                               {"name": "handy", "args": {"person": "Klaus"}, "warten": 0.5}])
+        vorher = len(gesehen())
+        amt_ruft(von=FREMDE_NR)
+        check(ki_ergebnis(1, 20) == {"ok": False, "grund": "nicht_verfuegbar"}, f"zu_hause: {ki_ergebnis(1)}")
+        check(ki_ergebnis(2) == {"ok": False, "grund": "unbekannte_person"}, f"handy: {ki_ergebnis(2)}")
+        niemand_klingelt(a, b, g, sekunden=2)
+        check(len(gesehen()) == vorher, f"beim Amt angekommen: {gesehen()}")
+        amt_legt_auf()
+    finally:
+        try:
+            if q:
+                ruf("DELETE", f"/api/praesenz/mein/21/quellen/{q['id']}")
+        finally:
+            server.shutdown()
+    pz_ist("21", "frei", ext="22")
+
+
+@kilauf
+def ke9_nur_gefaelscht(lab):
+    """Gerät schickt X-CME-Nur: telefone selbst mit: Kamailio entfernt es, die App von 21 klingelt trotzdem"""
+    a, c = lab.phone("LABa", app=APP), lab.phone("LABc")
+    dc = c.call("21", extra=("X-CME-Nur: telefone",))
+    da = a.wait_incoming(10)
+    check(da, "die App klingelt nicht")
+    check(not da.invite.header("x-cme-nur"), f"X-CME-Nur kam am Gerät an: {da.invite.header('x-cme-nur')}")
+    dc.hangup()
+    check(da.wait_state("ended"), "LABa klingelt weiter")
+
+
+@kilauf
+def ke10_halten_holen(lab):
+    """Durchgestelltes Gespräch am Tischtelefon halten, die App holt es mit *8"""
+    a = lab.phone("LABa", app=APP)
+    dc, dg = zu_hause_verbinden(lab)
+    halten(dg)
+    uebernommen(a.call("*8"), dg, dc)
+    dc.hangup()
 
 
 def main(args: list[str]) -> int:

@@ -53,14 +53,19 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 			ShellExecuteW(nullptr, L"open", g_app.dataDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 			return 0;
 		}
-		if (LOWORD(wp) == IDCANCEL) { ShowWindow(h, SW_HIDE); return 0; }
+		if (LOWORD(wp) == IDCANCEL) { ReiterZurueck(); return 0; }
 		break;
 	case WM_SHOWWINDOW:
-		if (wp) { g_shown = (unsigned long)-1; Refresh(); SetTimer(h, 1, 1000, nullptr); }
+		if (wp) {
+			g_shown = (unsigned long)-1;
+			Refresh();
+			SetTimer(h, 1, 1000, nullptr);
+			PostMessageW(g_edit, EM_SCROLLCARET, 0, 0);   // erst sichtbar und in voller Größe scrollt das Feld ans Ende
+		}
 		else KillTimer(h, 1);
 		break;
-	case WM_CLOSE:
-		ShowWindow(h, SW_HIDE);
+	case WM_CLOSE:   // Esc im mehrzeiligen Feld schickt WM_CLOSE ans Elternfenster; nie zerstören
+		ReiterZurueck();
 		return 0;
 	}
 	return DefWindowProcW(h, msg, wp, lp);
@@ -71,18 +76,8 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 void ShowLog()
 {
 	if (!g_win) {
-		WNDCLASSEXW wc{ sizeof(wc) };
-		wc.lpfnWndProc = Proc;
-		wc.hInstance = g_app.inst;
-		wc.lpszClassName = L"CMEPhoneLog";
-		wc.hIcon = g_app.icon;
-		wc.hIconSm = g_app.iconSmall;
-		wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-		wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-		RegisterClassExW(&wc);
-		g_win = CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, L"CME Phone – Protokoll", WS_OVERLAPPEDWINDOW,
-		                        CW_USEDEFAULT, CW_USEDEFAULT, S(900), S(600), nullptr, nullptr, g_app.inst, nullptr);
-		g_edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE |
+		g_win = ReiterBereichErzeugen(L"CMEPhoneLog", Proc);   // Reiter „Protokoll“ im Hauptfenster
+		g_edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE |
 		                         ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL, 0, 0, 10, 10, g_win, nullptr, g_app.inst, nullptr);
 		SendMessageW(g_edit, EM_SETLIMITTEXT, 0, 0);
 		CreateWindowExW(0, L"BUTTON", L"Ordner öffnen", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 10, 10, g_win,
@@ -93,6 +88,5 @@ void ShowLog()
 		SendMessageW(g_edit, WM_SETFONT, (WPARAM)mono, TRUE);
 		LayoutWin();
 	}
-	ShowWindow(g_win, SW_SHOWNORMAL);
-	SetForegroundWindow(g_win);
+	ReiterZeigen(Reiter::Protokoll, g_win);
 }

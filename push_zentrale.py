@@ -218,7 +218,7 @@ class Wache:
         if fehler == SCHLUESSEL_UNGUELTIG:
             betreff = BETREFF_SCHLUESSEL
             text = (f"Der zentrale Push-Dienst ({self.url}) lehnt seit {zeit} den Schlüssel dieser Anlage ab "
-                    "(ungültig oder gesperrt). Bitte im Tab Softphone einen neuen Schlüssel eintragen.\n\n")
+                    "(ungültig oder gesperrt). Bitte im Tab Einstellungen einen neuen Schlüssel eintragen.\n\n")
         else:
             betreff = BETREFF
             text = f"Der zentrale Push-Dienst ({self.url}) ist seit {zeit} nicht erreichbar.\nFehler: {fehler}\n\n"

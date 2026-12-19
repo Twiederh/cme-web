@@ -88,6 +88,12 @@ tab = (d / "db" / "conf_room").read_text()
 check(out.returncode == 0 and out.stdout.strip() == "changed", "passwd2htable --conf")
 check("8888:0:0:siptest@conference.jitsi.example.de:0" in tab and "=team:0:0:team@" in tab and "@port:0:0:5060:0" in tab
       and "kaputt" not in tab, "Tabelle conf_room")
+check("~" not in conf, "mit CME keine Rückwärtseinträge (Datei unverändert)")
+conf_a = J.conf_file("192.168.2.111", 5060, rooms, "conference.jitsi.example.de", rueck=True)
+check("~team@conference.jitsi.example.de 1" in conf_a and conf_a.count("~siptest@conference.jitsi.example.de 1") == 1, "Anlage: Raum -> 1")
+(d / "conferences").write_text(conf_a)
+subprocess.run([sys.executable, f"{ROOT}/kamailio/passwd2htable.py", "--conf", str(d / "conferences"), str(d / "db")], check=True)
+check("~team@conference.jitsi.example.de:0:0:1:0" in (d / "db" / "conf_room").read_text(), "Tabelle conf_room mit Rückwärtseintrag")
 
 CFG = """dial-peer voice 1 voip
  description sipgate
@@ -232,4 +238,66 @@ for bad in (("1.2.3.4; rm", "m"), ("192.168.1.110", "a;b")):
         check(True, f"Warteraum abgelehnt {bad}")
 check(J.moh_classes("; Telefonmann\n[cme-5c4f37]\nmode=files\n[cme-x]\n") == [{"id": "cme-5c4f37", "name": "Telefonmann"},
       {"id": "cme-x", "name": "cme-x"}], "Wartemusik-Klassen")
+
+# --- Warteraum: mit CME unverändert, in der Anlage Raum aus der Variablen ---
+vorher = Path(ROOT, "tests/daten/confwait-cme-vorher.conf").read_text()
+check(J.confwait_dialplan("192.168.1.110", 5068, "cme-abc", "/etc/asterisk/cme/confwait.hdr",
+                          "http://cme-web:8080/hooks/jitsi/confwait") == vorher, "Warteraum mit CME Zeichen für Zeichen gleich")
+da = J.confwait_dialplan("192.168.1.110", 5068, "default", "/etc/asterisk/cme/confwait.hdr", "http://cme-web:8080/hooks/jitsi/confwait", anlage=True)
+check("${JITSI_RAUM}" in da.splitlines()[3] and "PJSIP_HEADER(read,X-CME-Room)" not in da, "Anlage: Raum aus JITSI_RAUM, nie aus der Kopfzeile")
+check("FILTER(-a-z0-9._@," in da.splitlines()[3], "Anlage: Bindestrich im Raumnamen bleibt")
+check(da.splitlines()[4:] == vorher.replace("cme-abc", "default").splitlines()[4:], "Anlage: Rest wie mit CME")
+
+# --- Räume in der Anlage: Nummernraum, keine Dial-Peers ---
+from flask import Flask
+os.environ["VM_HOST_IP"] = "192.168.1.110"
+os.environ["PHONEAPP_DATA_DIR"] = tempfile.mkdtemp()
+
+
+class Fehler(Exception):
+    pass
+
+
+class AnlageAttrappe:
+    import threading
+    lock = threading.RLock()
+
+    def __init__(self):
+        self.geprueft, self.neu, self.weg = [], 0, []
+
+    def nummer_frei(self, nummer):
+        self.geprueft.append(nummer)
+        if nummer == "21":
+            raise J.JitsiError("Die Nummer 21 gibt es schon (Anschluss).")
+
+    def noch_benutzt(self, weg):
+        self.weg.append(set(weg))
+        if "8800" in weg:
+            raise J.JitsiError("Wird noch benutzt: Rufnummer +4961874191299.")
+
+    def wahlplan_neu(self):
+        self.neu += 1
+
+
+def nie(*a, **k):
+    raise AssertionError("mit Anlage keine Dial-Peers")
+
+
+J.cme_lines = nie
+ja = Flask("t")
+att = AnlageAttrappe()
+J.register(ja, None, nie, True, Path(tempfile.mkdtemp()), anlage=att)
+jc = ja.test_client()
+r = jc.post("/api/jitsi/rooms", json={"rooms": [{"number": "21", "room": "team"}]})
+check(r.status_code == 400 and r.get_json()["error"] == "Die Nummer 21 gibt es schon (Anschluss).", f"belegte Nummer: {r.get_json()}")
+check(att.neu == 0, "abgelehnt: Wählplan nicht neu")
+r = jc.post("/api/jitsi/rooms", json={"rooms": [{"number": "8800", "room": "team-a"}]})
+check(r.status_code == 200 and r.get_json()["ok"] and att.neu == 1, f"Raum gespeichert {r.get_json()}")
+check(r.get_json()["config"] == [], "keine Zeilen für die CME")
+r = jc.post("/api/jitsi/rooms", json={"rooms": [{"number": "", "name": "nurname", "room": "x"}]})
+check(r.status_code == 400 and "Nummer" in r.get_json()["error"], f"Anlage: Nummer Pflicht {r.get_json()}")
+r = jc.post("/api/jitsi/rooms", json={"rooms": [{"number": "8801", "room": "team-a"}]})
+check(r.status_code == 400 and "Wird noch benutzt" in r.get_json()["error"] and att.weg[-1] == {"8800"}, "umnummerieren mit Rufnummer darauf")
+check(jc.get("/api/jitsi").get_json()["anlage"] is True, "GET /api/jitsi meldet anlage")
+check(jc.get("/api/jitsi").get_json()["cme_peers"] == [], "keine Dial-Peers in der Anlage")
 print("alles ok")

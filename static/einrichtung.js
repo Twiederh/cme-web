@@ -31,9 +31,9 @@ async function api(path, opts = {}) {
   const auswahl = (name, titel, werte, gewaehlt) =>
     `<div><label>${esc(titel)}</label><select name="${esc(name)}">${werte.map(([w, t]) =>
       `<option value="${esc(w)}" ${String(w) === String(gewaehlt) ? "selected" : ""}>${esc(t)}</option>`).join("")}</select></div>`;
-  const WO = { name: ["softphone", "Tab Softphone, Karte „Zertifikat“"], anbindung: ["anlage", "Tab Anlage, Karte „Leitungen“"],
-    nummern: ["anlage", "Tab Anlage"], module: ["module", "Tab Module"], push: ["softphone", "Tab Softphone"],
-    testanruf: ["softphone", "Tab Softphone"] };
+  const WO = { name: ["einstellungen", "Tab Einstellungen, Karte „Zertifikat“"], anbindung: ["anlage", "Tab Anlage, Karte „Leitungen“"],
+    nummern: ["anlage", "Tab Anlage"], module: ["module", "Tab Module"], push: ["einstellungen", "Tab Einstellungen"],
+    testanruf: ["einstellungen", "Tab Einstellungen"] };
   const ANLAGE = "/?anlage=1";      // Oberfläche der Anlage ohne Umleitung in den Assistenten (anlage_asterisk.index)
 
   let S = null;            // Antwort von GET /api/einrichtung
@@ -469,8 +469,8 @@ async function api(path, opts = {}) {
             placeholder="${Z.gesetzt ? "eingetragen – zum Ändern neu eingeben" : "cpz1.…"}"></div></div>
         <div class="actions"><button type="submit" class="primary">Speichern</button></div>
         <div class="msg" id="zentrale-msg"></div></form>
-      <div class="hint">Einen eigenen APNs-Schlüssel laden Sie im Tab Softphone hoch.</div>
-      <div class="actions"><a href="${ANLAGE}#softphone" target="_blank" rel="noopener">Tab Softphone öffnen</a></div>`;
+      <div class="hint">Einen eigenen APNs-Schlüssel laden Sie im Tab Einstellungen hoch.</div>
+      <div class="actions"><a href="${ANLAGE}#einstellungen" target="_blank" rel="noopener">Tab Einstellungen öffnen</a></div>`;
     const f = $("#f-zentrale", el);
     f.addEventListener("submit", async (e) => {
       e.preventDefault();

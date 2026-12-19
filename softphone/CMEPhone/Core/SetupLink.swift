@@ -34,6 +34,8 @@ struct SetupLink {
         s.extensionNumber = ext
         s.deviceLabel = device
         s.useGateway = true
+        s.gatewayHost = ""              // kommt mit dem Abruf vom neuen Server; der alte darf nicht zuerst gefragt werden
+        ClientAPI.wegVergessen()
         #if os(macOS)
         s.ciscoLineMode = false
         #endif

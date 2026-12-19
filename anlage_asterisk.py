@@ -24,6 +24,8 @@ from flask import abort, jsonify, redirect, request, send_file
 import cisco_dialog
 import db
 import konferenz
+import kurznummer
+import kurznummer_web
 import menue
 import modul
 import praesenz_ami
@@ -37,7 +39,7 @@ from nachrichten import list_messages
 from phoneapp import AppError
 
 BASE = Path(__file__).resolve().parent
-TABS = ("anlage", "softphone", "users", "phonebook", "recording")
+TABS = ("anlage", "softphone", "users", "phonebook", "recording", "fax", "jitsi")
 NACHHOLEN = 10          # s, so oft wird ein gescheitertes Neuladen wiederholt
 AUFLOESEN = 600         # s, so oft werden die Adressen der Leitungen ohne Anmeldung neu aufgelöst (Datei leitungen)
 TLS_OHNE_ANMELDUNG = "Leitung über TLS nur mit Anmeldung: ohne Anmeldung erreicht der Anbieter die Anlage nicht."
@@ -72,7 +74,8 @@ RE_MINUTEN = re.compile(r"/minuten/(\d+)/(\d{8})\s*:\s*(\d+)")
 NEULADEN = {"mailboxes.conf": "module reload app_voicemail.so", "confbridge_anlage.conf": "module reload app_confbridge.so", "extensions_anlage.conf": "dialplan reload", "pjsip_anlage.conf": "module reload res_pjsip.so"}
 
 _PROVIDER = {"port": 5060, "transport": "udp", "anmelden": 1, "format": "e164", "gerufen": "to", "absender": "pai",
-             "ausland": 0, "minuten": 120, "gleichzeitig": 2, "benutzer": "", "mehrfach": 0, "ersatz": 0, "reserve": 0}
+             "ausland": 0, "minuten": 120, "gleichzeitig": 2, "benutzer": "", "mehrfach": 0, "ersatz": 0, "reserve": 0,
+             "t38": 0}
 LEITUNG_ARTEN = {      # Vorgaben je Art, alles änderbar
     "provider": _PROVIDER,
     "sip": _PROVIDER,
@@ -390,12 +393,27 @@ class AsteriskAnlage:
             gruppen=[{**g, "mitglieder": json.loads(g["mitglieder"])} for g in alle("SELECT * FROM gruppe ORDER BY nummer")],
             rufnummern=alle("SELECT * FROM rufnummer ORDER BY e164"),
             leitungen=leitungen,
-            postfaecher=alle("SELECT * FROM postfach ORDER BY nummer"))
+            postfaecher=alle("SELECT * FROM postfach ORDER BY nummer"),
+            faxe=alle("SELECT * FROM fax ORDER BY nummer"),
+            ki=(ki := self.db.get("ki-empfang", {})).get("an") is True,
+            ki_rueckfall=next((str(p.get("anschluss")) for p in ki.get("personen") or []
+                               if isinstance(p, dict) and p.get("name") == ki.get("rueckfall_person")), ""))
         namen = waehlplan.namen(d)
         raeume = [{**json.loads(z["inhalt"]), "id": z["id"], "name": z["name"], "number": z["nummer"]}
                   for z in alle("SELECT * FROM konferenz ORDER BY id")]
         return dataclasses.replace(d, konferenzen=raeume, aufnahme=self.aufnahme_daten(), ersatz=self.ersatz.angemeldet() | self._direkt,
+                                   jitsi=self.jitsi_raeume(),
                                    menues=[self._menue_zeile(m, namen) for m in alle("SELECT * FROM menue ORDER BY id")])
+
+    def jitsi_raeume(self) -> list[dict]:
+        """Jitsi-Räume mit Nummer aus dem Dokument cme-jitsi (Tab Jitsi), jid = Raum@MUC"""
+        import jitsi
+        s = self.db.get("cme-jitsi", {})
+        s = s if isinstance(s, dict) else {}
+        muc = str(s.get("muc") or "")
+        return [{"number": str(x["number"]), "jid": jitsi.room_jid(str(x.get("room") or ""), muc), "name": str(x.get("name") or ""),
+                 "room": str(x.get("room") or "")}
+                for x in s.get("rooms") or [] if isinstance(x, dict) and x.get("number") and x.get("room")]
 
     def aufnahme_daten(self) -> dict:
         """Einstellungen der Aufzeichnung für den Wählplan (Dokument cme-recording, ohne CME standardmäßig aus)"""
@@ -784,7 +802,8 @@ class AsteriskAnlage:
             raise AnlageError("Nummer: 2 bis 5 Ziffern, nicht mit 0 am Anfang und keine Notrufnummer (11x).")
         for art, liste in (("Anschluss", d.anschluesse), ("Gruppe", d.gruppen),
                            ("Menü", [{"nummer": m["number"]} for m in d.menues]),
-                           ("Konferenzraum", [{"nummer": r["number"]} for r in d.konferenzen])):
+                           ("Konferenzraum", [{"nummer": r["number"]} for r in d.konferenzen]), ("Fax", d.faxe),
+                           ("Jitsi-Raum", [{"nummer": j["number"]} for j in d.jitsi])):
             if any(x["nummer"] == nummer for x in liste):
                 raise AnlageError(f"Die Nummer {nummer} gibt es schon ({art}).")
 
@@ -819,7 +838,7 @@ class AsteriskAnlage:
                 raise AnlageError(f"{was}: {von} bis {bis}.")
             w[feld] = int(roh[feld])
         for feld, was in (("anmelden", "Anmelden"), ("ausland", "Ausland"), ("mehrfach", "Mehrfachanmeldung erlaubt"),
-                          ("ersatz", "Ersatz Zentrale"), ("reserve", "Reserve")):
+                          ("ersatz", "Ersatz Zentrale"), ("reserve", "Reserve"), ("t38", "Fax mit T.38")):
             if roh.get(feld, 0) not in (0, 1):          # auch True und False
                 raise AnlageError(f"{was}: ja oder nein.")
             w[feld] = int(roh.get(feld, 0))
@@ -857,6 +876,48 @@ class AsteriskAnlage:
             return {"zugang": pw != "" or any(w[k] != alt[k] for k in ("host", "port", "transport", "benutzer", "anmelden"))}
         return {"id": c.execute(f"INSERT INTO leitung ({', '.join(w)}) VALUES ({', '.join(':' + k for k in w)})", w).lastrowid}
 
+    def _leitung_fuer(self, d: waehlplan.Daten, e164: str, b: dict, ausser: str | None = None) -> dict:
+        """Leitung einer Rufnummer (Rufnummer- und Anschluss-Formular); ausser: Rufnummer, die dabei wegfällt"""
+        l = self._vorhanden(d.leitungen, "id", self._id(b.get("leitung")), "Die Leitung")
+        if l["gerufen"] == "fest" and any(r["leitung"] == l["id"] and r["e164"] not in (e164, ausser) for r in d.rufnummern):
+            raise AnlageError(f"Die Leitung {l['name']} meldet die gerufene Nummer nicht, sie kann nur eine Rufnummer haben.")
+        return l
+
+    @staticmethod
+    def eigene_rufnummer(d: waehlplan.Daten, a: dict) -> dict | None:
+        """Rufnummer des Anschlusses: abgehend, wenn diese Rufnummer auf ihn zeigt (sonst ist abgehend nur die Nummer nach draußen)"""
+        return next((r for r in d.rufnummern if a["abgehend"] and r["e164"] == a["abgehend"] and r["ziel"] == a["nummer"]), None)
+
+    @staticmethod
+    def _abgehend_nutzer(d: waehlplan.Daten, e164: str, ohne: str) -> list[str]:
+        """Wer e164 als Nummer nach draußen hat, außer dem Anschluss ohne (die Zeile darf dann nicht wegfallen)"""
+        return ([f"Anschluss {a['nummer']}" for a in d.anschluesse if a["abgehend"] == e164 and a["nummer"] != ohne]
+                + [f"Fax {f['nummer']}" for f in d.faxe if f["abgehend"] == e164])
+
+    def _anschluss_rufnummer(self, c, d: waehlplan.Daten, key: str, b: dict, abgehend: str | None) -> str | None:
+        """Feld rufnummer des Anschluss-Formulars: Zeile in rufnummer mit Ziel = Anschluss, abgehend = diese Rufnummer.
+        Fehlt das Feld, bleibt alles; leer nimmt die eigene Rufnummer weg. Rückgabe: abgehend"""
+        alt = next((self.eigene_rufnummer(d, a) for a in d.anschluesse if a["nummer"] == key), None)
+        if "rufnummer" not in b:
+            return alt["e164"] if alt else abgehend
+        e164 = str(b.get("rufnummer") or "").strip()
+        if e164:
+            if not RE_E164.fullmatch(e164):
+                raise AnlageError("Rufnummer: mit Landesvorwahl, zum Beispiel +4961871111.")
+            r = next((r for r in d.rufnummern if r["e164"] == e164), None)
+            if r and r["ziel"] != key:
+                raise AnlageError(f"Die Rufnummer {e164} gehört schon zu {r['ziel']}.")
+            l = self._leitung_fuer(d, e164, b, alt and alt["e164"])
+        if alt and alt["e164"] != e164:
+            if stoert := self._abgehend_nutzer(d, alt["e164"], key):
+                raise AnlageError("Wird noch benutzt: " + ", ".join(stoert) + f" (Nummer nach draußen {alt['e164']}).")
+            c.execute("DELETE FROM rufnummer WHERE e164 = ? AND ziel = ?", (alt["e164"], key))
+        if not e164:
+            return None if alt and abgehend == alt["e164"] else abgehend
+        c.execute("INSERT INTO rufnummer (e164, leitung, ziel) VALUES (?, ?, ?) ON CONFLICT (e164) DO UPDATE "
+                  "SET leitung = excluded.leitung, ziel = excluded.ziel", (e164, l["id"], key))
+        return e164
+
     def _rufnummer(self, c, d: waehlplan.Daten, key: str, b: dict, neu: bool) -> None:
         if not RE_E164.fullmatch(key):
             raise AnlageError("Rufnummer: mit Landesvorwahl, zum Beispiel +4961871111.")
@@ -864,17 +925,21 @@ class AsteriskAnlage:
             self._vorhanden(d.rufnummern, "e164", key, "Die Rufnummer")
         elif any(r["e164"] == key for r in d.rufnummern):
             raise AnlageError(f"Die Rufnummer {key} gibt es schon.")
-        l = self._vorhanden(d.leitungen, "id", self._id(b.get("leitung")), "Die Leitung")
+        l = self._leitung_fuer(d, key, b)
         alt = next((r for r in d.rufnummern if r["e164"] == key), {})
         # Ersatzziel im Notbetrieb des Rands: nur ein Anschluss (der Rand kennt nur dessen Apps); fehlt das Feld, bleibt es
         nb = str(b.get("notbetrieb_an", alt.get("notbetrieb_an")) or "").strip() or None
         if nb is not None and not any(a["nummer"] == nb for a in d.anschluesse):
             raise AnlageError(f"Im Notbetrieb an: nur ein Anschluss, {nb} ist keiner.")
         ziel = str(b.get("ziel") or "")
-        self._vorhanden(d.anschluesse + d.gruppen + [{"nummer": m["number"]} for m in d.menues + list(d.konferenzen)],
-                        "nummer", ziel, "Das Ziel")
-        if l["gerufen"] == "fest" and any(r["leitung"] == l["id"] and r["e164"] != key for r in d.rufnummern):
-            raise AnlageError(f"Die Leitung {l['name']} meldet die gerufene Nummer nicht, sie kann nur eine Rufnummer haben.")
+        ki, person = waehlplan.ki_ziel(ziel)
+        if ki:                      # KI-Empfang, ki:<anschluss> mit Vorauswahl der Person (kein Platz im Nummernraum)
+            if person or ziel != "ki":
+                self._vorhanden(d.anschluesse, "nummer", person, "Das Ziel")
+        else:
+            self._vorhanden(d.anschluesse + d.gruppen + list(d.faxe)
+                            + [{"nummer": m["number"]} for m in d.menues + list(d.konferenzen) + list(d.jitsi)],
+                            "nummer", ziel, "Das Ziel")
         c.execute("INSERT INTO rufnummer (e164, leitung, ziel, notbetrieb_an) VALUES (?, ?, ?, ?) ON CONFLICT (e164) DO UPDATE "
                   "SET leitung = excluded.leitung, ziel = excluded.ziel, notbetrieb_an = excluded.notbetrieb_an",
                   (key, l["id"], ziel, nb))
@@ -931,7 +996,8 @@ class AsteriskAnlage:
         ziele = {"dial": (lambda t: t in {x["nummer"] for x in [*d.anschluesse, *d.gruppen]},
                           "Durchstellen: Anschluss oder Gruppe auswählen."),
                  "voicemail": (lambda t: t in {p["nummer"] for p in d.postfaecher if p["eingeschaltet"]}, "Postfach auswählen."),
-                 "conf": (lambda t: t in {str(r["id"]) for r in d.konferenzen}, "Konferenzraum auswählen.")}
+                 "conf": (lambda t: t in {str(r["id"]) for r in d.konferenzen}, "Konferenzraum auswählen."),
+                 "jitsi": (lambda t: t in {j["number"] for j in d.jitsi}, "Jitsi-Raum auswählen.")}
 
         def frei(nummer: str) -> None:
             if not alt or nummer != alt["number"]:
@@ -1117,22 +1183,44 @@ class AsteriskAnlage:
                                             {**werte, "notruf": notruf, "art": st_art}).lastrowid}
                 c.execute("UPDATE standort SET name = :name, vorwahl = :vorwahl, notruf_leitung = :notruf, proxy_adresse = :adresse "
                           "WHERE id = :id", {**werte, "notruf": notruf, "id": alt["id"]})
+            elif art == "fax":
+                if neu:
+                    self._frei(d, key)
+                else:
+                    self._vorhanden(d.faxe, "nummer", key, "Die Faxnummer")
+                abgehend = str(b.get("abgehend") or "").strip() or None
+                if abgehend and not any(r["e164"] == abgehend for r in d.rufnummern):
+                    raise AnlageError(f"Die Rufnummer {abgehend} gibt es nicht.")
+                mail = str(b.get("mail") or "").strip()
+                if mail and not RE_EMAIL.fullmatch(mail):
+                    raise AnlageError("E-Mail-Adresse ungültig.")
+                c.execute("INSERT INTO fax (nummer, name, mail, abgehend) VALUES (?, ?, ?, ?) "
+                          "ON CONFLICT (nummer) DO UPDATE SET name = excluded.name, mail = excluded.mail, "
+                          "abgehend = excluded.abgehend", (key, _name(b), mail, abgehend))
             elif art == "anschluss":
                 if neu:
                     self._frei(d, key)
                 else:
                     self._vorhanden(d.anschluesse, "nummer", key, "Den Anschluss")
                 abgehend = str(b.get("abgehend") or "").strip() or None
-                if abgehend and not any(r["e164"] == abgehend for r in d.rufnummern):
+                if abgehend and not str(b.get("rufnummer") or "").strip() and not any(r["e164"] == abgehend for r in d.rufnummern):
                     raise AnlageError(f"Die Rufnummer {abgehend} gibt es nicht.")
                 name = _name(b)
                 ort = self._vorhanden(d.standorte, "id", self._id(b.get("standort")), "Den Standort")
                 if ort["art"] == "rand":
                     raise AnlageError("Am Rand-Proxy gibt es keine Anschlüsse, nur Leitungen.")
                 standort = ort["id"]
-                c.execute("INSERT INTO anschluss (nummer, name, standort, abgehend) VALUES (?, ?, ?, ?) "
-                          "ON CONFLICT (nummer) DO UPDATE SET name = excluded.name, standort = excluded.standort, "
-                          "abgehend = excluded.abgehend", (key, name, standort, abgehend))
+                c.execute("BEGIN IMMEDIATE")              # Rufnummer und Anschluss zusammen, sonst zeigt abgehend ins Leere
+                try:
+                    abgehend = self._anschluss_rufnummer(c, d, key, b, abgehend)
+                    c.execute("INSERT INTO anschluss (nummer, name, standort, abgehend) VALUES (?, ?, ?, ?) "
+                              "ON CONFLICT (nummer) DO UPDATE SET name = excluded.name, standort = excluded.standort, "
+                              "abgehend = excluded.abgehend", (key, name, standort, abgehend))
+                    c.execute("COMMIT")
+                except BaseException:
+                    if c.in_transaction:
+                        c.execute("ROLLBACK")
+                    raise
             else:
                 if neu:
                     self._frei(d, key)
@@ -1182,17 +1270,28 @@ class AsteriskAnlage:
                 sql, wert = "DELETE FROM konferenz WHERE id = ?", r["id"]
             elif art == "rufnummer":
                 self._vorhanden(d.rufnummern, "e164", key, "Die Rufnummer")
-                stoert = [f"Anschluss {a['nummer']}" for a in d.anschluesse if a["abgehend"] == key]
+                stoert = ([f"Anschluss {a['nummer']}" for a in d.anschluesse if a["abgehend"] == key]
+                          + [f"Fax {f['nummer']}" for f in d.faxe if f["abgehend"] == key])
                 sql, wert = "DELETE FROM rufnummer WHERE e164 = ?", key
+            elif art == "fax":
+                self._vorhanden(d.faxe, "nummer", key, "Die Faxnummer")
+                stoert = [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == key]
+                sql, wert = "DELETE FROM fax WHERE nummer = ?", key
             else:
                 liste, was = (d.anschluesse, "Den Anschluss") if art == "anschluss" else (d.gruppen, "Die Gruppe")
                 self._vorhanden(liste, "nummer", key, was)
-                stoert = [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == key] + self.menue_nutzer(d, key)
+                eigene = next((self.eigene_rufnummer(d, a) for a in d.anschluesse if a["nummer"] == key), None) if art == "anschluss" else None
+                stoert = ([f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == key and r is not eigene] + self.menue_nutzer(d, key)
+                          + (self._abgehend_nutzer(d, eigene["e164"], key) if eigene else []))
                 if art == "anschluss":       # auch als Ersatzziel im Notbetrieb des Rands
                     stoert += [f"Rufnummer {r['e164']} (im Notbetrieb)" for r in d.rufnummern
                                if r.get("notbetrieb_an") == key and r["ziel"] != key]
+                    ki = self.db.get("ki-empfang", {})
                     stoert = ([f"Gerät {g['name']}" for g in self.geraete(key)]
-                              + [f"Gruppe {g['nummer']}" for g in d.gruppen if key in g["mitglieder"]] + stoert)
+                              + [f"Gruppe {g['nummer']}" for g in d.gruppen if key in g["mitglieder"]] + stoert
+                              + [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == f"ki:{key}"]
+                              + [f"KI-Empfang ({p.get('name')})" for p in ki.get("personen") or []
+                                 if isinstance(p, dict) and p.get("anschluss") == key])
                 sql, wert = f"DELETE FROM {art} WHERE nummer = ?", key
             if stoert:
                 raise AnlageError("Wird noch benutzt: " + ", ".join(stoert) + ".")
@@ -1211,6 +1310,8 @@ class AsteriskAnlage:
             c.execute("BEGIN IMMEDIATE")
             try:
                 c.execute(sql, (wert,))
+                if eigene:
+                    c.execute("DELETE FROM rufnummer WHERE e164 = ? AND ziel = ?", (eigene["e164"], key))
                 c.execute("DELETE FROM postfach WHERE nummer = ?", (key,))
                 c.execute("COMMIT")
             except BaseException:
@@ -1332,6 +1433,40 @@ def acme_haken_setzen(cfgdir: Path) -> None:
                                 lambda domains: gateway_namen_setzen(cfgdir, domains)]
 
 
+class JitsiAnlage:
+    """Was jitsi.register im Betrieb ohne CME von der Anlage braucht. Räume stehen im Dokument cme-jitsi, ihre Nummern im
+    gemeinsamen Nummernraum. Fehler als JitsiError (Fehlerbehandlung des Tabs Jitsi)."""
+
+    def __init__(self, an: "AsteriskAnlage"):
+        self.an, self.lock = an, an.lock
+
+    def _ohne_jitsi(self) -> waehlplan.Daten:
+        return dataclasses.replace(self.an.daten(), jitsi=())
+
+    def nummer_frei(self, nummer: str) -> None:
+        """Gegen alle anderen Nummern der Anlage; die Räume selbst ersetzt das Speichern als Ganzes"""
+        import jitsi
+        if "jitsi" in modul.aus(self.an.db):
+            raise jitsi.JitsiError(str(modul._ausgeschaltet("jitsi")))
+        try:
+            self.an._frei(self._ohne_jitsi(), nummer)
+        except AnlageError as e:
+            raise jitsi.JitsiError(str(e)) from None
+
+    def noch_benutzt(self, weg: set) -> None:
+        """Weggefallene Nummern (gelöscht oder umnummeriert), auf die eine Rufnummer oder ein Menü zeigt"""
+        import jitsi
+        d = self.an.daten()
+        stoert = [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] in weg]
+        for nr in sorted(weg):
+            stoert += [x for x in self.an.menue_nutzer(d, nr, ("jitsi",)) if x not in stoert]
+        if stoert:
+            raise jitsi.JitsiError("Wird noch benutzt: " + ", ".join(stoert) + ".")
+
+    def wahlplan_neu(self) -> None:
+        self.an.schreiben()
+
+
 def register(app, router, demo: bool, cfgdir: Path) -> None:
     """Ersetzt im Betrieb ohne CME den größten Teil von cme_web.create_app"""
     import acme
@@ -1373,6 +1508,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                          name="ersatz-zentrale", daemon=True).start()
     import cisco_web                     # Cisco-Telefone: Gerätedaten, Telefondateien, Neustart
     cisco_web.register(app, an)["starten"]()
+    import sip_trace_web                 # SIP-Trace je Gerät oder Leitung (Kamailio spiegelt per HEP, nur während eines Traces)
+    sip_trace_web.register(app, an, cfgdir, demo)
 
     @app.errorhandler(404)
     def nicht_da(_e):
@@ -1388,9 +1525,19 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     def anlage_js():
         return send_file(BASE / "static" / "anlage.js", mimetype="text/javascript", max_age=0)
 
+    @app.get("/static/cisco_dateien.js")
+    def cisco_dateien_js():
+        return send_file(BASE / "static" / "cisco_dateien.js", mimetype="text/javascript", max_age=0)
+
     import dienste
     agent_url = os.environ.get("AGENT_URL", "").strip()
     abgleichen = modul.register(app, an, dienste.Client(agent_url, os.environ.get("AGENT_TOKEN", "")) if agent_url else None)
+    import fax_anlage                    # Faxnummern: Ablage und Versand (Benutzerseite wie mit CME)
+    fax_anlage.register(app, an, demo)
+    import ki_einstellung                # KI-Empfang: Einstellung, Home Assistant, /api/ki
+    ki_einstellung.register(app, an)
+    import jitsi                         # Jitsi-Räume: Nummern im Nummernraum, Warteraum liest JITSI_RAUM, keine Dial-Peers
+    jitsi.register(app, router, nicht, demo, cfgdir, ami=an.ami, anlage=JitsiAnlage(an))
     import setupstatus
     setupstatus.register_anlage(app, an, cfgdir)    # Tab „Einrichtung“
     import einrichtung
@@ -1453,7 +1600,15 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                        einstellungen=an.einstellungen(), module={k: k not in weg for k in modul.MODULE}, aufzeichnung={"immer": waehlplan.aufnahme_modus(d) == "always"}, meldung=" ".join([an.meldung, *db.problems()]).strip(),
                        postfaecher=an.postfaecher(d), konferenzen=an.konferenzen_aussen(d), menues=[menue_aussen(m, unbekannt.get(m["id"], [])) for m in d.menues],
                        sprache={**an.sprache.info(), "erkennung": erkennung}, mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),
-                       anschluesse=[{**a, "geraete": an.geraete(a["nummer"])} for a in d.anschluesse])
+                       anschluesse=[{**a, "geraete": an.geraete(a["nummer"]), **eigene(d, a)} for a in d.anschluesse], faxe=d.faxe,
+                       jitsi=[{k: j[k] for k in ("number", "room", "name")} for j in d.jitsi],
+                       ki_personen=[{"name": p.get("name"), "anschluss": p.get("anschluss")}       # Zielauswahl „KI-Empfang (<Person>)“
+                                    for p in an.db.get("ki-empfang", {}).get("personen") or [] if isinstance(p, dict)],
+                       kurz_muster=kurznummer.standard(an.db))
+
+    def eigene(d: waehlplan.Daten, a: dict) -> dict:
+        r = an.eigene_rufnummer(d, a)
+        return {"rufnummer": r["e164"] if r else "", "leitung": r["leitung"] if r else None}
 
     def menue_aussen(m: dict, unbekannt: list[str]) -> dict:
         """Menü für die Oberfläche: ohne die internen Felder, mit den Wörtern, die die Erkennung nicht kennt"""
@@ -1470,7 +1625,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         schreiben()
         return jsonify(ok=True, warnung=an.meldung, **mehr)
 
-    ARTEN = ("standort", "anschluss", "gruppe", "leitung", "rufnummer", "menue", "konferenz")
+    ARTEN = ("standort", "anschluss", "gruppe", "leitung", "rufnummer", "menue", "konferenz", "fax")
+
+    kurznummer_web.register(app, an.db)
 
     @app.put("/api/anlage/einstellungen")
     def anlage_einstellungen():
@@ -1578,5 +1735,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                                           praesenz_ami.PraesenzAmi(app.config["PRAESENZ"], verbindung) if app.config.get("PRAESENZ") else None,
                                           leitungsanzeige(verbindung)))
         an.halten.start()
+        import ki_empfang                # KI-Empfang: ARI-App ki-empfang (nur mit ARI_URL und ARI_PASS)
+        if not demo:
+            ki_empfang.register(app, an)
     if not demo:
         threading.Thread(target=an.nachholen, daemon=True, name="anlage").start()

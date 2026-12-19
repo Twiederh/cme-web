@@ -103,6 +103,9 @@ void Settings::load()
 	codecPCMU = RegNum(k, "codecPCMU", 1) != 0;
 	codecOpus = RegNum(k, "codecOpus", 1) != 0;
 	autostart = RegNum(k, "autostart", 1) != 0;
+	videoEnabled = RegNum(k, "videoEnabled", 1) != 0;
+	videoIdleOffer = RegNum(k, "videoIdleOffer", 1) != 0;
+	videoDeviceId = RegStr(k, "videoDeviceId");
 	cmeHost = RegStr(k, "cmeHost");
 	cmeIP = RegStr(k, "cmeIP");
 	gatewayHost = RegStr(k, "gatewayHost");
@@ -114,6 +117,18 @@ void Settings::load()
 	publicDomain = RegStr(k, "publicDomain");
 	sipInstance = RegStr(k, "sipInstance");
 	eventsSince = RegNum(k, "eventsSince", 0);
+	localRecording = RegNum(k, "localRecording", 1) != 0;
+	contactsFile = RegStr(k, "contactsFile");
+	deskMode = RegNum(k, "deskMode", 0) != 0;
+	deskPhoneHost = RegStr(k, "deskPhoneHost");
+	deskPhoneExtension = RegStr(k, "deskPhoneExtension");
+	deskPhoneUser = RegStr(k, "deskPhoneUser", "cmephone");
+	deskPhonePassword = RegSecret(k, "deskPhonePassword");
+	deskPhoneLine = (int)RegNum(k, "deskPhoneLine", 1);
+	keyAnswer = RegStr(k, "keyAnswer", "Key:Speaker");
+	keyHangup = RegStr(k, "keyHangup", "Key:Speaker");
+	keyHold = RegStr(k, "keyHold", "Key:Hold");
+	keyDecline = RegStr(k, "keyDecline", "Key:Soft3");
 	RegCloseKey(k);
 	if (sipInstance.empty()) {
 		sipInstance = NewUuid();
@@ -138,6 +153,9 @@ void Settings::save() const
 	RegSet(k, "codecPCMU", codecPCMU ? "1" : "0");
 	RegSet(k, "codecOpus", codecOpus ? "1" : "0");
 	RegSet(k, "autostart", autostart ? "1" : "0");
+	RegSet(k, "videoEnabled", videoEnabled ? "1" : "0");
+	RegSet(k, "videoIdleOffer", videoIdleOffer ? "1" : "0");
+	RegSet(k, "videoDeviceId", videoDeviceId);
 	RegSet(k, "cmeHost", cmeHost);
 	RegSet(k, "cmeIP", cmeIP);
 	RegSet(k, "gatewayHost", gatewayHost);
@@ -149,6 +167,18 @@ void Settings::save() const
 	RegSet(k, "publicDomain", publicDomain);
 	RegSet(k, "sipInstance", sipInstance);
 	RegSet(k, "eventsSince", std::to_string(eventsSince));
+	RegSet(k, "localRecording", localRecording ? "1" : "0");
+	RegSet(k, "contactsFile", contactsFile);
+	RegSet(k, "deskMode", deskMode ? "1" : "0");
+	RegSet(k, "deskPhoneHost", deskPhoneHost);
+	RegSet(k, "deskPhoneExtension", deskPhoneExtension);
+	RegSet(k, "deskPhoneUser", deskPhoneUser);
+	RegSetSecret(k, "deskPhonePassword", deskPhonePassword);
+	RegSet(k, "deskPhoneLine", std::to_string(deskPhoneLine));
+	RegSet(k, "keyAnswer", keyAnswer);
+	RegSet(k, "keyHangup", keyHangup);
+	RegSet(k, "keyHold", keyHold);
+	RegSet(k, "keyDecline", keyDecline);
 	RegCloseKey(k);
 }
 
@@ -202,6 +232,12 @@ bool Settings::apply(const Json &info)
 	if (!a["password"].s().empty()) {
 		password = a["password"].s();
 		authUser = a["username"].s();
+	}
+	// Zugang für die Tischtelefon-Steuerung (cme-web beantwortet die Authentication URL der Telefone)
+	const Json &desk = info["deskphone"];
+	if (!desk["password"].s().empty()) {
+		deskPhoneUser = desk["user"].s("cmephone");
+		deskPhonePassword = desk["password"].s();
 	}
 	save();
 	return before != accountFingerprint();

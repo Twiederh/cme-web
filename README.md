@@ -206,6 +206,19 @@ Oben im Tab stehen Hinweise, solange etwas fehlt, zum Beispiel eine Notrufleitun
   (ICS-Link oder CalDAV) je eigener Nummer ein; der Administrator verbirgt Anschlüsse oder macht sie fest unsichtbar im Tab
   Benutzer. Mit CME zeigt sie nur frei und spricht. Heranholen (`**<Nummer>`) gibt es nur ohne CME. Einzelheiten und Grenzen:
   `docs/superpowers/specs/2026-12-17-besetztanzeige-bericht.md`.
+- **KI-Empfang** (18.12., noch nicht ausgerollt): Ein Assistent nimmt Anrufe an, fragt, wen der Anrufer sprechen will,
+  und stellt an die Tischtelefone, mit Ankündigung an die App der Person (annehmen mit Taste 1) oder ins Postfach.
+  Einrichten:
+  1. Im Stack muss `ARI_PASS` gesetzt sein (beliebiges langes Kennwort; die Installation erzeugt es mit `install.sh`,
+     nach einem Update ohne den Wert einmal `install.sh` erneut laufen lassen). Ohne `ARI_PASS` sagt die Anlage nur
+     „nicht erreichbar“ an und nimmt eine Nachricht auf.
+  2. Tab **KI-Empfang**: Modell (OpenAI Realtime oder Google Gemini Live) und dessen API-Schlüssel, Personen mit
+     Anschluss und Home-Assistant-Entität (`person.…`), Home-Assistant-Adresse und ein langlebiges Zugriffstoken
+     (Profil in Home Assistant → Sicherheit), Liste der Nummern, die direkt durchgestellt werden, Nachtzeiten.
+     „Prüfen“ zeigt, ob Agent und Home Assistant erreichbar sind.
+  3. Tab **Anlage**, Rufnummern: Ziel „KI-Empfang“ für die gewünschte Nummer.
+  Es wird nichts aufgezeichnet. Ton und Inhalt des Gesprächs gehen an OpenAI bzw. Google. Einzelheiten und Grenzen:
+  `docs/superpowers/specs/2026-12-18-ki-empfang-bericht.md`.
 
 ## Installation auf einem eigenen Server
 
@@ -596,6 +609,60 @@ Internet: <name>@SIP_PUBLIC_DOMAIN --> Kamailio --> Jigasi (wenn der Raum einen 
 - Prosody braucht ein Zertifikat, dem Jigasi traut. Der Knopf „Let's-Encrypt-Zertifikat für Prosody verwenden“ legt
   `/etc/letsencrypt/renewal-hooks/deploy/prosody-cme-web.sh` an und führt es aus (kopiert das Zertifikat für `<domain>` und
   `auth.<domain>`, startet Prosody, Jicofo, Videobridge und Jigasi neu).
+
+### Leitungen vor der CME (Tab Leitungen)
+
+Statt direkt an der CME können SIP-Anbieter an Kamailio von cme-web enden. Kamailio meldet sich beim Anbieter an,
+nimmt dessen Anrufe an und gibt sie als E.164-Nummer (`+49…`) über einen SIP-Trunk an die CME. Abgehend schickt die
+CME alles über denselben Trunk, und Kamailio wählt die Leitung nach der Absendernummer. Die Codecs gehen unverändert
+durch (keine Umrechnung), die Medien laufen über rtpengine.
+
+```
+Anbieter  <-- UDP/TCP 5080 (Router) -->  Kamailio  <-- UDP 5065 (LAN) -->  CME
+```
+
+Voraussetzungen:
+- Am Router UDP und TCP 5080 auf den Docker-Host weiterleiten (`LEITUNG_PORT`), dazu wie für die Apps die
+  RTP-Ports von rtpengine (40000–40199).
+- Eine öffentliche Adresse: `SIP_PUBLIC_IP`, sonst der A-Eintrag von `SIP_GW_NAME`. Ohne sie lehnt cme-web das
+  Speichern einer aktiven Leitung ab („Öffentliche IP fehlt“).
+- `TRUNK_PORT` (Standard 5065) ist nur für die CME; Anfragen von anderen Adressen verwirft Kamailio stumm.
+
+Einrichtung:
+1. Tab **Leitungen**: je Anbieter Server, Port, Transport (UDP/TCP), Anmeldung (Benutzer, Kennwort, optional
+   Anmeldename und Realm), Ortsvorwahl, Rufnummern (einzeln oder Blöcke wie `+4961879990X`), Nummernformat zum
+   Anbieter (`+49…`, `49…`, `0049…`, national), woher die gerufene Nummer eingehend kommt (R-URI, To oder „nur
+   Kontoname“, dann gilt die erste Rufnummer) und welche Kopfzeilen den Absender tragen (From, PAI, PPI).
+   Ohne „From“ steht im From die Kennung des Kontos (Feld Benutzer, auch ohne Anmeldung) und die Nummer nur in
+   PAI/PPI, so erwarten es sipgate (PPI) und Deutsche Giganetz.
+   „Weitere Adressen“: IPv4-Adressen, von denen der Anbieter außer seinem Server anruft (sonst 403).
+   Zwei aktive Leitungen mit demselben Server gehen nur, wenn sich beide anmelden.
+   Global: Standardleitung und „Ohne passende Absendernummer ablehnen“ (gilt nie für 110/112). 110/112 gehen
+   über die Standardleitung hinaus, ohne aktive Standardleitung über die erste aktive Leitung.
+2. Die erste aktive Leitung startet Kamailio nach bis zu 20 s neu (ebenso das Abschalten der letzten und ein Wechsel
+   der öffentlichen Adresse); laufende Gespräche über Kamailio brechen dabei ab. Weitere Änderungen wirken ohne
+   Neustart.
+3. Tab **Einrichtung**, Zeile „Trunk zu cme-web“: zeigt die Befehle für die CME (URI-Klasse, eingehender Dial-Peer,
+   abgehender Dial-Peer zu Kamailio) und führt sie erst auf Knopfdruck aus. Vorlage sind die Dial-Peers des
+   Anbieters, dessen Server eine aktive Leitung im Tab Leitungen hat (sonst der erste Anbieter-Dial-Peer):
+   abgehend Ziel (`destination-pattern` oder `destination e164-pattern-map`), corlist, Codec-Klasse,
+   DTMF, media-class und dessen preference + 1 (kein `max-conn`: über den Trunk laufen am Ende alle Anrufe
+   nach draußen); eingehend Codec-Klasse, DTMF, `voice-class sip profiles`
+   (Namen der Anrufer) und media-class. Nicht übernommen werden Tenant, sip-profiles und bind des abgehenden
+   Dial-Peers und die Übersetzung des Absenders (Kennung und Format setzt Kamailio), nur die der gerufenen Nummer
+   (Amtsholung). Beide bekommen `asserted-id ppi` (abgehend) bzw. keine Übersetzung (eingehend, Kamailio liefert
+   E.164) und `no supplementary-service sip refer`/`moved-temporarily`. Umschalten auf den neuen Weg =
+   preferences tauschen; der alte Dial-Peer bleibt als Rückweg.
+4. Die Leitung beim Anbieter an genau einer Stelle anmelden: Ist dasselbe Konto noch an der CME (oder an einer
+   anderen Anlage) angemeldet, landen Anrufe dort.
+
+Der Tab zeigt je Leitung „angemeldet“, „ohne Anmeldung“, „aus“ oder „Fehler: nicht angemeldet“. Kennwörter stehen
+verschlüsselt in der Datenbank und im Klartext nur in `trunk-uacreg` im Volume `softphone-data` (0600), nie im
+Protokoll.
+
+Unterdrückt die CME die Rufnummer (From `anonymous` oder `Privacy: id`), geht der Anruf mit anonymem From hinaus,
+die Nummer steht dann nur in PAI/PPI. Fordert der Anbieter auch für BYE oder re-INVITE eine Anmeldung (Digest),
+beantwortet Kamailio das nicht: vor dem Umstieg an der echten Leitung prüfen.
 
 ### Einrichtung (Tab Einrichtung)
 

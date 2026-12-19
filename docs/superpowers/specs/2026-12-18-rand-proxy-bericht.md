@@ -12,7 +12,7 @@ weiter: abgehend über die Leitung am Rand, Notruf, von draußen angerufen. Nur 
 
 **Zentrale (cme-web)**
 
-- DB-Version 10 (nur hinzufügend): `standort.art` (`standort`|`rand`), `leitung.mehrfach`, `leitung.ersatz`,
+- DB-Version 13 (vor dem Merge mit main 10; nur hinzufügend): `standort.art` (`standort`|`rand`), `leitung.mehrfach`, `leitung.ersatz`,
   `leitung.reserve`, `rufnummer.notbetrieb_an`. Höchstens ein Rand (400 „Es gibt schon einen Rand-Proxy.“), Adresse des
   Proxys Pflicht, Kopplung nur über „Zentrale verbindet“ (Befehl `install.sh --rand <Code> --zentrale-verbindet
   <Schlüssel>@<Tunneladresse>`). `STANDORTE` aus → Rückfrage 409 `bestaetigen` wie bei Standorten.
@@ -78,7 +78,7 @@ weiter: abgehend über die Leitung am Rand, Notruf, von draußen angerufen. Nur 
 | R1 | Asterisk-Endpunkte der Leitungen am Rand ohne `registration`, Erkennung über `X-CME-Amt-Leitung`, `outbound_proxy …;cme-st;cme-ln` | Der Rand meldet sich selbst an (Entwurf 4.2), sonst doppelte Anmeldung |
 | R2 | Rand liest `ersatz_aktiv` mit Standard false | Reihenfolge der Aufgaben |
 | R3 | `RAND_ERSATZ_NACH` als Umgebung (Standard 300) | Testanlage braucht 20 s |
-| R4 | DB-Version 10; kollidiert mit `fax-jitsi-ohne-cme` beim Merge → umnummerieren | main hatte 9 |
+| R4 | DB-Version 10 auf dem Zweig; beim Merge mit main (Stand 12) auf 13 umnummeriert | main hatte 9 |
 | R5 | Leitungen am Rand nur UDP/TCP mit Anmeldung | `uac_reg`/`uac_auth` brauchen Zugang, TLS am Rand nicht im Umfang |
 | R6 | `POST …/standort/<id>/proxy` bleibt für den Rand offen | Testanlage ohne Agent koppelt so |
 | R7 | Ausland im Notbetrieb aus der Leitung abgeleitet | Es gibt keine Freigabe je Anschluss |

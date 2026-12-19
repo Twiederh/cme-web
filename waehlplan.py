@@ -43,6 +43,19 @@ class Daten:
     voicemail: bool = True          # Modul Voicemail (modul.py); aus: keine Abfrage *98
     ersatz: frozenset = frozenset() # Leitungen am Rand, die die Zentrale gerade selbst anmeldet (Ersatz Zentrale,
                                     # anlage_asterisk.ErsatzZentrale): Weg wie ueber_kamailio, mit Anmeldung
+    faxe: list | tuple = ()         # Faxnummern (Tabelle fax): nummer, name, mail, abgehend
+    jitsi: list | tuple = ()        # Jitsi-Räume (Dokument cme-jitsi): number, jid (Raum@MUC), name, room
+    ki: bool = False                # KI-Empfang an (Dokument ki-empfang „an“ und Modul ki); aus: Ziel ki → Rückfall
+    ki_rueckfall: str = ""          # Anschluss der Rückfall-Person (Postfach, auch wenn cme-web nicht antwortet)
+
+
+def ki_ziel(ziel: str) -> tuple[bool, str]:
+    """Rufnummer-Ziel „ki“ (Person wird gefragt) oder „ki:<anschluss>“ (Vorauswahl) -> (ist KI, Anschluss oder '')"""
+    if ziel == "ki":
+        return True, ""
+    if ziel.startswith("ki:"):
+        return True, ziel[3:]
+    return False, ""
 
 
 def namen(d: Daten) -> dict[str, str]:
@@ -56,6 +69,11 @@ AUFNAHME_DATEI = "/var/spool/asterisk/aufnahme"    # Eingang des Recorders, so s
 FERTIG = "/usr/local/bin/aufnahme-fertig"          # asterisk/aufnahme-fertig
 ECHOTEST = "*43"    # Testanruf: eigener Ton kommt zurück (fester Kontext echotest, Assistent und Statusseite hören mit)
 RAUM_EVENT = "UserEvent(AufnahmeRaum,Kanal: ${CHANNEL(name)})"     # aufnahme.py schließt die Datei der Leitung ab
+
+
+def _mail(mail: str) -> str:
+    """E-Mail-Adresse für den Wählplan: nur Zeichen, die in einer Adresse vorkommen und dort nichts bedeuten"""
+    return re.sub(r"[^A-Za-z0-9._%+@-]", "", str(mail or ""))[:254]
 
 
 def text(name: str) -> str:
@@ -119,6 +137,8 @@ def aktion_anlage(a: dict, d: Daten) -> list[str]:
         return [f"Goto(ivr-{ziel},s,1)"]
     if kind == "conf" and ziel in {str(r["id"]) for r in d.konferenzen}:
         return [f"Goto(conf-{ziel},s,1)"]
+    if kind == "jitsi" and ziel in {j["number"] for j in d.jitsi}:
+        return [f"Goto(von-geraet,{ziel},1)"]
     if kind == "repeat":
         return ["Goto(s,menu)"]
     return list(AUFLEGEN)
@@ -179,11 +199,23 @@ def von_adresse(d: Daten) -> list[str]:
     [anrufer] lässt Kanäle mit ADRESSE ohne Rechte, [zum-geraet] gibt sie Kamailio als X-CME-Adresse mit."""
     ziele = [*((x["nummer"], f"Goto(von-geraet,{x['nummer']},klingeln)") for x in [*d.anschluesse, *d.gruppen]),
              *((m["number"], f"Goto(ivr-{m['id']},s,1)") for m in d.menues),
-             *((r["number"], f"Goto(conf-{r['id']},s,1)") for r in d.konferenzen)]
+             *((r["number"], f"Goto(conf-{r['id']},s,1)") for r in d.konferenzen),
+             *((j["number"], f"Goto(von-geraet,{j['number']},1)") for j in d.jitsi)]
     out = ["", "; Anrufe von draußen über eine Adresse: nur interne Ziele, alles andere legt auf", "[von-adresse]"]
     for nummer, sprung in ziele:
         out += [f"exten => {nummer},1,{ADRESSE_MERKEN[0]}", *(f" same => n,{z}" for z in [*ADRESSE_MERKEN[1:], sprung])]
     return out + ["exten => adresse,1,Hangup(1)", "exten => _X!,1,Hangup(1)", "exten => s,1,Hangup(1)"]
+
+
+def von_jitsi(d: Daten) -> list[str]:
+    """[von-jitsi]: Jigasi ruft aus einer Konferenz an (Kamailio route VON_JIGASI, Ziel aus X-CME-Ziel). Nur Anschlüsse und
+    Gruppen, über die Marke klingeln: nie nach draußen, an 110/112, *98, Menüs oder Räume. JITSI (vererbt) lässt [anrufer]
+    den Kanal ohne Rechte eines Anschlusses."""
+    out = ["", "; Anrufe von Jigasi (Jitsi-Konferenz): nur Anschlüsse und Gruppen", "[von-jitsi]"]
+    for x in [*d.anschluesse, *d.gruppen]:
+        out += [f"exten => {x['nummer']},1,Set(__JITSI=1)", ' same => n,Set(CALLERID(all)="Jitsi" <jitsi>)',
+                f" same => n,Goto(von-geraet,{x['nummer']},klingeln)"]
+    return out + ["exten => _X!,1,Hangup(1)", "exten => s,1,Hangup(1)", "exten => jitsi,1,Hangup(1)"]
 
 
 def extensions(d: Daten) -> str:
@@ -202,6 +234,8 @@ def extensions(d: Daten) -> str:
            # Anruf von draußen an name@<eigene Domain>: Kamailio nennt das Ziel (nur Ziffern) und die Adresse des Anrufers.
            # Ein Gerät, das selbst adresse wählt, kommt ohne X-CME-Ziel an und landet in [von-adresse] beim Auflegen.
            "exten => adresse,1,Goto(von-adresse,${FILTER(0-9,${PJSIP_HEADER(read,X-CME-Ziel)})},1)",
+           # Jigasi ruft aus einer Konferenz an (nur mit Jitsi-Räumen): Ziel nur Anschlüsse und Gruppen
+           *(["exten => jitsi,1,Goto(von-jitsi,${FILTER(0-9,${PJSIP_HEADER(read,X-CME-Ziel)})},1)"] if d.jitsi else []),
            "exten => 110,1,Goto(notruf,110,1)",
            "exten => 112,1,Goto(notruf,112,1)"]
     # Interne Nummern haben höchstens 5 Stellen und gehen vor. Alles andere prüft der Kontext raus.
@@ -216,12 +250,25 @@ def extensions(d: Daten) -> str:
         out += [f"exten => {g['nummer']},1,Gosub(anrufer,s,1)", _klingeln(g["mitglieder"], g["sekunden"]), *danach(g["nummer"])]
     out += [f"exten => {m['number']},1,Goto(ivr-{m['id']},s,1)" for m in d.menues]
     out += [f"exten => {r['number']},1,Goto(conf-{r['id']},s,1)" for r in d.konferenzen]
+    # Jitsi-Räume: Warteraum [cme-confwait] (jitsi.confwait_dialplan) wählt Jigasi über Kamailio, Raum in JITSI_RAUM (vererbt,
+    # nie aus einer Kopfzeile). Die Aufnahme einer Leitung endet vorher wie vor einem Konferenzraum.
+    for j in d.jitsi:
+        raum = re.sub(r"[^-a-z0-9._@]", "", str(j["jid"]).lower())
+        schritte_ = [*([RAUM_EVENT, "StopMixMonitor()"] if aufnahme_modus(d) else []), f"Set(__JITSI_RAUM={raum})",
+                     "Goto(cme-confwait,confwait,1)"]
+        out += [f"exten => {j['number']},1,{schritte_[0]}", *(f" same => n,{z}" for z in schritte_[1:])]
+    for f in d.faxe:            # Fax empfangen (fester Kontext fax-empfang): nie aufgezeichnet, PDF per Mail
+        out += [f"exten => {f['nummer']},1,Set(FAXNUM={f['nummer']})", f" same => n,Set(FAXMAIL={_mail(f['mail'])})",
+                f" same => n,Set(FAXNAME={text(f['name']).replace('(', ' ').replace(')', ' ').strip() or f['nummer']})",
+                " same => n,Goto(fax-empfang,s,1)"]
     # **<Nummer>: klingelndes Gespräch eines Anschlusses heranholen (Besetztanzeige). Nur für Anschlüsse und nur für Geräte:
     # Anrufer von draußen (Leitung, Adresse, REFER) haben nach Gosub(anrufer) keine ANLAGE_NR und legen auf.
     for a in d.anschluesse:
         out += [f"exten => **{a['nummer']},1,Gosub(anrufer,s,1)", ' same => n,GotoIf($["${ANLAGE_NR}" = ""]?weg)',
                 f" same => n,Pickup({a['nummer']}@PICKUPMARK)", " same => n(weg),Hangup()"]
     out += von_adresse(d)
+    if d.jitsi:
+        out += von_jitsi(d)
     out += ["", "; eingeschaltete Postfächer", "[postfach]", *(f"exten => {n},1,Return()" for n in faecher)]
     out += ["", "; Nummer und Name am Kanal eines Anschlusses, für den Anrufer und den Angerufenen", "[anschluss]"]
     for a in d.anschluesse:
@@ -248,6 +295,15 @@ def extensions(d: Daten) -> str:
         if eigene is not None:
             out += [f" same => n,Set(ABGEHEND={a['abgehend']})", f" same => n,Set(_LEITUNG={eigene})"]
         out += [" same => n,Return()"]
+    # Faxnummern senden über die Leitung ihrer Rufnummer, mit der Vorwahl von deren Standort; ohne Rufnummer gar nicht.
+    # Notruf gibt es für Fax nicht (fax-raus springt hinter die Prüfung auf 110/112, sonder lehnt sie ab).
+    for f in d.faxe:
+        r = nummern.get(f["abgehend"]) if f["abgehend"] else None
+        l = next((l for l in d.leitungen if r and l["id"] == r["leitung"] and l["id"] in da), None)
+        out += [f"exten => {f['nummer']},1,Set(VORWAHL={orte[l['standort']]['vorwahl'] if l and l['standort'] in orte else ''})"]
+        if l:
+            out += [f" same => n,Set(ABGEHEND={f['abgehend']})", f" same => n,Set(_LEITUNG={l['id']})"]
+        out += [" same => n,Return()"]
     out += ["exten => _X!,1,Return()", "", "[leitung]"]
     for l in d.leitungen:
         erste = next((r["e164"] for r in d.rufnummern if r["leitung"] == l["id"]), "")
@@ -260,9 +316,27 @@ def extensions(d: Daten) -> str:
     out += ["", "; eigene Rufnummern, von innen und von außen gewählt", "[eigene]"]
     menue_id = {m["number"]: m["id"] for m in d.menues}
     raum_id = {r["number"]: r["id"] for r in d.konferenzen}
-    out += [f"exten => {r['e164']},1," + (f"Goto(ivr-{menue_id[r['ziel']]},s,1)" if r["ziel"] in menue_id
-                                          else f"Goto(conf-{raum_id[r['ziel']]},s,1)" if r["ziel"] in raum_id
-                                          else f"Goto(von-geraet,{r['ziel']},klingeln)") for r in d.rufnummern]
+    fax = {f["nummer"] for f in d.faxe}
+    direkt = fax | {j["number"] for j in d.jitsi}     # Ziele mit eigener Zeile in [von-geraet] ohne Marke klingeln
+    for r in d.rufnummern:
+        ki, person = ki_ziel(r["ziel"])
+        if ki:
+            # KI-Empfang oder Modul aus: Rückfall (Ansage, Postfach der Rückfall-Person)
+            zeilen = ([f"Set(KI_RUECKFALL={d.ki_rueckfall})"] if d.ki_rueckfall else []) + (
+                ["Goto(ki-empfang,s,rueckfall)"] if not d.ki
+                else ([f"Set(__KI_PERSON={person})"] if person else []) + ["Goto(ki-empfang,s,1)"])
+            out += [f"exten => {r['e164']},1,{zeilen[0]}", *(f" same => n,{z}" for z in zeilen[1:])]
+        else:
+            out.append(f"exten => {r['e164']},1," + (f"Goto(ivr-{menue_id[r['ziel']]},s,1)" if r["ziel"] in menue_id
+                                                     else f"Goto(conf-{raum_id[r['ziel']]},s,1)" if r["ziel"] in raum_id
+                                                     else f"Goto(von-geraet,{r['ziel']},1)" if r["ziel"] in direkt
+                                                     else f"Goto(von-geraet,{r['ziel']},klingeln)"))
+    if fax:     # herein: an diese Nummern weder Ansage noch Aufzeichnung, das zerstörte den Faxton
+        out += ["", "; Rufnummern mit einer Faxnummer als Ziel", "[faxziel]",
+                *(f"exten => {r['e164']},1,Return()" for r in d.rufnummern if r["ziel"] in fax)]
+    if kinr := [r["e164"] for r in d.rufnummern if ki_ziel(r["ziel"])[0]]:
+        # herein: Gespräche mit dem Assistenten werden nie aufgezeichnet, auch nicht das Durchstellen danach
+        out += ["", "; Rufnummern mit dem KI-Empfang als Ziel", "[kiziel]", *(f"exten => {e},1,Return()" for e in kinr)]
     def satz(m: dict, art: str, ext: str) -> str | None:
         datei = menue.satz_datei("menue", m["id"], art, ext)
         return f"/etc/asterisk/cme/sounds/{datei}" if datei in m.get("satz_dateien", ()) else None
@@ -417,6 +491,7 @@ def pjsip(d: Daten, host_ip: str, medien_ip: str | None = None) -> str:
         konto = quote(l["benutzer"], safe="")
         param = "" if l["transport"] == "udp" else f";transport={l['transport']}"
         server = f"sip:{l['host']}:{l['port']}{param}"
+        t38 = l.get("t38") and not am_rand(d, l)      # am Rand nie: Faxe gehen dort als Ton durch rtpengine
         def endpunkt(name, transport, proxy, rtp_timeout=None):
             return _abschnitt(
                 name, type="endpoint", transport=transport, context=f"von-{n}", disallow="all", allow="g722,alaw,ulaw", aors=n,
@@ -426,6 +501,9 @@ def pjsip(d: Daten, host_ip: str, medien_ip: str | None = None) -> str:
                 trust_id_inbound="yes", send_connected_line="no", allow_transfer="no", allow_overlap="no",
                 media_encryption="sdes" if l["transport"] == "tls" else None,
                 direct_media="no", rtp_symmetric="yes", force_rport="yes", rewrite_contact="yes", dtmf_mode="rfc4733", language="de",
+                # Fax mit T.38 (je Leitung, ab Werk aus: dann G.711 alaw wie ein Gespräch)
+                t38_udptl="yes" if t38 else None, t38_udptl_ec="redundancy" if t38 else None,
+                t38_udptl_maxdatagram=400 if t38 else None,
                 # über Kamailio darf nur Kamailio (sendet von HOST_IP, wie der Endpunkt kamailio) die Leitung ansprechen: Wer
                 # das line-Kürzel kennt und Asterisk erreicht, kommt sonst als Leitung in deren Kontext
                 deny="0.0.0.0/0.0.0.0" if proxy else None, permit=f"{host_ip}/255.255.255.255" if proxy else None,

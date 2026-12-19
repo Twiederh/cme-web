@@ -141,7 +141,7 @@ c = app.test_client()
 r = c.get("/")
 check(r.status_code == 302 and r.headers["Location"].endswith("/einrichtung"), "Installation, offen: / → /einrichtung")
 r = c.get("/?anlage=1")
-check(r.status_code == 200 and b'id="tab-softphone"' in r.data,
+check(r.status_code == 200 and b'id="tab-einstellungen"' in r.data and b'id="phoneapp-card"' in r.data,
       "Installation, offen: /?anlage=1 zeigt die Anlage (Links aus dem Assistenten in die Tabs)")
 check(c.get("/?anlage=0").status_code == 302, "Installation, offen: /?anlage=0 leitet weiter um")
 j = c.get("/api/einrichtung").get_json()

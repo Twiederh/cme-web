@@ -18,6 +18,20 @@ namespace ClientAPI {
 HttpResult Get(const std::string &path, const std::vector<std::pair<std::string, std::string>> &query,
                int timeoutMs = 6000);
 HttpResult Post(const std::string &path, const std::string &jsonBody, int timeoutMs = 6000);
+HttpResult Delete(const std::string &path, const std::vector<std::pair<std::string, std::string>> &query);
+// Datei (Audio) laden: bis 64 MB, 60 s; Inhalt in body
+HttpResult Download(const std::string &path, const std::vector<std::pair<std::string, std::string>> &query);
+
+// Aufnahmen beim cme-recorder und Voicemail der eigenen Nebenstelle
+HttpResult Calls(const std::string &ext);                // {"calls":[{"id","other","recording","start"}]}
+HttpResult SetRecording(const std::string &id, const std::string &ext, bool on);
+HttpResult Voicemail();                                  // {"messages":[{"box","folder","file","time",...}]}
+HttpResult VoicemailAudio(const std::string &box, const std::string &folder, const std::string &file);
+HttpResult SetVoicemailHeard(const std::string &box, const std::string &folder, const std::string &file, bool heard);
+HttpResult DeleteVoicemail(const std::string &box, const std::string &folder, const std::string &file);
+HttpResult Recordings();                                 // {"recordings":[{"id","start","duration",...}]}
+HttpResult RecordingAudio(const std::string &id);
+HttpResult DeleteRecording(const std::string &id);
 HttpResult Put(const std::string &path, const std::string &jsonBody, int timeoutMs = 6000);
 
 HttpResult Info();                                  // Einstellungen für die App

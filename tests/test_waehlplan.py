@@ -60,6 +60,10 @@ for boese in ("A\nexten => 99,1,System(x)", "A\r\n[neu]", "A;B", "A,B)", "A${SHE
 
 check(kontexte(extensions(Daten([], [], [], [], []))).keys() >= {"von-geraet", "anschluss"}, "leere Anlage: Kontexte da")
 
+# Kurznummern gibt es nicht mehr (Rufnummer am Anschluss): eine alte Spalte kurz erzeugt keine Zeile
+kk = Daten(**{**daten().__dict__, "rufnummern": [{"e164": "+4961874191286", "leitung": 1, "ziel": "21", "kurz": "286"}]})
+check("exten => 286," not in extensions(kk) and "Goto(eigene,+4961874191286" not in extensions(kk), "keine Kurznummer-Zeilen")
+
 # --- Postfächer ---
 def mit(*postfaecher, namen=("Thomas", "Küche")):
     d = daten(namen)
@@ -479,7 +483,7 @@ check(aufnahme.EINGANG_ASTERISK == "/var/spool/asterisk/aufnahme", "Eingang wie 
 check("UserEvent(AufnahmeBeginn,ID: ${AUFNAHME_ID},Kanal: ${CHANNEL(name)},Richtung: ${AUFNAHME_RICHTUNG},Leitung: ${LEITUNG},"
       "Intern: ${AUFNAHME_INTERN},Extern: ${AUFNAHME_EXTERN},Modus: ${MODUS})" in az, "UserEvent mit den Feldern, die aufnahme.py liest")
 check("DIALPLAN_EXISTS(aufnahme,${LEITUNG},1)" in az and "FILTER(0-9a-f-," in az and az.count("FILTER(0-9+,") == 2, "Prüfung und Filter")
-check(az.splitlines()[0] == "exten => s,1,Set(LEITUNG=${FILTER(0-9,${LEITUNG})})", "LEITUNG wird als Erstes gefiltert")
+check(az.splitlines()[1] == " same => n,Set(LEITUNG=${FILTER(0-9,${LEITUNG})})", "LEITUNG wird gleich nach der Fax-Prüfung gefiltert")
 check('"${MODUS}" != "always"]?aufnehmen' not in az and '"${AUFNAHME_RICHTUNG}" != "in"]?aufnehmen' in az
       and az.index("Playback(/etc/asterisk/cme/sounds/rec-notice") < az.index("MixMonitor("), "Ansage unabhängig vom Modus, vor MixMonitor")
 check(az.index('"${MODUS}" != "always"]?melden') < az.index("MixMonitor(") < az.index("(melden)"), "demand springt vor MixMonitor zur Meldung")
@@ -552,7 +556,8 @@ ohne = kontexte(extensions(modul.fuer_waehlplan(da_, {"ansagemenue", "konferenze
 check(not any("ivr-" in z or "conf-" in z for z in ohne) and any(z.startswith("exten => 21,1,") for z in ohne), f"Module aus: {ohne}")
 # fester Teil: Anrufer über eine Adresse bekommt nie die Rechte eines Anschlusses, das Gerät sieht die Adresse
 an_ = [z for z in fester("anrufer").splitlines() if z and not z.startswith(";")]
-check(an_[1] == ' same => n,GotoIf($["${ADRESSE}" != ""]?extern)' and "Gosub(anschluss" in an_[3],
+_i = an_.index(' same => n,GotoIf($["${ADRESSE}" != ""]?extern)')
+check(_i < next(i for i, z in enumerate(an_) if "Gosub(anschluss" in z),
       f"anrufer: über eine Adresse nie als Anschluss erkannt (auch nach REFER oder Menü): {an_}")
 zg = fester("zum-geraet")
 check('ExecIf($["${ADRESSE}" != ""]?Set(PJSIP_HEADER(add,X-CME-Adresse)=${ADRESSE}))' in zg, "zum-geraet: X-CME-Adresse für Kamailio")
@@ -622,6 +627,11 @@ def test_ersatz_pjsip():
           "über den Rand: rtp_timeout 60")
     check("rtp_timeout" not in x[("leitung-3", "endpoint")] and "rtp_timeout" not in e1
           and "rtp_timeout" not in x[("leitung-2-direkt", "endpoint")], "sonst (Zentrale, Ersatz, direkt) kein rtp_timeout")
+    # T.38 am Rand nie (Fax dort nur G.711), auch nicht auf dem direkten Weg und im Ersatz; an der Zentrale wie eingestellt
+    dt = _ersetzen(dr, leitungen=[{**l, "t38": 1} for l in dr.leitungen])
+    for wie in (dt, _ersetzen(dt, ersatz=frozenset({1}))):
+        xt = abschnitte(pjsip(wie, "192.168.1.110"))
+        check({k[0] for k, v in xt.items() if "t38_udptl" in v} == {"leitung-3"}, "T.38 nur an der Leitung der Zentrale")
 
 
 test_reserve_waehlt_alle()
@@ -659,4 +669,187 @@ def test_mehrfach_direkt_ausweichen():
 
 
 test_mehrfach_direkt_ausweichen()
+# --- Fax (Faxnummern der Anlage) ---
+def mit_fax(t38=0):
+    d = daten()
+    l = dict(format="e164", gerufen="to", ausland=0, minuten=120, gleichzeitig=2)
+    d.standorte.append({"id": 2, "name": "Lager", "vorwahl": "6188", "notruf_leitung": None})
+    d.leitungen.extend([{**leitung(1), "standort": 2, "t38": t38}])
+    d.rufnummern.extend([{"e164": "+4961874191296", "leitung": 1, "ziel": "8100"}])
+    return Daten(d.standorte, d.anschluesse, d.gruppen, d.rufnummern, d.leitungen,
+                 faxe=[{"nummer": "8100", "name": 'Fax, (Büro) "x"', "mail": "fax@example.invalid", "abgehend": "+4961874191296"},
+                       {"nummer": "8101", "name": "Ohne", "mail": "", "abgehend": None}])
+
+ohne = extensions(daten())
+check(extensions(Daten(daten().standorte, daten().anschluesse, daten().gruppen, [], [], faxe=())) == ohne, "ohne Faxnummern unverändert")
+check("[faxziel]" not in ohne, "ohne Faxnummern kein Kontext faxziel")
+kf = kontexte(extensions(mit_fax()))
+vg = kf["von-geraet"]
+i = vg.index("exten => 8100,1,Set(FAXNUM=8100)")
+f8100 = vg[i:i + 4]
+check(f8100[-1] == " same => n,Goto(fax-empfang,s,1)" and any("FAXMAIL=fax@example.invalid" in z for z in f8100), f"Fax intern erreichbar: {f8100}")
+name = next(z for z in f8100 if "FAXNAME=" in z).split("FAXNAME=", 1)[1]
+check(name.endswith(")") and not re.search(r"[,()\"]", name[:-1]), f"Faxname gefiltert: {name}")
+check("exten => +4961874191296,1,Goto(von-geraet,8100,1)" in kf["eigene"], "Rufnummer mit Ziel Fax")
+check(kf["faxziel"] == ["exten => +4961874191296,1,Return()"], f"faxziel: {kf['faxziel']}")
+fa = abgehend(kf, "8100")
+check(any("ABGEHEND=+4961874191296" in z for z in fa) and any("LEITUNG=1" in z for z in fa) and any("VORWAHL=6188" in z for z in fa),
+      f"Fax sendet über die Leitung seiner Rufnummer, Vorwahl ihres Standorts: {fa}")
+check(not any("ABGEHEND" in z for z in abgehend(kf, "8101")[:3]), "Fax ohne abgehend: keine Rechte nach draußen")
+check("8100" not in "\n".join(kf["von-adresse"]), "Fax nicht über eine Adresse erreichbar")
+bose = extensions(Daten(*[getattr(mit_fax(), f) for f in ("standorte", "anschluesse", "gruppen", "rufnummern", "leitungen")],
+                        faxe=[{"nummer": "8100", "name": "A\nexten => 9,1,System(x)", "mail": "a,b)@x.de\n[neu]", "abgehend": None}]))
+check(len(bose.splitlines()) == len(extensions(Daten(*[getattr(mit_fax(), f) for f in ("standorte", "anschluesse", "gruppen", "rufnummern", "leitungen")],
+      faxe=[{"nummer": "8100", "name": "A", "mail": "", "abgehend": None}])).splitlines()), "Name und Mail schleusen keine Zeile ein")
+z = next(z for z in bose.splitlines() if "FAXMAIL=" in z)
+check(not re.search(r"[,()\[\]$]", z.split("FAXMAIL=", 1)[1][:-1]), f"Mail gefiltert: {z}")
+
+def endpunkt(t38):
+    return abschnitte(pjsip(mit_fax(t38), "192.168.1.110"))[("leitung-1", "endpoint")]
+check("t38_udptl" not in str(endpunkt(0)), "ohne T.38 keine T.38-Zeilen")
+e = endpunkt(1)
+check(e.get("t38_udptl") == "yes" and e.get("t38_udptl_ec") == "redundancy" and e.get("t38_udptl_maxdatagram") == "400", f"T.38 an: {e}")
+
+# feste Kontexte für Fax
+def festz(name):
+    return [z for z in fester(name).splitlines() if z and not z.startswith(";")]
+fe = festz("fax-empfang")
+check(fe[0].endswith("Set(KEINE_AUFNAHME=1)") and any("ReceiveFax" in z for z in fe) and any("fax-mail.py" in z for z in fe), f"fax-empfang: {fe}")
+fr = festz("fax-raus")
+check(any("Goto(raus,s,recht)" in z for z in fr) and any("__KEINE_AUFNAHME=1" in z for z in fr) and any("FAXNR" in z for z in fr), f"fax-raus: {fr}")
+ra = festz("raus")
+check(any(z.startswith(" same => n(recht),Gosub(abgehend,${ANLAGE_NR},1)") for z in ra), "raus: Marke recht vor den Rechten")
+check(festz("aufzeichnen")[0] == 'exten => s,1,GotoIf($["${KEINE_AUFNAHME}" = "1"]?nein)', "aufzeichnen: Fax nie")
+he = festz("herein")
+i = next(i for i, z in enumerate(he) if "Gosub(aufzeichnen" in z)
+check("faxziel" in he[i - 2] and "__KEINE_AUFNAHME=1" in he[i - 2], "herein: an eine Faxnummer keine Ansage und keine Aufnahme")
+check(he[i - 1] == " same => n,ExecIf(${DIALPLAN_EXISTS(kiziel,${NUMMER},1)}?Set(__KEINE_AUFNAHME=1))",
+      "herein: KI-Empfang ohne Ansage und Aufnahme")
+fs = festz("fax-senden")
+check(any("SendFAX" in z for z in fs) and any(z.startswith("exten => failed,") for z in fs), "fax-senden wie cme-faxout")
+mods = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../asterisk/etc-anlage/modules.conf")).read()
+check("load => app_system.so" in mods and "load => res_pjsip_t38.so" in mods and "load => res_fax.so" in mods and "load => res_fax_spandsp.so" in mods, "Fax-Module geladen")
+
+# --- Jitsi-Räume ---
+from dataclasses import replace as ersetzen
+check(extensions(Daten(daten().standorte, daten().anschluesse, daten().gruppen, [], [], jitsi=())) == ohne, "ohne Jitsi-Räume unverändert")
+def mit_jitsi(**w):
+    d = daten()
+    return Daten(d.standorte, d.anschluesse, d.gruppen, [{"e164": "+4961874191297", "leitung": 1, "ziel": "8800"}], [],
+                 menues=[menue(7, "40", {"5": {"action": "jitsi", "target": "8800"}, "6": {"action": "jitsi", "target": "8899"}})],
+                 jitsi=[{"number": "8800", "jid": "team-a@conference.jitsi.example.de", "name": "Team", "room": "team-a"}], **w)
+kj = kontexte(extensions(mit_jitsi()))
+j8800 = taste(kj["von-geraet"], "8800")
+check(j8800 == ["Set(__JITSI_RAUM=team-a@conference.jitsi.example.de)", "Goto(cme-confwait,confwait,1)"], f"Raum intern: {j8800}")
+check("exten => +4961874191297,1,Goto(von-geraet,8800,1)" in kj["eigene"], "Rufnummer mit Ziel Jitsi-Raum")
+check("faxziel" not in kj, "Jitsi-Raum ist kein Faxziel (Ansage und Aufzeichnung bleiben)")
+check(taste(kj["von-adresse"], "8800")[-1] == "Goto(von-geraet,8800,1)", "Jitsi-Raum über eine Adresse erreichbar")
+check(aktion_anlage({"action": "jitsi", "target": "8800"}, mit_jitsi()) == ["Goto(von-geraet,8800,1)"], "Menüaktion jitsi")
+check(aktion_anlage({"action": "jitsi", "target": "8899"}, mit_jitsi()) == ["Playback(vm-goodbye)", "Hangup()"], "unbekannter Raum: auflegen")
+ja = taste(kontexte(extensions(mit_jitsi(aufnahme={"enabled": True, "mode": "always", "leitungen": [1]})))["von-geraet"], "8800")
+check(ja[0].startswith("UserEvent(AufnahmeRaum") and ja[1] == "StopMixMonitor()" and ja[-1] == "Goto(cme-confwait,confwait,1)",
+      f"Aufzeichnung endet vor dem Jitsi-Raum: {ja}")
+jb = extensions(ersetzen(mit_jitsi(), jitsi=[{"number": "8800", "jid": "a,b)\nexten => 9,1,System(x)", "name": "x", "room": "a"}]))
+z = next(z for z in jb.splitlines() if "JITSI_RAUM=" in z)
+check(not re.search(r"[,()\s$]", z.split("JITSI_RAUM=", 1)[1][:-1]) and "System(" not in jb, f"Raum gefiltert: {z}")
+fe_ = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../asterisk/etc-anlage/extensions.conf")).read()
+check("#include cme/extensions_confwait.conf" in fe_, "Warteraum eingebunden")
+
+# --- Rückweg von Jigasi: nur Anschlüsse und Gruppen ---
+def test_von_jitsi_nur_anschluesse():
+    d = daten()
+    dj = Daten(d.standorte, d.anschluesse, d.gruppen, [], [], menues=[menue(7, "40", {"1": {"action": "dial", "target": "21"}})],
+               konferenzen=[{**raum, "id": 8, "number": "300"}], faxe=[{"nummer": "8100", "name": "F", "mail": "", "abgehend": None}],
+               jitsi=[{"number": "8888", "jid": "r@conference.x", "name": "R", "room": "r"}])
+    k = kontexte(extensions(dj))
+    vj = k["von-jitsi"]
+    ziele = [m.group(1) for z in vj if (m := re.match(r"exten => ([^,]+),1,", z))]
+    check(sorted(ziele) == sorted(["21", "22", "30", "_X!", "s", "jitsi"]), f"von-jitsi: nur Anschlüsse, Gruppen und Auffänger: {ziele}")
+    check(vj[-3:] == ["exten => _X!,1,Hangup(1)", "exten => s,1,Hangup(1)", "exten => jitsi,1,Hangup(1)"], f"Auffänger am Ende: {vj[-3:]}")
+    check(taste(vj, "21") == ["Set(__JITSI=1)", "Set(CALLERID(all)=\"Jitsi\" <jitsi>)", "Goto(von-geraet,21,klingeln)"],
+          f"21: {taste(vj, '21')}")  # Nummer aus dem From von Jigasi nie übernehmen (Besetztanzeige ordnet nach CallerIDNum)
+    check(taste(vj, "30")[-1] == "Goto(von-geraet,30,klingeln)", "Gruppe klingelt")
+    zeile = "exten => jitsi,1,Goto(von-jitsi,${FILTER(0-9,${PJSIP_HEADER(read,X-CME-Ziel)})},1)"
+    check(sum(z == zeile for z in k["von-geraet"]) == 1, "jitsi in von-geraet springt nach von-jitsi")
+    check("von-jitsi" not in extensions(daten()) and "exten => jitsi," not in extensions(daten()), "ohne Jitsi-Räume kein Rückweg")
+    an_ = festz("anrufer")
+    check(an_[1] == ' same => n,GotoIf($["${JITSI}" != ""]?extern)', f"anrufer: Jigasi ohne Rechte eines Anschlusses: {an_}")
+test_von_jitsi_nur_anschluesse()
+# --- KI-Empfang (Ziel „ki“) ---
+def ki_daten(ziel="ki", ki=True):
+    d = Daten(standorte=[{"id": 1, "name": "Zentrale", "vorwahl": "6187", "notruf_leitung": None}],
+              anschluesse=[{"nummer": "21", "name": "Thomas", "standort": 1, "abgehend": "+4961871111"},
+                           {"nummer": "22", "name": "Petra", "standort": 1, "abgehend": None}],
+              gruppen=[{"nummer": "30", "name": "Alle", "mitglieder": ["21", "22"], "sekunden": 25}],
+              rufnummern=[{"e164": "+4961871111", "leitung": 1, "ziel": "21"}, {"e164": "+4961872222", "leitung": 1, "ziel": "30"}],
+              leitungen=[dict(id=1, standort=1, format="e164", gerufen="to", ausland=0, minuten=120, gleichzeitig=2)],
+              faxe=[{"nummer": "8100", "name": "F", "mail": "", "abgehend": None}], ki=ki)
+    if ziel:
+        d.rufnummern.append({"e164": "+4961874191280", "leitung": 1, "ziel": ziel})
+    return d
+
+
+def test_ohne_ki_gleich():
+    vorher = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "daten", "waehlplan-ohne-ki.conf")).read()
+    check(extensions(ki_daten(ziel=None, ki=False)) == vorher, "ohne KI-Ziel: Wählplan Zeichen für Zeichen wie vorher")
+    check(extensions(ki_daten(ziel=None, ki=True)) == vorher, "KI an, aber keine Rufnummer: unverändert")
+
+
+def test_ki_ziel():
+    k = kontexte(extensions(ki_daten()))
+    check("exten => +4961874191280,1,Goto(ki-empfang,s,1)" in k["eigene"], f"Rufnummer → ki-empfang: {k['eigene']}")
+    check(k["kiziel"] == ["exten => +4961874191280,1,Return()"], f"[kiziel]: {k['kiziel']}")
+    check("exten => +4961871111,1,Goto(von-geraet,21,klingeln)" in k["eigene"], "andere Rufnummern unverändert")
+
+
+def test_ki_vorauswahl():
+    e = kontexte(extensions(ki_daten("ki:21")))["eigene"]
+    i = e.index("exten => +4961874191280,1,Set(__KI_PERSON=21)")
+    check(e[i + 1] == " same => n,Goto(ki-empfang,s,1)", f"Vorauswahl: {e[i:i + 2]}")
+
+
+def test_ki_aus_rueckfall():
+    for ziel in ("ki", "ki:21"):
+        k = kontexte(extensions(ki_daten(ziel, ki=False)))
+        check("exten => +4961874191280,1,Goto(ki-empfang,s,rueckfall)" in k["eigene"], f"aus: {ziel} → rueckfall")
+        check(k["kiziel"] == ["exten => +4961874191280,1,Return()"], "aus: trotzdem keine Aufnahme")
+
+
+def test_ki_rueckfall_person():
+    import dataclasses
+    d = dataclasses.replace(ki_daten("ki:22"), ki_rueckfall="21")
+    e = kontexte(extensions(d))["eigene"]
+    i = e.index("exten => +4961874191280,1,Set(KI_RUECKFALL=21)")
+    check(e[i + 1:i + 3] == [" same => n,Set(__KI_PERSON=22)", " same => n,Goto(ki-empfang,s,1)"], f"Rückfall-Person: {e[i:i + 3]}")
+    d = dataclasses.replace(d, ki=False)
+    e = kontexte(extensions(d))["eigene"]
+    i = e.index("exten => +4961874191280,1,Set(KI_RUECKFALL=21)")
+    check(e[i + 1] == " same => n,Goto(ki-empfang,s,rueckfall)", f"aus: Postfach der Rückfall-Person {e[i:i + 2]}")
+
+
+def test_ki_feste_kontexte():
+    ke = festz("ki-empfang")
+    check(ke[2] == " same => n,Stasis(ki-empfang)", f"Stasis {ke[:3]}")
+    for marke in ("rueckfall", "postfach", "weiter", "ende"):
+        check(any(f"(n({marke})" in z or f",n({marke})," in z or f" n({marke})," in z for z in ke), f"Marke {marke}")
+    dial = next(z for z in ke if "Dial(" in z)
+    # nur Anschlüsse einer Person, nie nach draußen: genau ein Gerätekanal über Kamailio
+    check("Dial(PJSIP/${KI_NR}@kamailio,30," in dial and "b(ki-geraet^s^1(${KI_NUR}))" in dial, dial)
+    check(any("VoiceMail(${POSTFACH}@default,u)" in z for z in ke), "Postfach")
+    check(not any("raus" in z or "Goto(von-geraet" in z for z in ke), "kein Weg nach draußen")
+    kg = festz("ki-geraet")
+    check(kg[0] == "exten => s,1,Set(PJSIP_HEADER(add,X-CME-Nur)=${ARG1})" and "Gosub(zum-geraet,s,1())" in kg[1], f"ki-geraet {kg}")
+    ka = festz("ki-ansage")
+    # keine Spracherkennung im Dial-Gosub (Asterisk 20.6: Anrufer bliebe im Autoservice), nur Taste 1
+    check(not any("Speech" in z for z in ka) and any("Read(TASTE,${KI_ANSAGE},1,,1,10)" in z for z in ka)
+          and any('"${TASTE}" != "1"' in z and "GOSUB_RESULT=BUSY" in z for z in ka), f"ki-ansage {ka}")
+    check(any('Set(GOSUB_RESULT=BUSY)' in z and '"${TASTE}" != "1"' in z for z in ka), "abgelehnt → BUSY")
+
+
+test_ki_feste_kontexte()
+test_ohne_ki_gleich()
+test_ki_rueckfall_person()
+test_ki_ziel()
+test_ki_vorauswahl()
+test_ki_aus_rueckfall()
 print("ok")

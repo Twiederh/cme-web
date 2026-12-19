@@ -58,6 +58,8 @@ services:
       SIP_GW_NAME: ${SIP_GW_NAME:-}
       # Adressen <name>@SIP_PUBLIC_DOMAIN für Anrufe von draußen (aus den E-Mail-Adressen im Tab Benutzer)
       SIP_PUBLIC_DOMAIN: ${SIP_PUBLIC_DOMAIN:-}
+      # Tab Leitungen: öffentliche Adresse für die Anbieter (leer = A-Eintrag von SIP_GW_NAME, wie Kamailio)
+      SIP_PUBLIC_IP: ${SIP_PUBLIC_IP:-}
       # Apps über TLS zum Gateway (1 = ja, Standard: wenn SIP_PUBLIC_DOMAIN gesetzt ist), Port wie Kamailio
       SIP_GW_TLS: ${SIP_GW_TLS:-}
       # Konferenzen in Jitsi (Tab Jitsi): Port von Kamailio für CME und Jigasi
@@ -220,6 +222,10 @@ services:
       CME_EXT_PORT: ${CME_EXT_PORT:-5066}
       # Konferenzen in Jitsi über Jigasi (cme-web Tab Jitsi): CME und Jigasi kommen über UDP CONF_PORT
       CONF_PORT: ${CONF_PORT:-5068}
+      # Leitungen vor der CME (cme-web Tab Leitungen): Anbieter an LEITUNG_PORT (UDP/TCP, Router weiterleiten),
+      # die CME schickt über UDP TRUNK_PORT (Dial-Peer zu VM_HOST_IP:TRUNK_PORT)
+      LEITUNG_PORT: ${LEITUNG_PORT:-5080}
+      TRUNK_PORT: ${TRUNK_PORT:-5065}
       # Contact des Pools MOB<Nummer> bei CME (cme-web meldet ihn mit diesem Port an)
       B2BUA_PORT: ${B2BUA_PORT:-5064}
       RELAY_PORT: ${RELAY_HTTP_PORT:-8092}

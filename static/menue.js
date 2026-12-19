@@ -7,7 +7,7 @@
 //        Vorgabe „Neues Sprachmenü“), nummerPlatzhalter (Vorgabe eine E.164-Nummer), nachSpeichern(id), nachSchliessen() }
 //        (urls.* mit (id) sind Funktionen; speichern(null) = Adresse für ein neues Menü)
 (() => {
-  const ACTION_LABEL = { "": "–", dial: "Durchstellen zu", ivr: "Untermenü", queue: "Warteschlange", conf: "Konferenzraum", voicemail: "Voicemail", repeat: "Ansage wiederholen", hangup: "Auflegen" };
+  const ACTION_LABEL = { "": "–", dial: "Durchstellen zu", ivr: "Untermenü", queue: "Warteschlange", conf: "Konferenzraum", jitsi: "Jitsi-Raum", voicemail: "Voicemail", repeat: "Ansage wiederholen", hangup: "Auflegen" };
   const keyLabel = (k) => k === "*" ? "✱" : k;
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const showMsg = (el, ok, text) => { el.className = "msg " + (ok ? "ok" : "bad"); el.textContent = text; };
@@ -54,6 +54,9 @@
     if (action === "conf") return `<select name="target">${(z.conf || []).map(c =>
       `<option value="${esc(c.id)}" ${c.id === value ? "selected" : ""}>${esc(c.name)} (${esc(c.number)})</option>`).join("")
       || '<option value="">(kein Konferenzraum)</option>'}</select>`;
+    if (action === "jitsi") return `<select name="target">${(z.jitsi || []).map(j =>
+      `<option value="${esc(j.number)}" ${j.number === value ? "selected" : ""}>${esc(j.number)}${j.name ? " – " + esc(j.name) : ""}</option>`).join("")
+      || '<option value="">(kein Jitsi-Raum)</option>'}</select>`;
     if (action === "voicemail") return `<select name="target">${(z.voicemail || []).map(b =>
       `<option value="${esc(b.number)}" ${b.number === value ? "selected" : ""}>${esc(b.number)}</option>`).join("")
       || '<option value="">(kein Postfach)</option>'}</select>`;

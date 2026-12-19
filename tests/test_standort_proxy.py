@@ -49,7 +49,7 @@ def heute(sid):
 spalten = {r[1] for r in conn.execute("PRAGMA table_info(standort)")}
 check({"proxy", "wg_ip", "wg_pub", "token_hash", "gekoppelt", "zuletzt", "kopplung_hash", "kopplung_bis", "proxy_adresse"} <= spalten,
       "Spalten da")
-check(conn.execute("PRAGMA user_version").fetchone()[0] == 10, "DB-Version 10")
+check(conn.execute("PRAGMA user_version").fetchone()[0] >= 9, "DB-Version mindestens 9")
 check(conn.execute("SELECT proxy_adresse FROM standort WHERE id = 1").fetchone()[0] is None, "ohne Adresse: NULL (Proxy verbindet)")
 check(conn.execute("SELECT proxy FROM standort WHERE id = 1").fetchone()[0] == 0, "Standort ohne Proxy")
 

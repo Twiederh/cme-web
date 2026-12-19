@@ -3,7 +3,10 @@
 #include "app.h"
 #include "settings.h"
 #include "sip.h"
+#include "cmesip.h"
+#include "features.h"
 #include <shellapi.h>
+#include <commdlg.h>
 
 struct AudioDevice {
 	std::string id, name;
@@ -15,9 +18,32 @@ namespace {
 HWND g_win = nullptr;
 enum {
 	ID_URL = 10, ID_TOKEN, ID_EXT, ID_DEVICE, ID_NAME, ID_MIC, ID_SPK, ID_G722, ID_PCMA, ID_PCMU, ID_OPUS, ID_AUTOSTART,
-	ID_STATUS, ID_DEFAULTAPP,
+	ID_STATUS, ID_DEFAULTAPP, ID_VIDEO, ID_CAM, ID_LOCALREC, ID_CONTACTS, ID_CONTACTS_BROWSE, ID_DESKMODE, ID_DESKHOST,
+	ID_DESKEXT, ID_VIDEOIDLE,
 };
-std::vector<AudioDevice> g_mics, g_spks;
+std::vector<AudioDevice> g_mics, g_spks, g_cams;
+
+// Kameras aus cmesip ("link<TAB>Name\n" je Zeile)
+std::vector<AudioDevice> ListCameras()
+{
+	std::vector<AudioDevice> out;
+	std::string buf(8192, '\0');
+	if (cmesip_video_devices(buf.data(), buf.size()) != 0)
+		return out;
+	buf.resize(strlen(buf.c_str()));
+	size_t pos = 0;
+	while (pos < buf.size()) {
+		size_t nl = buf.find('\n', pos);
+		std::string line = buf.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+		size_t tab = line.find('\t');
+		if (tab != std::string::npos)
+			out.push_back({ line.substr(0, tab), line.substr(tab + 1) });
+		if (nl == std::string::npos)
+			break;
+		pos = nl + 1;
+	}
+	return out;
+}
 const wchar_t *kTokenKept = L"••••••••";
 
 int S(int v) { return MulDiv(v, (int)GetDpiForSystem(), 96); }
@@ -45,14 +71,21 @@ void UpdateStatus()
 		st += "\r\n" + s.provisioningStatus;
 	if (!s.gatewayHost.empty())
 		st += "\r\nGateway: " + s.gatewayHost + ":" + std::to_string(s.gatewayPort) + " (" + s.transport + ")";
+	if (s.deskMode && !s.deskPhoneHost.empty()) {
+		st += "\r\nTischtelefon: " + U(DeskStateLabel(DeskGetStatus().state));
+		if (s.deskPhonePassword.empty())
+			st += " – Zugang fehlt (kommt von cme-web)";
+		if (!DeskLastResult().empty())
+			st += " · " + DeskLastResult();
+	}
 	SetDlgItemTextW(g_win, ID_STATUS, W(st).c_str());
 }
 
-void FillCombo(int id, const std::vector<AudioDevice> &devs, const std::string &sel)
+void FillCombo(int id, const std::vector<AudioDevice> &devs, const std::string &sel, const wchar_t *first = L"Windows-Standard")
 {
 	HWND c = GetDlgItem(g_win, id);
 	SendMessageW(c, CB_RESETCONTENT, 0, 0);
-	SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)L"Windows-Standard");
+	SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)first);
 	int cur = 0;
 	for (size_t i = 0; i < devs.size(); i++) {
 		SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)W(devs[i].name).c_str());
@@ -85,7 +118,34 @@ void Load()
 	g_spks = ListAudioDevices(false);
 	FillCombo(ID_MIC, g_mics, s.audioInputId);
 	FillCombo(ID_SPK, g_spks, s.audioOutputId);
+	CheckDlgButton(g_win, ID_VIDEO, s.videoEnabled);
+	g_cams = ListCameras();
+	FillCombo(ID_CAM, g_cams, s.videoDeviceId, g_cams.empty() ? L"Keine Kamera gefunden" : L"Erste Kamera");
+	EnableWindow(GetDlgItem(g_win, ID_CAM), s.videoEnabled);
+	CheckDlgButton(g_win, ID_VIDEOIDLE, s.videoIdleOffer);
+	EnableWindow(GetDlgItem(g_win, ID_VIDEOIDLE), s.videoEnabled);
+	CheckDlgButton(g_win, ID_LOCALREC, s.localRecording);
+	SetDlgItemTextW(g_win, ID_CONTACTS, W(s.contactsFile).c_str());
+	CheckDlgButton(g_win, ID_DESKMODE, s.deskMode);
+	SetDlgItemTextW(g_win, ID_DESKHOST, W(s.deskPhoneHost).c_str());
+	SetDlgItemTextW(g_win, ID_DESKEXT, W(s.deskPhoneExtension).c_str());
 	UpdateStatus();
+}
+
+void BrowseContacts()
+{
+	wchar_t file[MAX_PATH] = L"";
+	std::wstring cur = W(Text(ID_CONTACTS));
+	wcsncpy_s(file, cur.c_str(), _TRUNCATE);
+	OPENFILENAMEW ofn{ sizeof(ofn) };
+	ofn.hwndOwner = g_win;
+	ofn.lpstrFilter = L"Kontakte (vCard)\0*.vcf;*.vcard\0Alle Dateien\0*.*\0";
+	ofn.lpstrFile = file;
+	ofn.nMaxFile = MAX_PATH;
+	ofn.lpstrTitle = L"Kontakte (vCard-Datei) wählen";
+	ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+	if (GetOpenFileNameW(&ofn))
+		SetDlgItemTextW(g_win, ID_CONTACTS, file);
 }
 
 bool SaveAndApply()
@@ -95,12 +155,23 @@ bool SaveAndApply()
 		MessageBoxW(g_win, L"Bitte cme-web-Adresse, Nebenstelle und Gerätename eintragen.", L"CME Phone", MB_ICONINFORMATION);
 		return false;
 	}
-	std::string mic = ComboId(ID_MIC, g_mics), spk = ComboId(ID_SPK, g_spks);
-	bool audioChanged;
+	std::string mic = ComboId(ID_MIC, g_mics), spk = ComboId(ID_SPK, g_spks), cam = ComboId(ID_CAM, g_cams);
+	std::string contacts = Text(ID_CONTACTS), deskHost = Text(ID_DESKHOST), deskExt = Text(ID_DESKEXT);
+	bool deskMode = Checked(ID_DESKMODE);
+	if (deskMode && (deskHost.empty() || deskExt.empty())) {
+		MessageBoxW(g_win, L"Für das Tischtelefon bitte Adresse (IP) und Nebenstelle des Telefons eintragen.", L"CME Phone",
+		            MB_ICONINFORMATION);
+		return false;
+	}
+	bool audioChanged, camChanged, contactsChanged, deskChanged;
 	{
 		std::lock_guard<std::mutex> l(g_settingsLock);
 		Settings &s = g_settings;
 		audioChanged = mic != s.audioInputId || spk != s.audioOutputId;
+		camChanged = cam != s.videoDeviceId;
+		s.videoEnabled = Checked(ID_VIDEO);
+		s.videoIdleOffer = Checked(ID_VIDEOIDLE);
+		s.videoDeviceId = cam;
 		s.cmeWebURL = url;
 		if (token != U(kTokenKept))
 			s.appToken = token;
@@ -114,12 +185,31 @@ bool SaveAndApply()
 		s.codecPCMU = Checked(ID_PCMU);
 		s.codecOpus = Checked(ID_OPUS);
 		s.autostart = Checked(ID_AUTOSTART);
+		s.localRecording = Checked(ID_LOCALREC);
+		contactsChanged = contacts != s.contactsFile;
+		s.contactsFile = contacts;
+		deskChanged = deskMode != s.deskMode || deskHost != s.deskPhoneHost || deskExt != s.deskPhoneExtension;
+		s.deskMode = deskMode;
+		s.deskPhoneHost = deskHost;
+		s.deskPhoneExtension = deskExt;
 		s.provisioningStatus = "Wird von cme-web geholt …";
 		s.save();
+	}
+	if (contactsChanged) {
+		ContactsReload();
+		if (!contacts.empty() && ContactsCount() == 0)
+			MessageBoxW(g_win, L"In der vCard-Datei wurden keine Kontakte mit Telefonnummer gefunden.", L"CME Phone",
+			            MB_ICONINFORMATION);
+	}
+	if (deskChanged) {
+		DeskStopMonitoring();
+		DeskStartMonitoring();
 	}
 	ApplyAutostart(g_settings.autostart);
 	if (audioChanged)
 		g_sip.SetAudioDevices(mic.empty() ? "default" : mic, spk.empty() ? "default" : spk);
+	if (camChanged)
+		g_sip.SetVideoDevice(cam);
 	Log("Einstellungen gespeichert");
 	g_sip.Provision(true);
 	UpdateStatus();
@@ -132,10 +222,19 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 	case WM_COMMAND:
 		switch (LOWORD(wp)) {
 		case IDOK:
-			SaveAndApply();
+			if (SaveAndApply())
+				ReiterZurueck();   // zurück zum Reiter „Telefon“, dort steht der Status der Anmeldung
 			return 0;
 		case IDCANCEL:
-			ShowWindow(h, SW_HIDE);
+			Load();   // Änderungen verwerfen
+			ReiterZurueck();
+			return 0;
+		case ID_VIDEO:
+			EnableWindow(GetDlgItem(h, ID_CAM), Checked(ID_VIDEO));
+			EnableWindow(GetDlgItem(h, ID_VIDEOIDLE), Checked(ID_VIDEO));
+			return 0;
+		case ID_CONTACTS_BROWSE:
+			BrowseContacts();
 			return 0;
 		case ID_DEFAULTAPP:
 			ShellExecuteW(nullptr, L"open", L"ms-settings:defaultapps?registeredAppUser=CME%20Phone", nullptr, nullptr, SW_SHOWNORMAL);
@@ -148,8 +247,9 @@ LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 	case WM_CTLCOLORSTATIC:
 		SetBkMode((HDC)wp, TRANSPARENT);
 		return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
-	case WM_CLOSE:
-		ShowWindow(h, SW_HIDE);
+	case WM_CLOSE:   // Bereich im Hauptfenster: nie zerstören; wie Abbrechen
+		Load();
+		ReiterZurueck();
 		return 0;
 	case WM_SHOWWINDOW:
 		if (wp) SetTimer(h, 1, 1000, nullptr);
@@ -179,24 +279,10 @@ HWND Check(int id, const wchar_t *t, int x, int y, int w)
 
 void Create()
 {
-	WNDCLASSEXW wc{ sizeof(wc) };
-	wc.lpfnWndProc = Proc;
-	wc.hInstance = g_app.inst;
-	wc.lpszClassName = L"CMEPhoneSettings";
-	wc.hIcon = g_app.icon;
-	wc.hIconSm = g_app.iconSmall;
-	wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-	wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-	RegisterClassExW(&wc);
-
+	// Reiter „Einstellungen“ im Hauptfenster; feste Anordnung, die Größe des Reiters (ui_dialpad.cpp) passt dazu
+	g_win = ReiterBereichErzeugen(L"CMEPhoneSettings", Proc);
 	int pad = S(16), lw = S(150), fw = S(300), row = S(34);
 	int cw = pad + lw + fw + pad;
-	int ch = pad + 5 * row + S(10) + 2 * row + S(10) + S(28) + S(28) + S(10) + S(70) + S(14) + S(32) + pad;
-	DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-	RECT r = { 0, 0, cw, ch };
-	AdjustWindowRectExForDpi(&r, style, FALSE, WS_EX_CONTROLPARENT, GetDpiForSystem());
-	g_win = CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, L"CME Phone – Einstellungen", style, CW_USEDEFAULT,
-	                        CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, g_app.inst, nullptr);
 
 	int x2 = pad + lw, y = pad;
 	Label(L"cme-web-Adresse", pad, y, lw); Edit(ID_URL, x2, y, fw); y += row;
@@ -213,7 +299,14 @@ void Create()
 	Label(L"Lautsprecher", pad, y, lw);
 	CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, x2, y, fw, S(300),
 	                g_win, (HMENU)ID_SPK, g_app.inst, nullptr);
-	y += row + S(10);
+	y += row;
+	Label(L"Video", pad, y, lw);
+	Check(ID_VIDEO, L"Video", x2, y, S(70));
+	CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, x2 + S(74), y,
+	                fw - S(74), S(300), g_win, (HMENU)ID_CAM, g_app.inst, nullptr);
+	y += row;
+	Check(ID_VIDEOIDLE, L"Video im Gespräch zuschaltbar (Anrufe bieten es ruhend an)", x2, y, fw);
+	y += S(28) + S(10);
 
 	Label(L"Codecs", pad, y, lw);
 	Check(ID_G722, L"G.722", x2, y, S(70));
@@ -222,7 +315,24 @@ void Create()
 	Check(ID_OPUS, L"Opus", x2 + S(242), y, S(60));
 	y += S(28);
 	Check(ID_AUTOSTART, L"Mit Windows starten", x2, y, fw);
-	y += S(28) + S(10);
+	y += S(28);
+	Label(L"Aufnahme", pad, y, lw);
+	Check(ID_LOCALREC, L"Interne Gespräche lokal aufnehmen (WAV)", x2, y, fw);
+	y += S(28);
+	Label(L"Kontakte (vCard)", pad, y, lw);
+	Edit(ID_CONTACTS, x2, y, fw - S(36));
+	CreateWindowExW(0, L"BUTTON", L"…", WS_CHILD | WS_VISIBLE | WS_TABSTOP, x2 + fw - S(32), y, S(32), S(26), g_win,
+	                (HMENU)ID_CONTACTS_BROWSE, g_app.inst, nullptr);
+	y += row + S(10);
+
+	Label(L"Tischtelefon", pad, y, lw);
+	Check(ID_DESKMODE, L"Anrufe über das Tischtelefon führen (Cisco XML)", x2, y, fw);
+	y += S(28);
+	Label(L"Telefon-Adresse", pad, y, lw);
+	Edit(ID_DESKHOST, x2, y, S(150));
+	Label(L"Nebenstelle", x2 + S(160), y, S(80));
+	Edit(ID_DESKEXT, x2 + S(240), y, fw - S(240));
+	y += row + S(10);
 
 	CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, pad, y, cw - 2 * pad, S(70), g_win, (HMENU)ID_STATUS,
 	                g_app.inst, nullptr);
@@ -243,8 +353,7 @@ void ShowSettings()
 {
 	if (!g_win)
 		Create();
-	Load();
-	ShowWindow(g_win, SW_SHOWNORMAL);
-	SetForegroundWindow(g_win);
-	SetFocus(GetDlgItem(g_win, ID_URL));
+	if (!IsWindowVisible(g_win))
+		Load();   // schon offen: Eingaben nicht überschreiben
+	ReiterZeigen(Reiter::Einstellungen, g_win);
 }

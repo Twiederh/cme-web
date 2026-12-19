@@ -148,8 +148,8 @@
 </phoneServices>
 <versionStamp>{{STAMP}}</versionStamp>
 <userLocale>
-<name>SIP_German_Germany</name>
-<langCode>de_DE</langCode>
+<name>{{LOCALE}}</name>
+<langCode>{{LANGCODE}}</langCode>
 </userLocale>
 <networkLocale>SIP_Germany</networkLocale>
 <networkLocaleInfo>

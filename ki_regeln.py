@@ -1,0 +1,144 @@
+"""KI-Empfang: Entscheidungen, die der Code trifft und nie das Sprachmodell (Liste, Nacht, verfügbar).
+Ohne Netz und ohne Flask; Einstellung = DB-Dokument „ki-empfang“ (ki_einstellung.py)."""
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import praesenz
+
+ZONE = ZoneInfo("Europe/Berlin")
+NICHT_VERFUEGBAR = {"termin", "spricht", "klingelt", "gehalten"}
+ZIELE = ("zu_hause", "handy")
+MODELLE = ("openai", "gemini")
+RE_ZEIT = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
+RE_NUMMER = re.compile(r"(\+[1-9]\d{5,14}|0\d{5,15})")
+MAX_TEXT = 4000
+MAX_LISTE = 200
+
+STANDARD = {"an": False, "modell": "openai", "modell_id": "", "stimme": "", "personen": [], "liste": [],
+            "nacht": {"an": False, "werktag": ["22:00", "07:00"], "wochenende": ["23:00", "08:00"]},
+            "anweisung": "", "begruessung": "", "rueckfall_person": "", "gleichzeitig": 2}
+
+
+@dataclass(frozen=True)
+class Entscheidung:
+    art: str                # "liste" | "nacht" | "normal"
+    person: str | None      # Name aus der Liste
+    ziel: str | None        # "zu_hause" | "handy"
+
+
+def _minuten(hhmm: str) -> int:
+    h, m = hhmm.split(":")
+    return int(h) * 60 + int(m)
+
+
+def ist_nacht(nacht: dict, jetzt: datetime) -> bool:
+    """Nacht an Tag D: ab Beginn des Tagestyps von D oder vor dessen Ende (Sa/So = wochenende, sonst werktag)"""
+    if not nacht.get("an"):
+        return False
+    t = jetzt.astimezone(ZONE)
+    beginn, ende = nacht["wochenende" if t.weekday() >= 5 else "werktag"]
+    jetzt_min, b, e = t.hour * 60 + t.minute, _minuten(beginn), _minuten(ende)
+    if b < e:                                   # Fenster innerhalb des Tages (z. B. 00:00–07:00)
+        return b <= jetzt_min < e
+    return jetzt_min >= b or jetzt_min < e      # über Mitternacht
+
+
+def _nummer(nr) -> str:
+    """Letzte 8 Ziffern; Nummern mit weniger als 6 Ziffern (anonymous, intern) treffen nie"""
+    ziffern = re.sub(r"\D", "", str(nr or ""))
+    return praesenz.normal(ziffern) if len(ziffern) >= 6 else ""
+
+
+def person(e: dict, name) -> dict | None:
+    name = str(name or "").strip().casefold()
+    return next((p for p in e.get("personen", ()) if p["name"].casefold() == name), None) if name else None
+
+
+def entscheiden(e: dict, von, jetzt: datetime) -> Entscheidung:
+    nacht = ist_nacht(e.get("nacht", {}), jetzt)
+    if nr := _nummer(von):
+        for x in e.get("liste", ()):
+            if _nummer(x["nummer"]) == nr and (x["nachts"] or not nacht):
+                return Entscheidung("liste", x["person"], x["ziel"])
+    return Entscheidung("nacht" if nacht else "normal", None, None)
+
+
+def verfuegbar(zustand: str, zu_hause: bool | None) -> bool:
+    """zu_hause None = Home Assistant nicht erreichbar: gilt als zu Hause"""
+    return zustand not in NICHT_VERFUEGBAR and zu_hause is not False
+
+
+def _text(b: dict, feld: str, was: str, laenge: int) -> str:
+    v = b.get(feld, "")
+    if not isinstance(v, str) or len(v) > laenge:
+        raise ValueError(f"{was}: Text, höchstens {laenge} Zeichen.")
+    return v.strip()
+
+
+def pruefen(b: dict, anschluesse: set[str]) -> dict:
+    """Normalisierte Einstellung; ValueError mit deutschem Text"""
+    if not isinstance(b, dict):
+        raise ValueError("Einstellung: JSON-Objekt erwartet.")
+    r = {"an": bool(b.get("an", False))}
+    r["modell"] = b.get("modell") or "openai"
+    if r["modell"] not in MODELLE:
+        raise ValueError("Modell: openai oder gemini.")
+    r["modell_id"] = _text(b, "modell_id", "Modell-ID", 100)
+    r["stimme"] = _text(b, "stimme", "Stimme", 50)
+    r["anweisung"] = _text(b, "anweisung", "Anweisung", MAX_TEXT)
+    r["begruessung"] = _text(b, "begruessung", "Begrüßung", MAX_TEXT)
+
+    personen = []
+    for p in b.get("personen") or []:
+        name = str(p.get("name") or "").strip()
+        if not name or len(name) > 30:
+            raise ValueError("Person: Name mit 1 bis 30 Zeichen.")
+        if any(x["name"].casefold() == name.casefold() for x in personen):
+            raise ValueError(f"Person {name} doppelt.")
+        nr = str(p.get("anschluss") or "")
+        if nr not in anschluesse:
+            raise ValueError(f"Person {name}: Anschluss {nr} gibt es nicht.")
+        if any(x["anschluss"] == nr for x in personen):
+            raise ValueError(f"Anschluss {nr} doppelt.")
+        personen.append({"name": name, "anschluss": nr, "entitaet": _text(p, "entitaet", "Entität", 100),
+                         "ankuendigen": bool(p.get("ankuendigen", True))})
+    r["personen"] = personen
+
+    liste = b.get("liste") or []
+    if len(liste) > MAX_LISTE:
+        raise ValueError(f"Liste: höchstens {MAX_LISTE} Nummern.")
+    r["liste"] = []
+    for x in liste:
+        nummer = re.sub(r"[\s/-]", "", str(x.get("nummer") or ""))
+        if not RE_NUMMER.fullmatch(nummer):
+            raise ValueError(f"Liste: Nummer {x.get('nummer')!r} mit Vorwahl, zum Beispiel +491701234567.")
+        if not person({"personen": personen}, x.get("person")):
+            raise ValueError(f"Liste: Person {x.get('person')} gibt es nicht.")
+        if x.get("ziel") not in ZIELE:
+            raise ValueError("Liste: Ziel zu_hause oder handy.")
+        r["liste"].append({"nummer": nummer, "name": _text(x, "name", "Name", 60),
+                           "person": person({"personen": personen}, x["person"])["name"],
+                           "ziel": x["ziel"], "nachts": bool(x.get("nachts", False))})
+
+    n = b.get("nacht") or STANDARD["nacht"]
+    nacht = {"an": bool(n.get("an", False))}
+    for typ in ("werktag", "wochenende"):
+        z = n.get(typ) or STANDARD["nacht"][typ]
+        if not (isinstance(z, list) and len(z) == 2 and all(isinstance(s, str) and RE_ZEIT.fullmatch(s) for s in z)):
+            raise ValueError(f"Nacht {typ}: Uhrzeit von und bis als HH:MM.")
+        if z[0] == z[1]:
+            raise ValueError(f"Nacht {typ}: Beginn und Ende sind gleich.")
+        nacht[typ] = list(z)
+    r["nacht"] = nacht
+
+    rp = b.get("rueckfall_person") or (personen[0]["name"] if personen else "")
+    if rp and not person({"personen": personen}, rp):
+        raise ValueError(f"Rückfall: Person {rp} gibt es nicht.")
+    r["rueckfall_person"] = person({"personen": personen}, rp)["name"] if rp else ""
+    g = b.get("gleichzeitig", 2)
+    if not isinstance(g, int) or isinstance(g, bool) or not 1 <= g <= 5:
+        raise ValueError("Gleichzeitig: 1 bis 5 Gespräche.")
+    r["gleichzeitig"] = g
+    return r

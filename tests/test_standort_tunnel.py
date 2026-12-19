@@ -91,7 +91,7 @@ del os.environ["VERWALTUNG_NETZE"]
 # --- waitress: zwei Ports, SERVER_PORT kommt vom Socket ---
 check(cme_web.listen_adressen("0.0.0.0", 8080) == "0.0.0.0:8080", "listen: nur WEB_PORT (Tunnelport hat eigenen Server)")
 check(cme_web.listen_adressen("::", 8080) == "[::]:8080", "listen IPv6 in Klammern")
-check(cme_web.WAITRESS_THREADS == 16, "waitress: 16 Threads wie bisher")
+check(cme_web.WAITRESS_THREADS == 128 and cme_web.WAITRESS_VERBINDUNGEN == 1000, "waitress: 128 Threads, 1000 Verbindungen (Long-Polls)")
 
 
 def frei():

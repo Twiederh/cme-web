@@ -39,6 +39,9 @@ def routen(zeilen: list) -> dict:
 for gesetzt in (set(), {"WITH_EXT"}):
     assert auswerten(NEU, gesetzt) == auswerten(VORHER, gesetzt), f"CME-Betrieb geändert: {gesetzt}"
 
+for gesetzt in (set(), {"WITH_EXT"}):
+    assert "siptrace" not in "\n".join(auswerten(NEU, gesetzt)), "SIP-Trace nur ohne CME"
+
 # --- Betrieb ohne CME ---
 for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}):
     zeilen = auswerten(NEU, gesetzt)
@@ -46,6 +49,11 @@ for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}):
     app, dlg, cme = (r[f"route[{n}]"] for n in ("FROM_APP", "WITHINDLG", "FROM_CME"))
 
     assert '"own=>' in text and '"adr=>' in text
+    # SIP-Trace: Kamailio spiegelt per HEPv3 an cme-web, beim Start aus
+    for z in ('loadmodule "siptrace.so"', 'modparam("siptrace", "trace_mode", 1)', 'modparam("siptrace", "trace_on", 0)',
+              'modparam("siptrace", "hep_mode_on", 1)', 'modparam("siptrace", "hep_version", 3)',
+              'modparam("siptrace", "trace_to_database", 0)', 'modparam("siptrace", "duplicate_uri", "sip:${TRACE_ZIEL}")'):
+        assert z in text, z
     assert 'change_reply_status("100"' not in text, "180 wird unterdrückt (S14)"
     assert "Remote-Party-ID: <sip:$fU@" not in text and "Remote-Party-ID: <sip:$tU@" not in text
 
@@ -647,4 +655,136 @@ for gesetzt in ({"WITH_ASTERISK", "WITH_STANDORTE", "WITH_RAND"}, {"WITH_ASTERIS
     else:
         assert "X-CME-Ziel-Uri: $var(zu)" not in text
 
+# Jigasi ruft in die Anlage (Fax und Jitsi ohne CME): nur Anschlüsse/Gruppen per X-CME-Ziel, kein REFER
+def test_asterisk_von_jigasi():
+    for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}):
+        r = routen(auswerten(NEU, gesetzt))
+        vj = r["route[VON_JIGASI]"]
+        conf = r["route[CONF]"]
+        i = conf.index("if ($si == $sht(conf=>@ip)) {")
+        assert conf[i + 1:i + 3] == ["route(VON_JIGASI);", "exit;"], conf[i:i + 3]
+        assert not any("${CME_IP}:${CME_PORT};transport" in z for z in conf[i:]), "Jigasi nie zur CME-Seite"
+        assert 'if (!($rU =~ "^[1-9][0-9]{1,4}$")) {' in vj and 'sl_send_reply("404", "Not Found");' in vj
+        for h in ("Jitsi-Conference-Room", "X-CME-Ziel", "X-CME-Adresse", "X-CME-Geraet", "X-CME-Room",
+                  "P-Asserted-Identity", "Remote-Party-ID"):
+            assert f'remove_hf("{h}");' in vj, h
+        assert vj.index('remove_hf("X-CME-Ziel");') < vj.index('append_hf("X-CME-Ziel: $rU\\r\\n");')
+        assert '$ru = "sip:jitsi@${CME_IP}:${CME_PORT}";' in vj
+        assert "force_send_socket(udp:${HOST_IP}:${CONF_PORT});" in vj and "route(RELAY);" in vj
+        assert 'remove_hf("X-CME-Room");' in r["route[GERAET_HDR]"]
+        dlg = r["route[WITHINDLG]"]
+        j = dlg.index('if (is_method("REFER") && $si == $sht(conf=>@ip)) {')
+        assert 'sl_send_reply("403", "Verbinden nicht erlaubt");' in dlg[j:j + 4] and j < dlg.index("route(GERAET_HDR);")
+        # Asterisk ohne X-CME-Room an den Konferenzport: nicht in den Warteraum (der wäre Kamailio selbst)
+        assert "route(TO_CONFWAIT);" not in conf
+        # Warteraum -> Jigasi: nur Asterisk selbst (feste Adresse), nicht jeder Container oder Rechner in 172.16/12
+        assert 'if ($si == "${CME_IP}" && is_present_hf("X-CME-Room")) {' in conf, conf[:20]
+        assert not any("172\\.(1[6-9]" in z for z in conf), "Docker-Netz darf in der Anlage nicht Jigasi anwählen"
+        k = conf.index('if ($sht(conf=>~$var(room)) == $null) {')
+        assert conf[k + 1] == 'sl_send_reply("403", "Unbekannter Raum");' and k < conf.index("route(TO_JIGASI);")
+    for gesetzt in (set(), {"WITH_EXT"}):
+        text = "\n".join(auswerten(NEU, gesetzt))
+        assert "VON_JIGASI" not in text and "sip:jitsi@" not in text
+        assert "conf=>~" not in text
+test_asterisk_von_jigasi()
+# --- Anbieter vor der CME (WITH_TRUNK, nur ANLAGE=cme mit mindestens einer Leitung) ---
+def test_trunk_vorlage():
+    for gesetzt in ({"WITH_TRUNK"}, {"WITH_TRUNK", "WITH_EXT"}):
+        zeilen = auswerten(NEU, gesetzt)
+        text, r = "\n".join(zeilen), routen(zeilen)
+        for n in ("route[TRUNK_VON_ANBIETER]", "route[TRUNK_VON_CME]", "failure_route[TRUNK_AUTH]", "route[TRUNK_SOCKET]"):
+            assert n in r, n
+        va, vc, fa = r["route[TRUNK_VON_ANBIETER]"], r["route[TRUNK_VON_CME]"], r["failure_route[TRUNK_AUTH]"]
+        for h in ("P-Asserted-Identity", "P-Preferred-Identity", "Remote-Party-ID"):
+            assert f'remove_hf("{h}");' in va, h
+        assert 'remove_hf_re("^X-CME-");' in va
+        assert "route(F2B);" in va
+        # nur bekannte Adressen (A-Zeilen), das Kürzel wählt nur die Leitung
+        assert 'if ($sht(tk=>A$si) == $null) {' in va
+        assert 'force_send_socket(udp:${HOST_IP}:${TRUNK_PORT});' in va and "record_route();" in va
+        assert "route(FIX_PT);" in va and "route(FIX_PT);" in vc
+        assert any("direction=ext direction=int" in z for z in va)
+        assert any("direction=int direction=ext" in z for z in vc)
+        # CME-Seite: nur von der CME, sonst still verwerfen
+        assert vc[:3] == ['if ($Rp != ${TRUNK_PORT}) return;', 'if ($si != "${CME_IP}") {', 'exit;'], vc[:3]
+        assert 't_on_failure("TRUNK_AUTH");' in vc
+        assert '"110"' in "\n".join(vc) and '"112"' in "\n".join(vc)
+        assert "uac_auth();" in fa and any("$sht(tka=>P" in z for z in fa)
+        # Kennwort nie im Protokoll
+        assert not any(z.startswith("xlog") and ("tka" in z or "avp(tpw)" in z) for z in zeilen)
+        # keine Codec-Umrechnung
+        for s in ("transcode", "codec-strip", "codec-mask"):
+            assert s not in text, s
+        assert 'modparam("uac", "reg_db_url"' in text and '"tk=>' in text and '"tka=>' in text
+        # vor AST_CONTACT, Folgeanfragen mit Socket der Leitung
+        rq = r["request_route"]
+        assert rq.index("route(TRUNK_VON_ANBIETER);") < rq.index("route(AST_CONTACT);")
+        assert rq.index("route(TRUNK_VON_CME);") < rq.index("route(AST_CONTACT);")
+        assert "route(TRUNK_SOCKET);" in r["route[WITHINDLG]"]
+    for gesetzt in (set(), {"WITH_EXT"}, {"WITH_ASTERISK"}):
+        assert "TRUNK" not in "\n".join(auswerten(NEU, gesetzt)), gesetzt
+
+
+def test_trunk_entrypoint():
+    sh = (ROOT / "kamailio/entrypoint.sh").read_text()
+    assert "gleich wie rtpengine" in sh
+    leit = TMP / "trunk"
+    leit.write_text("L1 sip.example.de 5060 udp plus 6187 ruri from,pai,ppi - +4961879990\nN+4961879990 1\n")
+    mit = erzeugen(ANLAGE="cme", TRUNK_FILE=str(leit), SIP_PUBLIC_IP="203.0.113.5")
+    assert "#!define WITH_TRUNK" in mit and "${" not in mit
+    assert "listen=udp:172.30.78.20:5080 advertise 203.0.113.5:5080" in mit
+    assert "listen=tcp:172.30.78.20:5080 advertise 203.0.113.5:5080" in mit
+    assert "listen=udp:172.30.78.20:5065" in mit
+    assert '"reg_contact_addr", "203.0.113.5:5080"' in mit
+    # server_id je Start zufällig: Kamailio startet beim Ein-/Ausschalten der Leitungen neu, rtpengine hielt sonst
+    # "answer" für eine Wiederholung eines alten Befehls (Ablauf TK4: Medien an rtpengine vorbei)
+    ids = [re.search(r"^server_id=([0-9]+)$", erzeugen(ANLAGE="cme", TRUNK_FILE=str(leit), SIP_PUBLIC_IP="203.0.113.5"),
+                     re.M) for _ in range(2)]
+    assert all(ids) and ids[0].group(1) != ids[1].group(1), ids
+    # ohne öffentliche Adresse, ohne Leitung, ohne CME: nie
+    for env in ({"ANLAGE": "cme", "TRUNK_FILE": str(leit)},
+                {"ANLAGE": "cme", "TRUNK_FILE": str(TMP / "fehlt"), "SIP_PUBLIC_IP": "203.0.113.5"},
+                {"ANLAGE": "asterisk", "ADRESSE_DA": "1", "TRUNK_FILE": str(leit), "SIP_PUBLIC_IP": "203.0.113.5"}):
+        aus = erzeugen(**env)
+        assert "#!define WITH_TRUNK" not in aus and "listen=udp:172.30.78.20:5065" not in aus, env
+        if env["ANLAGE"] == "cme":
+            assert "server_id" not in aus, env
+    # eine leere Datei (nur S/R/P) schaltet nicht ein
+    leit.write_text("R 1\nP 203.0.113.5\n")
+    assert "#!define WITH_TRUNK" not in erzeugen(ANLAGE="cme", TRUNK_FILE=str(leit), SIP_PUBLIC_IP="203.0.113.5")
+    # CME-Betrieb ohne Leitung: Datei gleich wie ohne den Schalter
+    assert erzeugen(ANLAGE="cme", TRUNK_FILE=str(leit), SIP_PUBLIC_IP="203.0.113.5") == erzeugen(ANLAGE="cme")
+
+
+test_trunk_vorlage()
+test_trunk_entrypoint()
+
+
+def test_ki_nur():
+    """KI-Empfang: X-CME-Nur von Asterisk wählt nur Tischtelefone oder nur Apps (htable kinur)"""
+    for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}, {"WITH_ASTERISK", "WITH_STANDORTE"}):
+        z = auswerten(NEU, gesetzt)
+        r = routen(z)
+        assert any(x.startswith('modparam("htable", "htable", "kinur=>') and "autoexpire=300" in x for x in z)
+        fc = r["route[FROM_CME]"]
+        i = fc.index('if (is_present_hf("X-CME-Nur")) {')
+        assert i < fc.index("route(PUSH);"), "vor dem Push"
+        kn = r["route[KI_NUR]"]
+        assert '$var(kn) = $(hdr(X-CME-Nur){s.trim}{s.tolower});' in kn
+        assert 'if ($var(kn) == "telefone" || $var(kn) == "apps") {' in kn
+        assert '$sht(kinur=>$ci) = $var(kn);' in kn and 'remove_hf("X-CME-Nur");' in kn
+        # nur Tischtelefone: kein Push, kein Warte-Zweig (Apps würden geweckt und gleich verworfen)
+        j = fc.index('if ($sht(kinur=>$ci) == "telefone") {')
+        assert fc[j + 1] == "$var(pushed) = 0;" and fc[j + 2] == "} else {" and fc[j + 3] == "route(PUSH);"
+        ba = r["branch_route[TO_APP]"]
+        k = ba.index('if ($sht(kinur=>$ci) == "telefone" && $ru =~ "pn-provider=|cme-srtp=1") {')
+        assert ba[k + 1] == "drop;"
+        k = ba.index('if ($sht(kinur=>$ci) == "apps" && !($ru =~ "pn-provider=|cme-srtp=1")) {')
+        assert ba[k + 1] == "drop;"
+        assert 'remove_hf("X-CME-Nur");' in r["route[GERAET_HDR]"], "Geräte dürfen X-CME-Nur nicht setzen"
+    for gesetzt in (set(), {"WITH_EXT"}):
+        assert "X-CME-Nur" not in "\n".join(auswerten(NEU, gesetzt)) and "kinur" not in "\n".join(auswerten(NEU, gesetzt))
+
+
+test_ki_nur()
 print("ok")

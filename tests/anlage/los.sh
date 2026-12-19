@@ -32,6 +32,17 @@
 #   Fritz!Box im To eines Geräts (403), P16 Fritz!Box legt vor dem Annehmen auf (CANCEL über den Proxy), P17 Leitung
 #   eines anderen Standorts aus dem Tunnel (403), P18 wg der Zentrale neu erzeugt und Rest ohne Schlüssel, P19 nur SIP
 #   und RTP im Tunnel
+# Abläufe F (Fax ohne CME, Faxgerät des Amts +496187995): F1 Empfang über eine aufgezeichnete Leitung ohne Ansage
+#   und Aufnahme, F2 Senden über [raus] mit Minuten, F3 Ausland/110/ohne abgehende Rufnummer
+# Abläufe J (Jitsi-Räume, Jigasi-Attrappe jigasi/ .33): J1 Raum vom Amt, J2 Warteraum, J3 Jigasi ruft 21, J4 Jigasi
+#   nur an Anschlüsse und Gruppen, REFER 403, J5 gefälschte Kopfzeilen, J6 Raum über aufgezeichnete Leitung, J7 Adressen
+# Abläufe KE (KI-Empfang, Attrappen ki/attrappe.py .34: Agent WS 9092, Home Assistant 8123): KE1 Liste nur
+#   Tischtelefon, KE2 Nacht → Postfach, KE3 zu_hause, KE4 Handy mit Ankündigung und Taste 1, KE5 ohne Taste →
+#   abgelehnt → Postfach, KE6 Agent tot → Rückfall, KE7 keine Aufnahme, KE8 Termin und unbekannte Person, KE9
+#   gefälschtes X-CME-Nur, KE10 durchgestelltes Gespräch halten und mit *8 holen
+# Abläufe T (SIP-Trace über HEP an cme-web): T1 Gerät mit Anruf zum Amt (Abschnitt bei Asterisk, OPTIONS ausgeblendet),
+#   T2 Leitung (REGISTER, Anruf vom Amt, interner Anruf nicht), T3 Beenden und Neustart von cme-web schalten Kamailio
+#   aus, T4 Neustart von Kamailio (Lücke, wieder an), T5 zwei Geräte mit gleicher IP
 # Leitungen über Kamailio (Asterisk 5080 nur im Docker-Netz): A18 Leitung am Standort nur von Kamailio (acl), A19
 #   Anmeldung beim Amt über HOST_IP:5080, fremde Adresse mit Kürzel abgelehnt, A20 Leitung ohne Anmeldung an der
 #   Adresse des Amts, A21 gewährte Dauer übersteht einen Neustart von Kamailio, ohne line nur bei eindeutiger Adresse
@@ -47,6 +58,7 @@ if [ "${OHNE_STANDORTE:-}" ] || [ "${OHNE_EXT:-}" ]; then OHNE_RAND=1; fi
 LOGS=/tmp/$PROJEKT${OHNE_EXT:+-ohne-ext}${OHNE_STANDORTE:+-ohne-standorte}${OHNE_RAND:+-ohne-rand}
 export CME_WEB_USER=- CME_WEB_PASS=-      # verlangt die Compose-Datei, im Test ohne Anmeldung
 AMI_SECRET=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); export AMI_SECRET
+ARI_PASS=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n'); export ARI_PASS
 OHNE_KURZ="S1 S4 S12 A1 E1"
 # ohne Standorte: Klingeln, Halten, Übernehmen, *8, wie die Apps, Hinweis-Ruf, Leitung, Echotest, Adressen
 OHNE_ST_KURZ="S1 S3 S4 S8 S12 S27 A1 A16 A17 E1 D1"

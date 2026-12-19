@@ -86,7 +86,7 @@ check(dienste == set(agent.DIENSTE), f"Dienstnamen wie agent.DIENSTE ({sorted(di
 # Zuordnung Dienst (Installation) -> Dienst (anlage.yml)
 ALT = {"web": "anlage-web", "asterisk": "anlage-asterisk", "kamailio": "anlage-kamailio",
        "rtpengine": "anlage-rtpengine", "relay": "anlage-relay", "sprache": "sprache", "recorder": "anlage-recorder",
-       "wg": "wg"}
+       "wg": "wg", "ki-agent": "ki-agent"}
 # Abweichungen: nur Anmeldung (Einmal-Passwort statt CME_WEB_PASS) und der Agent
 ERLAUBT_NEU = {"web": {"AGENT_URL", "AGENT_TOKEN", "TRAEFIK_IP", "VERWALTUNG_NETZE", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN",
                        "CME_ACME_SERVER", "LEGO_CA_CERTIFICATES",     # beide nur im Ende-zu-Ende-Test gesetzt

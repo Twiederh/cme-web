@@ -111,6 +111,12 @@ enum ClientAPI {
         .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .cannotFindHost, .cannotConnectToHost,
         .timedOut, .dnsLookupFailed, .networkConnectionLost, .appTransportSecurityRequiresSecureConnection]
 
+    /// Neuer Server (QR-Code/Link): den gemerkten Weg über das alte Gateway vergessen, sonst fragt die App zuerst
+    /// dort und bekommt 401 („App-Schlüssel falsch“), ohne die neue Adresse je zu versuchen (Umzug 18.12.).
+    static func wegVergessen() {
+        viaGateway.withLock { $0 = false }
+    }
+
     private static func gatewayURL(_ url: URL?) -> URL? {
         let gw = PhoneSettings.shared.gatewayHost.trimmingCharacters(in: .whitespaces)
         guard let url, !gw.isEmpty, var c = URLComponents(url: url, resolvingAgainstBaseURL: false),

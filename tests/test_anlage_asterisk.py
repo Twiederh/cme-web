@@ -65,7 +65,7 @@ def nein(art, key, teil, /, **w):
 
 # --- Grundzustand ---
 m = c.get("/api/meta").get_json()
-check(m["anlage"] == "asterisk" and m["tabs"] == ["anlage", "softphone", "users", "phonebook", "recording"], "/api/meta")
+check(m["anlage"] == "asterisk" and m["tabs"] == ["anlage", "softphone", "users", "phonebook", "recording", "fax", "jitsi"], "/api/meta")
 j = c.get("/api/anlage").get_json()
 check([s["name"] for s in j["standorte"]] == ["Zentrale"] and j["standorte"][0]["id"] == 1, "Standort 1 ist da")
 check(j["anschluesse"] == j["gruppen"] == j["rufnummern"] == j["leitungen"] == [], "sonst leer")
@@ -329,6 +329,72 @@ nein("rufnummer", "+4961873333", "99", neu=True, leitung=1, ziel="99")
 nein("rufnummer", "+4961873333", "gibt es nicht", leitung=1, ziel="21")
 nein("rufnummer", "+4961873333", "eine Rufnummer", neu=True, leitung=2, ziel="21")
 ok("rufnummer", "+4961873333", neu=True, leitung=1, ziel="22")
+# Kurznummern gibt es nicht mehr: Feld kurz wird nicht gespeichert, 286 bleibt frei
+ok("rufnummer", "+4961874191386", neu=True, leitung=1, ziel="22", kurz="286")
+check("exten => 286," not in f.read_text(), "kurz im Body ohne Wirkung")
+check(c.delete("/api/anlage/rufnummer/+4961874191386").get_json()["ok"], "Rufnummer weg")
+# Rufnummer am Anschluss: die E.164 ist die Nummer des Anschlusses, die Anschlussnummer die interne Schattennummer
+def anschl(nr):
+    return next(a for a in c.get("/api/anlage").get_json()["anschluesse"] if a["nummer"] == nr)
+def ruf(e164):
+    return next((r for r in c.get("/api/anlage").get_json()["rufnummern"] if r["e164"] == e164), None)
+ok("anschluss", "286", neu=True, name="Wiederhold", standort=1, rufnummer="+4961874191286", leitung=1)
+a = anschl("286")
+check(a["rufnummer"] == "+4961874191286" and a["leitung"] == 1 and a["abgehend"] == "+4961874191286", f"Rufnummer am Anschluss {a}")
+check(ruf("+4961874191286")["ziel"] == "286" and "exten => +4961874191286," in f.read_text(), "Rufnummer-Zeile ziel 286, im Wählplan")
+nein("anschluss", "288", "gehört schon zu", neu=True, name="X", standort=1, rufnummer="+4961872222", leitung=1)
+check(not any(a["nummer"] == "288" for a in c.get("/api/anlage").get_json()["anschluesse"]), "abgelehnt: Anschluss nicht angelegt")
+nein("anschluss", "286", "Leitung", name="Wiederhold", standort=1, rufnummer="+4961874191286")
+nein("anschluss", "286", "eine Rufnummer", name="Wiederhold", standort=1, rufnummer="+4961874191286", leitung=2)
+nein("anschluss", "286", "+49", name="Wiederhold", standort=1, rufnummer="061874191286", leitung=1)
+ok("anschluss", "286", name="Wiederhold", standort=1)
+check(anschl("286")["rufnummer"] == "+4961874191286", "ohne Feld rufnummer bleibt sie")
+ok("anschluss", "286", name="Wiederhold", standort=1, rufnummer="+4961874191287", leitung=1)
+check(ruf("+4961874191286") is None and anschl("286")["rufnummer"] == "+4961874191287", "Wechsel: alte Zeile weg")
+ok("rufnummer", "+4961874191287", leitung=1, ziel="30")
+check(anschl("286")["rufnummer"] == "", "zeigt die Rufnummer auf etwas anderes, ist sie nicht mehr die eigene")
+ok("anschluss", "286", name="Wiederhold", standort=1, rufnummer="+4961874191286", leitung=1)
+check(ruf("+4961874191287")["ziel"] == "30", "Wechsel: Zeile, die auf die Gruppe zeigt, bleibt")
+check(c.delete("/api/anlage/rufnummer/+4961874191287").get_json()["ok"], "Hilfsnummer weg")
+ok("anschluss", "286", name="Wiederhold", standort=1, rufnummer="", abgehend="")
+check(ruf("+4961874191286") is None and anschl("286")["abgehend"] is None, "Rufnummer geleert: Zeile weg, abgehend leer")
+ok("anschluss", "286", name="Wiederhold", standort=1, abgehend="+4961872222")
+check(anschl("286")["rufnummer"] == "" and anschl("286")["abgehend"] == "+4961872222", "Hauptnummer als Nummer nach draußen ist keine eigene")
+ok("anschluss", "286", name="Wiederhold", standort=1, rufnummer="+4961874191286", leitung=1, abgehend="+4961872222")
+check(anschl("286")["abgehend"] == "+4961874191286", "mit eigener Rufnummer ist abgehend fest diese")
+# Nutzt ein anderer Anschluss oder ein Fax die eigene Rufnummer als Nummer nach draußen, darf sie nicht still verschwinden
+ok("anschluss", "22", name="Keller", standort=1, abgehend="+4961874191286")
+for w in ({"rufnummer": "", "abgehend": ""}, {"rufnummer": "+4961874191289", "leitung": 1}):
+    nein("anschluss", "286", "Wird noch benutzt: Anschluss 22", name="Wiederhold", standort=1, **w)
+    check(anschl("286")["rufnummer"] == "+4961874191286" and ruf("+4961874191286"), f"abgelehnt: eigene Rufnummer bleibt ({w})")
+r = c.delete("/api/anlage/anschluss/286")
+check(r.status_code == 400 and "Anschluss 22" in r.get_json()["error"] and ruf("+4961874191286"), f"Löschen abgelehnt: {r.get_json()}")
+ok("anschluss", "22", name="Keller", standort=1, abgehend="")
+# „fest“: Wechsel der eigenen Rufnummer auf derselben Leitung (die alte fällt weg, also bleibt es eine)
+ok("leitung", "3", gerufen="fest")
+ok("anschluss", "286", name="Wiederhold", standort=1, rufnummer="+4961874191290", leitung=3)
+ok("anschluss", "286", name="Wiederhold", standort=1, rufnummer="+4961874191291", leitung=3)
+check(ruf("+4961874191290") is None and anschl("286")["rufnummer"] == "+4961874191291", "fest: Wechsel auf derselben Leitung")
+ok("anschluss", "286", name="Wiederhold", standort=1, rufnummer="+4961874191286", leitung=1)
+ok("leitung", "3", gerufen="ruri")
+# Scheitert das Schreiben des Anschlusses, bleibt auch die Rufnummer (eine Transaktion)
+import sqlite3 as _sq
+_alt = an.db.anlage
+class _Kaputt:
+    def __init__(s, c): s.c = c
+    def execute(s, sql, *a):
+        if sql.startswith("INSERT INTO anschluss"):
+            raise _sq.OperationalError("database is locked")
+        return s.c.execute(sql, *a)
+    def __getattr__(s, n): return getattr(s.c, n)
+an.db.anlage = lambda: _Kaputt(_alt())
+try:
+    s_, j_ = put("anschluss", "286", name="Wiederhold", standort=1, rufnummer="+4961874191292", leitung=1)
+finally:
+    an.db.anlage = _alt
+check(s_ != 200 and ruf("+4961874191286") and ruf("+4961874191292") is None and anschl("286")["abgehend"] == "+4961874191286",
+      f"Fehler beim Schreiben: nichts geändert ({s_} {j_})")
+check(c.delete("/api/anlage/anschluss/286").get_json()["ok"] and ruf("+4961874191286") is None, "Löschen nimmt die eigene Rufnummer mit")
 nein("leitung", "1", "höchstens eine Rufnummer", gerufen="fest")
 ok("rufnummer", "+4961871111", leitung=1, ziel="30")
 ok("anschluss", "21", name="Thomas", standort=1, abgehend="+4961871111")
@@ -1073,6 +1139,48 @@ check("exten => 301,1,Goto(conf-%d,s,1)" % rid in ext.read_text(), "Nummer geän
 check(c.delete(f"/api/anlage/konferenz/{rid}").get_json()["ok"] and raeume() == {} and f"cme-{rid}" not in cb.read_text()
       and "conf-" not in ext.read_text(), "Raum gelöscht")
 check(c.delete(f"/api/anlage/konferenz/{rid}").status_code == 400, "zweimal löschen geht nicht")
+
+# --- Jitsi-Räume im Nummernraum ---
+def jraeume(rooms):
+    r = c.post("/api/jitsi/rooms", json={"rooms": rooms, "moh": "default"})
+    return r.status_code, r.get_json()
+an.db.put("cme-jitsi", {**an.db.get("cme-jitsi", {}), "muc": "conference.jitsi.example.de"})
+s, j = jraeume([{"number": "21", "room": "team"}])
+check(s == 400 and "gibt es schon (Anschluss)" in j["error"], f"Jitsi-Raum auf Anschlussnummer abgelehnt {j}")
+s, j = jraeume([{"number": "", "name": "nurname", "room": "team"}])
+check(s == 400 and "Nummer" in j["error"], f"Jitsi-Raum ohne Nummer abgelehnt {j}")
+s, j = jraeume([{"number": "88000", "room": "team"}, {"number": "123456", "room": "zu-lang"}])
+check(s == 400 and "2 bis 5 Ziffern" in j["error"], f"Jitsi-Raum mit 6 Ziffern abgelehnt {j}")
+s, j = jraeume([{"number": "880", "room": "team-a", "name": "Team"}])
+check(s == 200 and j["ok"] and not gefragt[-1:] == [("show running-config | section dial-peer voice",)], f"Jitsi-Raum gespeichert {j}")
+check("exten => 880,1,Set(__JITSI_RAUM=team-a@conference.jitsi.example.de)" in ext.read_text(), "Jitsi-Raum im Wählplan")
+wc = Path(d + "/cfg/extensions_confwait.conf").read_text()
+check("${JITSI_RAUM}" in wc and "X-CME-Room)" not in wc.splitlines()[3], "Warteraum der Anlage liest JITSI_RAUM")
+check(c.get("/api/jitsi").get_json()["anlage"] is True, "Tab Jitsi weiß von der Anlage")
+jl = c.get("/api/anlage").get_json()["jitsi"]
+check([(x["number"], x["room"]) for x in jl] == [("880", "team-a")], f"Jitsi-Räume in /api/anlage {jl}")
+nein("anschluss", "880", "gibt es schon (Jitsi-Raum)", neu=True, name="x", standort=1)
+nein("konferenz", "neu", "gibt es schon (Jitsi-Raum)", name="x", number="880")
+ok("rufnummer", "+4961875556", neu=True, leitung=1, ziel="880")
+check("exten => +4961875556,1,Goto(von-geraet,880,1)" in ext.read_text(), "Rufnummer → Jitsi-Raum")
+s, j = mput("neu", name="Jitsimenü", number="203", keys={"1": {"action": "jitsi", "target": "880"}})
+check(s == 200 and j["ok"], f"Menü mit Jitsi-Raum {j}")
+mnein("neu", "Jitsi-Raum auswählen.", number="204", keys={"1": {"action": "jitsi", "target": "881"}})
+s, j = jraeume([{"number": "881", "room": "team-a"}])
+check(s == 400 and "Wird noch benutzt: Rufnummer +4961875556, Menü Jitsimenü." in j["error"], f"Jitsi-Raum umnummerieren abgelehnt {j}")
+s, j = jraeume([])
+check(s == 400 and "Wird noch benutzt" in j["error"], "Jitsi-Raum löschen abgelehnt")
+r = c.put("/api/module/jitsi", json={"an": False})
+check(r.status_code == 400 and "Rufnummer +4961875556" in r.get_json()["error"], f"Modul Jitsi lässt sich nicht ausschalten {r.get_json()}")
+check(c.delete("/api/anlage/rufnummer/+4961875556").get_json()["ok"] and c.delete("/api/anlage/menue/%d" % max(menues())).get_json()["ok"], "Nutzer weg")
+r = c.put("/api/module/jitsi", json={"an": False})
+check(r.status_code == 200 and "880" not in ext.read_text().split("[von-adresse]")[0], f"Modul Jitsi aus: Raum nicht im Wählplan {r.get_json()}")
+nein("rufnummer", "+4961875556", "ausgeschaltet", neu=True, leitung=1, ziel="880")
+s, j = jraeume([{"number": "880", "room": "team-a"}])
+check(s == 400 and "ausgeschaltet" in j["error"], f"Modul aus: Räume nicht änderbar {j}")
+check(c.put("/api/module/jitsi", json={"an": True}).status_code == 200, "Modul Jitsi wieder an")
+s, j = jraeume([])
+check(s == 200 and "JITSI_RAUM" not in ext.read_text(), "Jitsi-Räume gelöscht")
 
 # --- wegräumen ---
 ok("anschluss", "21", name="Thomas", standort=1)

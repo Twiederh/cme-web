@@ -4,7 +4,7 @@
 # Zweiter Standort (Standort-Proxy): Netz standort (${STANDORT_NETZ}.0/24, das LAN des Standorts), Netzwerkraum
 # standort-netz (.2 im LAN, ${NETZ}.40 im Netz anlage als „Internet“) mit dem Tunnel standort-wg, Fritz!Box-Attrappe .30.
 # Rand-Proxy (Abläufe RP): Netz draussen (${RAND_NETZ}.0/24, „Internet“ des Rands) mit dem Netzwerkraum rand-netz
-# (.5 draußen, ${NETZ}.45 im Netz anlage nur für den Tunnel), Amt (.30), Gegenstelle (.32), Push-Attrappe (.34) und
+# (.5 draußen, ${NETZ}.45 im Netz anlage nur für den Tunnel), Amt (.30), Gegenstelle (.32), Push-Attrappe (.34, im Netz anlage .35) und
 # den Test-Apps draußen (Adressen .21–.29 im Netzwerkraum netz; los.sh sperrt dort alles andere nach draußen: die
 # Zentrale erreicht draussen nur durch den Tunnel).
 # Images heißen nach dem Projekt (PROJEKT, Standard anlagetest): parallele Läufe bauen sich nichts gegenseitig um.
@@ -43,6 +43,9 @@ services:
       LEITUNG_MEDIEN_IP: ${NETZ:-172.30.77}.10   # keine veröffentlichten Ports: Medien der Leitungen direkt an Asterisk
       RAND_ERSATZ_NACH: "20"      # Ersatz Zentrale nach 20 s (+ 30 s Puffer) ohne Tunnel zum Rand (Ablauf RP10)
       PUSH_ZENTRALE_URL: http://push.test:8093   # Push-Attrappe (Abläufe RP: Push im Notbetrieb des Rands)
+      KI_RTP_HOST: ${NETZ:-172.30.77}.20  # web läuft im Netzwerkraum von netz: Ton des KI-Empfangs dorthin
+      KI_AGENT_URL: ws://${NETZ:-172.30.77}.34:9092   # Agent-Attrappe (Abläufe KE) statt des echten Agenten
+      CONFWAIT_HOOK_URL: http://${HOST_IP}:8080/hooks/jitsi/confwait   # Warteraum (Ablauf J2): Asterisk erreicht cme-web unter HOST_IP
   anlage-asterisk:
     build: ./asterisk
     image: ${PROJEKT:-anlagetest}-asterisk
@@ -62,6 +65,7 @@ services:
       SIP_GW_NAME: sip.anlage.test
       TLS_CERT_DIR: /tls
       STANDORTE: "1"                   # Standorte (WITH_STANDORTE) in allen Abläufen
+      TRACE_ZIEL: ${HOST_IP}:9060      # SIP-Trace (Abläufe T): cme-web liegt hier im selben Netzwerkraum, nicht auf .11
   anlage-rtpengine:
     build: ./rtpengine
     image: ${PROJEKT:-anlagetest}-rtpengine
@@ -117,7 +121,7 @@ services:
       ANLAGE_IP: ${HOST_IP},${RAND_NETZ:-172.30.84}.5     # Zentrale und Rand-Proxy (Adressanrufe der Anlage mit Rand kommen vom Rand)
       RAND_IP: ${RAND_NETZ:-172.30.84}.5                     # Endpunkt rand: Anrufe an Adressen der Anlage über den Rand (Ablauf RP3)
       TZ: Europe/Berlin
-      DNS_NAMEN: "anlage.test=${HOST_IP},sip.anlage.test=${HOST_IP},fremd.test=${NETZ:-172.30.77}.32,gesperrt.test=${NETZ:-172.30.77}.32,a.gesperrt.test=${NETZ:-172.30.77}.32,badgesperrt.test=${NETZ:-172.30.77}.32,amt.test=${NETZ:-172.30.77}.30,push.test=${NETZ:-172.30.77}.34"
+      DNS_NAMEN: "anlage.test=${HOST_IP},sip.anlage.test=${HOST_IP},fremd.test=${NETZ:-172.30.77}.32,gesperrt.test=${NETZ:-172.30.77}.32,a.gesperrt.test=${NETZ:-172.30.77}.32,badgesperrt.test=${NETZ:-172.30.77}.32,amt.test=${NETZ:-172.30.77}.30,push.test=${NETZ:-172.30.77}.35"
       # Aus dem Netz draußen (Rand-Proxy) heißen Amt, Gegenstelle und Push-Attrappe nach ihren Adressen dort
       DNS_RAND_NETZ: "${RAND_NETZ:-172.30.84}."
       DNS_NAMEN_RAND: "anlage.test=${RAND_NETZ:-172.30.84}.5,sip.anlage.test=${RAND_NETZ:-172.30.84}.5,fremd.test=${RAND_NETZ:-172.30.84}.32,gesperrt.test=${RAND_NETZ:-172.30.84}.32,a.gesperrt.test=${RAND_NETZ:-172.30.84}.32,badgesperrt.test=${RAND_NETZ:-172.30.84}.32,amt.test=${RAND_NETZ:-172.30.84}.30,push.test=${RAND_NETZ:-172.30.84}.34"
@@ -138,7 +142,7 @@ services:
       - ./tests/anlage/push:/push:ro
     networks:
       anlage:
-        ipv4_address: ${NETZ:-172.30.77}.34
+        ipv4_address: ${NETZ:-172.30.77}.35
       draussen:
         ipv4_address: ${RAND_NETZ:-172.30.84}.34
   rand-netz:                    # Netzwerkraum des Rand-Proxys: draußen .5, im Netz anlage .45 (nur UDP 51820, los.sh)
@@ -278,11 +282,44 @@ services:
     image: ${PROJEKT:-anlagetest}-web
     container_name: !reset null
     depends_on: [anlage-web]
+  ki-agent:                     # KI-Empfang (Abläufe KE): Agent aus dem cme-web-Image, Adresse wie im Stack (.15)
+    image: ${PROJEKT:-anlagetest}-web
+    container_name: !reset null
+    depends_on: [anlage-web]
   cisco:                        # TFTP/HTTP für Cisco-Telefone (aus dem cme-web-Image), im Netzwerkraum der Anlage
     image: ${PROJEKT:-anlagetest}-web
     container_name: !reset null
     network_mode: !override service:netz
     depends_on: [anlage-web]
+  jigasi:                       # Jigasi-Attrappe (Abläufe J), ohne Registrar, Kamailio erkennt sie an ihrer IP
+    image: python:3.12-slim
+    init: true
+    command: python -u /anlage/jigasi/jigasi.py
+    environment:
+      HOST_IP: ${HOST_IP}
+      JIGASI_IP: ${NETZ:-172.30.77}.33
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ./tests/anlage:/anlage:ro
+    networks:
+      anlage:
+        ipv4_address: ${NETZ:-172.30.77}.33
+  ki:                           # Attrappen für den KI-Empfang (Abläufe KE): Agent (WS 9092), Home Assistant (8123),
+    image: ${PROJEKT:-anlagetest}-web     # Steuerung (8097); cme-web-Image wegen websockets
+    container_name: !reset null
+    init: true
+    entrypoint: []
+    command: ["python3", "-u", "/anlage/ki/attrappe.py"]
+    healthcheck:
+      disable: true
+    environment:
+      HA_TOKEN: ha-test-token
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ./tests/anlage:/anlage:ro
+    networks:
+      anlage:
+        ipv4_address: ${NETZ:-172.30.77}.34
   fremd:                        # fremdes Gerät im selben Netz
     image: python:3.12-slim
     init: true
@@ -308,12 +345,14 @@ services:
       AMT: ${NETZ:-172.30.77}.30
       FREMD: ${NETZ:-172.30.77}.31
       GEGENSTELLE: ${NETZ:-172.30.77}.32
+      JIGASI: ${NETZ:-172.30.77}.33
+      KI: ${NETZ:-172.30.77}.34
       SPRACHE: ${NETZ:-172.30.77}.12:9091
       AMT_KENNWORT: ${AMI_SECRET}
       STANDORT_NETZ: ${STANDORT_NETZ:-172.30.81}
       FRITZ: ${STANDORT_NETZ:-172.30.81}.30
       RAND_NETZ: ${RAND_NETZ:-172.30.84}
-      PUSH: ${NETZ:-172.30.77}.34:8093
+      PUSH: ${NETZ:-172.30.77}.35:8093
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
       - ./tests/anlage:/anlage:ro
