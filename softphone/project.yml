@@ -66,6 +66,9 @@ targets:
         NSCameraUsageDescription: Für Videoanrufe.
         NSLocalNetworkUsageDescription: Verbindung zur Telefonanlage und zum Push-Dienst im Heimnetz.
         NSSiriUsageDescription: Anrufe über CME Phone mit Siri starten.
+        NSAppTransportSecurity:
+          # cme-web im LAN per http://<IP-Adresse>:8080 (Anlage ohne Zertifikat); Namen im Internet weiter nur https
+          NSAllowsLocalNetworking: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         # Anrufen aus "Zuletzt", Kontakte und Siri
         NSUserActivityTypes: [INStartCallIntent]
