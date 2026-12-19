@@ -212,16 +212,19 @@ async function api(path, opts = {}) {
     return [...muster].map((c, i) => c === "X" ? z[i] : c).join("");
   };
 
+  // Auswahl „Modell“ nennt den Telefontyp; alle 88xx teilen die Vorlage 8845 und unterscheiden sich nur im Typ (Firmware)
+  const ciscoAngaben = (m, mac, port) => ({ modell: /^88/.test(m) ? "8845" : m, ...(/^88/.test(m) && m !== "8845" ? { typ: m } : {}),
+    mac, ...(m === "ata" ? { port } : {}) });
   // Felder für Cisco-Telefone (Anlegen und „Übernehmen“ eines gesehenen Geräts); erscheinen nur bei Art „Cisco-Telefon“
   const ciscoFelder = (w = {}) => `<div class="row cisco-felder" ${w.sichtbar ? "" : "hidden"}>
-      <div><label>Modell</label><select name="modell">${wahl([["8845", "Cisco 8845"], ["6901", "Cisco 6901"], ["ata", "Cisco ATA 192"]], w.modell || "8845")}</select></div>
+      <div><label>Modell</label><select name="modell">${wahl([...["8811", "8841", "8845", "8851", "8861", "8865"].map(t => [t, "Cisco " + t]), ["6901", "Cisco 6901"], ["ata", "Cisco ATA 191/192"]], w.modell || "8845")}</select></div>
       <div><label>MAC-Adresse (12 Hexziffern)</label><input name="mac" maxlength="17" placeholder="009E1EAC45AF" value="${esc(w.mac || "")}" ${w.mac && !w.hinweis ? "readonly" : ""}></div>
       <div class="cisco-port" ${w.modell === "ata" ? "" : "hidden"}><label>Port am ATA</label><select name="port">${wahl([["1", "1"], ["2", "2"]], w.port || "1")}</select></div></div>
       ${w.hinweis ? `<div class="hint">${esc(w.hinweis)}</div>` : ""}`;
 
   const formGeraet = (a) => `<form data-form="geraet" data-key="${esc(a.nummer)}">
       <div class="row"><div><label>Art</label><select name="art">${wahl([["app", "App (iPhone, iPad, Mac, Android, Windows)"],
-          ["telefon", "Telefon (Tischtelefon, DECT-Basis)"], ...(D.module && D.module.cisco !== false ? [["cisco", "Cisco-Telefon (8845, 6901, ATA)"]] : [])], "app")}</select></div>
+          ["telefon", "Telefon (Tischtelefon, DECT-Basis)"], ...(D.module && D.module.cisco !== false ? [["cisco", "Cisco-Telefon (88xx, 6901, ATA)"]] : [])], "app")}</select></div>
         <div><label>Gerätename (ohne Leerzeichen, eindeutig)</label><input name="name" required maxlength="20" pattern="[A-Za-z0-9]{3,20}"
           title="3 bis 20 Buchstaben und Ziffern" placeholder="iPhoneKueche"></div></div>
       ${D.module && D.module.cisco !== false ? ciscoFelder() : ""}
@@ -796,7 +799,7 @@ async function api(path, opts = {}) {
       return;
     }
     if (art === "cisco-anlegen") {
-      const c = { modell: v("modell"), mac: v("mac"), ...(v("modell") === "ata" ? { port: v("port") } : {}) };
+      const c = ciscoAngaben(v("modell"), v("mac"), v("port"));
       r = v("wie") === "neu"
         ? await api("/api/phoneapp/mobiles", { method: "POST", body: JSON.stringify({ name: v("name"), dn: v("nummer"), art: "telefon", cisco: c }) })
         : await api("/api/cisco/uebernehmen", { method: "POST", body: JSON.stringify({ name: v("wie"), ...c }) });
@@ -806,7 +809,7 @@ async function api(path, opts = {}) {
     } else if (art === "geraet") {
       const cisco = v("art") === "cisco";
       r = await api("/api/phoneapp/mobiles", { method: "POST", body: JSON.stringify({ name: v("name"), dn: key, art: cisco ? "telefon" : v("art"),
-        ...(cisco ? { cisco: { modell: v("modell"), mac: v("mac"), ...(v("modell") === "ata" ? { port: v("port") } : {}) } } : {}) }) });
+        ...(cisco ? { cisco: ciscoAngaben(v("modell"), v("mac"), v("port")) } : {}) }) });
     } else {
       const b = art === "leitung" ? leitungWerte(f) : { neu: !f.dataset.key, name: f.elements.name ? f.elements.name.value : "" };
       if (art === "anschluss") Object.assign(b, { standort: v("standort"), abgehend: v("abgehend"),
