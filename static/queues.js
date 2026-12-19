@@ -5,6 +5,8 @@
   let player = null;
   let editing = null;          // id der bearbeiteten Warteschlange, "" = neu, null = zu
 
+  const ANLAGE = document.getElementById("tab-warteschlangen");   // Anlage ohne CME: eigener Tab, keine Dial-Peers
+
   let card = document.getElementById("queue-card");
   if (!card) {
     card = document.createElement("section");
@@ -17,6 +19,8 @@
   card.innerHTML = `<h2>Warteschlangen <span class="count" id="c-queue"></span></h2>
     <div id="queue-body"><div class="empty">Lädt …</div></div>
     ${h2("Wartemusik", "c-moh")}<div id="moh-body"></div>`;
+  if (ANLAGE) card.innerHTML = `<h2>Wartemusik <span class="count" id="c-moh"></span></h2><div id="moh-body"><div class="empty">Lädt …</div></div>
+    ${h2("Warteschlangen", "c-queue")}<div id="queue-body"></div>`;
 
   const numName = (num) => { const n = (Q.dial_targets || Q.numbers).find(x => x.number === num); return n && n.name ? `${num} (${n.name})` : num; };
   const fmtSecs = (s) => s >= 60 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")} min` : `${s} s`;
@@ -41,17 +45,20 @@
     $("#c-queue").textContent = Q.queues.length ? `(${Q.queues.length})` : "";
     $("#queue-body").innerHTML = `
       <div class="body">
+        ${ANLAGE ? `<div class="hint">Anrufer warten mit Musik, bis einer der Anschlüsse abnimmt; es klingeln alle Geräte des Anschlusses.
+          Erreichbar über die Nummer, über eine Rufnummer (Tab Anlage) oder ein Ansagemenü (Aktion „Warteschlange“).
+          ${Q.modul === false ? "<b>Das Modul Warteschlangen ist ausgeschaltet</b> (Tab Module)." : ""}</div>` : `
         <div class="hint">Anrufer warten mit Musik, bis eines der Mitglieder (Telefone) frei ist und abnimmt.
           Hat die Warteschlange eine Nummer, legt die Seite dafür einen Dial-Peer zu Asterisk an; ohne Nummer ist sie
           nur über ein Sprachmenü erreichbar (Aktion „Warteschlange“). Asterisk sieht nicht, ob ein Telefon gerade telefoniert –
-          bei besetzten Telefonen gilt, was am Router für Anklopfen/Besetzt eingestellt ist.</div>
+          bei besetzten Telefonen gilt, was am Router für Anklopfen/Besetzt eingestellt ist.</div>`}
         <div class="actions"><button class="primary small" id="q-new">+ Neue Warteschlange</button></div>
       </div>
       <table><thead><tr><th>Warteschlange</th><th>Nummer</th><th>Mitglieder</th><th>Verteilung</th><th>Musik / Ausweichziel</th><th>Jetzt</th><th></th></tr></thead><tbody>
         ${Q.queues.map(q => {
           const st = q.status;
           return `<tr><td>${esc(q.name)}</td>
-          <td class="mono">${q.number ? esc(q.number) + "<br>" + (q.dialpeer ? `<span class="muted">Dial-Peer ${esc(q.dialpeer)}</span>` : badge("warn", "kein Dial-Peer")) : '<span class="muted">nur über IVR</span>'}</td>
+          <td class="mono">${ANLAGE ? esc(q.number) : q.number ? esc(q.number) + "<br>" + (q.dialpeer ? `<span class="muted">Dial-Peer ${esc(q.dialpeer)}</span>` : badge("warn", "kein Dial-Peer")) : '<span class="muted">nur über IVR</span>'}</td>
           <td style="font-size:12px">${q.members.map(m => `${esc(numName(m))}${st && st.members[m] ? ` <span class="muted">(${esc(STATE_DE[st.members[m]] || st.members[m])})</span>` : ""}`).join("<br>")}</td>
           <td style="font-size:12px">${esc(Q.strategies[q.strategy] || q.strategy)}<br><span class="muted">${q.ring} s klingeln, ${q.retry} s Pause</span></td>
           <td style="font-size:12px">${esc(musicName(q.music))}<br><span class="muted">${q.maxwait ? `nach ${fmtSecs(q.maxwait)}: ${fbText(q.fallback)}` : "ohne Zeitlimit"}</span></td>
@@ -75,6 +82,8 @@
   function fbTarget(action, value) {
     if (action === "voicemail") return `<select name="fb_target">${Q.mailboxes.map(b =>
       `<option value="${esc(b)}" ${b === value ? "selected" : ""}>${esc(b)}</option>`).join("") || '<option value="">(kein Postfach)</option>'}</select>`;
+    if (action === "dial" && ANLAGE) return `<select name="fb_target">${Q.dial_targets.map(n =>
+      `<option value="${esc(n.number)}" ${n.number === value ? "selected" : ""}>${esc(n.number)} ${esc(n.name || "")}</option>`).join("")}</select>`;
     if (action === "dial") return `<input name="fb_target" list="queues-dial" value="${esc(value)}" placeholder="Rufnummer"
       title="Jede Nummer, die die CME wählen kann (Telefone, Jitsi-Räume, Dial-Peers)">${dialList()}`;
     if (action === "ivr") return `<select name="fb_target">${Q.ivrs.map(i =>
@@ -94,7 +103,7 @@
         <label style="font-weight:600;color:var(--text);font-size:13px;margin-bottom:8px">${id ? `Warteschlange „${esc(q.name)}“ bearbeiten` : "Neue Warteschlange"}</label>
         <div class="row">
           <div><label>Name</label><input name="name" value="${esc(q.name)}" maxlength="40" required></div>
-          <div><label>Nummer (leer = nur über Sprachmenü)</label><input name="number" class="mono" value="${esc(q.number || "")}" placeholder="z. B. 8100"></div>
+          <div><label>${ANLAGE ? "Nummer" : "Nummer (leer = nur über Sprachmenü)"}</label><input name="number" class="mono" ${ANLAGE ? "required" : ""} value="${esc(q.number || "")}" placeholder="z. B. 8100"></div>
         </div>
         <div class="row">
           <div><label>Verteilung</label><select name="strategy">${Object.entries(Q.strategies).map(([k, v]) =>
@@ -120,6 +129,7 @@
             `<option value="${k}" ${k === fb.action ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>
           <span id="fb-tgt" style="flex:1">${fbTarget(fb.action, fb.target || "")}</span></div>
         <label class="check"><input type="checkbox" name="announce" ${q.announce ? "checked" : ""}> Position in der Warteschlange jede Minute ansagen</label>
+        ${ANLAGE ? `<label class="check"><input type="checkbox" name="frei" ${q.frei === false ? "" : "checked"}> Anschlüsse überspringen, die gerade telefonieren</label>` : ""}
         <div class="actions"><button class="primary" type="submit">${id ? "Änderungen speichern" : "Anlegen"}</button>
           <button type="button" id="q-cancel">Abbrechen</button></div>
         <div class="msg" id="m-queue"></div>
@@ -138,6 +148,9 @@
           <div class="actions" style="margin:0"><button class="small" type="submit">Anlegen</button></div>
         </form>
         <div class="msg" id="m-moh"></div>
+        ${ANLAGE ? `<div><label>Musik beim Halten</label><select id="moh-halten" style="width:auto"><option value="">mitgelieferte Musik</option>${Q.music.filter(m => m.files.length || m.id === Q.halten).map(m =>
+          `<option value="${esc(m.id)}" ${m.id === Q.halten ? "selected" : ""}>${esc(m.name)}</option>`).join("")}</select>
+          <div class="hint">Gilt für alle gehaltenen Gespräche. Konferenzräume und Jitsi-Warteraum haben eine eigene Auswahl.</div></div>` : ""}
       </div>
       <table><thead><tr><th>Wartemusik</th><th>Dateien</th><th>Datei hinzufügen</th><th></th></tr></thead><tbody>
         ${Q.music.map(m => `<tr><td>${esc(m.name)}<br><label class="check" style="margin:2px 0 0;font-size:12px">
@@ -177,6 +190,7 @@
       name: f.name.value, number: f.number.value.trim(), strategy: f.strategy.value, music: f.music.value,
       members: [...f.querySelectorAll("input[name=members]:checked")].map(x => x.value),
       ring: f.ring.value, retry: f.retry.value, maxwait: f.maxwait.value, announce: f.announce.checked,
+      ...(ANLAGE ? { frei: f.frei.checked } : {}),
       fallback: { action: f.fb_action.value, target: f.querySelector("[name=fb_target]")?.value || "" },
     };
   }
@@ -192,6 +206,9 @@
     const t = e.target;
     if (t.name === "fb_action") {
       $("#fb-tgt").innerHTML = fbTarget(t.value, "");
+    } else if (t.id === "moh-halten") {
+      const j = await api("/api/queues/halten", { method: "PUT", body: JSON.stringify({ music: t.value }) });
+      if (!j.ok) showMsg($("#m-moh"), false, j.error || "Fehler"); else load();
     } else if (t.dataset.mohShuffle) {
       const m = Q.music.find(x => x.id === t.dataset.mohShuffle);
       await api(`/api/queues/music/${m.id}`, { method: "PUT", body: JSON.stringify({ name: m.name, shuffle: t.checked }) });
@@ -241,7 +258,7 @@
       $("#q-editor").scrollIntoView({ behavior: "smooth", block: "nearest" });
     } else if (d.qDel) {
       const q = Q.queues.find(x => x.id === d.qDel);
-      if (!confirm(`Warteschlange „${q.name}“ löschen?${q.number ? `\nDer Dial-Peer für ${q.number} wird entfernt.` : ""}`)) return;
+      if (!confirm(`Warteschlange „${q.name}“ löschen?${q.number && !ANLAGE ? `\nDer Dial-Peer für ${q.number} wird entfernt.` : ""}`)) return;
       const j = await api(`/api/queues/${d.qDel}`, { method: "DELETE" });
       if (!j.ok) { alert(j.error || "Fehler"); return; }
       load();
@@ -263,6 +280,15 @@
     }
   });
 
+  if (ANLAGE) {       // erst laden, wenn der Tab offen ist
+    const offen = () => location.hash === "#warteschlangen";
+    const belegt = () => editing !== null || card.contains(document.activeElement) || [...card.querySelectorAll("input[type=file]")].some(x => x.files.length);
+    addEventListener("hashchange", () => { if (offen()) load(); });
+    document.addEventListener("click", (e) => { if (e.target.closest("button[data-tab='warteschlangen']")) setTimeout(() => offen() && load(), 0); });
+    setInterval(() => { if (offen() && !document.hidden && Q.queues.length && !belegt()) load(); }, 15000);
+    if (offen()) load();
+    return;
+  }
   load();
   // Status (wartende Anrufer) regelmaessig auffrischen, aber nicht beim Bearbeiten
   setInterval(() => { if (!document.hidden && editing === null && !$("#tab-voicemail")?.hidden) load(); }, 15000);

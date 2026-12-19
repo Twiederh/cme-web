@@ -329,6 +329,7 @@ async function api(path, opts = {}) {
           ["Ansagemenüs", D.menues.map(m => ({ nummer: m.number, name: m.name }))],
           ["Konferenzräume", D.konferenzen.map(k => ({ nummer: k.number, name: k.name }))], ["Faxnummern", D.faxe],
           ["Jitsi-Räume", D.jitsi.map(j => ({ nummer: j.number, name: j.name || j.room }))],
+          ["Warteschlangen", D.module.warteschlangen === false ? [] : D.warteschlangen.map(q => ({ nummer: q.number, name: q.name }))],
           ["KI-Empfang", D.module.ki === false ? [] : [{ nummer: "ki", name: "" }, ...D.ki_personen.map(p => ({ nummer: "ki:" + p.anschluss, name: p.name }))]]].filter(([, l]) => l.length).map(([t, l]) =>
           `<optgroup label="${t}">${wahl(l.map(z => [z.nummer, kiName(z.nummer) || `${z.nummer} ${z.name}`]), r && r.ziel)}</optgroup>`).join("")}</select></div>
         ${D.standorte.some(s => s.art === "rand") ? `<div><label>Im Notbetrieb an</label><select name="notbetrieb_an">${wahl([["", "niemand (nur bei Anschlüssen: dessen Apps)"],
@@ -410,6 +411,7 @@ async function api(path, opts = {}) {
           || ((D.menues.find(m => m.number === r.ziel) || {}).name || "") && `Menü ${D.menues.find(m => m.number === r.ziel).name}`
           || ((D.konferenzen.find(k => k.number === r.ziel) || {}).name || "") && `Konferenz ${D.konferenzen.find(k => k.number === r.ziel).name}`
           || (D.faxe.some(x => x.nummer === r.ziel) && `Fax ${D.faxe.find(x => x.nummer === r.ziel).name}`)
+          || (D.warteschlangen.some(q => q.number === r.ziel) && `Warteschlange ${D.warteschlangen.find(q => q.number === r.ziel).name}`)
           || (D.jitsi.some(j => j.number === r.ziel) && `Jitsi ${D.jitsi.find(j => j.number === r.ziel).room}`))}`}</td>
         <td>${knoepfe("rufnummer", r.e164)}</td></tr>
         ${offen === `rufnummer/${r.e164}` ? `<tr><td colspan="5">${formRufnummer(r)}</td></tr>` : ""}`).join("")
@@ -516,9 +518,9 @@ async function api(path, opts = {}) {
       menue: m,
       menues: D.menues.map(x => ({ id: x.id, name: x.name })),
       ziele: { dial: nr([...D.anschluesse, ...D.gruppen]), conf: D.konferenzen.map(r => ({ id: String(r.id), name: r.name, number: r.number })),
-        jitsi: D.jitsi.map(j => ({ number: j.number, name: j.room })), voicemail: D.postfaecher.filter(p => p.eingeschaltet).map(p => ({ number: p.nummer })) },
+        queue: D.warteschlangen, jitsi: D.jitsi.map(j => ({ number: j.number, name: j.room })), voicemail: D.postfaecher.filter(p => p.eingeschaltet).map(p => ({ number: p.nummer })) },
       neuMethode: "PUT", titelNeu: "Neues Ansagemenü", nummerPlatzhalter: "200", freieNummer: false, tasten: [..."1234567890*#"], sprache: D.sprache, hochladen: false, nummerPflicht: true, textImMenue: true,
-      aktionen: ["dial", "ivr", "conf", ...(D.module.jitsi === false ? [] : ["jitsi"]), "voicemail", "repeat", "hangup"],
+      aktionen: ["dial", "ivr", "conf", ...(D.module.jitsi === false ? [] : ["jitsi"]), ...(D.module.warteschlangen === false ? [] : ["queue"]), "voicemail", "repeat", "hangup"],
       urls: {
         speichern: (id) => `/api/anlage/menue/${id ?? "neu"}`,
         ansageNeu: (id) => `/api/anlage/menue/${id}/ansage`,
@@ -540,7 +542,8 @@ async function api(path, opts = {}) {
           autocomplete="off" value="${esc(k ? k.mpin : "")}"></div></div>
       <div class="row"><div><label>Höchstzahl Teilnehmer (2–50, leer = unbegrenzt)</label><input name="max" type="number" min="2" max="50"
           value="${esc(k && k.max ? k.max : "")}"></div>
-        <div><label class="check"><input type="checkbox" name="music" ${k && !k.music ? "" : "checked"}> Wartemusik, solange man allein im Raum ist</label>
+        <div><label>Musik, solange man allein im Raum ist</label><select name="music">${wahl([["default", "wie beim Halten"], ...D.musik.map(m => [m.id, m.name]),
+            ["", "keine"]], k ? k.music : "default")}</select>
           <label class="check"><input type="checkbox" name="announce" ${k && !k.announce ? "" : "checked"}> Teilnehmerzahl ansagen</label>
           <label class="check"><input type="checkbox" name="aufzeichnen" ${k && k.aufzeichnen ? "checked" : ""}> Aufzeichnen</label>
           ${D.aufzeichnung && D.aufzeichnung.immer ? "" : `<div class="hint" style="margin:0 0 0 24px">Nur bei Aufzeichnung „immer“.</div>`}</div></div>
@@ -818,7 +821,7 @@ async function api(path, opts = {}) {
       if (art === "postfach") Object.assign(b, { eingeschaltet: f.elements.eingeschaltet.checked, pin: v("pin"), email: v("email"),
         ...(f.elements.sekunden ? { sekunden: v("sekunden") } : {}) });
       if (art === "konferenz") Object.assign(b, { number: v("nummer"), pin: v("pin"), mpin: v("mpin"), max: v("max"),
-        music: f.elements.music.checked ? "default" : "", announce: f.elements.announce.checked, aufzeichnen: f.elements.aufzeichnen.checked });
+        music: f.elements.music.value, announce: f.elements.announce.checked, aufzeichnen: f.elements.aufzeichnen.checked });
       if (art === "rufnummer") Object.assign(b, { nummer: e164(v("nummer")), leitung: v("leitung"), ziel: v("ziel"),
         ...(f.elements.notbetrieb_an ? { notbetrieb_an: v("notbetrieb_an") } : {}) });
       if (art === "fax") Object.assign(b, { mail: v("mail"), abgehend: v("abgehend") || null });

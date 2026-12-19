@@ -31,6 +31,7 @@ import modul
 import praesenz_ami
 import traefik_dyn
 import waehlplan
+import warteschlange
 from cisco_geraete import zusatzleitungen
 from db import open_db
 from geheim import Geheim
@@ -72,7 +73,7 @@ RE_PIN = re.compile(r"[0-9]{4,10}")
 RE_EMAIL = re.compile(r"[A-Za-z0-9_+][A-Za-z0-9._%+-]{0,63}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
 RE_MINUTEN = re.compile(r"/minuten/(\d+)/(\d{8})\s*:\s*(\d+)")
 # Postfächer vor dem Wählplan, der dorthin verweist
-NEULADEN = {"mailboxes.conf": "module reload app_voicemail.so", "confbridge_anlage.conf": "module reload app_confbridge.so", "extensions_anlage.conf": "dialplan reload", "pjsip_anlage.conf": "module reload res_pjsip.so"}
+NEULADEN = {"musiconhold.conf": "moh reload", "queues.conf": "module reload app_queue.so", "mailboxes.conf": "module reload app_voicemail.so", "confbridge_anlage.conf": "module reload app_confbridge.so", "extensions_anlage.conf": "dialplan reload", "pjsip_anlage.conf": "module reload res_pjsip.so"}
 
 _PROVIDER = {"port": 5060, "transport": "udp", "anmelden": 1, "format": "e164", "gerufen": "to", "absender": "pai",
              "ausland": 0, "minuten": 120, "gleichzeitig": 2, "benutzer": "", "mehrfach": 0, "ersatz": 0, "reserve": 0,
@@ -400,10 +401,11 @@ class AsteriskAnlage:
             ki_rueckfall=next((str(p.get("anschluss")) for p in ki.get("personen") or []
                                if isinstance(p, dict) and p.get("name") == ki.get("rueckfall_person")), ""))
         namen = waehlplan.namen(d)
+        ws = warteschlange.dokument(self.db)
         raeume = [{**json.loads(z["inhalt"]), "id": z["id"], "name": z["name"], "number": z["nummer"]}
                   for z in alle("SELECT * FROM konferenz ORDER BY id")]
         return dataclasses.replace(d, konferenzen=raeume, aufnahme=self.aufnahme_daten(), ersatz=self.ersatz.angemeldet() | self._direkt,
-                                   jitsi=self.jitsi_raeume(),
+                                   jitsi=self.jitsi_raeume(), warteschlangen=ws["queues"], musik=ws["music"], musik_halten=ws["halten"],
                                    menues=[self._menue_zeile(m, namen) for m in alle("SELECT * FROM menue ORDER BY id")])
 
     def jitsi_raeume(self) -> list[dict]:
@@ -605,6 +607,8 @@ class AsteriskAnlage:
                 for name, text, rechte in (
                         ("pjsip_anlage.conf", waehlplan.pjsip(self.daten(klartext=True), self.host_ip, self.medien_ip), 0o640),
                         ("mailboxes.conf", waehlplan.mailboxes(d), 0o640),
+                        ("musiconhold.conf", waehlplan.musiconhold(d), 0o644),
+                        ("queues.conf", waehlplan.queues(d), 0o644),
                         ("confbridge_anlage.conf", waehlplan.confbridge(d), 0o644),
                         ("extensions_anlage.conf", waehlplan.extensions(d), 0o644)):
                     datei = self.dir / name
@@ -814,7 +818,8 @@ class AsteriskAnlage:
         for art, liste in (("Anschluss", d.anschluesse), ("Gruppe", d.gruppen),
                            ("Menü", [{"nummer": m["number"]} for m in d.menues]),
                            ("Konferenzraum", [{"nummer": r["number"]} for r in d.konferenzen]), ("Fax", d.faxe),
-                           ("Jitsi-Raum", [{"nummer": j["number"]} for j in d.jitsi])):
+                           ("Jitsi-Raum", [{"nummer": j["number"]} for j in d.jitsi]),
+                           ("Warteschlange", [{"nummer": q["number"]} for q in d.warteschlangen])):
             if any(x["nummer"] == nummer for x in liste):
                 raise AnlageError(f"Die Nummer {nummer} gibt es schon ({art}).")
 
@@ -956,7 +961,7 @@ class AsteriskAnlage:
                 self._vorhanden(d.anschluesse, "nummer", person, "Das Ziel")
         else:
             self._vorhanden(d.anschluesse + d.gruppen + list(d.faxe)
-                            + [{"nummer": m["number"]} for m in d.menues + list(d.konferenzen) + list(d.jitsi)],
+                            + [{"nummer": m["number"]} for m in d.menues + list(d.konferenzen) + list(d.jitsi) + list(d.warteschlangen)],
                             "nummer", ziel, "Das Ziel")
         c.execute("INSERT INTO rufnummer (e164, leitung, ziel, notbetrieb_an) VALUES (?, ?, ?, ?) ON CONFLICT (e164) DO UPDATE "
                   "SET leitung = excluded.leitung, ziel = excluded.ziel, notbetrieb_an = excluded.notbetrieb_an",
@@ -1019,7 +1024,8 @@ class AsteriskAnlage:
                           "Durchstellen: Anschluss oder Gruppe auswählen."),
                  "voicemail": (lambda t: t in {p["nummer"] for p in d.postfaecher if p["eingeschaltet"]}, "Postfach auswählen."),
                  "conf": (lambda t: t in {str(r["id"]) for r in d.konferenzen}, "Konferenzraum auswählen."),
-                 "jitsi": (lambda t: t in {j["number"] for j in d.jitsi}, "Jitsi-Raum auswählen.")}
+                 "jitsi": (lambda t: t in {j["number"] for j in d.jitsi}, "Jitsi-Raum auswählen."),
+                 "queue": (lambda t: t in {q["id"] for q in d.warteschlangen}, "Warteschlange auswählen.")}
 
         def frei(nummer: str) -> None:
             if not alt or nummer != alt["number"]:
@@ -1050,7 +1056,7 @@ class AsteriskAnlage:
         if alt and nummer != alt["number"] and (stoert := [f"Rufnummer {x['e164']}" for x in d.rufnummern if x["ziel"] == alt["number"]]):
             raise AnlageError("Wird noch benutzt: " + ", ".join(stoert) + ".")
         try:
-            inhalt = konferenz.einstellungen(b, {"default"})
+            inhalt = konferenz.einstellungen(b, warteschlange.klassen(d.musik))
         except konferenz.KonferenzFehler as e:
             raise AnlageError(str(e)) from None
         # nur ohne CME, dort gibt es das Feld nicht; fehlt es in der Eingabe, bleibt der Wert
@@ -1284,7 +1290,8 @@ class AsteriskAnlage:
             elif art == "menue":
                 m = self._vorhanden(d.menues, "id", self._id(key), "Das Menü")
                 stoert = ([f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == m["number"]]
-                          + [f"Menü {x['name']}" for x in d.menues if x["id"] != m["id"] and str(m["id"]) in menue.ivr_ziele(x)])
+                          + [f"Menü {x['name']}" for x in d.menues if x["id"] != m["id"] and str(m["id"]) in menue.ivr_ziele(x)]
+                          + [f"Warteschlange {q['name']}" for q in d.warteschlangen if q["fallback"] == {"action": "ivr", "target": str(m["id"])}])
                 sql, wert = "DELETE FROM menue WHERE id = ?", m["id"]
             elif art == "konferenz":
                 r = self._vorhanden(d.konferenzen, "id", self._id(key), "Der Konferenzraum")
@@ -1312,6 +1319,7 @@ class AsteriskAnlage:
                     stoert = ([f"Gerät {g['name']}" for g in self.geraete(key)]
                               + [f"Gerät {g['geraet']} (weitere Leitung)" for g in self.leitungen_am_telefon(key)]
                               + [f"Gruppe {g['nummer']}" for g in d.gruppen if key in g["mitglieder"]] + stoert
+                              + [f"Warteschlange {q['name']}" for q in d.warteschlangen if key in q["members"]]
                               + [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == f"ki:{key}"]
                               + [f"KI-Empfang ({p.get('name')})" for p in ki.get("personen") or []
                                  if isinstance(p, dict) and p.get("anschluss") == key])
@@ -1567,6 +1575,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     anmeldung.register(app, an, cfgdir, demo)
     import fax_anlage                    # Faxnummern: Ablage und Versand (Benutzerseite wie mit CME)
     fax_anlage.register(app, an, demo)
+    warteschlange.register(app, an, demo)      # Wartemusik und Warteschlangen (/api/queues wie mit CME)
     import ki_einstellung                # KI-Empfang: Einstellung, Home Assistant, /api/ki
     ki_einstellung.register(app, an)
     import jitsi                         # Jitsi-Räume: Nummern im Nummernraum, Warteraum liest JITSI_RAUM, keine Dial-Peers
@@ -1639,6 +1648,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                        sprache={**an.sprache.info(), "erkennung": erkennung}, mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),
                        anschluesse=[{**a, "geraete": an.geraete(a["nummer"]),
                                      "leitungen": an.leitungen_am_telefon(a["nummer"]), **eigene(d, a)} for a in d.anschluesse], faxe=d.faxe,
+                       warteschlangen=[{k: q[k] for k in ("id", "number", "name")} for q in d.warteschlangen],
+                       musik=[{"id": f"cme-{m['id']}", "name": m["name"]} for m in d.musik if m["files"]],
                        jitsi=[{k: j[k] for k in ("number", "room", "name")} for j in d.jitsi],
                        ki_personen=[{"name": p.get("name"), "anschluss": p.get("anschluss")}       # Zielauswahl „KI-Empfang (<Person>)“
                                     for p in an.db.get("ki-empfang", {}).get("personen") or [] if isinstance(p, dict)],

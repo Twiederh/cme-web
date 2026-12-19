@@ -245,7 +245,7 @@ check(c.delete("/api/anlage/anschluss/23").status_code == 400, "zweimal löschen
 # --- Wählplan ---
 f = Path(d + "/cfg/extensions_anlage.conf")
 check("exten => 21,1," in f.read_text() and "exten => 23,1," not in f.read_text(), "Wählplan geschrieben")
-check(ami.befehle.count("module reload res_pjsip.so") == 1 and set(ami.befehle) == {"dialplan reload", "module reload res_pjsip.so", "module reload app_voicemail.so", "module reload app_confbridge.so"},
+check(ami.befehle.count("module reload res_pjsip.so") == 1 and set(ami.befehle) == {"dialplan reload", "module reload res_pjsip.so", "module reload app_voicemail.so", "module reload app_confbridge.so", "moh reload", "module reload app_queue.so"},
       "Leitungen nur beim Start geladen, danach nur der Wählplan")
 n = len(ami.befehle)
 ok("anschluss", "22", name="Küche", standort=1)

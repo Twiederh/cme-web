@@ -36,6 +36,7 @@ MODULE: dict[str, dict] = {
     "voicemail": _modul("Voicemail", False, hinweis="etwa 1 MB je Minute Nachricht"),
     "ansagemenue": _modul("Ansagemenü", False, hinweis="Ansagen je Menü unter 1 MB"),
     "konferenzen": _modul("Konferenzräume", False, hinweis="Rechenzeit je Teilnehmer"),
+    "warteschlangen": _modul("Warteschlangen", False, hinweis="Wartemusik geht auch ohne"),
     "telefonbuch": _modul("Telefonbuch", False),
     "chat": _modul("Chat", False, hinweis="Nachrichten zwischen den Apps"),
     "fax": _modul("Fax", False, hinweis="empfangene und gesendete Faxe als PDF"),
@@ -98,6 +99,9 @@ def fuer_waehlplan(d: waehlplan.Daten, weg: set[str]) -> waehlplan.Daten:
     if "jitsi" in weg:
         nummern = {j["number"] for j in d.jitsi}
         neu.update(jitsi=(), rufnummern=[r for r in neu.get("rufnummern", d.rufnummern) if r["ziel"] not in nummern])
+    if "warteschlangen" in weg and d.warteschlangen:
+        nummern = {q["number"] for q in d.warteschlangen}
+        neu.update(warteschlangen=(), rufnummern=[r for r in neu.get("rufnummern", d.rufnummern) if r["ziel"] not in nummern])
     if "ki" in weg and d.ki:
         neu["ki"] = False           # Rufnummern mit Ziel ki gehen in den Rückfall
     return dataclasses.replace(d, **neu) if neu else d
@@ -130,6 +134,9 @@ def nutzer(kennung: str, d: waehlplan.Daten) -> list[str]:
     if kennung == "jitsi":
         nummern = {j["number"] for j in d.jitsi}
         return [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] in nummern] + _menues_mit(d, "jitsi")
+    if kennung == "warteschlangen":
+        nummern = {q["number"] for q in d.warteschlangen}
+        return [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] in nummern] + _menues_mit(d, "queue")
     if kennung == "ki":
         return [f"Rufnummer {r['e164']}" for r in d.rufnummern if waehlplan.ki_ziel(r["ziel"])[0]]
     return []
@@ -154,11 +161,13 @@ def pruefen(weg: set[str], art: str, b: dict, d: waehlplan.Daten) -> None:
             raise _ausgeschaltet("fax")
         if "jitsi" in weg and any(j["number"] == ziel for j in d.jitsi):
             raise _ausgeschaltet("jitsi")
+        if "warteschlangen" in weg and any(q["number"] == ziel for q in d.warteschlangen):
+            raise _ausgeschaltet("warteschlangen")
         if "ki" in weg and waehlplan.ki_ziel(ziel)[0]:
             raise _ausgeschaltet("ki")
     if art == "menue":
         for a in _aktionen(b):
-            kennung = {"conf": "konferenzen", "voicemail": "voicemail", "jitsi": "jitsi"}.get(a.get("action"))
+            kennung = {"conf": "konferenzen", "voicemail": "voicemail", "jitsi": "jitsi", "queue": "warteschlangen"}.get(a.get("action"))
             if kennung in weg:
                 raise _ausgeschaltet(kennung)
 

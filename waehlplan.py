@@ -46,6 +46,9 @@ class Daten:
     faxe: list | tuple = ()         # Faxnummern (Tabelle fax): nummer, name, mail, abgehend
     jitsi: list | tuple = ()        # Jitsi-Räume (Dokument cme-jitsi): number, jid (Raum@MUC), name, room
     ki: bool = False                # KI-Empfang an (Dokument ki-empfang „an“ und Modul ki); aus: Ziel ki → Rückfall
+    warteschlangen: list | tuple = ()   # warteschlange.py (Dokument warteschlangen)
+    musik: list | tuple = ()        # Wartemusik: id, name, shuffle, files
+    musik_halten: str = ""          # Wartemusik beim Halten (id), leer = mitgelieferte
     ki_rueckfall: str = ""          # Anschluss der Rückfall-Person (Postfach, auch wenn cme-web nicht antwortet)
 
 
@@ -139,9 +142,56 @@ def aktion_anlage(a: dict, d: Daten) -> list[str]:
         return [f"Goto(conf-{ziel},s,1)"]
     if kind == "jitsi" and ziel in {j["number"] for j in d.jitsi}:
         return [f"Goto(von-geraet,{ziel},1)"]
+    if kind == "queue" and ziel in {q["id"] for q in d.warteschlangen}:
+        return [f"Goto(warteschlange,q{ziel},1)"]
     if kind == "repeat":
         return ["Goto(s,menu)"]
     return list(AUFLEGEN)
+
+
+def musiconhold(d: Daten) -> str:
+    """cme/musiconhold.conf: Klasse default (Halten, Konferenzräume) und je Wartemusik cme-<id>. Die Dateien stehen als
+    Kommentar dabei, damit Asterisk nach einem Hochladen neu liest."""
+    def klasse(name: str, m: dict) -> str:
+        return (f"\n; {text(m['name'])}: {' '.join(f['id'] for f in m['files'])}\n[{name}]\nmode=files\n"
+                f"directory=/etc/asterisk/cme/moh/{m['id']}\nsort={'random' if m.get('shuffle') else 'alpha'}\n")
+    voll = [m for m in d.musik if m["files"]]
+    halten = next((m for m in voll if m["id"] == d.musik_halten), None)
+    return (KOPF + (klasse("default", halten) if halten else "\n[default]\nmode=files\ndirectory=/usr/share/asterisk/moh\n")
+            + "".join(klasse(f"cme-{m['id']}", m) for m in voll))
+
+
+def queues(d: Daten) -> str:
+    """cme/queues.conf: Mitglieder über Local, damit alle Geräte eines Anschlusses klingeln wie sonst auch"""
+    da, musik = {a["nummer"] for a in d.anschluesse}, {m["id"] for m in d.musik if m["files"]}
+    out = KOPF
+    for q in d.warteschlangen:
+        out += (f"\n; {text(q['name'])}\n[q-{q['id']}]\nstrategy={q['strategy']}\ntimeout={q['ring']}\nretry={q['retry']}\n"
+                "wrapuptime=0\njoinempty=yes\nleavewhenempty=no\nringinuse=yes\nautofill=yes\nreportholdtime=no\n"
+                f"announce-position={'yes' if q.get('announce') else 'no'}\nannounce-frequency={60 if q.get('announce') else 0}\n"
+                "announce-holdtime=no\n" + (f"musicclass=cme-{q['music']}\n" if q["music"] in musik else ""))
+        out += "".join(f"member => Local/{m}@warteschlange-mitglied,0,{m}\n" for m in q["members"] if m in da)
+    return out
+
+
+def warteschlangen(d: Daten) -> list[str]:
+    """[warteschlange] und [warteschlange-mitglied]. Nach einem Übernehmen läuft der Wählplan des Anrufers hier weiter: das
+    Ausweichziel gilt deshalb nur, wenn die Warteschlange selbst aufgegeben hat (QUEUESTATUS)."""
+    out = ["", "; Warteschlangen", "[warteschlange]"]
+    for q in d.warteschlangen:
+        ring = q["music"] == "ring"
+        out += [f"exten => q{q['id']},1,Set(CHANNEL(language)=de)", f" same => n,{'Ringing()' if ring else 'Answer()'}",
+                " same => n,Set(__Q_GERAET=${GERAET})", " same => n,Set(__Q_WAHL=${WAHLOPTION})",
+                f" same => n,Set(__Q_FREI={int(bool(q.get('frei', True)))})", " same => n,Set(QUEUESTATUS=)",
+                f" same => n,Queue(q-{q['id']},${{WAHLOPTION}}{'r' if ring else ''},,,{q['maxwait'] or ''})",
+                ' same => n,GotoIf($["${QUEUESTATUS}" = "" | "${QUEUESTATUS}" = "CONTINUE"]?ende)']
+        out += [f" same => n,{z}" for z in aktion_anlage(q.get("fallback") or {}, d)] + [" same => n(ende),Hangup()"]
+    return out + [
+        "", "; Mitglied einer Warteschlange: wer schon telefoniert oder klingelt, wird auf Wunsch übersprungen",
+        "[warteschlange-mitglied]",
+        "exten => _X.,1,GotoIf($[${Q_FREI} = 1 & ${GROUP_COUNT(${EXTEN}@anschluss)} > 0]?besetzt)",
+        " same => n,Dial(PJSIP/${EXTEN}@kamailio,120,${Q_WAHL}b(zum-geraet^s^1(${Q_GERAET})))",
+        " same => n,Hangup()", " same => n(besetzt),Hangup(17)"]
 
 
 def aufnahme_modus(d: Daten) -> str:
@@ -200,7 +250,8 @@ def von_adresse(d: Daten) -> list[str]:
     ziele = [*((x["nummer"], f"Goto(von-geraet,{x['nummer']},klingeln)") for x in [*d.anschluesse, *d.gruppen]),
              *((m["number"], f"Goto(ivr-{m['id']},s,1)") for m in d.menues),
              *((r["number"], f"Goto(conf-{r['id']},s,1)") for r in d.konferenzen),
-             *((j["number"], f"Goto(von-geraet,{j['number']},1)") for j in d.jitsi)]
+             *((j["number"], f"Goto(von-geraet,{j['number']},1)") for j in d.jitsi),
+             *((q["number"], f"Goto(warteschlange,q{q['id']},1)") for q in d.warteschlangen)]
     out = ["", "; Anrufe von draußen über eine Adresse: nur interne Ziele, alles andere legt auf", "[von-adresse]"]
     for nummer, sprung in ziele:
         out += [f"exten => {nummer},1,{ADRESSE_MERKEN[0]}", *(f" same => n,{z}" for z in [*ADRESSE_MERKEN[1:], sprung])]
@@ -250,6 +301,8 @@ def extensions(d: Daten) -> str:
         out += [f"exten => {g['nummer']},1,Gosub(anrufer,s,1)", _klingeln(g["mitglieder"], g["sekunden"]), *danach(g["nummer"])]
     out += [f"exten => {m['number']},1,Goto(ivr-{m['id']},s,1)" for m in d.menues]
     out += [f"exten => {r['number']},1,Goto(conf-{r['id']},s,1)" for r in d.konferenzen]
+    for q in d.warteschlangen:
+        out += [f"exten => {q['number']},1,Gosub(anrufer,s,1)", f" same => n,Goto(warteschlange,q{q['id']},1)"]
     # Jitsi-Räume: Warteraum [cme-confwait] (jitsi.confwait_dialplan) wählt Jigasi über Kamailio, Raum in JITSI_RAUM (vererbt,
     # nie aus einer Kopfzeile). Die Aufnahme einer Leitung endet vorher wie vor einem Konferenzraum.
     for j in d.jitsi:
@@ -274,7 +327,9 @@ def extensions(d: Daten) -> str:
     for a in d.anschluesse:
         n = a["nummer"]
         out += [f"exten => {n},1,Set(ANLAGE_NR={n})", f" same => n,UserEvent(AnlageNr,Nummer: {n})", f" same => n,Set(CALLERID(num)={n})",
-                f" same => n,Set(CALLERID(name)={text(a['name']) or n})", " same => n,Return()"]
+                f" same => n,Set(CALLERID(name)={text(a['name']) or n})",
+                # zählt Gespräche je Anschluss, damit Warteschlangen ihn überspringen können
+                *([f" same => n,Set(GROUP(anschluss)={n})"] if d.warteschlangen else []), " same => n,Return()"]
     out += ["exten => _X!,1,Hangup(21)"]
 
     orte, nummern = {s["id"]: s for s in d.standorte}, {r["e164"]: r for r in d.rufnummern}
@@ -317,7 +372,7 @@ def extensions(d: Daten) -> str:
     menue_id = {m["number"]: m["id"] for m in d.menues}
     raum_id = {r["number"]: r["id"] for r in d.konferenzen}
     fax = {f["nummer"] for f in d.faxe}
-    direkt = fax | {j["number"] for j in d.jitsi}     # Ziele mit eigener Zeile in [von-geraet] ohne Marke klingeln
+    direkt = fax | {j["number"] for j in d.jitsi} | {q["number"] for q in d.warteschlangen}     # Ziele mit eigener Zeile in [von-geraet] ohne Marke klingeln
     for r in d.rufnummern:
         ki, person = ki_ziel(r["ziel"])
         if ki:
@@ -337,6 +392,8 @@ def extensions(d: Daten) -> str:
     if kinr := [r["e164"] for r in d.rufnummern if ki_ziel(r["ziel"])[0]]:
         # herein: Gespräche mit dem Assistenten werden nie aufgezeichnet, auch nicht das Durchstellen danach
         out += ["", "; Rufnummern mit dem KI-Empfang als Ziel", "[kiziel]", *(f"exten => {e},1,Return()" for e in kinr)]
+    if d.warteschlangen:
+        out += warteschlangen(d)
     def satz(m: dict, art: str, ext: str) -> str | None:
         datei = menue.satz_datei("menue", m["id"], art, ext)
         return f"/etc/asterisk/cme/sounds/{datei}" if datei in m.get("satz_dateien", ()) else None
