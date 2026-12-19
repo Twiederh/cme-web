@@ -761,7 +761,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             mobile_save(m)
         if ohne_cme and weg.get("art") != "telefon":
             # Tokens des Geräts beim zentralen Push-Dienst freigeben (der Relay erledigt das, auch verspätet)
-            tokens = [t for t in [str(weg.get("apns", {}).get("token", "")).lower()] if t]
+            tokens = [t for t in (str(weg.get("apns", {}).get("token", "")).lower(),
+                                  str(weg.get("fcm", {}).get("token", ""))) if t]
             if weg.get("instanz") or tokens:
                 job = {"time": time.time(), "art": "abmelden", "instanz": weg.get("instanz", ""), "tokens": tokens}
                 try:

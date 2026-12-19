@@ -7,10 +7,12 @@ zustellt (bis zur Abmeldung, 90 Tage ohne Push oder Sperre der Installation).
 
 Endpunkte (Authorization: Bearer <Schlüssel>)
   POST /v1/push       {"art": "voip"|"alert"|"background", "token", "umgebung", "wechseln", "call" | "payload", "collapse"}
+                      {"art": "fcm", "token", "data": {Text: Text}}   Android, über den FCM-Schlüssel des Dienstes
   POST /v1/abmelden   {"token"}
   GET  /v1/ich        {"id", "name"}
   POST /v1/erreichbar Körper leer; prüft TCP-Ports (80, 443, 5060, 5061) der Adresse des Aufrufers → {"ip", "ports"}
   GET  /health        ohne Anmeldung
+Dazu die Verwaltung im Browser (Pocket ID), siehe oberflaeche.py.
 
 Dateien in RELAY_DATA_DIR: installationen.json (Kommandozeile und Dienst), tokens.json (nur der Dienst).
 Kommandozeile: python3 relay.py installation neu <name> | sperren <id> | liste
@@ -38,17 +40,22 @@ from typing import Callable
 
 from aiohttp import web
 
+import oberflaeche
+
 log = logging.getLogger("zentrale")
 
 # immer mit fullmatch: "$" ließe ein abschließendes "\n" durch
 SCHLUESSEL_RE = re.compile(r"cpz1\.([0-9a-f]{8})\.([A-Za-z0-9_-]{43})")
 TOKEN_RE = re.compile(r"[0-9a-fA-F]{64,200}")
+# FCM-Token (Android), Groß-/Kleinschreibung zählt; immer mit ":", damit nie mit einem APNs-Token zu verwechseln
+FCM_TOKEN_RE = re.compile(r"(?=[^:]*:)[A-Za-z0-9_:\-]{32,400}")
+FCM_FELD_RE = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 _DUMMY_HASH = "0" * 64
 MAX_ANFRAGE = 8 * 1024
 MAX_PAYLOAD = 4096
 CALL_TEXT = {"call-id": 200, "uuid": 80, "enc": 1024, "from-uri": 200, "display-name": 200}
 CALL_BOOL = ("video", "cancel")
-FELDER = {"art", "token", "umgebung", "wechseln", "call", "payload", "collapse"}
+FELDER = {"art", "token", "umgebung", "wechseln", "call", "payload", "collapse", "data"}
 BERUEHRT_TAKT = 60
 SPEICHER_TAKT = 30
 ERREICHBAR_PORTS = (80, 443, 5060, 5061)
@@ -249,6 +256,15 @@ class TokenBesitz:
         self._geaendert = True
         return True
 
+    def anzahl(self) -> dict[str, int]:
+        """Geräte-Tokens je Installation"""
+        n: dict[str, int] = {}
+        jetzt = time.time()
+        for e in self._daten.values():
+            if self._gueltig(e, jetzt):
+                n[e["id"]] = n.get(e["id"], 0) + 1
+        return n
+
     def vergessen(self, id_: str, token: str) -> None:
         """APNs meldet den Token als ungültig (410 Unregistered): Eintrag des Besitzers löschen."""
         h = _hash(token.lower())
@@ -295,6 +311,25 @@ def _token(wert) -> str:
     return wert.lower()
 
 
+def _fcm_token(wert) -> str:
+    if not isinstance(wert, str) or not FCM_TOKEN_RE.fullmatch(wert):
+        raise Anfragefehler("token: FCM-Token erwartet")
+    return wert
+
+
+def _pruefe_fcm(body: dict) -> dict:
+    if set(body) - {"art", "token", "data"}:
+        raise Anfragefehler("fcm: nur art, token und data")
+    data = body.get("data")
+    if not isinstance(data, dict) or not data:
+        raise Anfragefehler("data fehlt")
+    if not all(FCM_FELD_RE.fullmatch(k) and isinstance(v, str) for k, v in data.items()):
+        raise Anfragefehler("data: nur Texte erwartet")
+    if len(json.dumps(data, ensure_ascii=False).encode("utf-8", "replace")) > MAX_PAYLOAD:
+        raise Anfragefehler(f"data: höchstens {MAX_PAYLOAD} Byte")
+    return {"art": "fcm", "token": _fcm_token(body.get("token")), "data": data, "sandbox": False, "wechseln": False}
+
+
 def pruefe_push(body) -> dict:
     """Prüft die Anfrage an /v1/push; wirft Anfragefehler mit einer kurzen Begründung."""
     if not isinstance(body, dict):
@@ -302,8 +337,12 @@ def pruefe_push(body) -> dict:
     if fremd := set(body) - FELDER:     # Namen nicht wiedergeben (Protokoll): nur die Anzahl
         raise Anfragefehler(f"{len(fremd)} unbekannte(s) Feld(er)")
     art = body.get("art")
+    if art == "fcm":
+        return _pruefe_fcm(body)
     if art not in ("voip", "alert", "background"):
-        raise Anfragefehler("art: voip, alert oder background")
+        raise Anfragefehler("art: voip, alert, background oder fcm")
+    if "data" in body:
+        raise Anfragefehler("data: nur bei fcm")
     umgebung = body.get("umgebung", "prod")
     if umgebung not in ("prod", "sandbox"):
         raise Anfragefehler("umgebung: prod oder sandbox")
@@ -394,7 +433,8 @@ async def pruefe_ports(ip: str, ports: tuple, zeitlimit: float = 3.0) -> dict:
 
 
 def build_zentrale_app(cfg, apns, inst: Installationen, limit: Mengenlimit, besitz: TokenBesitz,
-                       uhr: Callable[[], float] = time.time, ports: tuple = ERREICHBAR_PORTS) -> web.Application:
+                       uhr: Callable[[], float] = time.time, ports: tuple = ERREICHBAR_PORTS,
+                       fcm=None) -> web.Application:
     app = web.Application(client_max_size=MAX_ANFRAGE)
 
     def fehler(code: int, **inhalt) -> web.Response:
@@ -438,6 +478,8 @@ def build_zentrale_app(cfg, apns, inst: Installationen, limit: Mengenlimit, besi
             log.info("%s: Token %s… gehört einer anderen Installation", id_, a["token"][:8])
             return fehler(403, error="token")
         inst.beruehrt(id_, jetzt)
+        if a["art"] == "fcm":
+            return await push_fcm(id_, a)
         if not apns.configured:
             log.error("%s: APNs nicht konfiguriert", id_)
             return fehler(503, error="apns nicht konfiguriert")
@@ -465,6 +507,24 @@ def build_zentrale_app(cfg, apns, inst: Installationen, limit: Mengenlimit, besi
             besitz.speichern()
         return fehler(502, error="apns", status=status, body=text[:300])
 
+    async def push_fcm(id_: str, a: dict) -> web.Response:
+        if fcm is None or not fcm.configured:
+            log.error("%s: FCM nicht konfiguriert", id_)
+            return fehler(503, error="fcm nicht konfiguriert")
+        try:
+            status, text = await fcm.send(a["token"], "", a["data"])
+        except Exception as e:  # noqa: BLE001 – Netz oder Schlüssel
+            status, text = 0, type(e).__name__
+        log.info("%s: fcm an %s… -> %s", id_, a["token"][:8], status)
+        if status == 200:
+            besitz.beanspruchen(id_, a["token"], uhr())
+            besitz.speichern()
+            return web.json_response({"zugestellt": True})
+        if status == 404 and "UNREGISTERED" in text:
+            besitz.vergessen(id_, a["token"])
+            besitz.speichern()
+        return fehler(502, error="fcm", status=status, body=text[:300])
+
     async def abmelden(request: web.Request) -> web.Response:
         id_, body, antwort = await anfang(request)
         if antwort:
@@ -472,7 +532,8 @@ def build_zentrale_app(cfg, apns, inst: Installationen, limit: Mengenlimit, besi
         try:
             if not isinstance(body, dict) or set(body) != {"token"}:
                 raise Anfragefehler("{\"token\"} erwartet")
-            token = _token(body["token"])
+            roh = body["token"]
+            token = _fcm_token(roh) if isinstance(roh, str) and ":" in roh else _token(roh)
         except Anfragefehler as e:
             return fehler(400, error="anfrage", text=str(e))
         ergebnis = besitz.abmelden(id_, token, uhr())
@@ -509,7 +570,8 @@ def build_zentrale_app(cfg, apns, inst: Installationen, limit: Mengenlimit, besi
         return web.json_response({"ip": ip, "ports": {str(p): o for p, o in offen.items()}})
 
     async def health(_: web.Request) -> web.Response:
-        return web.json_response({"ok": True, "apns": apns.configured, "rolle": "zentral"})
+        return web.json_response({"ok": True, "apns": apns.configured, "fcm": bool(fcm and fcm.configured),
+                                  "rolle": "zentral"})
 
     async def speicher_schleife(_app: web.Application):
         async def schleife():
@@ -527,6 +589,8 @@ def build_zentrale_app(cfg, apns, inst: Installationen, limit: Mengenlimit, besi
     app.router.add_get("/v1/ich", ich)
     app.router.add_post("/v1/erreichbar", erreichbar)
     app.router.add_get("/health", health)
+    if fcm is not None:
+        oberflaeche.einbauen(app, apns, fcm, inst, besitz, cfg.limit_minute)
     return app
 
 
@@ -536,13 +600,13 @@ def leises_protokoll() -> None:
         logging.getLogger(name).setLevel(logging.WARNING)
 
 
-async def dienst(cfg, apns) -> None:
+async def dienst(cfg, apns, fcm) -> None:
     """Rolle zentral: nur HTTP (kein Local Push, keine Outbox, kein status.json)."""
     leises_protokoll()
     daten = Path(cfg.data_dir)
     inst = Installationen(daten / "installationen.json")
     besitz = TokenBesitz(daten / "tokens.json", cfg.token_tage, inst)
-    runner = web.AppRunner(build_zentrale_app(cfg, apns, inst, Mengenlimit(cfg.limit_minute), besitz))
+    runner = web.AppRunner(build_zentrale_app(cfg, apns, inst, Mengenlimit(cfg.limit_minute), besitz, fcm=fcm))
     await runner.setup()
     await web.TCPSite(runner, cfg.http_host, cfg.http_port).start()
     log.info("Zentraler Push-Dienst auf %s:%s, %d Installationen", cfg.http_host, cfg.http_port, len(inst.liste()))

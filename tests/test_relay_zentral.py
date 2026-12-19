@@ -145,7 +145,7 @@ async def test_schluessel():
         assert teile[2] not in roh and s not in roh, roh
         assert oct((u.daten / "installationen.json").stat().st_mode & 0o777) == "0o600"
         h = await u.c.get("/health")
-        assert h.json() == {"ok": True, "apns": True, "rolle": "zentral"}, h.text
+        assert h.json() == {"ok": True, "apns": True, "fcm": False, "rolle": "zentral"}, h.text
 
 
 async def test_voip_weitergabe():
@@ -600,13 +600,11 @@ async def test_kette_alert():
             await o.outbox_einmal()
             a = u.attrappe.anfragen[-1]
             assert a["kopf"]["apns-push-type"] == "background", a
-            # FCM wird nie weitergeleitet
+            # Android ohne eigenen FCM-Schlüssel geht auch an die Zentrale (Zustellung: test_relay_oberflaeche)
             n = len(u.attrappe.anfragen)
-            o.auftrag({"time": _zeit.time(), "provider": "fcm", "token": "f" * 40, "data": {"type": "held"}})
-            await o.outbox_einmal()
+            r = await o.c.get("/push", params={"pn-provider": "fcm", "pn-prid": "c1:" + "F" * 40, "call-id": "x"})
+            assert r.status_code == 502 and r.json()["body"] == '{"error": "fcm nicht konfiguriert"}', r.text
             assert len(u.attrappe.anfragen) == n
-            r = await o.c.get("/push", params={"pn-provider": "fcm", "pn-prid": "f" * 40, "call-id": "x"})
-            assert r.status_code == 503 and len(u.attrappe.anfragen) == n, r.text
 
 
 async def test_ohne_schluesseldatei():
@@ -824,5 +822,6 @@ async def alle():
         print("ok", name)
 
 
-asyncio.run(alle())
-print("ok")
+if __name__ == "__main__":
+    asyncio.run(alle())
+    print("ok")

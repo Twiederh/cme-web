@@ -359,8 +359,8 @@ telephony-service
     zKarte.innerHTML = `<style>#push-zentrale-card .kv{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline;margin:4px 0}
       #push-zentrale-card .kv>span:first-child{min-width:140px}</style>
       <h2>Zentraler Push-Dienst</h2><div class="body">
-      <div class="hint">Ohne eigenen APNs-Schlüssel weckt der zentrale Push-Dienst die iPhones für Anrufe.
-        Name und Nummer des Anrufers gehen dabei für neue Apps nur verschlüsselt hinaus. Ein eigener APNs-Schlüssel (oben) geht vor.</div>
+      <div class="hint">Ohne eigene Schlüssel weckt der zentrale Push-Dienst die iPhones (APNs) und Android-Geräte (FCM) für Anrufe.
+        Bei neuen iPhone-Apps gehen Name und Nummer des Anrufers nur verschlüsselt hinaus. Ein eigener Schlüssel (oben) geht jeweils vor.</div>
       <div class="kv"><span class="muted">Adresse</span><span class="mono">${z.url ? esc(z.url) : '<span class="muted">keine eingetragen</span>'}</span></div>
       <div class="kv"><span class="muted">Name der Anlage</span><span>${z.gesetzt && z.name ? esc(z.name) : '<span class="muted">–</span>'}</span></div>
       <div class="kv"><span class="muted">Zustand</span><span>${zustand}</span></div>

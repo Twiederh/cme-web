@@ -78,6 +78,8 @@ class Config:
     # Leer = <RELAY_DATA_DIR>/fcm/firebase-sa.json (cme-web legt die Datei dort ab, wie den APNs-Schlüssel)
     fcm_sa_path: str = os.getenv("FCM_SERVICE_ACCOUNT", "")
     fcm_project: str = os.getenv("FCM_PROJECT", "softphone-3f8d8")
+    # Nur fuer Tests: FCM-Attrappe statt Google (leer = Google)
+    fcm_url: str = os.getenv("FCM_URL", "")
     # Rolle: "oertlich" (wie bisher, neben Kamailio), "zentral" (zentraler Push-Dienst, zentrale.py) oder "rand"
     # (Rand-Proxy R1, Pushes im Notbetrieb: Zugang und Geräteschlüssel aus rand_dir, siehe RandPush)
     rolle: str = os.getenv("RELAY_ROLLE", "") or "oertlich"
@@ -486,6 +488,7 @@ class FCMSender:
 
     def __init__(self, cfg: Config):
         self.path = cfg.fcm_sa_path or str(Path(cfg.data_dir) / "fcm" / "firebase-sa.json")
+        self.url = (cfg.fcm_url or "https://fcm.googleapis.com").rstrip("/")
         self._sa: dict | None = None
         self._mtime: float = 0.0
         self._access: str = ""
@@ -512,6 +515,16 @@ class FCMSender:
     def configured(self) -> bool:
         return self._account() is not None
 
+    def info(self) -> dict | None:
+        sa = self._account()
+        return {"projekt": str(sa.get("project_id", "")), "hochgeladen": int(self._mtime)} if sa else None
+
+    async def anmelden(self) -> None:
+        """Schlüssel bei Google probieren (RuntimeError: abgelehnt)"""
+        self._access = ""
+        async with httpx.AsyncClient(timeout=10) as client:
+            await self._access_token(client)
+
     async def _access_token(self, client: httpx.AsyncClient) -> str:
         now = time.time()
         if self._access and now < self._exp - 300:
@@ -531,10 +544,12 @@ class FCMSender:
         return self._access
 
     async def send(self, token: str, project: str, data: dict[str, str]) -> tuple[int, str]:
+        """project leer: das Projekt des Schlüssels"""
+        project = project or str((self._account() or {}).get("project_id", ""))
         async with httpx.AsyncClient(timeout=10) as client:
             access = await self._access_token(client)
             r = await client.post(
-                f"https://fcm.googleapis.com/v1/projects/{project}/messages:send",
+                f"{self.url}/v1/projects/{project}/messages:send",
                 headers={"Authorization": f"Bearer {access}"}, json=fcm_body(token, data))
             return r.status_code, r.text
 
@@ -649,6 +664,11 @@ async def outbox_loop(cfg: Config, apns: APNs, every: float = 1.0, fcm: "FCMSend
                 continue
             if job.get("provider") == "fcm":
                 # Android (gehaltene Gespraeche): Datennachricht per FCM
+                if (fcm is None or not fcm.configured) and weiter.aktiv:
+                    tok = str(job.get("token", ""))
+                    status, _ = await weiter.fcm(tok, job.get("data", {}))
+                    log.info("Mitteilung (FCM) über die Zentrale an %s… -> %s", tok[:10], status)
+                    continue
                 if fcm is None or not fcm.configured:
                     log.warning("Mitteilung per FCM nicht moeglich: kein FCM-Schluessel")
                     continue
@@ -732,7 +752,11 @@ async def abmelden_auftrag(weiter: "weiterleitung.Zentrale", job: dict, box: Pat
         return
     tokens = weiter.tokens_von(instanz)
     for t in job.get("tokens") or []:
-        if isinstance(t, str) and (t := t.strip().lower()) and t not in tokens and zentrale.TOKEN_RE.fullmatch(t):
+        if not isinstance(t, str) or not (t := t.strip()):
+            continue
+        if ":" not in t:
+            t = t.lower()               # APNs; FCM-Tokens haben immer ":" und unterscheiden Groß/klein
+        if t not in tokens and (zentrale.TOKEN_RE.fullmatch(t) or zentrale.FCM_TOKEN_RE.fullmatch(t)):
             tokens.append(t)
     offen = [t for t in tokens if await weiter.abmelden(t) not in (200, 403)]
     weiter.vergessen(instanz)
@@ -857,12 +881,15 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs, fcm: "FCMSender | None
             hub.last_push["via"] = f"zentrale {status}"
             return status, text
 
+        return await abwarten(senden(), "sandbox" if sandbox else "prod")
+
+    async def abwarten(senden, wie: str) -> web.Response:
         # Kamailio wartet nur 2 s; bricht es ab, läuft die Weiterleitung trotzdem zu Ende (bis 5 s)
-        auftrag = asyncio.ensure_future(senden())
+        auftrag = asyncio.ensure_future(senden)
         laufend.add(auftrag)
         auftrag.add_done_callback(laufend.discard)
         status, text = await asyncio.shield(auftrag)
-        log.info("Zentrale (%s) -> %s %s", "sandbox" if sandbox else "prod", status, text[:200])
+        log.info("Zentrale (%s) -> %s %s", wie, status, text[:200])
         if status == 200:
             return web.json_response({"delivered": "zentrale"})
         return web.json_response({"error": "zentrale", "status": status, "body": text[:300]}, status=502)
@@ -872,8 +899,8 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs, fcm: "FCMSender | None
         tok = (q.get("pn-prid") or q.get("token") or "").strip()
         if not tok:
             return web.json_response({"error": "no fcm token"}, status=400)
-        if not fcm.configured:
-            log.error("FCM nicht konfiguriert (%s fehlt) – Anruf nicht zustellbar", cfg.fcm_sa_path)
+        if not fcm.configured and not weiter.aktiv:
+            log.error("FCM nicht konfiguriert (%s fehlt) – Anruf nicht zustellbar", fcm.path)
             return web.json_response({"error": "fcm not configured"}, status=503)
         cancel = q.get("cancel", "") == "1"
         data = {
@@ -883,6 +910,13 @@ def build_app(cfg: Config, hub: LocalPushHub, apns: APNs, fcm: "FCMSender | None
             "video": "1" if q.get("video", "") == "1" else "0",
             "cancel": "1" if cancel else "0",
         }
+        if not fcm.configured:
+            async def senden() -> tuple[int, str]:
+                status, text = await weiter.fcm(tok, data)
+                if status == 200 and not cancel:
+                    weiter.merken(pushenc.instanz_id(q.get("uid", "")), tok)
+                return status, text
+            return await abwarten(senden(), "FCM")
         project = q.get("app-id", "") or cfg.fcm_project
         try:
             status, text = await fcm.send(tok, project, data)
@@ -988,7 +1022,7 @@ async def main():
     if cfg.rolle == "zentral":
         if not apns.configured:
             log.warning("APNs nicht konfiguriert – der zentrale Dienst antwortet bis dahin mit 503.")
-        await zentrale.dienst(cfg, apns)
+        await zentrale.dienst(cfg, apns, FCMSender(cfg))
         return
     hub = LocalPushHub(cfg)
 

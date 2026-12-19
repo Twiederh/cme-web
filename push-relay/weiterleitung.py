@@ -1,7 +1,7 @@
-"""Weiterleitung an den zentralen Push-Dienst (örtlicher Relay ohne eigenen APNs-Schlüssel).
+"""Weiterleitung an den zentralen Push-Dienst (örtlicher Relay ohne eigenen APNs- bzw. FCM-Schlüssel).
 
 Aktiv nur, wenn PUSH_ZENTRALE_URL gesetzt ist und `<RELAY_DATA_DIR>/zentrale/zentrale.json` einen Schlüssel hat
-(schreibt cme-web). Local Push und FCM bleiben örtlich; das entscheidet relay.py.
+(schreibt cme-web). Local Push bleibt örtlich; das entscheidet relay.py.
 
 Dateien in `ordner` (= <RELAY_DATA_DIR>/zentrale):
   zentrale.json   {"schluessel": "cpz1.…"}         schreibt cme-web, wird bei geänderter mtime neu gelesen
@@ -110,6 +110,13 @@ class Zentrale:
                                                      "wechseln": True, "payload": payload,
                                                      "collapse": (collapse or "")[:64]})
         self._merke_letztes(art, status, text)
+        return status, text
+
+    async def fcm(self, token: str, data: dict) -> tuple[int, str]:
+        """Android: Datennachricht über den FCM-Schlüssel der Zentrale"""
+        status, text = await self._post("/v1/push", {"art": "fcm", "token": token,
+                                                     "data": {str(k): str(v)[:1000] for k, v in data.items()}})
+        self._merke_letztes("fcm", status, text)
         return status, text
 
     async def abmelden(self, token: str) -> int:

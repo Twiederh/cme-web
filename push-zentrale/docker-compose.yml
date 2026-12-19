@@ -1,20 +1,23 @@
 # Zentraler Push-Dienst (Installation B4): derselbe push-relay wie in jeder Anlage, aber RELAY_ROLLE=zentral.
-# Installationen ohne eigenen APNs-Schlüssel schicken ihre Pushes hierher (POST /v1/push, /v1/abmelden,
+# Installationen ohne eigenen APNs- bzw. FCM-Schlüssel schicken ihre Pushes hierher (POST /v1/push, /v1/abmelden,
 # GET /v1/ich, POST /v1/erreichbar, GET /health; Authorization: Bearer <Schlüssel der Installation>).
 #
-# Nur vorbereitet: Ausrollen macht Thomas (Spezifikation §7), auf einem Host mit Traefik (Netz `proxy`,
-# Entrypoint `https`, Zertifikatsauflöser `letsencrypt`). Kein Port auf dem Host, nur über Traefik.
+# Als Stack in Portainer (Web-Editor) auf einem Host mit Traefik: Netz `proxy`, Entrypoint `https`,
+# Zertifikatsauflöser `letsencrypt`. Kein Port auf dem Host, nur über Traefik.
 #
-# Vor dem ersten Start neben diese Datei legen (lesbar für uid 10001, z. B. chown 10001 und chmod 0400):
-#   apns/AuthKey.p8   APNs-Schlüssel (.p8) des Apple-Kontos, dazu APNS_TEAM_ID und APNS_KEY_ID in .env
-# Der Schlüssel wird nur lesend über /data/apns/AuthKey.p8 eingebunden; das Volume zentrale-daten enthält
-# nur installationen.json und tokens.json.
-# Pflicht in .env: IMAGE_TAG (Commit-SHA einer Version aus main, nie latest), APNS_TEAM_ID, APNS_KEY_ID.
+# Umgebungsvariablen des Stacks:
+#   IMAGE_TAG           Commit-SHA einer Version aus main, nie latest (Pflicht)
+#   OIDC_ISSUER         Adresse von Pocket ID, z. B. https://id.example.com
+#   OIDC_CLIENT_ID      OIDC_CLIENT_SECRET, aus dem Client in Pocket ID, Callback https://<PUSH_HOST>/auth/callback
+#   OIDC_GRUPPE         nur Mitglieder dieser Gruppe kommen hinein (Standard cme-admins)
+#   PUSH_HOST           Standard push.wiederhol.de
+# Ohne OIDC_ISSUER oder OIDC_CLIENT_ID gibt es keine Oberfläche, der Push-Dienst läuft trotzdem.
 #
-# Schlüssel je Installation (gespeichert wird nur der SHA-256, der Schlüssel erscheint einmal auf der Konsole):
-#   docker exec cme-push-zentrale python3 relay.py installation neu <Name>
-#   docker exec cme-push-zentrale python3 relay.py installation sperren <id>
-#   docker exec cme-push-zentrale python3 relay.py installation liste
+# Oberfläche https://<PUSH_HOST>/: APNs-Schlüssel (.p8) und FCM-Schlüssel (JSON) hochladen, Schlüssel je
+# Telefonanlage erzeugen und sperren. Gespeichert wird je Anlage nur der SHA-256, der Schlüssel erscheint einmal.
+# Dasselbe auf der Konsole:
+#   docker exec cme-push-zentrale python3 relay.py installation neu <Name> | sperren <id> | liste
+#
 # Optional: RELAY_LIMIT_MINUTE (120 Pushes je Installation und Minute), RELAY_TOKEN_TAGE (90),
 #   RELAY_PROXY_NETZE (Absender, deren X-Forwarded-For gilt; Standard private Netze, also auch Traefik im Netz proxy).
 #   RELAY_PROXY_NETZE muss jeden Proxy davor abdecken (z. B. Nginx Proxy Manager im LAN und Traefik): Der Dienst
@@ -31,16 +34,17 @@ services:
       RELAY_ROLLE: zentral
       RELAY_HTTP_HOST: 0.0.0.0              # hinter Traefik, nur im Netz proxy erreichbar
       RELAY_HTTP_PORT: 8093
-      RELAY_DATA_DIR: /data                 # installationen.json, tokens.json, APNs-Schlüssel
-      APNS_TEAM_ID: ${APNS_TEAM_ID:?APNS_TEAM_ID setzen}
-      APNS_KEY_ID: ${APNS_KEY_ID:?APNS_KEY_ID setzen}
-      APNS_KEY_PATH: /data/apns/AuthKey.p8
+      RELAY_DATA_DIR: /data                 # installationen.json, tokens.json, APNs- und FCM-Schlüssel
+      PUBLIC_URL: https://${PUSH_HOST:-push.wiederhol.de}
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_GRUPPE: ${OIDC_GRUPPE:-cme-admins}
       RELAY_LIMIT_MINUTE: ${RELAY_LIMIT_MINUTE:-120}
       RELAY_TOKEN_TAGE: ${RELAY_TOKEN_TAGE:-90}
       TZ: Europe/Berlin
     volumes:
-      - zentrale-daten:/data
-      - ./apns/AuthKey.p8:/data/apns/AuthKey.p8:ro   # APNs-Schlüssel nur lesbar
+      - daten:/data
     healthcheck:                            # im Image gibt es kein curl, nur python3
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8093/health', timeout=3)"]
       interval: 30s
@@ -52,9 +56,18 @@ services:
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=proxy"
-      - "traefik.http.routers.push-zentrale.rule=Host(`push.wiederhol.de`)"
+      - "traefik.http.routers.push-zentrale.rule=Host(`${PUSH_HOST:-push.wiederhol.de}`)"
       - "traefik.http.routers.push-zentrale.entrypoints=https"
       - "traefik.http.routers.push-zentrale.tls.certresolver=letsencrypt"
+      # Anmeldung: bremst Anfragen, die jeweils Pocket ID befragen
+      - "traefik.http.routers.push-zentrale-auth.rule=Host(`${PUSH_HOST:-push.wiederhol.de}`) && PathPrefix(`/auth/`)"
+      - "traefik.http.routers.push-zentrale-auth.entrypoints=https"
+      - "traefik.http.routers.push-zentrale-auth.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.push-zentrale-auth.service=push-zentrale"
+      - "traefik.http.routers.push-zentrale-auth.middlewares=push-zentrale-rate"
+      - "traefik.http.routers.push-zentrale.service=push-zentrale"
+      - "traefik.http.middlewares.push-zentrale-rate.ratelimit.average=1"
+      - "traefik.http.middlewares.push-zentrale-rate.ratelimit.burst=20"
       - "traefik.http.services.push-zentrale.loadbalancer.server.port=8093"
       - "com.centurylinklabs.watchtower.enable=false"
 
@@ -63,4 +76,4 @@ networks:
     external: true
 
 volumes:
-  zentrale-daten:
+  daten:
