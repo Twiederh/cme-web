@@ -113,6 +113,8 @@ Entscheidung Thomas (18.12.): Update des Rands mit kurzer Unterbrechung reicht, 
   - RP14 lange Gespräche (95 s je Richtung, drei Keepalive-Runden): kein Gespräch endet.
   - „Fix-Runde 1“ von Aufgabe 7: RP14 neu, RP11 zählt F2B. Voller Lauf 194/194, rc 0 (Hauptlauf 167, `OHNE_EXT=1` 5/5,
     `OHNE_STANDORTE=1` 11/11, `OHNE_RAND=1` 11/11).
+  - Fix-Runde nach der Gesamtprüfung: RP15 (Notruf bei eben totem Tunnel) neu. Voller Lauf 195/195, rc 0 (Hauptlauf 168
+    samt angehängter Modi); `tests/run.sh` 70/70.
 - Installationstest I17 (`tests/installation/rand.py`, vierter „leerer Server“ `cmeinst-rand` .14 im äußeren Netz,
   simuliertes Amt `cmeinst-amt` .15 aus dem Asterisk-Image): siehe „Installationstest“ unten.
 
