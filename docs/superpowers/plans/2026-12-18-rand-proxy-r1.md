@@ -23,7 +23,7 @@
 - Mehrfachanmeldung „ja“: Rand und Zentrale dauernd beide angemeldet; Kamailio der Zentrale nimmt je Anruf nur die erste Kopie (Schlüssel Call-ID; zweite Kopie `482 Merged`), htable-Eintrag 32 s.
 - Mehrfachanmeldung „nein“ + „Ersatz Zentrale“: nach `RAND_ERSATZ_NACH` = 300 s Tunnel weg meldet Asterisk direkt an; nach 300 s stabilem Tunnel zuerst Abmelden an der Zentrale, dann übernimmt der Rand. Der Rand meldet eine solche Leitung ab, wenn er die Zentrale 300 s nicht erreicht.
 - Reserveleitung eingehend: alle Tischtelefone und Apps aller Anschlüsse außer abgemeldeten Apps („Nicht stören“); abgehend und Notruf normal.
-- Leitungen am Rand: Fax nur G.711, T.38 wird für sie nicht erzeugt (`t38` aus).
+- Leitungen am Rand: Fax nur G.711, T.38 wird für sie nicht erzeugt (`t38` aus). **Überholt 19.12.:** T.38 ab Werk an, auch am Rand, Rückfall auf G.711.
 - `/client/v1` durch den Tunnel: cme-web glaubt `X-Forwarded-For`/`X-Forwarded-Proto` nur von der Tunneladresse des Rands; Sperren je echter Adresse; `push_key` nur bei https.
 - Zertifikat: lego bleibt in cme-web der Zentrale (Methode `http`); die HTTP-01-Anfrage erreicht cme-web über Traefik des Rands und den Tunnel; Zertifikat und Schlüssel gehen per Abruf an den Rand und gelten intern weiter an der Zentrale (Apps im Büro über Split-DNS). **Ruling Claude** (Entwurf 4.5: „Rand holt selbst“) – ein ACME-Weg statt zweier.
 - DB-Version: nächste freie nach `main` (heute 10). Landet `fax-jitsi-ohne-cme` (DB 10) vorher auf `main`, wird umnummeriert (11).

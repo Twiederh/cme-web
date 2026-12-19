@@ -106,8 +106,7 @@ Adressen ─┘   wg, kamailio(rand),                              wg, kamailio,
   Adresse) und reicht mit `X-CME-Amt-Leitung` durch den Tunnel an Kamailio der Zentrale, die wie heute an
   `transport-leitung` übergibt.
 - Medien der Leitungen am Rand laufen über rtpengine des Rands (sonst sähe der Provider die Zentrale). Fax über
-  Leitungen am Rand nur G.711 ohne T.38 (`t38` aus für diese Leitungen) **[Entscheidung Claude]**; T.38 durch
-  rtpengine später prüfen.
+  Leitungen am Rand mit T.38, Rückfall auf G.711 **[Thomas, 19.12.]** (vorher: nur G.711).
 - Notbetrieb abgehend: Rand wählt über die Leitung des Anschlusses (`abgehend`, sonst erste Leitung), Absender wie
   `[raus]` in der Zentrale (aus dem Abruf). Grenzen: Ausland, 0900, 118xx nur mit Freigabe des Anschlusses
   (Freigabe im Abruf); Minutengrenzen gelten im Notbetrieb nicht **[Vorschlag Claude]**.

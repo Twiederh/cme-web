@@ -75,7 +75,7 @@ NEULADEN = {"mailboxes.conf": "module reload app_voicemail.so", "confbridge_anla
 
 _PROVIDER = {"port": 5060, "transport": "udp", "anmelden": 1, "format": "e164", "gerufen": "to", "absender": "pai",
              "ausland": 0, "minuten": 120, "gleichzeitig": 2, "benutzer": "", "mehrfach": 0, "ersatz": 0, "reserve": 0,
-             "t38": 0}
+             "t38": 1}
 LEITUNG_ARTEN = {      # Vorgaben je Art, alles änderbar
     "provider": _PROVIDER,
     "sip": _PROVIDER,

@@ -425,7 +425,7 @@ check(len(reg) == 2 and f"outbound_proxy = sip:192.168.1.110:5064\;lr\;cme-ln={r
 check("[transport-leitung]" in pj.read_text(), "transport-leitung für die direkte Anmeldung")
 check(f"match_header = X-CME-Amt-Leitung: {rl}\n" in teil and "match = sip.rand.test" not in teil, "Rand: erkannt an X-CME-Amt-Leitung")
 check("deny = 0.0.0.0/0.0.0.0\n" in teil and "permit = 192.168.1.110/255.255.255.255\n" in teil, "Rand: nur von Kamailio")
-check("t38" not in teil and "qualify_frequency" not in teil, "Rand: kein T.38, keine Nachfrage")
+check("t38_udptl = yes\n" in teil and "qualify_frequency" not in teil, "Rand: T.38 ab Werk an, keine Nachfrage")
 check(f"[leitung-{rl}]\ntype = aor\ncontact = sip:sip.rand.test:5060\n" in pj.read_text(), "Rand: aor mit dem Server")
 l = leitungen()[rl]
 check((l["mehrfach"], l["ersatz"], l["reserve"]) == (1, 0, 0), "Eigenschaften in der Liste")

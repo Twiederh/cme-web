@@ -38,4 +38,12 @@ for y in range(h):
 open("/tmp/seite.pbm", "wb").write(b"P4\n%d %d\n" % (w, h) + bytes(seite))
 PY2
 ppm2tiff -c g4 -R 204,196 /tmp/seite.pbm /tmp/seite.tif && tiffset -s 283 196 /tmp/seite.tif
+# Eine Seite Rauschen: über T.38 gut 2 min (Ablauf RP16: länger als RAND_RTP_TIMEOUT ohne RTP)
+python3 - <<'PY3'
+import random
+w, h = 1728, 450
+r = random.Random(1)
+open("/tmp/lang.pbm", "wb").write(b"P4\n%d %d\n" % (w, h) + r.randbytes(w // 8 * h))
+PY3
+ppm2tiff -c g4 -R 204,196 /tmp/lang.pbm /tmp/lang.tif && tiffset -s 283 196 /tmp/lang.tif
 exec asterisk -f -vv

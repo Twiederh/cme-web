@@ -23,7 +23,7 @@
         <div class="row"><div><label>PDF</label><input name="file" type="file" accept="application/pdf,.pdf" required></div>
           <div><label>Kopfzeile <span class="muted">(oben auf jeder Seite)</span></label><input name="header" maxlength="50" placeholder="z. B. Firma Muster"></div></div>
         <div class="hint">Gesendet wird über die Leitung der Rufnummer, die der Absender nach draußen zeigt, mit dessen Rechten (Ausland nur mit Freigabe
-          der Leitung). Unterstützt die Leitung T.38, lässt sich das bei der Leitung einschalten, sonst geht das Fax als Ton (G.711).</div>
+          der Leitung). Faxe gehen mit T.38, und als Ton (G.711), wenn der Anbieter das nicht kann.</div>
         <div class="actions"><button class="primary" type="submit">Senden</button></div><div class="msg" id="m-faxsend"></div></form></div>
       <h2 style="border-top:1px solid var(--line)">Gesendet <span class="count">(${F.sent.length})</span></h2>
       ${F.sent.length ? `<table><thead><tr><th>Zeit</th><th>An</th><th>Von</th><th>Datei</th><th>Seiten</th><th>Status</th><th></th></tr></thead><tbody>

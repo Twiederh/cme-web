@@ -627,11 +627,12 @@ def test_ersatz_pjsip():
           "über den Rand: rtp_timeout 60")
     check("rtp_timeout" not in x[("leitung-3", "endpoint")] and "rtp_timeout" not in e1
           and "rtp_timeout" not in x[("leitung-2-direkt", "endpoint")], "sonst (Zentrale, Ersatz, direkt) kein rtp_timeout")
-    # T.38 am Rand nie (Fax dort nur G.711), auch nicht auf dem direkten Weg und im Ersatz; an der Zentrale wie eingestellt
+    # T.38 wie eingestellt, auch am Rand, auf dem direkten Weg und im Ersatz
     dt = _ersetzen(dr, leitungen=[{**l, "t38": 1} for l in dr.leitungen])
     for wie in (dt, _ersetzen(dt, ersatz=frozenset({1}))):
         xt = abschnitte(pjsip(wie, "192.168.1.110"))
-        check({k[0] for k, v in xt.items() if "t38_udptl" in v} == {"leitung-3"}, "T.38 nur an der Leitung der Zentrale")
+        check({k[0] for k, v in xt.items() if "t38_udptl" in v} == {"leitung-1", "leitung-2", "leitung-2-direkt", "leitung-3"},
+              "T.38 an jeder Leitung, auch am Rand, direkt und im Ersatz")
 
 
 test_reserve_waehlt_alle()
@@ -726,6 +727,10 @@ check("faxziel" in he[i - 2] and "__KEINE_AUFNAHME=1" in he[i - 2], "herein: an 
 check(he[i - 1] == " same => n,ExecIf(${DIALPLAN_EXISTS(kiziel,${NUMMER},1)}?Set(__KEINE_AUFNAHME=1))",
       "herein: KI-Empfang ohne Ansage und Aufnahme")
 fs = festz("fax-senden")
+check(any("Wait(1)" in a and "SendFAX" in b for a, b in zip(fs, fs[1:])), "fax-senden wartet auf die Leitung, sonst nie T.38")
+check(any("PJSIP_SEND_SESSION_REFRESH" in z for z in fe) and any("FAXRAUS" in z and "!all,alaw,ulaw" in z for z in festz("amt-kanal"))
+      and any("__FAXRAUS=1" in z for z in festz("fax-raus")), "Fax als Ton nur mit G.711")
+check(any(z.endswith(".tif,f)") for z in fe) and any(z.endswith(".tif,f)") for z in fs), "T.38 abgelehnt: Rückfall auf G.711 (Option f)")
 check(any("SendFAX" in z for z in fs) and any(z.startswith("exten => failed,") for z in fs), "fax-senden wie cme-faxout")
 mods = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../asterisk/etc-anlage/modules.conf")).read()
 check("load => app_system.so" in mods and "load => res_pjsip_t38.so" in mods and "load => res_fax.so" in mods and "load => res_fax_spandsp.so" in mods, "Fax-Module geladen")

@@ -135,7 +135,9 @@ SCHEMA = [
      "ALTER TABLE leitung ADD COLUMN mehrfach INTEGER NOT NULL DEFAULT 0",
      "ALTER TABLE leitung ADD COLUMN ersatz INTEGER NOT NULL DEFAULT 0",
      "ALTER TABLE leitung ADD COLUMN reserve INTEGER NOT NULL DEFAULT 0",
-     "ALTER TABLE rufnummer ADD COLUMN notbetrieb_an TEXT"],
+     "ALTER TABLE rufnummer ADD COLUMN notbetrieb_an TEXT",
+     # T.38 ab jetzt ab Werk an: Kann die Gegenseite es nicht, geht das Fax als Ton weiter (vorher brach es ab)
+     "UPDATE leitung SET t38 = 1"],
 ]
 
 

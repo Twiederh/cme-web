@@ -35,7 +35,7 @@ Bewusst nicht geändert: `dialout` gilt ohne CME nicht (bekannte Grenze). Zurüc
 - `kamailio -c` mit frisch gebautem Image: Anlage mit und ohne `WITH_EXT`, CME.
 
 ## Nicht geprüft
-- Echte Faxgeräte, T.38 über eine echte Leitung (getestet nur spandsp gegen spandsp im simulierten Amt mit G.711), Faxmail Ende zu Ende.
+- Echte Faxgeräte, T.38 über eine echte Leitung (getestet nur spandsp gegen spandsp im simulierten Amt, seit 19.12. mit T.38 und G.711), Faxmail Ende zu Ende.
 - Echter Jigasi/Jicofo in der Anlage (nur die Attrappe; Gastgeber-Warten von Jicofo nur nachgestellt durch Ablehnen).
 - Tabs Fax und Jitsi mit echten Daten im Browser.
 - Installation (Agent, Module `fax`/`jitsi` über den Agent) nur über `test_install_compose`, nicht über `tests/installation/los.sh`.

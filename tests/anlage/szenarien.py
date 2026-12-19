@@ -5638,6 +5638,42 @@ def rp13_toter_tunnel_mehrfach(lab):
             f"{frueh[1]}, Anrufe beim Anbieter {frueh[3]}")
 
 
+@randlauf
+def rp16_fax(lab):
+    """Fax über Leitungen am Rand: Rand 4 (Anbieter kann T.38) empfängt ein langes Fax über T.38 (über 60 s ohne RTP,
+    rtp_timeout darf nicht auflegen) und sendet; Rand 3 (Anbieter lehnt T.38 ab und nimmt
+    sonst G.722) empfängt und sendet als Ton mit G.711"""
+    faxe_anlegen()
+    amt_befehl("database deltree fax")
+    texte = []
+    try:
+        for name, konto, nr, art, seite in (("Rand 4", "konto4", NR4, "T38", "/tmp/lang.tif"),
+                                            ("Rand 3", "konto3", NR3, "audio", "/tmp/seite.tif")):
+            ruf("PUT", f"/api/anlage/rufnummer/{nr}", {"leitung": rand_leitung(name), "ziel": "8100", "notbetrieb_an": None})
+            ruf("PUT", "/api/anlage/fax/8100", {"name": "Fax 8100", "mail": "", "abgehend": nr})
+            uri = next(u for u in re.findall(r"^\s*contact\s+:\s+(sip:\S+)", rand_sh("AMTAOR" + konto[-1], "amtaor" + konto[-1]), re.M)
+                       if f"@{RAND[0]}:" in u)
+            t0 = time.time()
+            fx, a = amt_faxt(f"PJSIP/{konto}/{uri}", seite, 400)
+            dauer = time.time() - t0
+            fax_ok(fx, a, art)
+            check(art == "T38" or a[3] == "(alaw)", f"{name}: Empfang nicht mit G.711: {a}")
+            check(art != "T38" or dauer > 75, f"das lange Fax dauerte nur {dauer:.0f} s, rtp_timeout ist nicht geprüft")
+            vorher = len(amt_faxe())
+            status, r = fax_senden(FAX_AMT, "8100")
+            check(status == 200, f"{name}, Senden: {status} {r}")
+            job = auftrag_fertig(r["job"]["id"])
+            check(job["status"] == "SUCCESS", f"{name}, Auftrag: {job['status']} {job.get('error')}")
+            check(gesehen()[-1][3] == konto, f"{name}: Amt sieht {gesehen()[-1]}")
+            warten(lambda: len(amt_faxe()) > vorher, "das Amt meldet kein Fax", 10)
+            check(any(x[0] == "SUCCESS" and x[3:] == [art, "(alaw)"] for x in amt_faxe()), f"{name}: Amt {amt_faxe()} (erwartet {art}, alaw)")
+            texte.append(f"{name} {art} (Empfang {dauer:.0f} s)")
+    finally:
+        for nr, name, ziel, nb in ((NR3, "Rand 3", "21", None), (NR4, "Rand 4", "30", "22")):
+            ruf("PUT", f"/api/anlage/rufnummer/{nr}", {"leitung": rand_leitung(name), "ziel": ziel, "notbetrieb_an": nb})
+    return "ok, " + ", ".join(texte)
+
+
 def rand_tunnel_steht() -> bool:
     """Zentrale erreicht den Rand: OPTIONS des dispatchers am Rand beantwortet (kein Notbetrieb)"""
     z = [x for x in rand_log("rand", "Notbetrieb") if "Zentrale nicht erreichbar" in x or "Notbetrieb beendet" in x]
@@ -5786,7 +5822,7 @@ def auftrag_fertig(jid: str, sekunden: float = 120) -> dict:
 
 
 def amt_faxe() -> list[list[str]]:
-    """Faxe, die beim Amt ankamen: [Status, Seiten, Kennung]"""
+    """Faxe, die beim Amt ankamen: [Status, Seiten, Kennung, T38 oder audio, Codec]"""
     zeilen = [z.partition("/fax/")[2] for z in amt_befehl("database show fax").splitlines()]
     return [w.strip().split("|") for _, _, w in (z.partition(":") for z in zeilen if z)]
 
@@ -5836,11 +5872,61 @@ def f2_fax_senden(lab):
     g = gesehen()
     check(len(g) == 1 and g[0][0] == "+496187995" and NR1 in g[0][2] and g[0][3] == "konto1", f"beim Amt: {g}")
     warten(lambda: amt_faxe(), "das Amt meldet kein Fax", 10)
-    st, seiten, _ = amt_faxe()[0]
-    check(st == "SUCCESS" and int(seiten or 0) >= 1, f"Amt: {st}, {seiten} Seiten")
+    st, seiten, _, art, _ = amt_faxe()[0]
+    check(st == "SUCCESS" and int(seiten or 0) >= 1 and art == "audio", f"Amt: {st}, {seiten} Seiten, {art}")
     warten(lambda: verbraucht(1) > minuten, "Minuten der Leitung nicht gezählt", 10)
     keine_aufnahme(vorher)
     return f"ok, {job['sent']} Seite(n), Leitung 1: {verbraucht(1)} s"
+
+
+def amt_faxt(kanal: str, seite: str = "/tmp/seite.tif", sekunden: float = 120, codecs: str = "") -> tuple[dict, list[str]]:
+    """Das Amt faxt über kanal an die Anlage: (Fax in der Ablage, [Status, Seiten, T38 oder audio, Codec] beim Amt)"""
+    alt = {f["id"] for f in faxe()["received"]}
+    amt_befehl("database deltree faxaus")
+    amt(f"Action: Originate\r\nChannel: {kanal}\r\nContext: faxen\r\nExten: s\r\nPriority: 1\r\nVariable: SEITE={seite}\r\n"
+        + (f"Codecs: {codecs}\r\n" if codecs else "") + "Async: true\r\nTimeout: 30000\r\nCallerID: \"Amtsfax\" <+491701234567>")
+    def ergebnis():
+        z = next((z for z in amt_befehl("database show faxaus").splitlines() if "/faxaus/" in z), "")
+        return z.partition("/faxaus/")[2].partition(":")[2].strip().split("|") if z else None
+    warten(ergebnis, "das Amt meldet kein Ergebnis", sekunden)
+    warten(lambda: {f["id"] for f in faxe()["received"]} - alt, f"kein Fax in der Ablage, Amt: {ergebnis()}", 30)
+    return next(f for f in faxe()["received"] if f["id"] not in alt), ergebnis()
+
+
+def fax_ok(fx: dict, beim_amt: list[str], art: str) -> None:
+    check(beim_amt[0] == "SUCCESS" and beim_amt[2] == art, f"Amt: {beim_amt} (erwartet {art})")
+    check(fx["status"] == "SUCCESS" and fx["pages"] >= 1 and fx["pdf"], f"Anlage: {fx['status']}, {fx['pages']} Seiten")
+
+
+@faxlauf
+def f4_fax_t38(lab):
+    """Leitung 2, deren Anbieter T.38 kann: empfangen und senden über T.38 (ab Werk an)"""
+    l2 = next(x for x in ruf("GET", "/api/anlage")["leitungen"] if x["id"] == 2)
+    check(l2["t38"] == 1, "T.38 ist ab Werk nicht an")
+    ruf("PUT", f"/api/anlage/rufnummer/{NR2}", {"leitung": 2, "ziel": "8100"})
+    ruf("PUT", "/api/anlage/fax/8100", {"name": "Fax 8100", "mail": "", "abgehend": NR2})
+    try:
+        fx, a = amt_faxt(f"PJSIP/{NR2}@konto2")
+        fax_ok(fx, a, "T38")
+        status, r = fax_senden(FAX_AMT, "8100")
+        check(status == 200, f"Senden: {status} {r}")
+        job = auftrag_fertig(r["job"]["id"])
+        check(job["status"] == "SUCCESS", f"Auftrag: {job['status']} {job.get('error')}")
+        warten(amt_faxe, "das Amt meldet kein Fax", 10)
+        check(amt_faxe()[0][0] == "SUCCESS" and amt_faxe()[0][3] == "T38", f"Amt: {amt_faxe()}")
+    finally:
+        ruf("PUT", f"/api/anlage/rufnummer/{NR2}", {"leitung": 2, "ziel": "30"})
+    return "ok, empfangen und gesendet über T.38"
+
+
+@faxlauf
+def f5_fax_g722(lab):
+    """Anbieter ohne T.38, der G.722 zuerst anbietet: Das Fax geht als Ton mit G.711, nicht mit G.722"""
+    ruf("PUT", f"/api/anlage/rufnummer/{NR1}", {"leitung": 1, "ziel": "8100"})
+    fx, a = amt_faxt(f"PJSIP/{NR1}@konto1g722")
+    fax_ok(fx, a, "audio")
+    check(a[3] == "(alaw)", f"Empfang nicht mit G.711: {a}")
+    return f"ok, {a[3]}"
 
 
 def verbraucht(lid: int) -> int:

@@ -300,7 +300,7 @@ async function api(path, opts = {}) {
         <div class="row"><div><label>Anmeldung</label><label class="check"><input type="checkbox" name="anmelden" ${w.anmelden ? "checked" : ""}>
             bei der Gegenstelle anmelden</label></div>
           <div><label>Fax</label><label class="check"><input type="checkbox" name="t38" ${w.t38 ? "checked" : ""}>
-            Fax mit T.38</label><div class="hint" style="margin:0">Nur einschalten, wenn der Anbieter T.38 kann. Aus und am Rand-Proxy: Faxe gehen als Ton (G.711).</div></div></div>
+            Fax mit T.38</label><div class="hint" style="margin:0">Kann der Anbieter kein T.38, geht das Fax von selbst als Ton (G.711). Ausschalten nur, wenn Faxe trotzdem scheitern.</div></div></div>
         <div class="row"><div><label>Rand-Proxy</label><label class="check"><input type="checkbox" name="mehrfach" ${w.mehrfach ? "checked" : ""}>
             Mehrfachanmeldung erlaubt</label><label class="check"><input type="checkbox" name="ersatz" ${w.ersatz ? "checked" : ""}>
             Ersatz Zentrale (nur ohne Mehrfachanmeldung)</label></div>

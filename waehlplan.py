@@ -491,7 +491,7 @@ def pjsip(d: Daten, host_ip: str, medien_ip: str | None = None) -> str:
         konto = quote(l["benutzer"], safe="")
         param = "" if l["transport"] == "udp" else f";transport={l['transport']}"
         server = f"sip:{l['host']}:{l['port']}{param}"
-        t38 = l.get("t38") and not am_rand(d, l)      # am Rand nie: Faxe gehen dort als Ton durch rtpengine
+        t38 = l.get("t38")
         def endpunkt(name, transport, proxy, rtp_timeout=None):
             return _abschnitt(
                 name, type="endpoint", transport=transport, context=f"von-{n}", disallow="all", allow="g722,alaw,ulaw", aors=n,
@@ -501,7 +501,7 @@ def pjsip(d: Daten, host_ip: str, medien_ip: str | None = None) -> str:
                 trust_id_inbound="yes", send_connected_line="no", allow_transfer="no", allow_overlap="no",
                 media_encryption="sdes" if l["transport"] == "tls" else None,
                 direct_media="no", rtp_symmetric="yes", force_rport="yes", rewrite_contact="yes", dtmf_mode="rfc4733", language="de",
-                # Fax mit T.38 (je Leitung, ab Werk aus: dann G.711 alaw wie ein Gespräch)
+                # Fax mit T.38 (je Leitung, ab Werk an); kann die Gegenseite es nicht: G.711 (Option f in fax-empfang/fax-senden)
                 t38_udptl="yes" if t38 else None, t38_udptl_ec="redundancy" if t38 else None,
                 t38_udptl_maxdatagram=400 if t38 else None,
                 # über Kamailio darf nur Kamailio (sendet von HOST_IP, wie der Endpunkt kamailio) die Leitung ansprechen: Wer

@@ -26,7 +26,7 @@ weiter: abgehend über die Leitung am Rand, Notruf, von draußen angerufen. Nur 
   Schlüssel. Der Rand meldet beim Abruf `?leitungen=<id>:<0|1>,…&notbetrieb=<0|1>` (nur im Speicher,
   `standort_proxy.meldung_merken`), Statusseite und Tab zeigen das.
 - Leitungen am Rand: nur UDP/TCP mit Anmeldung (R5), Asterisk-Endpunkt ohne `registration`, Erkennung über
-  `identify match_header X-CME-Amt-Leitung`, `outbound_proxy …;cme-st=<rand>;cme-ln=<id>` (R1), kein T.38,
+  `identify match_header X-CME-Amt-Leitung`, `outbound_proxy …;cme-st=<rand>;cme-ln=<id>` (R1), T.38 wie an der Zentrale (seit 19.12., RP16),
   `rtp_timeout=60`. Wählplan: tote Rand-Strecke (503 „Rand antwortet nicht“, CHANUNAVAIL/CONGESTION) → bei
   Mehrfach-Leitungen direkt von der Zentrale, auch 110/112.
 - Ersatz Zentrale: Ist der Tunnel `RAND_ERSATZ_NACH` (300 s) weg, meldet Asterisk die Leitung direkt an; steht er wieder

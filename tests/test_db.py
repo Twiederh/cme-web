@@ -245,6 +245,7 @@ x12 = db.Db(alt).anlage()
 check(x12.execute("PRAGMA user_version").fetchone()[0] == 13
       and tuple(x12.execute("SELECT name, proxy, proxy_adresse, art FROM standort").fetchone()) == ("Lager", 1, "proxy.test", "standort")
       and tuple(x12.execute("SELECT name, mehrfach, ersatz, reserve FROM leitung").fetchone()) == ("Amt", 0, 0, 0)
+      and x12.execute("SELECT t38 FROM leitung").fetchone()[0] == 1
       and [tuple(r) for r in x12.execute("SELECT e164, ziel, notbetrieb_an FROM rufnummer ORDER BY e164")]
       == [("+4961874191222", "22", None), ("+4961874191223", "22", None), ("+4961874191286", "21", None)],
       "Stand 12 → 13: art = standort, Leitungen ohne Mehrfach/Ersatz/Reserve, notbetrieb_an NULL, Daten bleiben")
