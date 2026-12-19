@@ -4962,6 +4962,44 @@ def z8_blf(lab):
     hol.hangup()
 
 
+@scenario
+@mit_postfach("21")
+def z9_rufumleitung_taste(lab):
+    """Softkey „Rufumleitung“ am 8845 (INVITE an service-uri-cfwdall-<Ziel>): gespeichert, Anzeige per REFER, 22 klingelt
+    statt 21; Voicemail *98, ohne Ziel aus; ungültiges Ziel abgelehnt"""
+    b, c, d = cisco_telefon(lab), lab.phone("LABc"), lab.phone("LABd")
+
+    def anzeige(ziel: str, vm: str) -> None:
+        ende = time.time() + 6
+        while time.time() < ende:
+            m = b.wait_notify(1)
+            if m and m.method == "REFER" and f"<fwdaddress>{ziel}</fwdaddress>" in m.body:
+                check(f"<tovoicemail>{vm}</tovoicemail>" in m.body and "<linenumber>1</linenumber>" in m.body, m.body)
+                return
+        raise Fehler(f"keine Anzeige der Rufumleitung auf {ziel or 'aus'}")
+
+    def taste(ziel: str, ok: bool = True) -> None:          # abgelehnt: 503, Kamailio macht daraus 500
+        g = b.call("service-uri-cfwdall" + (f"-{ziel}" if ziel else ""))
+        check(g.wait_state("ended", 10) and (g.status == 200) == ok, f"Softkey {ziel or 'aus'}: {g.state}, Status {g.status}")
+
+    try:
+        taste("22")
+        anzeige("22", "off")
+        out = d.call("21")
+        inc = c.wait_incoming()
+        check(inc, "22 klingelt nicht trotz Rufumleitung")
+        inc.answer()
+        check(out.wait_state("up"), "LABd nicht verbunden")
+        out.hangup()
+        check(inc.wait_state("ended"), "LABc spricht weiter")
+        taste("21", ok=False)
+        taste("*98")
+        anzeige("*98", "on")
+        taste("")
+        anzeige("", "off")
+    finally:
+        b.call("service-uri-cfwdall").wait_state("ended", 10)
+
 
 # --- Rand-Proxy (Abläufe RP): nur mit RAND_PUB (los.sh koppelt den Rand). Draußen im Netz RAND_NETZ: Amt (amt.test),
 # Gegenstelle, Push-Attrappe und die Apps LABr (21) und LABr2 (22) über TLS am Rand. Die Zentrale erreicht draußen nur

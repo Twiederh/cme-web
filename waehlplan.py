@@ -24,6 +24,7 @@ def pausen(l: dict) -> tuple[int, int]:
     return (10, 30) if l.get("art") in ("fritzbox", "trunk") else (WIEDERHOLEN, 300)
 KLINGELN = 60       # Sekunden, einzelner Anschluss ohne Postfach
 UM_CODES = (("21", "immer"), ("61", "keine"), ("67", "besetzt"))     # wie im Festnetz
+CFWD = "service-uri-cfwdall"             # callForwardURI in cisco/vorlagen/*.xml
 KOPF = "; von cme-web erzeugt, Änderungen gehen verloren\n"
 
 
@@ -346,6 +347,11 @@ def extensions(d: Daten) -> str:
            # Rufumleitung am Telefon: *21*<Ziel> immer, *61* keine Antwort, *67* besetzt; ohne Ziel aus
            *(f"exten => {code},1,Goto(umleitung-setzen,{art},1)" for c, art in UM_CODES for code in (f"*{c}", f"#{c}#")),
            *(f"exten => _*{c}*!,1,Set(UMZIEL=${{FILTER(0-9+,${{EXTEN:4}})}})\n same => n,Goto(umleitung-setzen,{art},1)" for c, art in UM_CODES),
+           # Softkey „Rufumleitung“ am 8845/88xx (callForwardURI der Telefondatei): INVITE an <URI>-<Ziel>, ohne Ziel aus.
+           # *98 ist die Voicemail. Ohne Ansage, den Stand zeigt das Display (cisco_web.umleitung_zeigen).
+           f"exten => {CFWD},1,Goto(umleitung-taste,immer,1)",
+           *([f"exten => {CFWD}-*98,1,Set(UMZIEL=voicemail)\n same => n,Goto(umleitung-taste,immer,1)"] if d.voicemail else []),
+           f"exten => _{CFWD}-.,1,Set(UMZIEL=${{FILTER(0-9+*#,${{EXTEN:{len(CFWD) + 1}}})}})\n same => n,Goto(umleitung-taste,immer,1)",
            "exten => 110,1,Goto(notruf,110,1)",
            "exten => 112,1,Goto(notruf,112,1)"]
     # Interne Nummern haben höchstens 5 Stellen und gehen vor. Alles andere prüft der Kontext raus.

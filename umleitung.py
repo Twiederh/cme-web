@@ -89,6 +89,7 @@ class Umleitungen:
 
     def __init__(self, an):
         self.an, self.db = an, an.db
+        self.geaendert = None           # (nummer): Stand an die Displays der Cisco-Telefone (register)
 
     def anschluss(self, d: waehlplan.Daten, nr: str) -> dict:
         a = next((a for a in d.anschluesse if a["nummer"] == nr), None)
@@ -115,6 +116,8 @@ class Umleitungen:
                 alle.pop(nr, None)
             self.db.put(DOK, alle)
             self.an.schreiben()
+        if self.geaendert and alt["immer"] != u["immer"]:
+            threading.Thread(target=self.geaendert, args=(nr,), daemon=True, name="umleitung-anzeige").start()
         return self.stand(nr)
 
     def recht_setzen(self, nr: str, stufe: str) -> None:
@@ -152,12 +155,15 @@ class Umleitungen:
         except Exception as x:  # noqa: BLE001   das Telefon hört die Fehleransage
             ok = "0"
             print(f"Rufumleitung: {nr} am Telefon abgelehnt ({x})", flush=True)
-        self.an.ami.action("Setvar", Channel=e.get("Channel", ""), Variable="UMOK", Value=ok)
+            if self.geaendert and art == "immer":       # das Display zeigt sonst evtl. ein Ziel, das nicht gilt
+                threading.Thread(target=self.geaendert, args=(nr,), daemon=True, name="umleitung-anzeige").start()
+        self.an.ami.run({"Action": "Setvar", "Channel": e.get("Channel", ""), "Variable": "UMOK", "Value": ok})
 
 
 def register(app, an) -> Umleitungen:
     um = Umleitungen(an)
     app.config["UMLEITUNG"] = um
+    um.geaendert = lambda nr: app.config["CISCO"]["umleitung_zeigen"](nummer=nr) if "CISCO" in app.config else None
 
     def eintrag(a: dict) -> dict:
         return {"nummer": a["nummer"], "name": a["name"], "abgehend": a["abgehend"], **um.stand(a["nummer"])}

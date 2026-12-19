@@ -2146,9 +2146,12 @@ route[BLF_ABO] {
 # dann ${HOST_IP} (Testanlage im selben Netzwerkraum, Rückweg der Portweiterleitung) oder die Adresse des Containers im
 # Docker-Netz (172.16.0.0/12) – dieselbe Prüfung wie für Asterisk in AST_CONTACT und CONF. Alles andere: wie bisher.
 route[NEUSTART] {
-	if (!is_method("NOTIFY") || has_totag() || $sp != ${SHARED_LINE_PORT} || $Rp != ${APP_PORT} || $pr != "udp") return;
+	if (!is_method("NOTIFY|REFER") || has_totag() || $sp != ${SHARED_LINE_PORT} || $Rp != ${APP_PORT} || $pr != "udp") return;
 	if (!($si == "${HOST_IP}" || $si =~ "^172\.(1[6-9]|2[0-9]|3[01])\.")) return;
-	if (!($(hdr(Event){s.trim}{s.tolower}) =~ "^service-control *(;|$)") || !is_present_hf("X-CME-Geraet")) return;
+	if (!is_present_hf("X-CME-Geraet")) return;
+	if (is_method("NOTIFY") && !($(hdr(Event){s.trim}{s.tolower}) =~ "^service-control *(;|$)")) return;
+	# Stand der Rufumleitung fürs Display (sharedline.Agent.umleitung_zeigen)
+	if (is_method("REFER") && !($cT =~ "^application/x-cisco-remotecc-request\+xml")) return;
 	$var(ng) = $(hdr(X-CME-Geraet){s.trim}{s.tolower});
 	remove_hf("X-CME-Geraet");
 	$var(nur) = $sht(adr=>$var(ng));
@@ -2157,7 +2160,7 @@ route[NEUSTART] {
 		exit;
 	}
 	if ($var(nur) == $null || $var(nur) == "" || $var(nur) == "0") {
-		xlog("L_INFO", "Neustart: $var(ng) nicht angemeldet\n");
+		xlog("L_INFO", "$rm an Telefon: $var(ng) nicht angemeldet\n");
 		t_reply("480", "Temporarily Unavailable");
 		exit;
 	}
@@ -2197,7 +2200,7 @@ branch_route[NEUSTART] {
 	if ($var(za) != $var(nur)) {
 		drop;
 	}
-	xlog("L_INFO", "Neustart an $var(za)\n");
+	xlog("L_INFO", "$rm an Telefon $var(za)\n");
 }
 
 # $var(selbst) = 1, wenn $var(ziel) (SIP-URI) das Gerät ist, von dem dieser Anruf kommt

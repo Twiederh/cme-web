@@ -236,14 +236,26 @@ def tastenplan(tasten, anzahl, kurzwahl):
 
     tasten = Phone-Button-Template (cisco_tasten.py) oder None: dann erst die Leitungen, danach die Kurzwahlen. Die n-te
     Leitungstaste bekommt die n-te Leitung des Telefons; hat es weniger, bleibt sie leer, hat es mehr, fehlen die
-    übrigen am Gerät. Die Kurzwahlen des Telefons (Tab Telefonbuch) kommen auf die Tasten hinter dem Template."""
+    übrigen am Gerät. BLF- und Kurzwahltasten bekommen den Eintrag mit ihrer Tastennummer (`taste`), sonst der Reihe nach
+    einen ohne Tastennummer; ohne Eintrag bleiben sie leer."""
     if not tasten:
-        plan, belegt, rest = list(range(1, min(anzahl, TASTEN) + 1)), [], min(anzahl, TASTEN)
-    else:
-        plan = [i for i, t in enumerate(tasten, 1) if t["art"] == "leitung"][:anzahl]
-        belegt = [(i, t) for i, t in enumerate(tasten, 1) if t["art"] not in ("leitung", "leer")]
-        rest = len(tasten)
-    return plan, belegt + [(i, {**k, "art": "kurzwahl"}) for i, k in enumerate((kurzwahl or [])[:TASTEN - rest], rest + 1)]
+        n = min(anzahl, TASTEN)
+        return list(range(1, n + 1)), [(i, {**k, "art": k.get("art") or "kurzwahl"})
+                                       for i, k in enumerate((kurzwahl or [])[:TASTEN - n], n + 1)]
+    plan = [i for i, t in enumerate(tasten, 1) if t["art"] == "leitung"][:anzahl]
+    fest = {k["taste"]: k for k in kurzwahl or [] if k.get("taste")}
+    frei = [k for k in kurzwahl or [] if not k.get("taste")]
+    belegt = []
+    for i, t in enumerate(tasten, 1):
+        if t["art"] in ("leitung", "leer"):
+            continue
+        k = fest.get(i) or next((x for x in frei if (x.get("art") or "kurzwahl") == t["art"]), None)
+        if k is None:
+            continue
+        if not k.get("taste"):
+            frei.remove(k)
+        belegt.append((i, {**k, "art": t["art"]}))
+    return plan, belegt
 
 
 LEITUNG_1 = "device/sipProfile[1]/sipLines[1]/line[1]"

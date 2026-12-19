@@ -470,7 +470,7 @@ for gesetzt in ({"WITH_ASTERISK"}, {"WITH_ASTERISK", "WITH_EXT"}, {"WITH_ASTERIS
     assert haupt.index("route(WITHINDLG);") < n
     ns = r["route[NEUSTART]"]
     ntext = "\n".join(ns)
-    assert ns[0].startswith('if (!is_method("NOTIFY") || has_totag()'), ns[0]
+    assert ns[0].startswith('if (!is_method("NOTIFY|REFER") || has_totag()'), ns[0]
     assert "$sp != ${SHARED_LINE_PORT}" in ntext and "$Rp != ${APP_PORT}" in ntext and '$pr != "udp"' in ntext
     assert '$si == "${HOST_IP}" || $si =~ "^172\\.(1[6-9]|2[0-9]|3[01])\\."' in ntext
     assert "service-control" in ntext and 'is_present_hf("X-CME-Geraet")' in ntext

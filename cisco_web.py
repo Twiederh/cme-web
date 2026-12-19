@@ -319,11 +319,31 @@ def register(app, an) -> dict:
     app.config["MAX_CONTENT_LENGTH"] = max(app.config.get("MAX_CONTENT_LENGTH") or 0, MAX_HOCHLADEN)
     app.config["CISCO_PRUEFEN"] = pruefen_mit_template
     app.config["CISCO_NEU"] = neu
+    def tasten_frei(c: dict) -> int:
+        """Tasten, die nach Leitungen und Phone-Button-Template für die Kurzwahlen des Telefons bleiben"""
+        tpl = cisco_geraete.tasten_wahl(cisco_tasten.umgebung(db.get("cisco", {})), c["mac"])
+        return 0 if tpl else cisco_geraete.TASTEN - max(1, len(c.get("leitungen") or []))
+
+    def tasten_belegung(c: dict, eintraege: list[dict]) -> list[dict] | None:
+        """BLF- und Kurzwahltasten des Phone-Button-Templates mit ihrer Belegung am Telefon; None ohne Template"""
+        tpl = cisco_geraete.tasten_wahl(cisco_tasten.umgebung(db.get("cisco", {})), c["mac"])
+        if not tpl:
+            return None
+        ist = dict(cisco_geraete.tastenplan(tpl, 1, eintraege)[1])
+        return [{"taste": i, "art": t["art"], "number": ist.get(i, {}).get("number", ""), "label": ist.get(i, {}).get("label", "")}
+                for i, t in enumerate(tpl, 1) if t["art"] not in ("leitung", "leer")]
+
+    def telefone() -> list[dict]:
+        """Alle Cisco-Telefone mit den Nummern ihrer Leitungen (Benutzerseite)"""
+        return [{"name": n, "nummern": [str(l["nummer"]) for l in g["cisco"].get("leitungen") or []] or [str(g["number"])]}
+                for n, g in sorted(app.config["PHONEAPP_MOBILE"]["mobiles"]().items()) if g.get("cisco")]
+
     def kurzwahl_telefone() -> list[dict]:
         """8845/88xx mit ihren Kurzwahltasten, im Format der Pools der CME (Tab Telefonbuch)"""
         kw = db.get("cisco", {}).get("kurzwahl", {})
         return [{"tag": n, "desc": n, "type": cisco_geraete.typ(g["cisco"]),
-                 "lines": [str(l["nummer"]) for l in g["cisco"].get("leitungen") or []], "speed": kw.get(g["cisco"]["mac"], [])}
+                 "lines": [str(l["nummer"]) for l in g["cisco"].get("leitungen") or []], "speed": kw.get(g["cisco"]["mac"], []),
+                 "frei": tasten_frei(g["cisco"]), "tasten": tasten_belegung(g["cisco"], kw.get(g["cisco"]["mac"], []))}
                 for n, g in sorted(app.config["PHONEAPP_MOBILE"]["mobiles"]().items())
                 if (g.get("cisco") or {}).get("modell") == "8845"]
 
@@ -332,10 +352,18 @@ def register(app, an) -> dict:
         if t is None:
             raise ValueError(f"Ein Telefon {name} mit Kurzwahltasten gibt es nicht.")
         mac = app.config["PHONEAPP_MOBILE"]["mobiles"]()[name]["cisco"]["mac"]
-        tpl = cisco_geraete.tasten_wahl(cisco_tasten.umgebung(db.get("cisco", {})), mac)
-        frei = cisco_geraete.TASTEN - (len(tpl) if tpl else max(1, len(t["lines"])))
-        if len(eintraege) > frei:
-            raise ValueError(f"An {name} sind nur {frei} Tasten frei.")
+        if t["tasten"] is not None:          # mit Template bestimmt es die Art, das Telefon nur Nummer und Beschriftung
+            arten = {x["taste"]: x["art"] for x in t["tasten"]}
+            if any(k.get("taste") not in arten for k in eintraege):
+                raise ValueError("Das Phone-Button-Template dieses Telefons hat sich geändert. Bitte die Seite neu laden.")
+            eintraege = [{**{x: k[x] for x in ("taste", "number", "label")},
+                          **({} if arten[k["taste"]] == "kurzwahl" else {"art": arten[k["taste"]]})} for k in eintraege]
+        elif len(eintraege) > t["frei"]:
+            raise ValueError(f"An {name} sind nur {t['frei']} Tasten frei.")
+        da = {str(n["number"]) for n in an.numbers()}
+        for k in eintraege:
+            if k.get("art") and k["number"] not in da:
+                raise ValueError(f"Besetztanzeige: Den Anschluss {k['number']} gibt es nicht.")
         with sperre:
             doc = db.get("cisco", {})
             kw = doc.setdefault("kurzwahl", {})
@@ -347,8 +375,33 @@ def register(app, an) -> dict:
         if neustart:
             neustarten([name])
 
-    app.config["CISCO"] = {"dateien_neu": dateien_neu, "sperre": sperre, "kurzwahl_telefone": kurzwahl_telefone,
-                           "kurzwahl_setzen": kurzwahl_setzen}
+    gezeigt: dict[tuple[str, int], str] = {}            # (Gerät, Leitung) -> zuletzt bestätigter Stand
+
+    def umleitung_zeigen(nummer: str = "", geraet: str = "") -> None:
+        """Rufumleitung „immer“ am Display der 8845/88xx: nach einer Änderung (nummer) und nach jeder Anmeldung (geraet)"""
+        um, a = app.config.get("UMLEITUNG"), agent()
+        if um is None or a is None:
+            return
+        for name, g in app.config["PHONEAPP_MOBILE"]["mobiles"]().items():
+            c = g.get("cisco") or {}
+            if c.get("modell") != "8845":
+                continue
+            leitungen = c.get("leitungen") or [{"nummer": str(g["number"])}]
+            if geraet and geraet.lower() not in {name.lower(), *(str(l.get("name", "")).lower() for l in leitungen)}:
+                continue
+            for i, l in enumerate(leitungen, 1):
+                if nummer and l["nummer"] != nummer:
+                    continue
+                ziel = um.stand(l["nummer"])["immer"]
+                if geraet and not ziel and gezeigt.get((name, i)) == "":
+                    continue
+                if a.umleitung_zeigen(name, i, "*98" if ziel == "voicemail" else ziel, ziel == "voicemail"):
+                    gezeigt[(name, i)] = ziel
+                else:
+                    print(f"Cisco: {name} hat die Anzeige der Rufumleitung nicht bestätigt", flush=True)
+
+    app.config["CISCO"] = {"dateien_neu": dateien_neu, "telefone": telefone, "sperre": sperre, "kurzwahl_telefone": kurzwahl_telefone,
+                           "kurzwahl_setzen": kurzwahl_setzen, "umleitung_zeigen": umleitung_zeigen}
 
     def mobil():
         return app.config["PHONEAPP_MOBILE"]

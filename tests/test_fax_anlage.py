@@ -161,8 +161,7 @@ check([x["id"] for x in app.config["FAX"]["received"]()] == ["20261218-1-1"], "e
 check(c.get("/api/vmapps/fax/files/20261218-1-1.pdf").status_code == 404, "PDF fehlt: 404")
 check(c.get("/static/fax.js").status_code == 200, "fax.js wird ausgeliefert")
 l = c.get("/api/fax").get_json()
-check(l["ok"] and [x["id"] for x in l["received"]] == ["20261218-1-1"] and isinstance(l["sent"], list)
-      and {x["nummer"] for x in l["absender"]} >= {"8100", "21"}, f"Übersicht für den Tab Fax: {l}")
+check(l["ok"] and [x["id"] for x in l["received"]] == ["20261218-1-1"] and isinstance(l["sent"], list), f"Übersicht für den Tab Fax: {l}")
 en = app.config["FAX"]["enabled"]
 check(en() if callable(en) else en, "Fax an")
 

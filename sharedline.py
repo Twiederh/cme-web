@@ -557,23 +557,39 @@ class Agent:
     def neustart(self, geraet: str) -> bool:
         """Tischtelefon neu starten lassen (NOTIFY service-control über Kamailio, das ihn am Gerät zustellt).
         True bei 200, False bei 480, anderem Fehler oder Zeitablauf (2 s)."""
+        stamp = "{00000000-0000-0000-0000-000000000000}"
+        body = "action=restart\r\nRegisterCallId={}\r\n" + "".join(
+            f"{k}VersionStamp={stamp}\r\n" for k in ("Config", "Dialplan", "Softkey", "FeatureControl", "Headset"))
+        return self._an_geraet(geraet, "NOTIFY", ["Event: service-control", "Subscription-State: active",
+                                                  "Content-Type: text/plain"], body)
+
+    def umleitung_zeigen(self, geraet: str, leitung: int, ziel: str, voicemail: bool) -> bool:
+        """Stand der Rufumleitung einer Leitung (ab 1) ans Display eines 8845/88xx, leeres Ziel = aus. Format wie
+        sip_send_callforward im Asterisk-Patch von usecallmanager.nz (REFER mit remotecc-Anweisung)."""
+        ziel = re.sub(r"[^0-9+*#]", "", ziel)
+        cid = _rnd(8)
+        return self._an_geraet(geraet, "REFER", [
+            f"Refer-To: cid:{cid}", f"Referred-By: <sip:cme-web@{self.host}:{self.port}>", "Require: norefersub",
+            f"Content-Id: {cid}", "Content-Type: application/x-cisco-remotecc-request+xml"],
+            '<?xml version="1.0" encoding="UTF-8"?>\n<x-cisco-remotecc-request>\n<cfwdallupdate>\n'
+            f"<linenumber>{int(leitung)}</linenumber>\n<fwdaddress>{ziel}</fwdaddress>\n"
+            f"<tovoicemail>{'on' if voicemail else 'off'}</tovoicemail>\n</cfwdallupdate>\n</x-cisco-remotecc-request>\n")
+
+    def _an_geraet(self, geraet: str, methode: str, kopf: list[str], inhalt: str) -> bool:
+        """Anfrage ohne Dialog an genau ein Tischtelefon (Kamailio, route NEUSTART). True bei 2xx."""
         nummer = str((self.credentials(geraet) or {}).get("number", "")).strip()
         if not nummer or ":" not in self.flexisip:
             return False
         ziel, _, zport = self.flexisip.rpartition(":")
-        call_id, stamp = f"{_rnd(16)}@cme-web", "{00000000-0000-0000-0000-000000000000}"
-        body = ("action=restart\r\nRegisterCallId={}\r\n" + "".join(
-            f"{k}VersionStamp={stamp}\r\n" for k in ("Config", "Dialplan", "Softkey", "FeatureControl", "Headset")))
+        call_id = f"{_rnd(16)}@cme-web"
         msg = "\r\n".join([
-            f"NOTIFY sip:{nummer}@{self.realm} SIP/2.0",
+            f"{methode} sip:{nummer}@{self.realm} SIP/2.0",
             f"Via: SIP/2.0/UDP {self.host}:{self.port};branch=z9hG4bK{_rnd()};rport",
             f"From: <sip:cme-web@{self.realm}>;tag={_rnd(8)}",
             f"To: <sip:{nummer}@{self.realm}>",
-            f"Call-ID: {call_id}", "CSeq: 1 NOTIFY", "Max-Forwards: 70",
-            "Event: service-control", "Subscription-State: active",
+            f"Call-ID: {call_id}", f"CSeq: 1 {methode}", "Max-Forwards: 70",
             f"Contact: <sip:cme-web@{self.host}:{self.port}>",
-            f"X-CME-Geraet: {geraet}", "Content-Type: text/plain",
-            f"Content-Length: {len(body)}", "", body])
+            f"X-CME-Geraet: {geraet}", *kopf, f"Content-Length: {len(inhalt)}", "", inhalt])
         ev, box = threading.Event(), []
         self.waiting[(call_id, 1)] = (ev, box)
         try:
@@ -583,7 +599,7 @@ class Agent:
             return False
         finally:
             self.waiting.pop((call_id, 1), None)
-        return bool(box) and box[0].split()[1] == "200"
+        return bool(box) and box[0].split()[1].startswith("2")
 
     def _gespraech(self, msg: str) -> None:
         """Beginn oder Ende eines Gesprächs einer App an eine Adresse (X-CME-Number/-Call/-Zustand)."""

@@ -696,7 +696,7 @@ class Phone:
                 self.notifies.append(m)
             if m.method == "NOTIFY" and m.header("event").split(";")[0].strip() == "dialog":
                 self.dialog_notifies.append(m)
-            if m.method == "NOTIFY" and not d:
+            if m.method in ("NOTIFY", "REFER") and not d:
                 self.notify_q.put(m)
             self._reply(m, addr, 200, "OK")
             if m.method == "NOTIFY" and d and (r := re.match(r"SIP/2.0 (\d+)", m.body)):

@@ -1542,6 +1542,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         app_gemeldet(geraet, da)
         if da and an.lampe:                              # eigener Thread: hier kommen alle Meldungen von Kamailio an
             threading.Thread(target=an.lampe.angemeldet, args=(geraet,), daemon=True).start()
+        if da and "CISCO" in app.config:                 # Rufumleitung am Display der 8845/88xx
+            threading.Thread(target=app.config["CISCO"]["umleitung_zeigen"], kwargs={"geraet": geraet}, daemon=True).start()
     mobil["app_registered"] = gemeldet
     sharedline.register(app, router, demo, cfgdir)
     standort_proxy.register(app, an)
@@ -1740,6 +1742,28 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
             return antwort
         except sqlite3.IntegrityError:
             raise AnlageError("Die Angaben passen nicht zusammen, bitte die Seite neu laden.") from None
+
+    def postfach_einstellungen(nummern) -> list[dict]:
+        """Benutzerseite: Einstellungen der Postfächer der eigenen Anschlüsse, ohne PIN"""
+        d = an.daten()
+        pf = {p["nummer"]: p for p in d.postfaecher}
+        if "voicemail" in modul.aus(an.db, False):
+            return []
+        return [{"nummer": a["nummer"], "name": a["name"], "pin": bool(pf.get(a["nummer"], {}).get("pin")),
+                 "eingeschaltet": bool(pf.get(a["nummer"], {}).get("eingeschaltet")),
+                 "email": pf.get(a["nummer"], {}).get("email", ""), "sekunden": pf.get(a["nummer"], {}).get("sekunden", 25)}
+                for a in d.anschluesse if a["nummer"] in nummern]
+    app.config["VOICEMAIL"]["einstellungen"] = postfach_einstellungen
+
+    @app.put("/api/voicemail/mein/<nr>")
+    def postfach_mein(nr):
+        """Benutzerseite: eigenes Postfach (portal.py prüft, dass die Nummer dem Benutzer gehört)"""
+        b = request.get_json(force=True, silent=True)
+        if not isinstance(b, dict):
+            raise AnlageError("Ungültige Anfrage.")
+        if not any(a["nummer"] == nr for a in an.daten().anschluesse):
+            raise AnlageError("Diesen Anschluss gibt es nicht.")
+        return geaendert(**an.speichern("postfach", nr, {k: b[k] for k in ("eingeschaltet", "pin", "sekunden", "email") if k in b}))
 
     @app.delete("/api/anlage/<art>/<key>")
     def anlage_delete(art, key):
