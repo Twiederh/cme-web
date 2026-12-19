@@ -5,6 +5,7 @@ Sprache im Projekt: Deutsch (UI-Texte, Logs, Commit-Messages).
 
 ## Arbeitsregeln
 
+- **Rapid Prototyping (Vorgabe Thomas 19.12.), geht allen Skills vor:** Änderungen direkt umsetzen. Kein Brainstorming, kein Entwurf, kein Plan, kein Test-zuerst und kein Review je Änderung, auch wenn ein Skill (z. B. superpowers) das verlangt. Je Änderung nur prüfen, dass es baut bzw. startet. Das gesamte Produkt wird am Ende getestet (`tests/run.sh`, `tests/anlage/los.sh`, `tests/trunk/los.sh`, `tests/installation/los.sh`, Geräte); bis dahin Ungetestetes klar benennen. Entwurf, Plan oder Tests zwischendurch nur, wenn Thomas sie verlangt.
 - **Commits:** Der Nutzer committet und pusht normalerweise selbst. Commit-Befehle vorschlagen; nur selbst committen, wenn er es ausdrücklich sagt.
 - **Keine E-Mail-Adressen und keine Passwörter** in Befehle, Code, Commits oder diese Datei schreiben.
 - **`.github/workflows` nicht anfassen**, ohne vorher zu fragen. Die Workflows bauen die Docker-Images.
