@@ -32,7 +32,7 @@ NAMEN = {"HOST_IP": "Adresse des Servers", "WEB_PORT": "Port der Oberfläche", "
 ADRESSE = re.compile(r"[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+")
 
 
-def verwaltung(ip: str, netze_text: str, host_ip: str, gateway: str | None) -> bool:
+def verwaltung(ip: str, netze_text: str, host_ip: str, gateways: set[str]) -> bool:
     """Wäre die Adresse mit dieser Liste Verwaltung? Wie zugriff.oeffentlich, nur mit einer angegebenen Liste."""
     try:
         a = ipaddress.ip_address(str(ip or "").split("%")[0])
@@ -40,7 +40,7 @@ def verwaltung(ip: str, netze_text: str, host_ip: str, gateway: str | None) -> b
             a = a.ipv4_mapped
     except ValueError:
         return False
-    if str(a) == gateway:
+    if str(a) in gateways:
         return False
     if host_ip and str(a) == host_ip:
         return True
@@ -74,7 +74,7 @@ def standort_fehler(neu: dict, jetzt: dict, gekoppelt: int) -> str:
     return ""
 
 
-def warnungen(neu: dict, jetzt: dict, absender: str, gateway: str | None, push_schluessel: bool,
+def warnungen(neu: dict, jetzt: dict, absender: str, gateways: set[str], push_schluessel: bool,
               gekoppelt: int = 0) -> list[str]:
     """Texte, die vor dem Speichern bestätigt werden müssen. neu: nur geänderte Werte."""
     aus = []
@@ -95,8 +95,8 @@ def warnungen(neu: dict, jetzt: dict, absender: str, gateway: str | None, push_s
                    "melden sich erst nach dem Anpassen wieder an.")
     if "VERWALTUNG_NETZE" in neu:
         h = jetzt.get("HOST_IP", "")
-        if verwaltung(absender, jetzt.get("VERWALTUNG_NETZE", ""), h, gateway) and \
-                not verwaltung(absender, neu["VERWALTUNG_NETZE"], h, gateway):
+        if verwaltung(absender, jetzt.get("VERWALTUNG_NETZE", ""), h, gateways) and \
+                not verwaltung(absender, neu["VERWALTUNG_NETZE"], h, gateways):
             aus.append(f"Ihre Adresse {absender} gehört danach nicht mehr zum Verwaltungsnetz: Diese Sitzung endet, "
                        "eine Anmeldung von dort geht nur noch mit „Verwaltung von außen“ (zweiter Faktor). Vom Server "
                        f"selbst bleibt die Oberfläche erreichbar (z. B. ssh -L 8080:{h}:{port} …).")
@@ -186,7 +186,7 @@ def register(app, client, data_dir: Path, gekoppelt=lambda: 0) -> None:
         grund = standort_fehler(neu, stand, anzahl)
         if grund:
             return fehler(grund, feld="WG_NETZ" if "WG_NETZ" in neu else "HOST_IP")
-        texte = warnungen(neu, stand, auth.client_ip(request), zugriff._gateway(), push_schluessel(), anzahl)
+        texte = warnungen(neu, stand, auth.client_ip(request), zugriff._gateways(), push_schluessel(), anzahl)
         if texte and daten.get("bestaetigt") is not True:
             return fehler("Bitte bestätigen", 409, bestaetigen=texte)
         try:

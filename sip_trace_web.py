@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Callable
 
 import sip_trace as T
+import traefik_dyn
 
 TRACE_PORT = 9060
 TAKT_S = 10                 # Ablauf, Zustand in Kamailio
@@ -76,7 +77,7 @@ class SipTrace:
                  cme_ip: str, uhr: Callable[[], float] = time.time):
         self.speicher, self.rpc, self.ziele, self.uhr = speicher, rpc, ziele, uhr
         self.host_ip, self.cme_ip = host_ip, cme_ip
-        self.absender = {a for a in (host_ip, self._gateway(cme_ip)) if a}
+        self.absender = {a for a in (host_ip, self._gateway(cme_ip)) if a} | traefik_dyn.route_gateways()
         self.lock = threading.RLock()
         self.zuordnung: T.Zuordnung | None = None
         self.aufgeloest = 0.0

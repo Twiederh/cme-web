@@ -40,13 +40,13 @@ def pause(sekunden=1.0) -> None:
 CODE_FRAGE = "Bitte den Code aus der Authenticator-App eingeben."
 
 
-def _gateway() -> str | None:
+def _gateways() -> set[str]:
     ip = os.environ.get("TRAEFIK_IP", "").strip()
     try:
         ipaddress.IPv4Address(ip)
     except ValueError:
-        return None
-    return traefik_dyn.gateway(".".join(ip.split(".")[:3]))
+        return set()
+    return traefik_dyn.gateways(".".join(ip.split(".")[:3]))
 
 
 def oeffentlich(ip: str) -> bool:
@@ -58,7 +58,7 @@ def oeffentlich(ip: str) -> bool:
             a = a.ipv4_mapped
     except ValueError:
         return True
-    if str(a) == _gateway():
+    if str(a) in _gateways():
         return True
     if traefik_dyn.host_netz() == f"{a}/{a.max_prefixlen}":
         return False

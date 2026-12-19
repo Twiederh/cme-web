@@ -3,6 +3,7 @@ Inhalt ist JSON (gültiges YAML); Traefiks File-Provider liest nur .yml/.yaml/.t
 import ipaddress
 import json
 import os
+import socket
 from pathlib import Path
 
 STANDARD_NETZE = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,fc00::/7"
@@ -57,10 +58,20 @@ def zertifikat_da(datadir=None):
     return (tls / "cert.pem").is_file() and (tls / "key.pem").is_file()
 
 
-def gateway(netz):
-    """Adresse des Docker-Gateways (<netz>.1). Über sie kommen Verbindungen des docker-proxy an (z. B. IPv6-Clients
-    auf veröffentlichten Ports); sie gilt nie als Verwaltungsnetz."""
-    return f"{netz}.1"
+def route_gateways(datei="/proc/net/route"):
+    """Standard-Gateway dieses Containers aus der Routentabelle (leer, wenn nicht lesbar)."""
+    try:
+        felder = [z.split() for z in Path(datei).read_text().splitlines()[1:]]
+    except OSError:
+        return set()
+    return {socket.inet_ntoa(bytes.fromhex(f[2])[::-1]) for f in felder if len(f) > 3 and f[1] == "00000000" and f[2] != "00000000"}
+
+
+def gateways(netz):
+    """Adressen des Docker-Gateways im Netz <netz>.0/24. Über sie kommen Verbindungen des docker-proxy an (z. B.
+    IPv6-Clients auf veröffentlichten Ports); sie gelten nie als Verwaltungsnetz. Mit ip_range ohne gateway nimmt Docker
+    die erste Adresse daraus (.128) statt .1; deshalb zählt das Gateway aus der Routentabelle, .1 immer mit."""
+    return {f"{netz}.1"} | {g for g in route_gateways() if g.rsplit(".", 1)[0] == netz}
 
 
 def _ohne(liste, ip):
@@ -82,7 +93,9 @@ def erzeugen(netz, verwaltung_netze, extern, zertifikat):
     """netz = erste drei Oktette (z. B. 172.31.0). zertifikat = False oder (Zertifikat-PEM, Schlüssel-PEM) als Text.
     Traefik beobachtet PEM-Dateien nicht, nur die dynamische Datei; der Inhalt steht deshalb in ihr selbst, so ändert
     jede Erneuerung den Text. Gibt den JSON-Text zurück."""
-    liste = _ohne(_pruefen(verwaltung_netze), gateway(netz))
+    liste = _pruefen(verwaltung_netze)
+    for g in sorted(gateways(netz)):
+        liste = _ohne(liste, g)
     web = f"http://{netz}.11:8080"
     acme = f"http://{netz}.11:8089"
     kopf = {"contentTypeNosniff": True, "frameDeny": True, "referrerPolicy": "same-origin"}

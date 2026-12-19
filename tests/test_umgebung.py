@@ -165,9 +165,9 @@ r = c2.put("/api/umgebung", json={"werte": {"VERWALTUNG_NETZE": "10.9.0.0/16, 19
 check(r.status_code == 202, "eigene Adresse bleibt drin: ohne Rückfrage")
 warten(r.get_json()["auftrag"])
 check(env()["VERWALTUNG_NETZE"] == "10.9.0.0/16,192.168.1.0/24", "Netze normalisiert")
-check(umgebung.verwaltung("192.168.1.20", "", "192.168.1.110", None)
-      and umgebung.verwaltung("192.168.1.110", "10.9.0.0/16", "192.168.1.110", None)
-      and not umgebung.verwaltung("172.30.5.1", "", "192.168.1.110", "172.30.5.1"),
+check(umgebung.verwaltung("192.168.1.20", "", "192.168.1.110", set())
+      and umgebung.verwaltung("192.168.1.110", "10.9.0.0/16", "192.168.1.110", set())
+      and not umgebung.verwaltung("172.30.5.1", "", "192.168.1.110", {"172.30.5.1"}),
       "verwaltung(): leer = private Netze, HOST_IP immer, Gateway nie")
 
 # --- Push-Zentrale: Schlüssel geht an die neue Adresse ---

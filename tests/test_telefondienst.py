@@ -5,12 +5,30 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import telefondienst as t
+import traefik_dyn
+import umgebung
+import zugriff
 
 with tempfile.NamedTemporaryFile("w", suffix=".route") as f:
     f.write("Iface\tDestination\tGateway\tFlags\neth0\t00000000\t80001EAC\t0003\neth0\t00001EAC\t00000000\t0001\n")
     f.flush()
-    assert t.gateways(f.name) == {"172.30.0.128"}
-assert t.gateways("/gibt/es/nicht") == set()
+    assert traefik_dyn.route_gateways(f.name) == {"172.30.0.128"}
+assert traefik_dyn.route_gateways("/gibt/es/nicht") == set()
+
+# Gateway .128 (ip_range) gilt nie als Verwaltung, ein fremdes Gateway ändert nichts
+import ipaddress
+import json
+echt = traefik_dyn.route_gateways
+traefik_dyn.route_gateways = lambda: {"172.30.0.128", "10.9.9.1"}
+os.environ.update(TRAEFIK_IP="172.30.0.14", HOST_IP="192.168.11.111")
+os.environ.pop("VERWALTUNG_NETZE", None)
+assert zugriff.oeffentlich("172.30.0.128") and zugriff.oeffentlich("172.30.0.1")
+assert not zugriff.oeffentlich("172.30.0.129") and not zugriff.oeffentlich("192.168.11.111") and not zugriff.oeffentlich("10.9.9.1")
+assert not umgebung.verwaltung("172.30.0.128", "", "192.168.11.111", zugriff._gateways())
+liste = json.loads(traefik_dyn.erzeugen("172.30.0", traefik_dyn.verwaltung_netze(), False, False))["http"]["middlewares"]["cme-lan"]["ipAllowList"]["sourceRange"]
+drin = lambda ip: any(ipaddress.ip_address(ip) in ipaddress.ip_network(n) for n in liste)
+assert not drin("172.30.0.128") and not drin("172.30.0.1") and drin("172.30.0.129") and drin("192.168.1.5")
+traefik_dyn.route_gateways = echt
 
 
 def app(environ, start):
