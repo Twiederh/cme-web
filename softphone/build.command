@@ -3,7 +3,8 @@
 # Doppelklick im Finder oder: ./build.command
 #   nur iOS:   ONLY=ios zsh build.command   (die laufende Mac-App bleibt unberührt)
 #   nur Mac:   ONLY=mac zsh build.command
-#   Mac-App für andere Macs: WEITERGABE=1 zsh build.command   (siehe unten, „Weitergabe“)
+#   Mac-App für andere Macs: WEITERGABE=1 zsh build.command   (siehe unten, „Weitergabe“): beglaubigtes DMG,
+#                            wird auf apps.wiederhol.de hochgeladen (UPLOAD=0 schaltet das ab)
 # Die Mac-App wird nach dem Bauen nach /Applications/CMEPhone.app kopiert und neu gestartet
 # (INSTALL=0 schaltet das ab). Starte sie immer von dort – nicht aus build/DerivedData: dort ersetzt jeder
 # Build das Bundle, und macOS beendet die laufende App dabei.
@@ -138,15 +139,37 @@ if [ "${WEITERGABE:-0}" = "1" ]; then
     -archivePath "$ZIEL/CMEPhone.xcarchive" -exportPath "$ZIEL" -exportOptionsPlist "$OPT" -allowProvisioningUpdates
   APP="$ZIEL/CMEPhone.app"
   ditto -c -k --keepParent "$APP" "$ZIP"
-  # endet auch bei Ablehnung mit 0, deshalb entscheidet der Status
-  schritt "von Apple beglaubigen lassen (dauert einige Minuten)" weitergabe-notar.log \
-    xcrun notarytool submit "$ZIP" --keychain-profile cmephone --wait
-  grep -q "status: Accepted" build-logs/weitergabe-notar.log || {
-    say "FEHLER: von Apple abgelehnt. Gründe: xcrun notarytool log <id aus build-logs/weitergabe-notar.log> --keychain-profile cmephone"; exit 1; }
+  beglaubigen() {   # Name, Protokoll, Datei – endet auch bei Ablehnung mit 0, deshalb entscheidet der Status
+    schritt "$1 von Apple beglaubigen lassen (dauert einige Minuten)" "$2" \
+      xcrun notarytool submit "$3" --keychain-profile cmephone --wait
+    grep -q "status: Accepted" "build-logs/$2" || {
+      say "FEHLER: von Apple abgelehnt. Gründe: xcrun notarytool log <id aus build-logs/$2> --keychain-profile cmephone"; exit 1; }
+  }
+  beglaubigen "App" weitergabe-notar.log "$ZIP"
   schritt "Beglaubigung anheften" weitergabe-staple.log xcrun stapler staple "$APP"
   schritt "prüfen wie ein fremder Mac" weitergabe-pruefen.log spctl -a -t exec -vv "$APP"
-  rm "$ZIP" && ditto -c -k --keepParent "$APP" "$ZIP"
-  say "=== fertig: $ZIP ==="
+  rm "$ZIP"
+  # DMG mit fester Benennung wie bei den anderen Apps auf apps.wiederhol.de; der Build steht im Namen des Volumes
+  DMG="$ZIEL/CMEPhone.dmg"
+  mkdir "$ZIEL/dmg" && ditto "$APP" "$ZIEL/dmg/CMEPhone.app" && ln -s /Applications "$ZIEL/dmg/Programme"
+  schritt "DMG erstellen" weitergabe-dmg.log \
+    hdiutil create -volname "CME Phone $BUILD_NO" -srcfolder "$ZIEL/dmg" -ov -format UDZO "$DMG"
+  rm -rf "$ZIEL/dmg"
+  schritt "DMG signieren" weitergabe-dmg-sign.log \
+    codesign --force --timestamp --sign "Developer ID Application: Thomas Wiederhold (83BLV56527)" "$DMG"
+  beglaubigen "DMG" weitergabe-dmg-notar.log "$DMG"
+  schritt "Beglaubigung ans DMG anheften" weitergabe-dmg-staple.log xcrun stapler staple "$DMG"
+  schritt "DMG prüfen wie ein fremder Mac" weitergabe-dmg-pruefen.log \
+    spctl -a -t open --context context:primary-signature -vv "$DMG"
+  if [ "${UPLOAD:-1}" = "1" ]; then
+    APPS=https://apps.wiederhol.de
+    schritt "auf $APPS hochladen" weitergabe-upload.log curl -sSf -F "file=@$DMG" "$APPS/upload"
+    # der Server leitet auch bei Fehlern um, deshalb zurückladen und vergleichen
+    schritt "Upload prüfen" weitergabe-upload-pruefen.log \
+      zsh -c 'set -o pipefail; curl -sSf "$1/download/CMEPhone.dmg" | cmp - "$2"' - "$APPS" "$DMG"
+    say "hochgeladen: $APPS/download/CMEPhone.dmg"
+  fi
+  say "=== fertig: $DMG (Build $BUILD_NO) ==="
   exit 0
 fi
 if [ "${ONLY:-}" != "ios" ]; then
