@@ -184,7 +184,7 @@ async function api(path, opts = {}) {
     wahl(D.anschluesse.map(a => [a.nummer, `${a.nummer} ${a.name}`]), nummer)}</select>`;
 
   const geraet = (g) => `<div class="geraet"><span class="mono">${esc(g.name)}</span>
-      <span class="muted">${g.cisco ? `Cisco ${g.cisco.modell === "ata" ? "ATA" : esc(g.cisco.modell)}` : g.art === "telefon" ? "Telefon" : "App"}</span> ${zustand(g.name)}
+      <span class="muted">${g.cisco ? `Cisco ${g.cisco.modell === "ata" ? "ATA" : esc(g.cisco.typ || g.cisco.modell)}` : g.art === "telefon" ? "Telefon" : "App"}</span> ${zustand(g.name)}
       ${g.art === "telefon" ? "" : `<button class="small" data-act="qr" data-name="${esc(g.name)}">QR-Code</button>`}
       ${offen === `nummer/${g.name}` ? nummerWahl(g, g.nummer || "") : `<button class="small" data-act="auf" data-id="nummer/${esc(g.name)}">Nummer ändern</button>`}
       <button class="small" data-act="kennwort" data-art="${esc(g.art)}" data-name="${esc(g.name)}">Neues Kennwort</button>
