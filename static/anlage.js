@@ -36,8 +36,8 @@ async function api(path, opts = {}) {
   const panels = [...document.querySelectorAll("section.tab-panel")], nav = $("nav.tabs");
   nav.innerHTML = panels.map(p => `<button type="button" data-tab="${p.id.slice(4)}">${esc(p.dataset.label)}</button>`).join("");
   // nicht erreichbar und nicht in der Reiterleiste: Tabs ausgeschalteter Module (data-modul); tab-anmeldung, bis
-  // anmeldung.js da ist (gibt es nur mit eigenem Passwort, nicht mit CME_WEB_PASS)
-  const weg = new Set(["tab-anmeldung"]);
+  // anmeldung.js da ist (gibt es nur mit eigenem Passwort, nicht mit CME_WEB_PASS); tab-sperren nur mit Dienste-Agent
+  const weg = new Set(["tab-anmeldung", "tab-sperren"]);
   const knopf = (id) => nav.querySelector(`button[data-tab="${id.slice(4)}"]`);
   weg.forEach(id => { knopf(id).hidden = true; });
   window.tabZeigen = (id) => { weg.delete(id); knopf(id).hidden = false; show(); };

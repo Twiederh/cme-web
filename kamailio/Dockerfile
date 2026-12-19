@@ -21,6 +21,7 @@ COPY entrypoint.sh /usr/local/bin/kamailio-entrypoint
 COPY wg.sh /usr/local/bin/wg.sh
 # fail2ban für die Web-Ports, auch als eigener Dienst (Stack push-zentrale): f2b.sh dienst
 COPY f2b.sh /usr/local/bin/f2b.sh
+COPY f2b_stand.py /usr/local/bin/f2b_stand.py
 COPY standort_abruf.py /usr/local/bin/standort_abruf.py
 COPY wg_hilfe.py /usr/local/bin/wg_hilfe.py
 RUN chmod +x /usr/local/bin/kamailio-entrypoint /usr/local/bin/wg.sh /usr/local/bin/f2b.sh

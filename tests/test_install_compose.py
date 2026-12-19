@@ -238,7 +238,7 @@ zs = lesen(os.path.join(ROOT, "push-zentrale", "docker-compose.yml"))
 check(set(zs["services"]) == {"zentrale", "fail2ban"}, "push-zentrale: Dienste zentrale und fail2ban")
 zf = zs["services"]["fail2ban"]
 check(zf["entrypoint"] == ["/usr/local/bin/f2b.sh", "dienst"] and zf["cap_add"] == ["NET_ADMIN"] and zf["network_mode"] == "host"
-      and zf["volumes"] == ["fehlversuche:/fehlversuche:ro", "fail2ban:/data/fail2ban"],
+      and zf["volumes"] == ["fehlversuche:/fehlversuche", "fail2ban:/data/fail2ban"],
       "push-zentrale fail2ban: f2b.sh, NET_ADMIN, sieht nur die Fehlversuche, nicht die Schlüssel")
 check(open(os.path.join(ROOT, "fehlversuche.py")).read() == open(os.path.join(ROOT, "push-relay", "fehlversuche.py")).read(),
       "fehlversuche.py: in push-relay gleich")

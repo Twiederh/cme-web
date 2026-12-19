@@ -1087,6 +1087,18 @@ class Agent:
         except Fehler as e:
             return 400, {"fehler": str(e)}
 
+    def _sperren(self):
+        """fail2ban im Kamailio-Container (kamailio/f2b_stand.py): gesperrte Adressen und letzte Fehlversuche"""
+        rc, aus = self.docker(self.compose("exec", "-T", "kamailio", "python3", "/usr/local/bin/f2b_stand.py",
+                                           "sip=/run/kamailio/f2b.log", "web=/data/push/f2b-web.log"))
+        for zeile in reversed((aus or "").splitlines() if rc == 0 else []):
+            if zeile.startswith("{"):
+                try:
+                    return 200, json.loads(zeile)
+                except ValueError:
+                    break
+        return 502, {"fehler": "Stand von fail2ban nicht abrufbar (läuft Kamailio in dieser Version?)"}
+
     def _exklusiv(self, arbeit):
         """Kurze Änderungen (Module, Umgebung, Neustart) nur, wenn gerade kein Auftrag läuft."""
         if not self._sperre.acquire(blocking=False):
@@ -1121,6 +1133,9 @@ class Agent:
                     return 200, self._umgebung_lesen()
                 nur("PUT")
                 return self._umgebung_setzen(self._koerper(environ))
+            if pfad == "/sperren":
+                nur("GET")
+                return self._sperren()
             if pfad == "/versionen":
                 nur("GET")
                 frisch = urllib.parse.parse_qs(environ.get("QUERY_STRING", "")).get("frisch") == ["1"]

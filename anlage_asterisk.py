@@ -1579,6 +1579,10 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     def anlage_module_js():             # Tab „Module“ (Karte auch im Einrichtungsassistenten)
         return send_file(BASE / "static" / "module.js", mimetype="text/javascript", max_age=0)
 
+    @app.get("/static/sperren.js")
+    def anlage_sperren_js():            # Tab „Sperren“ (fail2ban, über den Dienste-Agenten)
+        return send_file(BASE / "static" / "sperren.js", mimetype="text/javascript", max_age=0)
+
     @app.get("/static/zugriff.js")
     def anlage_zugriff_js():            # Karte „Anmeldung und Zugriff“; ohne eigenes Passwort gibt es die API nicht (404)
         return send_file(BASE / "static" / "zugriff.js", mimetype="text/javascript", max_age=0)

@@ -1,7 +1,8 @@
 #!/bin/sh
 # fail2ban für die Web-Ports 80/443 (Jail cme-web): Fehlversuche aus fehlversuche.py ("F2B: … von <IP>").
 #   . f2b.sh; f2b_web <Datei> <ignoreip>   ergänzt das Jail im fail2ban des SIP-Servers (entrypoint.sh)
-#   f2b.sh dienst                          eigener Dienst (Stack push-zentrale): Datei F2B_DATEI
+#   f2b.sh dienst                          eigener Dienst (Stack push-zentrale): Datei F2B_DATEI, Stand für die
+#                                          Oberfläche alle 10 s als sperren.json daneben (f2b_stand.py)
 # Gesperrt wird vor DNAT (prerouting, -150), damit es auch für von Docker veröffentlichte Ports gilt: Die laufen
 # durch forward, nicht durch input. Eigene Tabelle inet cme-web-f2b, IPv4 und IPv6.
 # Entsperren: fail2ban-client set cme-web unbanip <IP>
@@ -52,10 +53,16 @@ if [ "${1:-}" = dienst ]; then
   fail2ban-server -f -x &
   PID=$!
   trap 'fail2ban-client stop >/dev/null 2>&1 || true; wait $PID || true; exit 0' TERM INT
+  STAND=$(dirname "$F2B_DATEI")/sperren.json
+  GEMELDET=0
   while kill -0 $PID 2>/dev/null; do
-    sleep 60 &
+    sleep 10 &
     wait $! || true
     f2b_web_kuerzen
+    if ! python3 /usr/local/bin/f2b_stand.py --datei "$STAND" "web=$F2B_DATEI" 2>/dev/null && [ $GEMELDET = 0 ]; then
+      GEMELDET=1
+      echo "fail2ban: $STAND nicht beschreibbar, die Oberfläche zeigt keine Sperren (Volume fehlversuche ohne :ro einbinden)" >&2
+    fi
   done
   exit 1
 fi

@@ -311,6 +311,15 @@ def einbauen(app: web.Application, apns, fcm, inst, besitz, limit_minute: int,
 
     # --- Verwaltung ---
 
+    def f2b_stand() -> dict | None:
+        """Stand von fail2ban (Dienst fail2ban im Stack, f2b.sh dienst); None: kein fail2ban oder Stand veraltet"""
+        datei = os.getenv("RELAY_F2B_DATEI", "")
+        try:
+            j = json.loads((Path(datei).parent / "sperren.json").read_text("utf-8")) if datei else {}
+            return j if j.get("an") and time.time() - j["zeit"] < 60 else None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+
     def stand_dict(s: dict) -> dict:
         k = apns.keys.current()
         geraete = besitz.anzahl()
@@ -318,7 +327,7 @@ def einbauen(app: web.Application, apns, fcm, inst, besitz, limit_minute: int,
             "name": s["name"], "adresse": e.public_url, "limit": limit_minute,
             "apns": {"quelle": k["source"], "key_id": k["key_id"], "team_id": k["team_id"], "env": k["env"],
                      "hochgeladen": int(apns.keys.key_path.stat().st_mtime) if k["source"] == "upload" else None} if k else None,
-            "fcm": fcm.info(),
+            "fcm": fcm.info(), "sperren": f2b_stand(),
             "installationen": [{**i, "geraete": geraete.get(i["id"], 0)} for i in
                                sorted(inst.liste(), key=lambda i: (i["gesperrt"], i["name"].lower()))]}
 
