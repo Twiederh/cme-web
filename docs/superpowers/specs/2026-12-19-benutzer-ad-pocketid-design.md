@@ -66,7 +66,8 @@ Bibliothek `ldap3` (reines Python). Seitenweise lesen, Frist 15 s. Nur verschlü
 einen Schalter zum Abschalten der Prüfung gibt es nicht. Läuft stündlich und per Knopf, nie zwei gleichzeitig, und startet
 erst von selbst, nachdem eine Vorschau einmal übernommen wurde.
 
-1. **Lesen:** Personen unter der Suchbasis, bei gesetzter Gruppe nur deren Mitglieder. Eingaben werden im LDAP-Filter
+1. **Lesen:** Personen unter der Suchbasis, bei gesetzter Gruppe nur deren Mitglieder
+   (der Name der Gruppe wird in der ganzen Domäne gesucht). Eingaben werden im LDAP-Filter
    maskiert. Konten ohne `mail` oder mit doppelter `mail` werden übersprungen und genannt.
 2. **Zuordnen zum Benutzer:** erst über objectGUID, sonst über die E-Mail-Adresse. Ändert sich die E-Mail im AD, zieht
    der Eintrag samt Zuordnung, Absender-Domain und `sub` auf den neuen Schlüssel um. Ist der neue Schlüssel schon durch
@@ -75,7 +76,9 @@ erst von selbst, nachdem eine Vorschau einmal übernommen wurde.
    die eigene Rufnummer eines Anschlusses, dann eine Rufnummer mit diesem Anschluss als Ziel, dann die interne Nummer.
    Eine Nummer ohne `+` und ohne führende 0
    gilt nur als interne Nummer: Die Vorwahl hängt am Standort und wäre geraten. Rufnummern, die auf Gruppen, Menüs oder
-   Fax zeigen, ergeben keine Zuordnung.
+   Fax zeigen, ergeben keine Zuordnung. Hat den Anschluss schon ein anderer Benutzer oder wollen ihn zwei zugleich, wird
+   er nicht zugeordnet, sondern als Hinweis gemeldet (im AD darf jeder seine Telefonnummer selbst ändern); wer ihn schon
+   hatte, behält ihn. Gewollte Doppelbelegung von Hand.
 4. **Von Hand geht vor:** Speichert der Administrator Rufnummern, gilt `zuordnung=hand`, und der Abgleich ändert
    `numbers` nicht mehr. Vorhandene Einträge mit Nummern zählen als von Hand gesetzt, solche ohne übernehmen das AD.
 5. **Sperren:** Wer im AD fehlt, deaktiviert ist oder nicht mehr zur Gruppe gehört, bekommt `gesperrt`. Seine Nummern

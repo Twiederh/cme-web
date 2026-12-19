@@ -18,21 +18,32 @@
   const fmt = (t) => t ? new Date(t * 1000).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short" }) : "–";
   const numLabel = (n) => `${n.number}${n.name ? " – " + n.name : ""}${n.kind === "fax" ? " (Fax)" : ""}`;
 
+  // Anlage ohne CME (D.anmeldung): Abgleich mit dem AD und Anmeldung über Pocket ID, siehe anmeldung.js
+  const HINWEIS = `Wie sich Benutzer anmelden und woher sie kommen, steht im Tab <a href="#anmeldung">Anmeldung</a>. Sie sehen nur
+        <b>Mein Telefon</b>: die Voicemail ihrer Rufnummern, Faxe senden und empfangen, die Besetztanzeige und das gemeinsame Telefonbuch.
+        Rufnummern, die hier gespeichert werden, ändert der Abgleich mit dem AD nicht mehr.`;
+  const herkunft = (u) => !D.anmeldung ? "" : `<br>${u.ad ? badge("neutral", "AD") : D.ad_an ? '<span class="muted" style="font-size:12px">nicht aus dem AD</span>' : ""}
+    ${u.gesperrt ? badge("bad", "gesperrt") : ""}`;
+  const adNummer = (u) => !u.ad ? "" : `<br><span class="muted" style="font-size:12px">im AD: ${esc(u.ad_nummer) || "keine Nummer"}${u.hand ? ", von Hand zugeordnet" : ""}</span>
+    ${u.kein_anschluss ? "<br>" + badge("warn", "kein Anschluss zugeordnet") : ""}`;
+  const entfernbar = (u) => u.key !== D.me && !(u.ad && D.ad_an && !u.gesperrt);
+
   function render() {
     card.innerHTML = `<h2>Benutzer <span class="count">(${D.users.length})</span>
         <span class="right muted" style="font-weight:400;font-size:12px">Benutzerseite: /me</span></h2>
-      <div class="body"><div class="hint">Wer zur Gruppe <span class="mono">cme-admins</span> gehört (CME_ADMIN_GROUPS) oder sich lokal
+      <div class="body"><div class="hint">${D.anmeldung ? HINWEIS : `Wer zur Gruppe <span class="mono">cme-admins</span> gehört (CME_ADMIN_GROUPS) oder sich lokal
         anmeldet, ist Administrator und sieht diese Seite. Alle anderen sehen nur <b>Mein Telefon</b>: die Voicemail ihrer
         Rufnummern, Faxe senden und empfangen, die Kurzwahltasten ihrer Telefone und das gemeinsame Telefonbuch.
-        Benutzer erscheinen hier nach der ersten Anmeldung – oder vorab mit ihrer E-Mail-Adresse eintragen.</div></div>
+        Benutzer erscheinen hier nach der ersten Anmeldung – oder vorab mit ihrer E-Mail-Adresse eintragen.`}</div></div>
       <table><thead><tr><th>Benutzer</th><th>Rolle</th><th>Zuletzt angemeldet</th><th>Rufnummern</th><th></th></tr></thead><tbody>
-      ${D.users.map(u => `<tr><td>${esc(u.name || u.key)}<br><span class="muted mono" style="font-size:12px">${esc(u.key)}</span></td>
+      ${D.users.map(u => `<tr><td>${esc(u.name || u.key)}<br><span class="muted mono" style="font-size:12px">${esc(u.key)}</span>${herkunft(u)}</td>
         <td>${u.admin ? badge("ok", "Administrator") : badge("neutral", "Benutzer")}</td>
         <td>${fmt(u.ts)}${u.provider ? ` <span class="muted">${esc(u.provider)}</span>` : ""}</td>
         <td class="mono">${u.numbers.length ? u.numbers.map(esc).join("<br>") : '<span class="muted">keine</span>'}${u.sip_domain
-          ? `<br><span class="muted" style="font-size:12px">Absender @${esc(u.sip_domain)}</span>` : ""}</td>
-        <td><div class="actions"><button class="small" data-uedit="${esc(u.key)}">${open === u.key ? "Schließen" : "Bearbeiten"}</button>
-          ${u.key !== D.me ? `<button class="small danger" data-udel="${esc(u.key)}">Entfernen</button>` : ""}</div></td></tr>
+          ? `<br><span class="muted" style="font-size:12px">Absender @${esc(u.sip_domain)}</span>` : ""}${adNummer(u)}</td>
+        <td><div class="actions">${u.gesperrt ? "" : `<button class="small" data-uedit="${esc(u.key)}">${open === u.key ? "Schließen" : "Bearbeiten"}</button>`}
+          ${u.gebunden ? `<button class="small" data-ubindung="${esc(u.key)}">Bindung lösen</button>` : ""}
+          ${entfernbar(u) ? `<button class="small danger" data-udel="${esc(u.key)}">Entfernen</button>` : ""}</div></td></tr>
         ${open === u.key ? `<tr><td colspan="5"><form data-uform="${esc(u.key)}">
           <div style="display:flex;flex-wrap:wrap;gap:4px 18px;margin:4px 0 10px">${D.numbers.map(n => `<label class="check" style="margin:0">
             <input type="checkbox" name="n" value="${esc(n.number)}" ${u.numbers.includes(n.number) ? "checked" : ""}> ${esc(numLabel(n))}</label>`).join("")
@@ -41,7 +52,8 @@
             <select name="sd"><option value="">wie die E-Mail-Adresse (${esc(u.key.split("@")[0])}@${esc(u.key.split("@").pop())})</option>
             ${D.domains.map(d => `<option value="${esc(d)}" ${u.sip_domain === d ? "selected" : ""}>${esc(u.key.split("@")[0])}@${esc(d)}</option>`).join("")}
             </select></div><div></div></div>` : ""}
-          <div class="actions"><button class="primary small" type="submit">Speichern</button></div>
+          <div class="actions"><button class="primary small" type="submit">Speichern</button>
+            ${u.hand ? `<button class="small" type="button" data-uzuordnung="${esc(u.key)}">Zuordnung wieder aus dem AD</button>` : ""}</div>
           <div class="msg"></div></form></td></tr>` : ""}`).join("")
         || `<tr><td colspan="5" class="empty">Noch niemand angemeldet.</td></tr>`}</tbody></table>
       <div class="body" style="border-top:1px solid var(--line)">
@@ -70,8 +82,15 @@
       const j = await api(`/api/users/${encodeURIComponent(d.udel)}`, { method: "DELETE" });
       if (!j.ok) { alert(j.error || "Fehler"); return; }
       load();
+    } else if (d.ubindung || d.uzuordnung) {
+      if (d.ubindung && !confirm(`Bindung von ${d.ubindung} an das Pocket-ID-Konto lösen? Die nächste Anmeldung mit dieser E-Mail-Adresse bindet das dann benutzte Konto.`)) return;
+      const j = await api(`/api/users/${encodeURIComponent(d.ubindung || d.uzuordnung)}/${d.ubindung ? "bindung" : "zuordnung"}`, { method: "DELETE" });
+      if (!j.ok) { alert(j.error || "Fehler"); return; }
+      if (d.uzuordnung) open = null;
+      load();
     }
   });
+  document.addEventListener("benutzer-geaendert", load);
 
   card.addEventListener("submit", async (e) => {
     e.preventDefault();

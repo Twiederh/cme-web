@@ -35,7 +35,12 @@ async function api(path, opts = {}) {
   document.head.appendChild(style);
   const panels = [...document.querySelectorAll("section.tab-panel")], nav = $("nav.tabs");
   nav.innerHTML = panels.map(p => `<button type="button" data-tab="${p.id.slice(4)}">${esc(p.dataset.label)}</button>`).join("");
-  const weg = new Set();       // Tabs ausgeschalteter Module (data-modul), nicht erreichbar und nicht in der Reiterleiste
+  // nicht erreichbar und nicht in der Reiterleiste: Tabs ausgeschalteter Module (data-modul); tab-anmeldung, bis
+  // anmeldung.js da ist (gibt es nur mit eigenem Passwort, nicht mit CME_WEB_PASS)
+  const weg = new Set(["tab-anmeldung"]);
+  const knopf = (id) => nav.querySelector(`button[data-tab="${id.slice(4)}"]`);
+  weg.forEach(id => { knopf(id).hidden = true; });
+  window.tabZeigen = (id) => { weg.delete(id); knopf(id).hidden = false; show(); };
   const frei = (x) => !weg.has(x.id);
   // alte Tabs: Fax und KI-Empfang stehen jetzt unter „Zusätzliche Leistungsmerkmale“, Softphone unter Einstellungen
   const ALT = { "#fax": "#merkmale", "#ki": "#merkmale", "#softphone": "#einstellungen" };
@@ -56,7 +61,7 @@ async function api(path, opts = {}) {
       const aus = m[el.dataset.modul] === false;
       if (el.classList.contains("tab-panel")) {
         aus ? weg.add(el.id) : weg.delete(el.id);
-        nav.querySelector(`button[data-tab="${el.id.slice(4)}"]`).hidden = aus;
+        knopf(el.id).hidden = aus;
       } else el.hidden = aus;
     });
     show();

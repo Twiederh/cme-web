@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import secrets
 import time
 from datetime import timedelta
@@ -134,6 +135,110 @@ class _NurVonTraefik:
         return self.roh(environ, start_response)
 
 
+class _PocketId:
+    """Anmeldung über Pocket ID mit den Einstellungen aus der Datenbank; Änderungen wirken ohne Neustart.
+    Die Sitzung trägt oidc (Stand der Einstellungen) und sub, whoami() gibt beides nie weiter."""
+
+    def __init__(self, app: Flask, cfgdir: Path):
+        self.app, self.cfgdir = app, cfgdir
+        self._client = self._fuer = None
+
+    @property
+    def e(self):
+        import anmeldung
+        return anmeldung.Einstellungen(self.cfgdir)
+
+    def anbieter(self) -> list[dict]:
+        o = self.e.oidc()
+        return [{"name": "oidc", "label": o["label"]}] if o["an"] else []
+
+    def client(self, o: dict):
+        secret = self.e.oidc_secret()
+        if o["secret_gesetzt"] and not secret:
+            raise RuntimeError("Client-Secret nicht lesbar")
+        fuer = (o["issuer"], o["client_id"], secret)
+        if self._fuer != fuer:
+            from authlib.integrations.flask_client import OAuth
+            kwargs = {"scope": "openid profile email groups", "code_challenge_method": "S256", "default_timeout": 10}
+            if not secret:
+                kwargs["token_endpoint_auth_method"] = "none"
+            self._client = OAuth(self.app).register(
+                name="oidc", client_id=o["client_id"], client_secret=secret or None,
+                server_metadata_url=f"{o['issuer']}/.well-known/openid-configuration", client_kwargs=kwargs)
+            self._fuer = fuer
+        return self._client
+
+    def grund(self, u: dict) -> str:
+        """Warum die laufende Sitzung nicht mehr gilt, sonst "" (bei jeder Anfrage)"""
+        e = self.e
+        o = e.oidc()
+        if not o["an"] or not o["stand"] or u.get("oidc") != o["stand"]:
+            return "Die Anmeldung ist abgelaufen."
+        import portal
+        return e.zulassung(portal.laden(e.db), u.get("email", ""), o["issuer"], u.get("sub", ""), laufend=True)
+
+    def start(self, aussen: bool, weiter: str):
+        if aussen:
+            return redirect("/login?error=" + quote("Von außen geht die Anmeldung nur mit Passwort und Code."))
+        o = self.e.oidc()
+        session["next"] = weiter
+        try:
+            # die Adresse, unter der der Browser hier ist: nur dort liegt nach der Rückkehr das Sitzungs-Cookie
+            return self.client(o).authorize_redirect(request.host_url.rstrip("/") + "/auth/callback/oidc")
+        except Exception as f:  # noqa: BLE001 – die Anmeldeseite mit admin bleibt nutzbar
+            print(f"Pocket ID nicht erreichbar: {type(f).__name__}", flush=True)
+            return redirect("/login?error=" + quote(f"{o['label']} ist nicht erreichbar."))
+
+    def zurueck(self, aussen: bool) -> tuple[str, dict]:
+        """(Fehler, Benutzer der Sitzung) nach der Rückkehr von Pocket ID"""
+        import anmeldung
+        import portal
+        if aussen:
+            return "Von außen geht die Anmeldung nur mit Passwort und Code.", {}
+        e = self.e
+        o = e.oidc()
+        try:
+            client = self.client(o)
+            token = client.authorize_access_token()
+            info = dict(token.get("userinfo") or {})
+            if not info.get("sub"):
+                raise ValueError("ohne ID-Token")
+            if not info.get("email") or "groups" not in info:
+                mehr = dict(client.userinfo(token=token))
+                if mehr.get("sub") != info["sub"]:
+                    raise ValueError("userinfo gehört zu einem anderen Konto")
+                info = {**mehr, **info}
+        except Exception as f:  # noqa: BLE001 – Antwort des Anbieters unbrauchbar, abgelaufen oder abgebrochen
+            print(f"Anmeldung über Pocket ID gescheitert: {type(f).__name__}", flush=True)
+            return f"Die Anmeldung über {o['label']} ist gescheitert. Bitte noch einmal versuchen.", {}
+
+        mail, sub = str(info.get("email") or "").strip().lower(), str(info["sub"])
+        if not anmeldung.RE_MAIL.fullmatch(mail):
+            return f"{o['label']} liefert keine E-Mail-Adresse zu diesem Konto.", {}
+        g = info.get("groups") or []
+        gruppen = {str(x).lower() for x in ([g] if isinstance(g, str) else g)}
+        if o["gruppe"] and not e.ad_aktiv() and o["gruppe"].lower() not in gruppen:
+            return "Dieses Konto gehört nicht zur erlaubten Gruppe.", {}
+        if info.get("email_verified") is False:
+            print("Pocket ID: Anmeldung mit einer nicht bestätigten E-Mail-Adresse", flush=True)
+        bindung = {"issuer": o["issuer"], "sub": sub}
+        with portal.LOCK:
+            d = portal.laden(e.db)
+            fehler = e.zulassung(d, mail, o["issuer"], sub)
+            if fehler:
+                return fehler, {}
+            u = d["users"].setdefault(mail, {"numbers": []})
+            if u.get("sub") != bindung:
+                if any(v.get("sub") == bindung for v in d["users"].values()):
+                    return ("Dieses Konto ist schon mit einem anderen Benutzer der Anlage verbunden. "
+                            "Der Administrator kann die Bindung lösen."), {}
+                u["sub"] = bindung
+                e.db.put("cme-users", d)
+        return "", {"name": str(info.get("name") or info.get("preferred_username") or mail), "email": mail,
+                    "provider": o["label"], "ts": int(time.time()), "oidc": o["stand"], "sub": sub,
+                    "admin": bool(o["admin_gruppe"]) and o["admin_gruppe"].lower() in gruppen}
+
+
 def waitress_optionen(auth: dict) -> dict:
     """Optionen für waitress.serve. waitress (ab 2.0) verwirft X-Forwarded-* von sich aus; im Einmal-/Eigen-Modus
     (Installation hinter Traefik) muss die Adresse des Aufrufers aber ankommen, über sie entscheidet _NurVonTraefik
@@ -202,6 +307,9 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
                 client_kwargs=kwargs,
             )
 
+    # Installation ohne CME: Pocket ID nach den Einstellungen im Tab Anmeldung (anmeldung.py)
+    pocketid = _PocketId(app, einmal_dir) if einmal else None
+
     def von_aussen() -> bool:
         import zugriff
         return einmal and zugriff.oeffentlich(client_ip(request))
@@ -225,6 +333,8 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
             if not zugriff.extern_an(einmal_dir) or not u.get("zwei") \
                     or u.get("totp_gen") != zugriff.totp_gen(einmal_dir):
                 return None
+        if u and "oidc" in u and (not pocketid or pocketid.grund(u)):
+            return None
         return u
 
     def groups_of(info: dict) -> list[str]:
@@ -243,7 +353,9 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
         u = current_user()
         if u:
             u = dict(u)
-            u["admin"] = bool(u.get("admin")) or u.get("provider") == "lokal"
+            u["admin"] = bool(u.get("admin")) or (u.get("provider") == "lokal" and "oidc" not in u)
+            u.pop("oidc", None)
+            u.pop("sub", None)
             u["key"] = (u.get("email") or u.get("name") or "").lower()
             return u
         if basic_ok():
@@ -286,7 +398,8 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
 
     def safe_next(target: str | None) -> str:
         # nur relative Pfade innerhalb der App zulassen
-        if not target or not target.startswith("/") or target.startswith("//"):
+        # (Browser lesen \ wie / und überspringen Tab und Zeilenumbruch: /\x.de wäre eine fremde Seite)
+        if not target or not target.startswith("/") or target.startswith("//") or re.search(r"[\\\x00-\x1f]", target):
             return "/"
         return target
 
@@ -331,7 +444,8 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
     @app.get("/api/auth/info")
     def auth_info():
         return jsonify(enabled=enabled, local=bool(web_user),
-                       providers=[{"name": p["name"], "label": p["label"]} for p in providers],
+                       providers=[{"name": p["name"], "label": p["label"]} for p in providers]
+                       + (pocketid.anbieter() if pocketid and not von_aussen() else []),
                        user=whoami(), passwort_setzen=bool(einmal and (current_user() or {}).get("einmal")))
 
     @app.get("/api/me")
@@ -424,6 +538,8 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
 
     @app.get("/auth/login/<name>")
     def oidc_login(name):
+        if pocketid and name == "oidc" and (von_aussen() or pocketid.anbieter()):
+            return pocketid.start(von_aussen(), safe_next(request.args.get("next")))
         if not oauth or not any(p["name"] == name for p in providers):
             return redirect("/login?error=" + quote("Unbekannter Anbieter"))
         session["next"] = safe_next(request.args.get("next"))
@@ -435,6 +551,15 @@ def setup_auth(app: Flask, base_dir: Path, web_user: str = "", web_pass: str = "
 
     @app.get("/auth/callback/<name>")
     def oidc_callback(name):
+        if pocketid and name == "oidc" and (von_aussen() or pocketid.anbieter()):
+            fehler, user = pocketid.zurueck(von_aussen())
+            if fehler:
+                return redirect("/login?error=" + quote(fehler))
+            nxt = session.pop("next", "/")
+            session.clear()
+            session.permanent = True
+            session["user"] = user
+            return redirect(safe_next(nxt))
         if not oauth or not any(p["name"] == name for p in providers):
             return redirect("/login?error=" + quote("Unbekannter Anbieter"))
         client = oauth.create_client(name)
