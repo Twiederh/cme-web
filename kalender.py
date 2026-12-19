@@ -116,65 +116,6 @@ def intervalle(ics, schlagworte, eigene, von, bis):
     return _zusammenfassen(paare)
 
 
-_BEHALTEN = ("UID", "DTSTART", "DTEND", "DURATION", "RRULE", "RDATE", "EXDATE", "EXRULE",
-             "RECURRENCE-ID", "SEQUENCE")
-
-
-def importieren(ics, schlagworte, eigene, jetzt):
-    """Hochgeladene ICS-Datei auf das Nötige kürzen: (ICS-Text, Anzahl zählender Termine).
-    Es bleiben nur Zeiten, Wiederholungen und Kennungen; Titel, Ort, Teilnehmer und Anhänge fallen weg.
-    Schlagworte und abgesagte Einladungen werden deshalb schon hier ausgewertet."""
-    import icalendar
-    eigene = {e.lower() for e in (eigene or ())}
-    zone = _zone()
-    if len(ics) > MAX_BYTES:
-        raise KalenderFehler("Kalender zu groß")
-    try:
-        cal = icalendar.Calendar.from_ical(ics)
-        if getattr(cal, "name", "") != "VCALENDAR":
-            raise ValueError("kein VCALENDAR")
-    except Exception:
-        raise KalenderFehler("Die Datei ist kein lesbarer Kalender (.ics).") from None
-    neu = icalendar.Calendar()
-    neu.add("VERSION", "2.0")
-    neu.add("PRODID", "-//cme-web//Besetztanzeige//DE")
-    if cal.get("X-WR-TIMEZONE") is not None:
-        neu["X-WR-TIMEZONE"] = cal["X-WR-TIMEZONE"]
-    anzahl = 0
-    for teil in cal.subcomponents:
-        if teil.name == "VTIMEZONE":
-            neu.add_component(teil)
-        if teil.name != "VEVENT" or teil.get("DTSTART") is None:
-            continue
-        try:
-            zaehlt = _zaehlt(teil, schlagworte, eigene)
-            serie = any(teil.get(k) is not None for k in ("RRULE", "RDATE", "RECURRENCE-ID"))
-            if not serie:
-                a = _epoch(teil["DTSTART"].dt, zone)
-                if a is None or not zaehlt:  # ganztägig oder zählt nicht
-                    continue
-                if teil.get("DTEND") is not None:
-                    b = _epoch(teil["DTEND"].dt, zone)
-                elif teil.get("DURATION") is not None:
-                    b = a + teil["DURATION"].dt.total_seconds()
-                else:
-                    b = a
-                if b is None or b < jetzt - 86400:
-                    continue
-        except Exception:
-            continue
-        ev = icalendar.Event()
-        for k in _BEHALTEN:
-            if teil.get(k) is not None:
-                ev[k] = teil[k]
-        if not zaehlt:  # bleibt als Ausnahme einer Serie stehen, sonst gälte wieder der ursprüngliche Termin
-            ev.add("TRANSP", "TRANSPARENT")
-        else:
-            anzahl += 1
-        neu.add_component(ev)
-    return neu.to_ical().decode("utf-8"), anzahl
-
-
 def termin_bis(intervalle_, jetzt):
     """Ende des zusammenhängenden Termins, in dem `jetzt` liegt (Ende exklusiv), sonst None."""
     for a, b in _zusammenfassen(intervalle_):
