@@ -12,6 +12,8 @@ enum ClientAPI {
             /// SIP_PUBLIC_DOMAIN und weitere Domains (Aliasse), die Kamailio annimmt
             var domains: [String]?
         }
+        /// Redundanz: [Hauptserver, Zweitserver]; domain = SIP-Domain dieses Servers, web = cme-web dort
+        struct Server: Codable, Equatable, Sendable { var host: String; var port: Int; var domain: String; var web: String }
         struct LocalPush: Decodable { var host: String; var port: Int; var secret: String; var ssids: [String] }
         struct Recording: Decodable { var available: Bool; var mode: String }
         /// SIP-Zugangsdaten des Pools (CME verlangt sie von Soft-Clients); leer, wenn cme-web keine kennt
@@ -37,6 +39,8 @@ enum ClientAPI {
         var pushKeyID: String?
         /// Chat intern eingeschaltet (fehlt bei älterem cme-web: aus)
         var chat: Bool?
+        /// Nur mit gekoppeltem zweiten Server
+        var server: [Server]?
 
         enum CodingKeys: String, CodingKey {
             case ext, gateway, localpush, voicemail, recording, auth, deskphone
@@ -46,7 +50,7 @@ enum ClientAPI {
             case cmeHost = "cme_host"
             case pushKey = "push_key"
             case pushKeyID = "push_key_id"
-            case chat
+            case chat, server
         }
     }
 
@@ -125,23 +129,44 @@ enum ClientAPI {
         return c.url
     }
 
+    /// cme-web auf dem Zweitserver. Nur wenn die App dort gerade angemeldet ist: Die Adresse ist eine private, in
+    /// einem fremden Netz könnte dort jemand anders antworten und bekäme sonst den App-Schlüssel.
+    private static func zweitURL(_ url: URL?) -> URL? {
+        guard zweit.withLock({ $0.angemeldet }), let z = PhoneSettings.shared.zweitserver,
+              let url, var c = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let w = URLComponents(string: z.web), let host = w.host, host != c.host else { return nil }
+        c.scheme = w.scheme; c.host = host; c.port = w.port
+        return c.url
+    }
+
+    /// Vom SIPManager: am Zweitserver angemeldet, Hauptserver ausgefallen (dann zuerst den Zweitserver fragen)
+    private static let zweit = OSAllocatedUnfairLock(initialState: (angemeldet: false, zuerst: false))
+    static func zweitserver(angemeldet: Bool, zuerst: Bool) {
+        zweit.withLock { $0 = (angemeldet, zuerst) }
+    }
+
     private static func send(_ req: URLRequest, on s: URLSession = session) async throws -> (Data, URLResponse) {
-        let alt = gatewayURL(req.url)
-        var first = req, second = req
-        if let alt {
-            if viaGateway.withLock({ $0 }) { first.url = alt } else { second.url = alt }
-        }
-        do {
-            return try await s.data(for: first)
-        } catch let e as URLError where alt != nil && fallbackErrors.contains(e.code) {
+        let alt = gatewayURL(req.url), z = zweitURL(req.url)
+        var wege = [req.url, alt].compactMap { $0 }
+        if alt != nil, viaGateway.withLock({ $0 }) { wege.reverse() }
+        if let z { wege.insert(z, at: zweit.withLock { $0.zuerst } ? 0 : wege.count) }
+        var erster: URLError?
+        for (i, url) in wege.enumerated() {
+            var r = req
+            r.url = url
             do {
-                let r = try await s.data(for: second)
-                viaGateway.withLock { $0 = second.url == alt }
-                return r
-            } catch where e.code == .appTransportSecurityRequiresSecureConnection {
-                throw e     // die Ursache nennen, nicht den ebenfalls gescheiterten Weg über das Gateway
+                let antwort = try await s.data(for: r)
+                if alt != nil, url != z { viaGateway.withLock { $0 = url == alt } }
+                return antwort
+            } catch let e as URLError where fallbackErrors.contains(e.code) && i + 1 < wege.count {
+                if erster == nil { erster = e }
+            } catch {
+                // die Ursache nennen, nicht den ebenfalls gescheiterten Ausweichweg
+                if let erster, erster.code == .appTransportSecurityRequiresSecureConnection { throw erster }
+                throw error
             }
         }
+        throw erster ?? URLError(.cannotConnectToHost)
     }
 
     static func load<T: Decodable>(_ req: URLRequest, as: T.Type) async throws -> T {

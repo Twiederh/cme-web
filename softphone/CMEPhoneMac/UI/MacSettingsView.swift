@@ -307,7 +307,7 @@ struct MacRegistrationBadge: View {
     private var color: Color {
         switch status {
         case .ok: return .green
-        case .progress: return .orange
+        case .progress, .zweitserver: return .orange
         case .failed: return .red
         default: return .gray
         }

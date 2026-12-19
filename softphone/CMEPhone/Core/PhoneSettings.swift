@@ -97,6 +97,8 @@ final class PhoneSettings: ObservableObject {
     /// Weitere Domains mit denselben Aliassen (cme-web, Tab Softphone)
     @Published var otherDomains: [String] { didSet { save() } }
     @Published var extSipPort: Int { didSet { save() } }
+    /// Redundanz (cme-web, Tab Redundanz): der andere der beiden Server, die App meldet sich auch dort an
+    @Published var zweitserver: ClientAPI.Info.Server? { didSet { save() } }
     @Published var transport: SIPTransport { didSet { save() } }
 
     // MARK: Local Push
@@ -179,6 +181,7 @@ final class PhoneSettings: ObservableObject {
         publicDomain = d.string(forKey: "publicDomain") ?? ""
         otherDomains = d.stringArray(forKey: "otherDomains") ?? []
         extSipPort = d.object(forKey: "extSipPort") as? Int ?? 5060
+        zweitserver = d.data(forKey: "zweitserver").flatMap { try? JSONDecoder().decode(ClientAPI.Info.Server.self, from: $0) }
         transport = SIPTransport(rawValue: d.string(forKey: "transport") ?? "") ?? .tcp
         localPushEnabled = d.object(forKey: "localPushEnabled") as? Bool ?? true
         localPushSSIDs = d.string(forKey: "localPushSSIDs") ?? ""
@@ -279,7 +282,8 @@ final class PhoneSettings: ObservableObject {
     var accountFingerprint: String {
         [extensionNumber, displayName, cmeHost, password, authUser, "\(useGateway)", gatewayHost, "\(gatewayPort)",
          transport.rawValue, audioCodecs.map { "\($0.mime)\($0.enabled)" }.joined(), "\(videoEnabled)",
-         "\(ciscoLineMode)", cmeIP, poolDeviceName, deviceLabel, pushSchluesselMarke].joined(separator: "|")
+         "\(ciscoLineMode)", cmeIP, poolDeviceName, deviceLabel, pushSchluesselMarke,
+         zweitserver.map { "\($0.host):\($0.port)@\($0.domain)" } ?? ""].joined(separator: "|")
     }
 
     /// Mit Push-Schlüssel meldet sich iOS mit cme-enc=1 an: Ändert sich das, ist eine Neuanmeldung nötig.
@@ -314,6 +318,9 @@ final class PhoneSettings: ObservableObject {
             relaySecret = info.localpush.secret
             if !info.localpush.ssids.isEmpty { localPushSSIDs = info.localpush.ssids.joined(separator: ", ") }
         }
+        // Redundanz: Das Gateway ist einer der beiden (im Alltag der Hauptserver), der andere ist das Ausweichziel
+        let server = info.server ?? []
+        zweitserver = server.count < 2 ? nil : server[1].host == gatewayHost ? server[0] : server[1]
         voicemailNumber = info.voicemail
         // Direkt an CME (Mac, wie Jabber): eigener Pool CSF<Nummer>. Über das Push-Gateway (iPhone/iPad):
         // Flexisip ist Registrar, cme-web prüft das Passwort des Pools MOB<Nummer> (gilt für alle Mobilgeräte).
@@ -359,7 +366,7 @@ final class PhoneSettings: ObservableObject {
     /// Alles vergessen, was der bisherige Server für die Anmeldung geliefert hat (Serverwechsel)
     func zugangVerwerfen() {
         cmeHost = ""; cmeIP = ""; poolDeviceName = ""
-        password = ""; authUser = ""
+        password = ""; authUser = ""; zweitserver = nil
         gatewayHost = ""; publicDomain = ""; otherDomains = []
     }
 
@@ -396,6 +403,7 @@ final class PhoneSettings: ObservableObject {
         d.set(publicDomain, forKey: "publicDomain")
         d.set(otherDomains, forKey: "otherDomains")
         d.set(extSipPort, forKey: "extSipPort")
+        d.set(zweitserver.flatMap { try? JSONEncoder().encode($0) }, forKey: "zweitserver")
         d.set(transport.rawValue, forKey: "transport")
         d.set(localPushEnabled, forKey: "localPushEnabled")
         d.set(localPushSSIDs, forKey: "localPushSSIDs")

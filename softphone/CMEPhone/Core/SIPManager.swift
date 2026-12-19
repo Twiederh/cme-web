@@ -23,11 +23,15 @@ final class SIPManager: ObservableObject {
 
     enum RegistrationStatus: Equatable {
         case none, progress, ok, failed(String), cleared, doNotDisturb
+        /// Hauptserver nicht erreichbar, telefoniert wird über den Zweitserver (Redundanz)
+        case zweitserver
+        var kannTelefonieren: Bool { self == .ok || self == .zweitserver }
         var label: String {
             switch self {
             case .none: return "Nicht angemeldet"
             case .progress: return "Anmeldung läuft …"
             case .ok: return "Angemeldet"
+            case .zweitserver: return "Angemeldet am Zweitserver"
             case .failed(let m): return "Fehler: \(m)"
             case .cleared: return "Abgemeldet"
             case .doNotDisturb: return "Nicht stören – abgemeldet"
@@ -238,7 +242,7 @@ final class SIPManager: ObservableObject {
         let generation = applyGeneration
         stopLineSubscription()
         forbiddenRetry?.cancel(); forbiddenRetry = nil
-        let wasRegistered = accountActive && (registration == .ok || registration == .progress)
+        let wasRegistered = accountActive && (registration == .ok || registration == .zweitserver || registration == .progress)
         registration = .none
         #if os(iOS)
         // Ab- und Anmeldung über eine frische Verbindung, über die alte kam nach dem Ruhezustand „Broken pipe“
@@ -274,6 +278,8 @@ final class SIPManager: ObservableObject {
         subHandlers.removeAll()
         cmesip_stop()
         started = false
+        hauptTimer?.invalidate(); hauptTimer = nil
+        zweitAngemeldet = false; zweitAktiv = false
         entries.removeAll()
         refreshCalls()
     }
@@ -306,6 +312,7 @@ final class SIPManager: ObservableObject {
         let tp = transport == .udp ? "udp" : (transport == .tls && viaGateway ? "tls" : "tcp")
 
         var aor = "<sip:\(settings.extensionNumber)@\(settings.sipHost)" + (viaGateway ? "" : ";transport=\(tp)") + ">"
+        let eigene = aor
         if !settings.displayName.isEmpty && !settings.jabberMode {
             aor = "\"\(settings.displayName.replacingOccurrences(of: "\"", with: ""))\" " + aor
         }
@@ -316,6 +323,7 @@ final class SIPManager: ObservableObject {
         if viaGateway {
             aor += ";outbound=\"sip:\(settings.gatewayHost):\(settings.gatewayPort);transport=\(tp)\""
         }
+        let weg = viaGateway ? ";outbound=\"sip:\(settings.gatewayHost):\(settings.gatewayPort);transport=\(tp)\"" : ""
         #if os(iOS)
         // Über das Gateway mit Push: die Anmeldung muss bis zum nächsten Öffnen gelten (Kamailio max_expires 7 Tage)
         aor += ";regint=\(registerZero ? 0 : settings.jabberMode ? Self.jabberExpires : 7 * 24 * 3600)"
@@ -364,6 +372,7 @@ final class SIPManager: ObservableObject {
         #endif
 
         registration = doNotDisturb ? .doNotDisturb : .progress
+        zweitAngemeldet = false; zweitWaehlen(false)
         let err = cmesip_set_account(aor, uriParams, hdrParams, regHdr)
         if err != 0 {
             log("Konto-Fehler: \(Self.errText(err))")
@@ -374,6 +383,90 @@ final class SIPManager: ObservableObject {
         log("Konto sip:\(settings.extensionNumber)@\(settings.sipHost) über "
             + (viaGateway ? "\(settings.gatewayHost):\(settings.gatewayPort)" : "\(settings.sipHost) (\(tp.uppercased()))")
             + ", Codecs \(codecs)")
+        // Redundanz: dasselbe Konto am anderen Server, immer TCP im eigenen Netz. Der Realm dort ist dessen SIP-Domain.
+        if viaGateway, let z = settings.zweitserver {
+            let aor2 = aor.replacingOccurrences(of: eigene, with: "<sip:\(settings.extensionNumber)@\(z.domain)>")
+                .replacingOccurrences(of: weg, with: ";outbound=\"sip:\(z.host):\(z.port);transport=tcp\"")
+            let e2 = cmesip_set_account2(aor2)
+            log("Zweitserver \(z.host):\(z.port)\(e2 == 0 ? "" : ": \(Self.errText(e2))")")
+        }
+        hauptPruefen()
+    }
+
+    // MARK: - Zweitserver (Redundanz)
+
+    private var zweitAngemeldet = false
+    private var zweitAktiv = false          // neue Gespräche über den Zweitserver
+    private var hauptFehler = 0             // gescheiterte Verbindungsversuche zum Hauptserver in Folge
+    private var hauptTimer: Timer?
+
+    /// Wählt ab jetzt über den Zweitserver bzw. wieder über den Hauptserver
+    private func zweitWaehlen(_ an: Bool) {
+        if an != zweitAktiv {
+            zweitAktiv = an
+            log(an ? "Hauptserver nicht erreichbar – Anrufe über den Zweitserver" : "Hauptserver wieder erreichbar")
+            _ = cmesip_use_second(an)
+        }
+        ClientAPI.zweitserver(angemeldet: zweitAngemeldet, zuerst: an)
+    }
+
+    /// Host in Ziel-Adressen: die SIP-Domain des Servers, über den gewählt wird
+    private var wahlHost: String { zweitAktiv ? settings.zweitserver?.domain ?? settings.sipHost : settings.sipHost }
+
+    /// Solange die App läuft, alle 10 s eine TCP-Verbindung zum Hauptserver versuchen: baresip bemerkt einen
+    /// ausgeschalteten Server sonst erst beim Auffrischen der Anmeldung oder beim Wählen.
+    private func hauptPruefen() {
+        hauptTimer?.invalidate(); hauptTimer = nil
+        hauptFehler = 0
+        guard accountActive, settings.zweitserver != nil, settings.useGateway, !settings.jabberMode else { return }
+        hauptTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in
+            MainActor.assumeIsolated { SIPManager.shared.hauptVersuchen() }
+        }
+    }
+
+    private func hauptVersuchen() {
+        let host = settings.gatewayHost
+        guard let port = NWEndpoint.Port(rawValue: UInt16(clamping: settings.gatewayPort)), !host.isEmpty else { return }
+        let c = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
+        var fertig = false
+        let ende: @MainActor (Bool) -> Void = { ok in
+            guard !fertig else { return }
+            fertig = true
+            c.cancel()
+            SIPManager.shared.hauptErgebnis(ok, host: host)
+        }
+        c.stateUpdateHandler = { st in
+            MainActor.assumeIsolated {
+                switch st {
+                case .ready: ende(true)
+                case .failed, .waiting: ende(false)     // waiting: abgelehnt oder kein Weg
+                default: break
+                }
+            }
+        }
+        c.start(queue: .main)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { MainActor.assumeIsolated { ende(false) } }
+    }
+
+    private func hauptErgebnis(_ ok: Bool, host: String) {
+        guard accountActive, !doNotDisturb, host == settings.gatewayHost else { return }
+        guard ok else {
+            hauptFehler += 1
+            if hauptFehler == 1 { hauptVersuchen() }    // gleich noch einmal, dann gilt er als ausgefallen
+            if hauptFehler >= 2 { hauptWeg() }
+            return
+        }
+        hauptFehler = 0
+        guard zweitAktiv, forbiddenRetry == nil else { return }
+        // Erst die Antwort auf die Anmeldung (CMESIP_REGISTER_OK) schaltet zurück
+        _ = cmesip_register()
+    }
+
+    /// Hauptserver antwortet nicht: über den Zweitserver telefonieren, wenn die App dort angemeldet ist
+    private func hauptWeg() {
+        guard zweitAngemeldet, !doNotDisturb else { return }
+        zweitWaehlen(true)
+        registration = .zweitserver
     }
 
     func refreshRegistration() { _ = cmesip_register() }
@@ -687,7 +780,7 @@ final class SIPManager: ObservableObject {
 
     @discardableResult
     func placeCall(to number: String, video: Bool) -> String? {
-        let target = number.contains("@") ? number : "sip:\(number)@\(settings.sipHost)"
+        let target = number.contains("@") ? number : "sip:\(number)@\(wahlHost)"
         let uri = target.hasPrefix("sip") ? target : "sip:\(target)"
         // Videoanruf nur auf Wunsch: ein m=video im Angebot an reine Audio-Gegenstellen (Trunk) vermeiden. Adressen
         // (name@domain, z. B. Webex) immer mit Video anbieten: ohne Video-Stream ließe es sich später nicht zuschalten.
@@ -784,7 +877,7 @@ final class SIPManager: ObservableObject {
 
     /// Blind Transfer (REFER)
     func transfer(callId: String, to number: String) {
-        let err = cmesip_transfer(callId, "sip:\(number)@\(settings.sipHost)")
+        let err = cmesip_transfer(callId, "sip:\(number)@\(wahlHost)")
         if err != 0 { log("Transfer: \(Self.errText(err))") }
     }
 
@@ -1113,11 +1206,14 @@ final class SIPManager: ObservableObject {
                 return
             }
             if registration != .ok { log("Registrierung: Ok \(e.text)") }
+            hauptFehler = 0
+            zweitWaehlen(false)
             registration = .ok
             subscribeOwnLine()
         case CMESIP_REGISTER_FAIL:
             log("Registrierung: Failed \(e.text)")
             registration = .failed(e.text)
+            if !(e.text.prefix(3).allSatisfy(\.isNumber) && e.text.count >= 3) { hauptWeg() }
             // Alte Anmeldung hält CME noch fest: alle 10 s neu versuchen, bis sie abgelaufen ist
             // Keine SIP-Antwort, sondern ein Verbindungsfehler (Kamailio startet neu, Netz weg: "Connection refused [61]",
             // "Broken pipe [32]"): bald wieder versuchen (5, 10, 20 … höchstens 60 s) statt auf baresips lange Pause zu
@@ -1137,12 +1233,23 @@ final class SIPManager: ObservableObject {
                         self.log("Erneuter Anmeldeversuch (\(retryConnect ? "Verbindungsfehler" : "403"))")
                         // Nach einem Verbindungsfehler die Verbindungen verwerfen: cmesip_register allein schrieb
                         // nach dem Aufwachen durch den Push wieder in die tote TLS-Verbindung („Broken pipe“)
-                        if retryConnect { self.ensureRegistered() } else { _ = cmesip_register() }
+                        // (nicht, solange über den Zweitserver telefoniert wird: das risse auch dessen Verbindung ab)
+                        if retryConnect, !self.zweitAktiv { self.ensureRegistered() } else { _ = cmesip_register() }
                     }
                 }
                 forbiddenRetry = item
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
             }
+        case CMESIP_REGISTER2_OK:
+            if !zweitAngemeldet { log("Zweitserver: angemeldet") }
+            zweitAngemeldet = true
+            ClientAPI.zweitserver(angemeldet: true, zuerst: zweitAktiv)
+            if case .failed = registration { hauptWeg() } else if hauptFehler >= 2 { hauptWeg() }
+        case CMESIP_REGISTER2_FAIL:
+            if zweitAngemeldet { log("Zweitserver: \(e.text)") }
+            zweitAngemeldet = false
+            if zweitAktiv { zweitWaehlen(false); registration = .failed("kein Server erreichbar") }
+            ClientAPI.zweitserver(angemeldet: false, zuerst: false)
         case CMESIP_UNREGISTERED:
             registration = doNotDisturb ? .doNotDisturb : .cleared
         case CMESIP_NOTIFY:
