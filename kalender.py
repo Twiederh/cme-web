@@ -51,10 +51,19 @@ def _abgelehnt(ev, eigene):
     return False
 
 
-def _zaehlt(ev, schlagworte, eigene):
+def _tag(d, zone):
+    """Beginn (Ortszeit) eines ganztägigen Datums als Epoch."""
+    return datetime(d.year, d.month, d.day, tzinfo=zone).timestamp()
+
+
+def _zaehlt(ev, schlagworte, eigene, ganztags=False):
+    """Ganztägige Termine (Geburtstage, Feiertage) zählen nur mit passendem Schlagwort, dann auch als „Frei“
+    eingetragen: So legen Kalender ganztägige Termine meist von selbst an."""
+    if ganztags and not any(schlagworte or ()):
+        return False
     if str(ev.get("STATUS", "")).upper() == "CANCELLED":
         return False
-    if str(ev.get("TRANSP", "")).upper() == "TRANSPARENT":
+    if not ganztags and str(ev.get("TRANSP", "")).upper() == "TRANSPARENT":
         return False
     if _abgelehnt(ev, eigene):
         return False
@@ -94,13 +103,24 @@ def intervalle(ics, schlagworte, eigene, von, bis):
     paare = []
     for ev in events:
         try:
-            if not _zaehlt(ev, schlagworte, eigene):
-                continue
             ds = ev.get("DTSTART")
             if ds is None:
                 continue
+            ganztags = not isinstance(ds.dt, datetime)
+            if not _zaehlt(ev, schlagworte, eigene, ganztags):
+                continue
+            if ganztags:
+                if ev.get("DTEND") is not None:
+                    ende = ev["DTEND"].dt
+                elif ev.get("DURATION") is not None:
+                    ende = ds.dt + ev["DURATION"].dt
+                else:
+                    ende = ds.dt + timedelta(days=1)
+                a, b = _tag(ds.dt, zone), _tag(max(ende, ds.dt + timedelta(days=1)), zone)
+                paare.append((a, b))
+                continue
             a = _epoch(ds.dt, zone)
-            if a is None:  # ganztägig
+            if a is None:
                 continue
             if ev.get("DTEND") is not None:
                 b = _epoch(ev["DTEND"].dt, zone)
@@ -176,18 +196,18 @@ def _lesen(r, ende):
             close()
 
 
-def _caldav_zusammen(xml_bytes):
-    """Alle calendar-data eines multistatus zu einem VCALENDAR."""
+def _caldav_zusammen(*antworten):
+    """Alle calendar-data der multistatus-Antworten zu einem VCALENDAR."""
     import re
     import xml.etree.ElementTree as ET
     try:
-        wurzel = ET.fromstring(xml_bytes)
+        wurzeln = [ET.fromstring(x) for x in antworten]
     except ET.ParseError:
         raise KalenderFehler("Kein Kalender") from None
-    if not wurzel.tag.lower().endswith("multistatus"):
+    if any(not w.tag.lower().endswith("multistatus") for w in wurzeln):
         raise KalenderFehler("Kein Kalender")
     teile, gesehen = [], set()
-    for el in wurzel.iter():
+    for el in (x for w in wurzeln for x in w.iter()):
         if not el.tag.endswith("}calendar-data") or not (el.text or "").strip():
             continue
         text = el.text.replace("\r\n", "\n")
@@ -326,6 +346,69 @@ def _anfrage(http, methode, url, ende, **kw):
     raise KalenderFehler("Zu viele Umleitungen")
 
 
+MAX_KALENDER = 30
+_PROPFIND = ('<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" '
+             'xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop>%s</d:prop></d:propfind>')
+
+
+def _konto_adresse(url):
+    """Nur der Server ohne Kalender (https://caldav.icloud.com/): Die Kalender sucht cme-web selbst."""
+    from urllib.parse import urlsplit
+    return urlsplit(url).path.rstrip("/") in ("", "/.well-known/caldav")
+
+
+def _gleicher_betreiber(host, host0):
+    """iCloud verweist von caldav.icloud.com auf p12-caldav.icloud.com; dorthin dürfen die Zugangsdaten mit."""
+    oben = host0.partition(".")[2]
+    return host == host0 or ("." in oben and host.endswith("." + oben))
+
+
+def _kalender_suchen(http, start, auth, ende, frist):
+    """Adressen aller Terminkalender des Kontos (RFC 4791/6764: Konto, Ordner der Kalender, Kalender)."""
+    import xml.etree.ElementTree as ET
+    from urllib.parse import urljoin, urlsplit
+    d, c = "{DAV:}", "{urn:ietf:params:xml:ns:caldav}"
+    host0 = urlsplit(start).hostname
+
+    def ziel(basis, href):
+        neu = urljoin(basis, (href or "").strip())
+        sp = urlsplit(neu)
+        if sp.scheme not in _schemata() or (urlsplit(start).scheme == "https" and sp.scheme != "https") \
+                or not sp.hostname or not _gleicher_betreiber(sp.hostname, host0):
+            raise KalenderFehler("Umleitung nicht erlaubt")
+        return neu
+
+    def propfind(url, felder, tiefe):
+        r = _anfrage(http, "PROPFIND", url, ende, data=(_PROPFIND % felder).encode(),
+                     headers={"Depth": tiefe, "Content-Type": "application/xml; charset=utf-8"},
+                     auth=auth, timeout=frist, stream=True)
+        _pruefe_status(r)
+        try:
+            return ET.fromstring(_lesen(r, ende))
+        except ET.ParseError:
+            raise KalenderFehler("Keine Kalender gefunden") from None
+
+    def verweis(wurzel, feld):
+        el = wurzel.find(f".//{feld}/{d}href")
+        if el is None or not (el.text or "").strip():
+            raise KalenderFehler("Keine Kalender gefunden")
+        return el.text
+
+    konto = ziel(start, verweis(propfind(start, "<d:current-user-principal/>", "0"), d + "current-user-principal"))
+    ordner = ziel(konto, verweis(propfind(konto, "<c:calendar-home-set/>", "0"), c + "calendar-home-set"))
+    liste = []
+    for a in propfind(ordner, "<d:resourcetype/><c:supported-calendar-component-set/>", "1").iter(d + "response"):
+        if a.find(f".//{d}resourcetype/{c}calendar") is None:
+            continue
+        arten = {(x.get("name") or "").upper() for x in a.iter(c + "comp")}
+        if arten and "VEVENT" not in arten:      # Erinnerungen
+            continue
+        liste.append(ziel(ordner, a.findtext(d + "href")))
+    if not liste:
+        raise KalenderFehler("Keine Kalender gefunden")
+    return liste[:MAX_KALENDER]
+
+
 def holen(quelle, klartext_url, kennwort, von, bis, http=None, verify=True):
     """Ruft den Kalender ab und gibt ICS-Bytes zurück. Fehler: KalenderFehler mit kurzem Text
     (ohne URL, Benutzer oder Kennwort). Ohne `http` gilt die Gesamtfrist ABRUF_ZEITLIMIT ab
@@ -345,13 +428,18 @@ def holen(quelle, klartext_url, kennwort, von, bis, http=None, verify=True):
             raise KalenderFehler("Zeitüberschreitung")
     try:
         if quelle.get("art") == "caldav":
-            r = _anfrage(http, "REPORT", klartext_url, ende, data=(_REPORT % (_utc(von), _utc(bis))).encode(),
-                         headers={"Depth": "1", "Content-Type": "application/xml; charset=utf-8"},
-                         auth=auth, timeout=frist, stream=True)
-            _pruefe_status(r)
-            inhalt = _lesen(r, ende)
-            zu_spaet()
-            return _caldav_zusammen(inhalt)
+            # Scheitert einer der gefundenen Kalender, gilt der ganze Abruf als gescheitert (sonst fehlten Termine still)
+            urls = _kalender_suchen(http, klartext_url, auth, ende, frist) if _konto_adresse(klartext_url) \
+                else [klartext_url]
+            antworten = []
+            for u in urls:
+                r = _anfrage(http, "REPORT", u, ende, data=(_REPORT % (_utc(von), _utc(bis))).encode(),
+                             headers={"Depth": "1", "Content-Type": "application/xml; charset=utf-8"},
+                             auth=auth, timeout=frist, stream=True)
+                _pruefe_status(r)
+                antworten.append(_lesen(r, ende))
+                zu_spaet()
+            return _caldav_zusammen(*antworten)
         r = _anfrage(http, "GET", klartext_url, ende, auth=auth, timeout=frist, stream=True)
         _pruefe_status(r)
         inhalt = _lesen(r, ende)

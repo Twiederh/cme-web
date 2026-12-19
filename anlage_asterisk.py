@@ -935,7 +935,14 @@ class AsteriskAnlage:
             self._vorhanden(d.rufnummern, "e164", key, "Die Rufnummer")
         elif any(r["e164"] == key for r in d.rufnummern):
             raise AnlageError(f"Die Rufnummer {key} gibt es schon.")
-        l = self._leitung_fuer(d, key, b)
+        # Feld nummer: neue Schreibweise einer vorhandenen Rufnummer (Tippfehler), fehlt es, bleibt sie
+        neue = key if neu else str(b.get("nummer") or "").strip() or key
+        if neue != key:
+            if not RE_E164.fullmatch(neue):
+                raise AnlageError("Rufnummer: mit Landesvorwahl, zum Beispiel +4961871111.")
+            if any(r["e164"] == neue for r in d.rufnummern):
+                raise AnlageError(f"Die Rufnummer {neue} gibt es schon.")
+        l = self._leitung_fuer(d, neue, b, key)
         alt = next((r for r in d.rufnummern if r["e164"] == key), {})
         # Ersatzziel im Notbetrieb des Rands: nur ein Anschluss (der Rand kennt nur dessen Apps); fehlt das Feld, bleibt es
         nb = str(b.get("notbetrieb_an", alt.get("notbetrieb_an")) or "").strip() or None
@@ -953,6 +960,10 @@ class AsteriskAnlage:
         c.execute("INSERT INTO rufnummer (e164, leitung, ziel, notbetrieb_an) VALUES (?, ?, ?, ?) ON CONFLICT (e164) DO UPDATE "
                   "SET leitung = excluded.leitung, ziel = excluded.ziel, notbetrieb_an = excluded.notbetrieb_an",
                   (key, l["id"], ziel, nb))
+        if neue != key:              # wer unter ihr nach draußen anruft, zieht mit
+            c.execute("UPDATE rufnummer SET e164 = ? WHERE e164 = ?", (neue, key))
+            c.execute("UPDATE anschluss SET abgehend = ? WHERE abgehend = ?", (neue, key))
+            c.execute("UPDATE fax SET abgehend = ? WHERE abgehend = ?", (neue, key))
 
     def _postfach(self, c, d: waehlplan.Daten, key: str, b: dict) -> None:
         self._vorhanden(d.anschluesse + d.gruppen, "nummer", key, "Die Nummer")

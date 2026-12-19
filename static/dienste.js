@@ -34,6 +34,7 @@
         <button type="button" data-d="zurueck" ${dis} ${st.zurueck_moeglich ? "" : "disabled"}>Zurück zur vorigen Version</button>
         <button type="button" data-d="suchen" ${vSuche ? "disabled" : ""}>${vSuche ? "Suche …" : "Nach Updates suchen"}</button></div>
       <div class="hint">Vor jedem Update wird gesichert. Freier Platz: ${esc(mb(st.frei || 0))}.</div>
+      ${window.UMGEBUNG ? '<div data-umgebung="UPDATE_BRANCH"></div>' : ""}
       ${auftrag ? fortschritt() : ""}
       ${meldung ? `<div class="msg ${meldung.ok ? "ok" : "bad"}">${esc(meldung.text)}</div>` : ""}
     </div>
@@ -51,6 +52,7 @@
           <button type="button" class="small" data-d="protokoll" data-dienst="${esc(d.dienst)}">Protokoll</button></td></tr>`).join("")}</tbody></table>
       ${protokoll ? `<h3>Protokoll ${esc(protokoll.dienst)}</h3><pre style="max-height:320px;overflow:auto;white-space:pre-wrap">${esc(protokoll.text)}</pre>` : ""}</div>`;
     if (gewaehlt && $("#dienste-version")) $("#dienste-version").value = gewaehlt;
+    if (window.UMGEBUNG) UMGEBUNG.einbauen(karte);
   }
 
   function fortschritt() {

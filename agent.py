@@ -10,7 +10,7 @@ Einziger Prozess mit Zugriff auf Docker. HTTP auf Port 9095 im internen Netz, je
   PUT  /module {"an": [...]}    COMPOSE_PROFILES setzen, up -d --remove-orphans
   GET  /umgebung                Werte der Schlüssel aus UMGEBUNG_ERLAUBT (Kennwort nur als „gesetzt“)
   PUT  /umgebung {k: v}         geprüft (umgebung_pruefen); geändert: Auftrag (up -d, gesund, sonst zurück)
-  GET  /versionen[?frisch=1]    Commits auf main mit allen Images (≤ 20), 10 min zwischengespeichert
+  GET  /versionen[?frisch=1]    Commits des Branches (UPDATE_BRANCH, Standard main) mit allen Images (≤ 20), 10 min zwischengespeichert
   POST /update {"version": sha} Auftrag (Antwort sofort): main und Images prüfen, Sicherung, Compose-Datei,
                                 IMAGE_TAG, pull, up -d, /healthz; sonst zurück. Läuft schon Update/Zurück: 409
   POST /zurueck                 Auftrag: vorige Version samt Sicherung von vor dem Update einspielen
@@ -55,7 +55,9 @@ WHISPER_URL = "http://whisper:9000"      # in die .env, solange das Modul abschr
 UMGEBUNG_ERLAUBT = ("SIP_DOMAIN", "CME_PUBLIC_URL", "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD",
                     "SMTP_FROM", "WHISPER_URL", "SIP_GW_NAME", "SIP_PUBLIC_DOMAIN", "VERWALTUNG_NETZE",
                     "HOST_IP", "WEB_PORT", "SIP_PUBLIC_IP", "PUSH_ZENTRALE_URL", "KAMAILIO_LOG_LEVEL",
-                    "VM_WHISPER_MODEL", "STANDORTE", "WG_NETZ")
+                    "VM_WHISPER_MODEL", "STANDORTE", "WG_NETZ", "UPDATE_BRANCH")
+# Branches, aus denen Updates kommen dürfen: nur für sie baut GitHub Images (.github/workflows/images.yml)
+UPDATE_BRANCHES = ("main", "telefon")
 # Welche Dienste eine Änderung neu erzeugt (aus installation/docker-compose.yml; Compose erzeugt nur sie neu).
 # Die Oberfläche warnt damit vor abgebrochenen Gesprächen, der Agent prüft danach, ob sie laufen.
 UMGEBUNG_DIENSTE = {
@@ -68,11 +70,12 @@ UMGEBUNG_DIENSTE = {
     "PUSH_ZENTRALE_URL": ("web", "relay"), "VM_WHISPER_MODEL": ("whisper",), "WHISPER_URL": ("asterisk", "recorder"),
     # Standort-Proxys: wg baut den Tunnel, Kamailio und rtpengine hören darin, cme-web vergibt die Tunneladressen
     "STANDORTE": ("kamailio", "rtpengine", "wg"), "WG_NETZ": ("web", "kamailio", "rtpengine", "wg"),
+    "UPDATE_BRANCH": (),                           # liest nur der Agent, direkt aus der .env
 }
 # Vorgaben der Compose-Datei (${K:-wert}): Ein fehlender Schlüssel gilt mit diesem Wert
 UMGEBUNG_STANDARD = {"WEB_PORT": "8080", "SMTP_PORT": "587", "SIP_DOMAIN": "anlage.local", "KAMAILIO_LOG_LEVEL": "2",
                      "VM_WHISPER_MODEL": "small", "PUSH_ZENTRALE_URL": "https://push.wiederhol.de",
-                     "WG_NETZ": "10.99.0"}
+                     "WG_NETZ": "10.99.0", "UPDATE_BRANCH": "main"}
 UMGEBUNG_GEHEIM = ("SMTP_PASSWORD",)               # nie in einer Antwort
 WHISPER_MODELLE = ("tiny", "base", "small", "medium", "large-v3")
 # Ports, die die Anlage auf dem Host selbst belegt (Compose, Kamailio und rtpengine im Host-Netz): nicht für WEB_PORT
@@ -327,6 +330,10 @@ def umgebung_pruefen(k, v):
         if w not in ("", "0", "1"):
             raise ValueError("1 (an) oder leer (aus)")
         return "1" if w == "1" else ""
+    if k == "UPDATE_BRANCH":
+        if w not in UPDATE_BRANCHES:
+            raise ValueError("Branch: " + ", ".join(UPDATE_BRANCHES))
+        return w
     if k == "WG_NETZ":
         return wg_netz_pruefen(w)
     if k == "VERWALTUNG_NETZE":
@@ -347,11 +354,11 @@ def umgebung_wirksam(env):
 # ---------------------------------------------------------------------------------------------------------------
 # Versionen (GitHub, Registry)
 
-def versionen_adresse():
+def versionen_adresse(branch="main"):
     q = os.environ.get("CME_QUELLE")
     if q:
         return str(Path(q) / "versionen.json")
-    return f"https://api.github.com/repos/{GITHUB_REPO}/commits?sha=main&per_page=30"
+    return f"https://api.github.com/repos/{GITHUB_REPO}/commits?sha={branch}&per_page=30"
 
 
 def compose_adresse(sha):
@@ -368,9 +375,9 @@ def traefik_adresse(sha):
     return f"https://raw.githubusercontent.com/{GITHUB_REPO}/{sha}/installation/traefik/traefik.yml"
 
 
-def versionen(github, registry, bilder, hoechstens=20):
-    """Commits auf main, für die alle Images existieren, neueste zuerst: [{"sha","datum","titel"}]."""
-    daten = json.loads(github(versionen_adresse()))
+def versionen(github, registry, bilder, hoechstens=20, branch="main"):
+    """Commits auf dem Branch, für die alle Images existieren, neueste zuerst: [{"sha","datum","titel"}]."""
+    daten = json.loads(github(versionen_adresse(branch)))
     if not isinstance(daten, list):
         raise Fehler("Unerwartete Antwort von GitHub")
     aus = []
@@ -800,14 +807,19 @@ class Agent:
         name = self._sicherung_anlegen(a["id"])
         self._aendern(a["id"], sicherung=name)
 
-    def _auf_main(self, sha):
-        """Steht der Commit auf main? Erst in der zwischengespeicherten Versionsliste, sonst in einer frisch geholten
+    def _branch(self):
+        """Branch der Updates aus der .env; Unbekanntes gilt als main"""
+        b = env_lesen(self.env_datei).get("UPDATE_BRANCH")
+        return b if b in UPDATE_BRANCHES else "main"
+
+    def _auf_branch(self, sha):
+        """Steht der Commit auf dem Branch der Updates? Erst in der zwischengespeicherten Versionsliste, sonst in einer frisch geholten
         Liste der Commits (nur GitHub, ohne Registry)."""
         zeit, liste = self._versionen
         if liste is not None and time.monotonic() - zeit <= VERSIONEN_CACHE and any(v["sha"] == sha for v in liste):
             return True
         try:
-            daten = json.loads(self.github(versionen_adresse()))
+            daten = json.loads(self.github(versionen_adresse(self._branch())))
         except Exception as e:  # noqa: BLE001
             raise Fehler(f"Versionen nicht abrufbar: {e}")
         return isinstance(daten, list) and any(isinstance(c, dict) and c.get("sha") == sha for c in daten)
@@ -816,8 +828,8 @@ class Agent:
         aid, sha = a["id"], a["version"]
         alt_tag = env_lesen(self.env_datei).get("IMAGE_TAG", "")
         self._schritt(aid, "Version prüfen")
-        if not self._auf_main(sha):
-            raise Fehler("Unbekannte Version (nicht auf main)")
+        if not self._auf_branch(sha):
+            raise Fehler(f"Unbekannte Version (nicht auf {self._branch()})")
         self._schritt(aid, "Images prüfen")
         try:
             fehlt = [b for b in BILDER if not self.registry(b, sha)]
@@ -963,7 +975,7 @@ class Agent:
         """Versionsliste; 10 min aus dem Zwischenspeicher, frisch nur auf ausdrücklichen Wunsch (Knopf)."""
         zeit, liste = self._versionen
         if frisch or liste is None or time.monotonic() - zeit > VERSIONEN_CACHE:
-            liste = versionen(self.github, self.registry, BILDER)
+            liste = versionen(self.github, self.registry, BILDER, branch=self._branch())
             self._versionen = (time.monotonic(), liste)
         return liste
 
@@ -1261,6 +1273,8 @@ class Agent:
         alt = self.env_datei.read_bytes()
         self._schritt(aid, "Einstellungen schreiben: " + ", ".join(werte))
         env_setzen(self.env_datei, werte)
+        if "UPDATE_BRANCH" in werte:
+            self._versionen = (0.0, None)      # Liste gehört zum bisherigen Branch
         env = env_lesen(self.env_datei)
         dienste = self._dienste_ohne_agent(env)
         betroffen = [d for d in dict.fromkeys(x for k in werte for x in UMGEBUNG_DIENSTE.get(k, ())) if d in dienste]

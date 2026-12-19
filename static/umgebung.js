@@ -7,7 +7,7 @@
   const FELDER = {
     HOST_IP: { name: "Adresse des Servers im LAN", hinweis: "IPv4-Adresse dieses Servers. Telefone, Leitungen und die Oberfläche benutzen sie." },
     WEB_PORT: { name: "Port der Oberfläche im LAN", hinweis: "http://<Adresse>:<Port>/ – der Weg über den Namen (https) ist davon unabhängig." },
-    CME_PUBLIC_URL: { name: "Öffentliche Adresse der Oberfläche", hinweis: "Für Links in E-Mails, z. B. https://anlage.example.de. Leer: Adresse der Anfrage.", ph: "https://…" },
+    CME_PUBLIC_URL: { name: "Öffentliche Adresse der Oberfläche", hinweis: "Für die Anmeldung über Pocket ID und Links in E-Mails, z. B. https://anlage.example.de. Leer: Adresse der Anfrage.", ph: "https://…" },
     SIP_DOMAIN: { name: "SIP-Domain (Realm)", hinweis: "Realm der Gerätekennwörter und Domain der Apps. Ändern betrifft fest eingerichtete Tischtelefone." },
     SIP_PUBLIC_IP: { name: "Öffentliche IP für Medien", hinweis: "Nur nötig, wenn die öffentliche Adresse nicht über den Gateway-Namen zu finden ist. Meist leer.", ph: "leer = automatisch" },
     KAMAILIO_LOG_LEVEL: { name: "Protokollstufe Kamailio", auswahl: [["-1", "-1 nur Fehler"], ["0", "0 Warnungen"], ["1", "1 Hinweise"], ["2", "2 Information (Standard)"], ["3", "3 Fehlersuche (viel)"]] },
@@ -23,6 +23,7 @@
     VM_WHISPER_MODEL: { name: "Modell der Abschrift", hinweis: "Größere Modelle erkennen besser, brauchen aber mehr Arbeitsspeicher und Zeit." },
     STANDORTE: { name: "Tunnel zu Standort-Proxys", auswahl: [["", "aus"], ["1", "an"]], hinweis: "An: Dienst wg baut den Tunnel auf, Kamailio und rtpengine hören darin. Kamailio und rtpengine starten neu." },
     WG_NETZ: { name: "Tunnelnetz", hinweis: "Drei Zahlen eines privaten Netzes, z. B. 10.99.0: Zentrale .1, Standorte ab .2. Nur ändern, solange kein Proxy gekoppelt ist.", ph: "10.99.0" },
+    UPDATE_BRANCH: { name: "Updates aus Branch", auswahl: [["main", "main (Standard)"], ["telefon", "telefon"]], hinweis: "Nur Versionen dieses Branches werden angeboten. Nach dem Ändern „Nach Updates suchen“." },
   };
   let U = null, ladend = null, auftrag = null;
   const meldungen = {};          // Formular-Kennung → {ok, text, link}

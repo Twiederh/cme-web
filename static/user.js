@@ -176,6 +176,17 @@
   const quelleStatus = (q) => q.ok ? badge("ok", "ok" + (q.stand ? `, Stand ${hhmm(q.stand)}` : ""))
     : q.fehler ? badge("bad", q.fehler) : badge("neutral", "noch nicht abgerufen");
 
+  let bzEdit = "";
+  const HINWEIS_ICLOUD = "iCloud: Als Adresse genügt https://caldav.icloud.com/, es zählen dann alle Kalender des Kontos. Als Benutzer die Apple-ID (E-Mail-Adresse) eintragen, als Kennwort ein app-spezifisches Passwort von account.apple.com. Das normale Passwort der Apple-ID lehnt iCloud ab.";
+  const bzEditZeile = (q) => `<tr><td colspan="5"><form data-bzaendern="${esc(q.id)}" autocomplete="off">
+      <div><label>Adresse</label><input name="url" class="mono" placeholder="https://${esc(q.host)}/… (leer = unverändert)"></div>
+      ${q.art === "caldav" ? `<div class="row">
+        <div><label>Benutzer</label><input name="benutzer" autocomplete="off" value="${esc(q.benutzer || "")}"></div>
+        <div><label>Kennwort</label><input name="kennwort" type="password" autocomplete="new-password" placeholder="${q.kennwort_gesetzt ? "gesetzt (leer = unverändert)" : "nicht gesetzt"}"></div></div>
+        <div class="hint">${esc(HINWEIS_ICLOUD)}</div>` : ""}
+      <div class="actions"><button class="small" type="submit">Speichern</button> <button class="small" type="button" data-bzabbruch>Abbrechen</button></div>
+      <div class="msg"></div></form></td></tr>`;
+
   function renderBz() {
     $("#u-bz").hidden = !BZ.length;
     if (!BZ.length) return;
@@ -189,7 +200,8 @@
         ${n.quellen.length ? `<table><thead><tr><th>Art</th><th>Host</th><th>Benutzer</th><th>Status</th><th></th></tr></thead><tbody>
           ${n.quellen.map(q => `<tr><td>${q.art === "caldav" ? "CalDAV" : "ICS-Link"}</td><td class="mono">${esc(q.host)}</td>
             <td>${esc(q.benutzer || "–")}</td><td>${quelleStatus(q)}</td>
-            <td><button class="small danger" data-bzweg="${esc(q.id)}">Entfernen</button></td></tr>`).join("")}</tbody></table>`
+            <td><button class="small" data-bzedit="${esc(q.id)}">Bearbeiten</button>
+            <button class="small danger" data-bzweg="${esc(q.id)}">Entfernen</button></td></tr>${bzEdit === q.id ? bzEditZeile(q) : ""}`).join("")}</tbody></table>`
           : `<div class="empty">Kein Kalender eingetragen.</div>`}
         <form data-bzquelle style="margin-top:10px" autocomplete="off">
           <div class="row">
@@ -198,10 +210,11 @@
           <div class="row" data-bzcaldav hidden>
             <div><label>Benutzer</label><input name="benutzer" autocomplete="off"></div>
             <div><label>Kennwort</label><input name="kennwort" type="password" autocomplete="new-password"></div></div>
+          <div class="hint" data-bzcaldav hidden>${esc(HINWEIS_ICLOUD)}</div>
           <div class="actions"><button class="small" type="submit">Hinzufügen</button></div>
           <div class="msg"></div></form>
         <form data-bzschlag style="margin-top:12px">
-          <label>Schlagworte <span class="muted">(durch Komma getrennt; leer = jeder Termin zählt)</span></label>
+          <label>Schlagworte <span class="muted">(durch Komma getrennt; leer = jeder Termin mit Uhrzeit zählt; ganztägige nur mit passendem Schlagwort)</span></label>
           <input name="schlagworte" value="${esc((n.schlagworte || []).join(", "))}" placeholder="Besprechung, Kunde">
           <div class="actions"><button class="small" type="submit">Speichern</button></div>
           <div class="msg"></div></form>
@@ -228,7 +241,31 @@
     });
     wurzel.addEventListener("change", (e) => {
       if (e.target.name !== "art") return;
-      e.target.closest("form").querySelector("[data-bzcaldav]").hidden = e.target.value !== "caldav";
+      e.target.closest("form").querySelectorAll("[data-bzcaldav]").forEach(x => { x.hidden = e.target.value !== "caldav"; });
+    });
+    wurzel.addEventListener("click", (e) => {
+      if (e.target.dataset.bzedit) bzEdit = bzEdit === e.target.dataset.bzedit ? "" : e.target.dataset.bzedit;
+      else if (e.target.dataset.bzabbruch !== undefined) bzEdit = "";
+      else return;
+      renderBz();
+    });
+    wurzel.addEventListener("submit", async (e) => {
+      const f = e.target, id = f.dataset.bzaendern;
+      if (!id) return;
+      e.preventDefault();
+      const btn = f.querySelector("button[type=submit]"), nummer = nr(f);
+      btn.disabled = true;
+      const j = await api(url(f, `/quellen/${encodeURIComponent(id)}`), { method: "PUT", body: JSON.stringify({
+        url: f.url.value.trim(), benutzer: f.benutzer ? f.benutzer.value.trim() : "", kennwort: f.kennwort ? f.kennwort.value : "" }) });
+      btn.disabled = false;
+      if (!j.ok) { showMsg(f.querySelector(".msg"), false, j.error || "Fehler"); return; }
+      if (j.quelle && !j.quelle.ok) {      // gespeichert, aber der Abruf scheitert: Formular offen lassen
+        showMsg(f.querySelector(".msg"), false, `Gespeichert, aber der Abruf scheitert: ${j.quelle.fehler || "Fehler"}`);
+        return;
+      }
+      bzEdit = "";
+      await ladeBz();
+      showMsg(document.querySelector(`[data-bznr="${CSS.escape(nummer)}"] [data-bzmsg]`), true, "Zugang geändert, Abruf ok.");
     });
     wurzel.addEventListener("click", async (e) => {
       const id = e.target.dataset.bzweg;

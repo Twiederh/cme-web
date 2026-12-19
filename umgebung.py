@@ -27,7 +27,8 @@ NAMEN = {"HOST_IP": "Adresse des Servers", "WEB_PORT": "Port der Oberfläche", "
          "SIP_DOMAIN": "SIP-Domain", "SIP_PUBLIC_IP": "Öffentliche IP für Medien", "KAMAILIO_LOG_LEVEL": "Protokollstufe Kamailio",
          "SMTP_HOST": "Mailserver", "SMTP_PORT": "Port", "SMTP_USER": "Benutzer", "SMTP_PASSWORD": "Kennwort",
          "SMTP_FROM": "Absender", "VERWALTUNG_NETZE": "Verwaltungsnetze", "PUSH_ZENTRALE_URL": "Adresse des Push-Dienstes",
-         "VM_WHISPER_MODEL": "Modell der Abschrift", "STANDORTE": "Standort-Proxys", "WG_NETZ": "Tunnelnetz"}
+         "VM_WHISPER_MODEL": "Modell der Abschrift", "STANDORTE": "Standort-Proxys", "WG_NETZ": "Tunnelnetz",
+         "UPDATE_BRANCH": "Updates aus Branch"}
 ADRESSE = re.compile(r"[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+")
 
 

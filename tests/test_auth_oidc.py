@@ -170,6 +170,14 @@ with redirect_stdout(protokoll):
     info = c.get("/api/auth/info").get_json()
     check(info["providers"] == [{"name": "oidc", "label": "Pocket ID"}], f"Knopf ohne Neustart {info}")
 
+    # öffentliche HTTPS-Adresse: von http://… aus erst dorthin, dort beginnt die Anmeldung ohne Schleife
+    os.environ["CME_PUBLIC_URL"] = "https://anlage.example.com"
+    r = c.get("/auth/login/oidc?next=/me")
+    check(r.status_code == 302 and r.headers["Location"] == "https://anlage.example.com/auth/login/oidc?next=/me", f"zur HTTPS-Adresse {r.headers}")
+    r = c.get("/auth/login/oidc?next=/me", base_url="https://anlage.example.com")
+    check(r.status_code == 302 and not r.headers["Location"].startswith("https://anlage.example.com"), f"dort zu Pocket ID {r.headers}")
+    del os.environ["CME_PUBLIC_URL"]
+
     # ohne AD: jeder, den Pocket ID zulässt
     check(anmelden(c, ANNA, weiter="/me") == "" and c.ziel == "/me", "Anmeldung")
     check(c.frage["redirect_uri"] == "http://localhost/auth/callback/oidc" and c.frage["code_challenge_method"] == "S256", "PKCE, Adresse")

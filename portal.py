@@ -170,6 +170,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         ("GET", r"/api/praesenz/mein", always),
         ("PUT", r"/api/praesenz/mein/(\+?[0-9]{1,20})", chk_nummer),
         ("POST", r"/api/praesenz/mein/(\+?[0-9]{1,20})/quellen", chk_nummer),
+        ("PUT", r"/api/praesenz/mein/(\+?[0-9]{1,20})/quellen/[0-9a-f]{1,16}", chk_nummer),
         ("DELETE", r"/api/praesenz/mein/(\+?[0-9]{1,20})/quellen/[0-9a-f]{1,16}", chk_nummer),
     ]
     OPEN_PREFIX = ("/static/", "/login", "/logout", "/auth/", "/healthz", "/ipphone/")
