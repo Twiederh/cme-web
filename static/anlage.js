@@ -369,7 +369,8 @@ async function api(path, opts = {}) {
       <table><thead><tr><th>Rufnummer</th><th>Intern</th><th>Name</th>${mehrere ? "<th>Standort</th>" : ""}<th>Geräte</th><th></th></tr></thead><tbody>
       ${D.anschluesse.map(a => `<tr><td class="mono">${esc(a.rufnummer || "")}</td><td class="mono">${esc(a.nummer)}</td><td>${esc(a.name)}</td>
         ${mehrere ? `<td>${esc(ort[a.standort])}</td>` : ""}
-        <td>${a.geraete.map(g => geraet({ ...g, nummer: a.nummer })).join("") || '<span class="muted">noch keins</span>'}
+        <td>${a.geraete.map(g => geraet({ ...g, nummer: a.nummer })).join("") || (a.leitungen.length ? "" : '<span class="muted">noch keins</span>')}
+          ${a.leitungen.map(l => `<div class="geraet"><span class="mono">${esc(l.geraet)}</span> <span class="muted">weitere Leitung</span> ${zustand(l.name)}</div>`).join("")}
           <div><button class="small" data-act="auf" data-id="geraet/${esc(a.nummer)}">${offen === `geraet/${a.nummer}` ? "Abbrechen" : "+ Gerät"}</button></div>
           ${offen === `geraet/${a.nummer}` ? formGeraet(a) : ""}</td>
         <td>${knoepfe("anschluss", a.nummer)}</td></tr>
@@ -467,12 +468,21 @@ async function api(path, opts = {}) {
         <button class="small primary" data-act="auf" data-id="cisco/${id}">Anlegen</button>
         <button class="small" data-act="cisco-ausblenden" data-key="${id}">Ausblenden</button></div>`;
     };
+    const formLeitungen = (g) => `<form data-form="cisco-leitungen" data-key="${esc(g.name)}"><div class="row">${[0, 1, 2, 3].map(i =>
+        `<div><label>Taste ${i + 2}</label><select name="l${i}">${wahl([["", "keine"], ...D.anschluesse.filter(a => a.nummer !== g.nummer)
+          .map(a => [a.nummer, `${a.nummer} ${a.name}`])], (g.leitungen[i] || {}).nummer || "")}</select></div>`).join("")}</div>
+      <div class="hint">Taste 1 ist die Nummer des Telefons (${esc(g.nummer)}). Nach dem Speichern startet das Telefon neu.</div>
+      <div class="actions"><button class="primary" type="submit">Speichern und neu starten</button></div><div class="msg"></div></form>`;
     k.innerHTML = `<h2>Cisco-Telefone <span class="count">(${geraete.length})</span></h2>
-      <table><thead><tr><th>Name</th><th>Modell</th><th>MAC</th><th>Nummer</th><th>Zustand</th><th></th></tr></thead><tbody>
+      <table><thead><tr><th>Name</th><th>Modell</th><th>MAC</th><th>Nummer</th><th>Weitere Leitungen</th><th>Zustand</th><th></th></tr></thead><tbody>
       ${geraete.map(g => `<tr><td class="mono">${esc(g.name)}</td><td>${esc(modellName(g.cisco))}${g.cisco.port ? ` Port ${esc(g.cisco.port)}` : ""}</td>
-        <td class="mono">${esc(g.cisco.mac)}</td><td>${nummerWahl(g, g.nummer)}</td><td>${zustand(g.name)}</td>
-        <td><button class="small" data-act="cisco-neustart" data-name="${esc(g.name)}" title="Das Telefon lädt seine Einstellungen neu">Neu starten</button></td></tr>`).join("")
-        || `<tr><td colspan="6" class="empty">Noch kein Cisco-Telefon. Unter Anschlüsse mit „+ Gerät“ anlegen.</td></tr>`}</tbody></table>
+        <td class="mono">${esc(g.cisco.mac)}</td><td>${nummerWahl(g, g.nummer)}</td>
+        <td>${g.cisco.modell !== "8845" ? '<span class="muted">–</span>' : `${g.leitungen.map((l, i) =>
+            `<div>Taste ${i + 2}: ${esc(l.nummer)} ${zustand(l.name)}</div>`).join("")}
+          <button class="small" data-act="auf" data-id="leitungen/${esc(g.name)}">${offen === `leitungen/${g.name}` ? "Schließen" : "Leitungen ändern"}</button>`}</td>
+        <td>${zustand(g.name)}</td>
+        <td><button class="small" data-act="cisco-neustart" data-name="${esc(g.name)}" title="Das Telefon lädt seine Einstellungen neu">Neu starten</button></td></tr>${offen === `leitungen/${g.name}` ? `<tr><td colspan="7">${formLeitungen(g)}</td></tr>` : ""}`).join("")
+        || `<tr><td colspan="7" class="empty">Noch kein Cisco-Telefon. Unter Anschlüsse mit „+ Gerät“ anlegen.</td></tr>`}</tbody></table>
       ${GESEHEN.length ? `<div class="body">${GESEHEN.map(gesehen).join("")}</div>` : ""}
       <div class="body hint" style="border-top:1px solid var(--line)">DHCP-Option 150 = Adresse dieses Servers setzen. Firmware, Sprache, Klingeltöne,
         Hintergründe und Anpassungen der Telefondateien stehen in den Karten darunter.</div>`;
@@ -785,6 +795,9 @@ async function api(path, opts = {}) {
       r = v("wie") === "neu"
         ? await api("/api/phoneapp/mobiles", { method: "POST", body: JSON.stringify({ name: v("name"), dn: v("nummer"), art: "telefon", cisco: c }) })
         : await api("/api/cisco/uebernehmen", { method: "POST", body: JSON.stringify({ name: v("wie"), ...c }) });
+    } else if (art === "cisco-leitungen") {
+      r = await api(`/api/cisco/leitungen/${encodeURIComponent(key)}`, { method: "PUT",
+        body: JSON.stringify({ nummern: [0, 1, 2, 3].map(i => v("l" + i)).filter(Boolean) }) });
     } else if (art === "geraet") {
       const cisco = v("art") === "cisco";
       r = await api("/api/phoneapp/mobiles", { method: "POST", body: JSON.stringify({ name: v("name"), dn: key, art: cisco ? "telefon" : v("art"),

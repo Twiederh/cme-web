@@ -37,6 +37,7 @@ import auth
 import domains
 import chat_web
 import praesenz_web
+from cisco_geraete import zusatzleitungen
 from db import open_db
 
 BASE = Path(__file__).resolve().parent
@@ -369,6 +370,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             # die App aber mit ihrem Anmeldenamen -> "Passwords did not match", 403
             if num and (h := ha1(name, pw, realm)):
                 lines += [f"{num}@{d} md5:{h} ; {name}" for d in domains]
+        for _, l in zusatzleitungen(m):          # weitere Leitungen eines Cisco-Telefons: je ein eigenes Konto
+            if h := ha1(l["name"], l["password"], realm):
+                lines += [f"{l['nummer']}@{d} md5:{h} ; {l['name']}" for d in domains]
         try:
             _write(flexisip_passwd, "\n".join(lines) + "\n", 0o600)
         except OSError as e:
@@ -715,7 +719,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         return jsonify(ok=True, devices=[{"name": k, "number": v["number"], "set": v.get("set", ""),
                                           "art": v.get("art", "app"),
                                           "push": bool(v.get("apns", {}).get("token")),
-                                          **({"cisco": v["cisco"]} if v.get("cisco") else {})}
+                                          **({"cisco": {**v["cisco"], "leitungen": [
+                                              {x: l[x] for x in ("nummer", "name") if x in l}      # nie das Kennwort
+                                              for l in v["cisco"].get("leitungen") or []]}} if v.get("cisco") else {})}
                                          for k, v in sorted(mobiles().items())])
 
     @app.post("/api/phoneapp/mobiles")
@@ -725,7 +731,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
         name = str(d.get("name", "")).strip()
         if not RE_MOBNAME.match(name):
             raise AppError("Name: 3–20 Buchstaben/Ziffern, z. B. MOBIphone.")
-        if mobile_account(name) or any(p["device"].lower() == name.lower() for p in app_pools()):
+        if mobile_account(name) or any(p["device"].lower() == name.lower() for p in app_pools()) \
+                or any(l["name"].lower() == name.lower() for _, l in zusatzleitungen(mobiles())):
             raise AppError(f"Den Namen {name} gibt es schon.")
         # telefon: Tischtelefon oder Basis, bekommt seine Zugangsdaten von Hand (nur ohne CME)
         art = str(d.get("art") or "app")
@@ -786,6 +793,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             key = next((k for k in m if k.lower() == name.lower()), None)
             if key is None:
                 raise AppError("Unbekanntes Gerät.")
+            if any(g == key and l["nummer"] == number for g, l in zusatzleitungen(m)):
+                raise AppError(f"{number} ist schon eine weitere Leitung dieses Telefons.")
             old = m[key].get("number", "")
             m[key]["number"] = number
             m[key]["set"] = time.strftime("%Y-%m-%d %H:%M")
@@ -1405,7 +1414,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             mobile_save(m, (key,) if neustart else ())
             return key
 
-    app.config["PHONEAPP_MOBILE"] = {"mobiles": mobiles, "aendern": aendern, "prefix": MOBILE_PREFIX, "pools": app_pools, "credentials": device_credentials,
+    app.config["PHONEAPP_MOBILE"] = {"mobiles": mobiles, "aendern": aendern, "new_pw": new_pw, "prefix": MOBILE_PREFIX, "pools": app_pools, "credentials": device_credentials,
                                      "account": mobile_account, "notify_held": notify_held, "app_registered": app_registered,
                                      "notify_event": notify_event}
 

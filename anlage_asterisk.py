@@ -31,6 +31,7 @@ import modul
 import praesenz_ami
 import traefik_dyn
 import waehlplan
+from cisco_geraete import zusatzleitungen
 from db import open_db
 from geheim import Geheim
 from halten import Halten
@@ -555,12 +556,21 @@ class AsteriskAnlage:
 
     def geraete(self, nummer: str) -> list[dict]:
         return [{"name": k, "art": v.get("art", "app"),
-                 **({"cisco": {x: v["cisco"][x] for x in ("modell", "mac", "port") if x in v["cisco"]}} if v.get("cisco") else {})}
+                 **({"cisco": {x: v["cisco"][x] for x in ("modell", "mac", "port") if x in v["cisco"]},
+                                  "leitungen": [{"nummer": l["nummer"], "name": l["name"]} for _, l in zusatzleitungen({k: v})]}
+                    if v.get("cisco") else {})}
                 for k, v in sorted(self.db.get("cme-phoneapp-mobile", {}).items()) if v.get("number") == nummer]
 
     def telefone(self) -> dict[str, str]:
-        """Tischtelefon -> Nummer"""
-        return {k: v.get("number", "") for k, v in self.db.get("cme-phoneapp-mobile", {}).items() if v.get("art") == "telefon"}
+        """Tischtelefon -> Nummer; weitere Leitungen eines Cisco-Telefons unter ihrem eigenen Konto"""
+        m = self.db.get("cme-phoneapp-mobile", {})
+        return {**{k: v.get("number", "") for k, v in m.items() if v.get("art") == "telefon"},
+                **{l["name"]: l["nummer"] for _, l in zusatzleitungen(m)}}
+
+    def leitungen_am_telefon(self, nummer: str) -> list[dict]:
+        """Cisco-Telefone, an denen die Nummer eine weitere Leitung ist"""
+        return [{"geraet": g, "name": l["name"]} for g, l in zusatzleitungen(self.db.get("cme-phoneapp-mobile", {}))
+                if l["nummer"] == nummer]
 
     def nachrichtenstand(self, nummern: list[str]) -> tuple[int, int]:
         """(neue, alte) in diesen Postfächern zusammen"""
@@ -1288,6 +1298,7 @@ class AsteriskAnlage:
                                if r.get("notbetrieb_an") == key and r["ziel"] != key]
                     ki = self.db.get("ki-empfang", {})
                     stoert = ([f"Gerät {g['name']}" for g in self.geraete(key)]
+                              + [f"Gerät {g['geraet']} (weitere Leitung)" for g in self.leitungen_am_telefon(key)]
                               + [f"Gruppe {g['nummer']}" for g in d.gruppen if key in g["mitglieder"]] + stoert
                               + [f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == f"ki:{key}"]
                               + [f"KI-Empfang ({p.get('name')})" for p in ki.get("personen") or []
@@ -1602,7 +1613,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                        einstellungen=an.einstellungen(), module={k: k not in weg for k in modul.MODULE}, aufzeichnung={"immer": waehlplan.aufnahme_modus(d) == "always"}, meldung=" ".join([an.meldung, *db.problems()]).strip(),
                        postfaecher=an.postfaecher(d), konferenzen=an.konferenzen_aussen(d), menues=[menue_aussen(m, unbekannt.get(m["id"], [])) for m in d.menues],
                        sprache={**an.sprache.info(), "erkennung": erkennung}, mail=all(os.environ.get(f"VM_SMTP_{x}", "").strip() for x in ("HOST", "USER")),
-                       anschluesse=[{**a, "geraete": an.geraete(a["nummer"]), **eigene(d, a)} for a in d.anschluesse], faxe=d.faxe,
+                       anschluesse=[{**a, "geraete": an.geraete(a["nummer"]),
+                                     "leitungen": an.leitungen_am_telefon(a["nummer"]), **eigene(d, a)} for a in d.anschluesse], faxe=d.faxe,
                        jitsi=[{k: j[k] for k in ("number", "room", "name")} for j in d.jitsi],
                        ki_personen=[{"name": p.get("name"), "anschluss": p.get("anschluss")}       # Zielauswahl „KI-Empfang (<Person>)“
                                     for p in an.db.get("ki-empfang", {}).get("personen") or [] if isinstance(p, dict)],

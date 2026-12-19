@@ -146,6 +146,35 @@ def cisco_dir() -> Path:
     return Path(os.environ.get("CISCO_DIR", "/cisco"))
 
 
+MAX_LEITUNGEN = 5          # Leitungstasten der 88xx
+
+
+def leitungen_setzen(m: dict, name: str, nummern: list[str], kennwort) -> None:
+    """Weitere Leitungen des Telefons `name` (Tasten 2 bis 5). Eine Nummer, die schon da war, behält ihr Konto,
+    eine neue bekommt eins: `<Gerät>L<n>`, eindeutig unter allen Geräten und Leitungen."""
+    e = m[name]
+    c = e.get("cisco")
+    if not c or c.get("modell") != "8845":
+        raise AppError("Mehrere Leitungen gibt es nur bei Cisco 88xx.")
+    if len(nummern) >= MAX_LEITUNGEN:
+        raise AppError(f"Höchstens {MAX_LEITUNGEN} Leitungen je Telefon.")
+    if len({str(e["number"]), *nummern}) != len(nummern) + 1:
+        raise AppError("Jede Nummer geht nur einmal je Telefon.")
+    alt = {l["nummer"]: l for g, l in cisco_geraete.zusatzleitungen(m) if g == name}
+    belegt = {k.lower() for k in m} | {l["name"].lower() for _, l in cisco_geraete.zusatzleitungen(m)}
+    neu = []
+    for nr in nummern:
+        l = alt.get(nr)
+        if l is None:
+            n = 2
+            while (konto := f"{name[:20 - len(str(n)) - 1]}L{n}").lower() in belegt:
+                n += 1
+            belegt.add(konto.lower())
+            l = {"nummer": nr, "name": konto, "password": kennwort()}
+        neu.append(l)
+    c["leitungen"] = [{"nummer": str(e["number"])}] + neu
+
+
 def pruefen(m: dict, name: str, number: str, cisco) -> dict:
     """Prüft die Angaben `cisco` eines Geräts (Name `name` ist noch nicht in `m` oder wird ersetzt)."""
     if not isinstance(cisco, dict):
@@ -290,9 +319,27 @@ def register(app, an) -> dict:
         def aendern(e: dict, alle: dict) -> None:
             if e.get("art") != "telefon":
                 raise AppError("Nur Tischtelefone können Cisco-Telefone sein.")
+            alt = e.get("cisco") or {}
             e["cisco"] = pruefen(alle, name, e["number"], {k: d.get(k) for k in ("modell", "mac", "port", "typ")})
+            if e["cisco"]["modell"] == "8845":          # andere MAC: weitere Leitungen bleiben
+                e["cisco"]["leitungen"] += (alt.get("leitungen") or [])[1:]
 
         key = mobil()["aendern"](name, aendern, neustart=True)
+        return jsonify(ok=True, name=key)
+
+    @app.put("/api/cisco/leitungen/<name>")
+    def cisco_leitungen(name):
+        """{"nummern": ["22", "23"]}: weitere Leitungen (ab Taste 2) des Telefons; es startet danach neu"""
+        nummern = (request.get_json(force=True) or {}).get("nummern")
+        if not isinstance(nummern, list):
+            raise AppError("Nummern fehlen.")
+        nummern = [an.device_number(str(n).strip()) for n in nummern]
+
+        def aendern(e: dict, alle: dict) -> None:
+            leitungen_setzen(alle, next(k for k, v in alle.items() if v is e), nummern, mobil()["new_pw"])
+
+        key = mobil()["aendern"](name, aendern, neustart=True)
+        print(f"Cisco: {key} hat {len(nummern) + 1} Leitung(en)", flush=True)
         return jsonify(ok=True, name=key)
 
     @app.post("/api/cisco/neustart/<name>")
