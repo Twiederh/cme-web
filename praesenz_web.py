@@ -11,7 +11,7 @@ from pathlib import Path
 from flask import jsonify, request
 
 from geheim import Geheim
-from kalender import KalenderFehler
+from kalender import MAX_BYTES, KalenderFehler
 from praesenz import Gesperrt, Praesenz, normal
 
 MAX_QUELLEN = 5
@@ -143,10 +143,16 @@ def register(app, db, cfgdir, demo: bool = False) -> Praesenz:
     @app.post("/api/praesenz/mein/<nr>/quellen")
     def praesenz_quelle_neu(nr):
         n, _e = ziel(nr)
-        b = json_body()
-        if len(p.kalender_status(n)) >= MAX_QUELLEN:
+        datei = request.files.get("datei")
+        b = {} if datei else json_body()
+        ersetzt = str(request.form.get("ersetzt") or "") if datei else ""
+        if not ersetzt and len(p.kalender_status(n)) >= MAX_QUELLEN:
             return jsonify(ok=False, error="Höchstens 5 Kalender."), 400
         try:
+            if datei:
+                q = p.kalender_datei(n, (datei.filename or "").replace("\\", "/").rsplit("/", 1)[-1],
+                                     datei.stream.read(MAX_BYTES + 1), ersetzt)
+                return jsonify(ok=True, quelle=q)
             q = p.kalender_quelle_neu(n, str(b.get("art") or ""), str(b.get("url") or ""),
                                       str(b.get("benutzer") or ""), str(b.get("kennwort") or ""))
         except (ValueError, KalenderFehler) as ex:

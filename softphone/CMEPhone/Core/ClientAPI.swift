@@ -335,12 +335,16 @@ enum Provisioning {
     private static let quelleKey = "provisionedFrom"
 
     /// Nach geänderten Angaben (Adresse, Schlüssel, Nummer, Gerätename): erst von cme-web holen, dann anmelden.
-    /// Scheitert der Abruf, bleibt es bei der alten Anmeldung, und provisioningStatus nennt den Grund.
+    /// Scheitert der Abruf, nennt provisioningStatus den Grund; die alte Anmeldung bleibt nur beim selben Server.
     static func anmelden() {
         let s = PhoneSettings.shared
-        if let alt = UserDefaults.standard.string(forKey: quelleKey), alt != s.cmeWebURL {
-            s.gatewayHost = ""          // anderer Server: das alte Gateway nicht mehr fragen
+        // Anderer Server (oder unbekannt, woher die Daten stammen): Registrar, Anmeldename und Kennwort des alten
+        // verwerfen und dort abmelden. Sonst meldete sich die App nach einem gescheiterten Abruf weiter damit an.
+        if s.hasCmeWeb, UserDefaults.standard.string(forKey: quelleKey) != s.cmeWebURL {
+            s.zugangVerwerfen()
             ClientAPI.wegVergessen()
+            SIPManager.shared.log("Anderer Server – alte Zugangsdaten verworfen")
+            SIPManager.shared.applyAccount()
         }
         s.provisioningStatus = "Wird von cme-web geholt …"
         refresh(forceApply: true)

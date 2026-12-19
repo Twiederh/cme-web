@@ -346,10 +346,40 @@ class Praesenz:
                 "kennwort_gesetzt": bool(q["kennwort"]),
                 "status": "ok" if s.get("ok") else s.get("fehler", "")}
 
+    def kalender_datei(self, nummer: str, name: str, inhalt: bytes, ersetzt: str = "") -> dict:
+        """ICS-Datei als Quelle ablegen (gekürzt, verschlüsselt) oder die Datei der Quelle `ersetzt` austauschen."""
+        import kalender
+        with self._lock:
+            k = self._anschluss(self._doc(), nummer)["kalender"]
+            if ersetzt and not any(q["id"] == ersetzt and q["art"] == "datei" for q in k["quellen"]):
+                raise ValueError("Kalender nicht gefunden.")
+        ics, anzahl = kalender.importieren(inhalt, k["schlagworte"], self._eigene_mails(nummer), self.uhr())
+        if not anzahl:
+            raise ValueError("Keine künftigen Termine gefunden, die zählen (ganztägige und „frei“ zählen nicht"
+                             + (", Schlagworte beachten)." if k["schlagworte"] else ")."))
+        q = {"id": ersetzt or secrets.token_hex(4), "art": "datei", "url": "", "host": name[:80] or "Datei",
+             "benutzer": "", "kennwort": "", "importiert": self.uhr()}
+        blob = self.geheim.zu(ics).decode()
+        with self._lock:
+            d = self._doc()
+            quellen = self._anschluss(d, nummer)["kalender"]["quellen"]
+            if ersetzt:
+                if not any(x["id"] == ersetzt for x in quellen):  # inzwischen entfernt
+                    raise ValueError("Kalender nicht gefunden.")
+                quellen[:] = [q if x["id"] == ersetzt else x for x in quellen]
+            else:
+                quellen.append(q)
+            self.db.put("kalender-datei-" + q["id"], {"ics": blob})
+            self.db.put("praesenz", d)
+        self._kalender_abruf(nummer, q)
+        return {"id": q["id"], "art": "datei", "host": q["host"], "anzahl": anzahl}
+
     def kalender_quelle_weg(self, nummer: str, quelle_id: str) -> None:
         with self._lock:
             d = self._doc()
             k = self._anschluss(d, nummer)["kalender"]
+            if any(q.get("id") == quelle_id and q.get("art") == "datei" for q in k["quellen"]):
+                self.db.put("kalender-datei-" + quelle_id, {})
             k["quellen"] = [q for q in k["quellen"] if q.get("id") != quelle_id]
             self.db.put("praesenz", d)
             self._kal_status.pop((normal(nummer), quelle_id), None)
@@ -388,7 +418,7 @@ class Praesenz:
                             "benutzer": q.get("benutzer", ""),
                             "kennwort_gesetzt": bool(q.get("kennwort")),
                             "ok": bool(s.get("ok")), "fehler": s.get("fehler", ""),
-                            "stand": s.get("stand")})
+                            "stand": s.get("stand"), "importiert": q.get("importiert")})
             return out
 
     def _kalender_abruf(self, nummer: str, q: dict) -> None:
@@ -399,8 +429,14 @@ class Praesenz:
         fehler = ""
         iv: list[tuple[float, float]] = []
         try:
-            url = self.geheim.auf(q["url"].encode())
-            if not url:
+            datei = q["art"] == "datei"
+            if datei:
+                blob = (self.db.get("kalender-datei-" + q["id"], {}) or {}).get("ics") or ""
+                ics = self.geheim.auf(blob.encode())
+                if not ics:
+                    raise kalender.KalenderFehler("Datei nicht lesbar, bitte neu importieren")
+            url = "" if datei else self.geheim.auf(q["url"].encode())
+            if not url and not datei:
                 raise kalender.KalenderFehler("Zugangsdaten nicht lesbar")
             kw = ""
             if q.get("kennwort"):
@@ -411,8 +447,11 @@ class Praesenz:
             von, bis = jetzt - 3600, jetzt + 86400
             with self._lock:
                 schlag = list(self._anschluss(self._doc(), n)["kalender"]["schlagworte"])
-            ics = kalender.holen(q, url, kw, von, bis, http=self.http)
-            iv = kalender.intervalle(ics, schlag, self._eigene_mails(n), von, bis)
+            if datei:  # Schlagworte sind beim Import ausgewertet, der Titel ist nicht gespeichert
+                iv = kalender.intervalle(ics, [], (), von, bis)
+            else:
+                ics = kalender.holen(q, url, kw, von, bis, http=self.http)
+                iv = kalender.intervalle(ics, schlag, self._eigene_mails(n), von, bis)
         except kalender.KalenderFehler as e:
             fehler = str(e)
         except Exception as e:
@@ -425,7 +464,8 @@ class Praesenz:
             self._kal_status[schluessel] = {"ok": not fehler, "fehler": fehler, "stand": self.uhr()}
             self._kal_faellig[schluessel] = self.uhr() + KALENDER_TAKT + random.uniform(0, KALENDER_VERSATZ)
         self.kalender_intervalle(n, q["id"], iv)  # bei Fehler leer
-        log.info("Kalender %s/%s %s: %s", n, q["id"], q["host"], fehler or "ok")
+        log.info("Kalender %s/%s %s: %s", n, q["id"],
+                 "Datei" if q["art"] == "datei" else q["host"], fehler or "ok")
 
     def _kalender_fertig(self, schluessel) -> None:
         with self._lock:
