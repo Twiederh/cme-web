@@ -51,10 +51,19 @@ def _abgelehnt(ev, eigene):
     return False
 
 
-def _zaehlt(ev, schlagworte, eigene):
+def _tag(d, zone):
+    """Beginn (Ortszeit) eines ganztägigen Datums als Epoch."""
+    return datetime(d.year, d.month, d.day, tzinfo=zone).timestamp()
+
+
+def _zaehlt(ev, schlagworte, eigene, ganztags=False):
+    """Ganztägige Termine (Geburtstage, Feiertage) zählen nur mit passendem Schlagwort, dann auch als „Frei“
+    eingetragen: So legen Kalender ganztägige Termine meist von selbst an."""
+    if ganztags and not any(schlagworte or ()):
+        return False
     if str(ev.get("STATUS", "")).upper() == "CANCELLED":
         return False
-    if str(ev.get("TRANSP", "")).upper() == "TRANSPARENT":
+    if not ganztags and str(ev.get("TRANSP", "")).upper() == "TRANSPARENT":
         return False
     if _abgelehnt(ev, eigene):
         return False
@@ -94,13 +103,24 @@ def intervalle(ics, schlagworte, eigene, von, bis):
     paare = []
     for ev in events:
         try:
-            if not _zaehlt(ev, schlagworte, eigene):
-                continue
             ds = ev.get("DTSTART")
             if ds is None:
                 continue
+            ganztags = not isinstance(ds.dt, datetime)
+            if not _zaehlt(ev, schlagworte, eigene, ganztags):
+                continue
+            if ganztags:
+                if ev.get("DTEND") is not None:
+                    ende = ev["DTEND"].dt
+                elif ev.get("DURATION") is not None:
+                    ende = ds.dt + ev["DURATION"].dt
+                else:
+                    ende = ds.dt + timedelta(days=1)
+                a, b = _tag(ds.dt, zone), _tag(max(ende, ds.dt + timedelta(days=1)), zone)
+                paare.append((a, b))
+                continue
             a = _epoch(ds.dt, zone)
-            if a is None:  # ganztägig
+            if a is None:
                 continue
             if ev.get("DTEND") is not None:
                 b = _epoch(ev["DTEND"].dt, zone)
