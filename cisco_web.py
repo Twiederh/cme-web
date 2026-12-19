@@ -149,9 +149,9 @@ def cisco_dir() -> Path:
 MAX_LEITUNGEN = 5          # Leitungstasten der 88xx
 
 
-def leitungen_setzen(m: dict, name: str, nummern: list[str], kennwort) -> None:
-    """Weitere Leitungen des Telefons `name` (Tasten 2 bis 5). Eine Nummer, die schon da war, behält ihr Konto,
-    eine neue bekommt eins: `<Gerät>L<n>`, eindeutig unter allen Geräten und Leitungen."""
+def leitungen_setzen(m: dict, name: str, nummern: list[str]) -> None:
+    """Weitere Leitungen des Telefons `name` (Tasten 2 bis 5). Eine Nummer, die schon da war, behält ihren Namen,
+    eine neue bekommt einen: `<Gerät>L<n>`, eindeutig unter allen Geräten und Leitungen."""
     e = m[name]
     c = e.get("cisco")
     if not c or c.get("modell") != "8845":
@@ -170,8 +170,8 @@ def leitungen_setzen(m: dict, name: str, nummern: list[str], kennwort) -> None:
             while (konto := f"{name[:20 - len(str(n)) - 1]}L{n}").lower() in belegt:
                 n += 1
             belegt.add(konto.lower())
-            l = {"nummer": nr, "name": konto, "password": kennwort()}
-        neu.append(l)
+            l = {"nummer": nr, "name": konto}
+        neu.append({"nummer": nr, "name": l["name"]})
     c["leitungen"] = [{"nummer": str(e["number"])}] + neu
 
 
@@ -336,7 +336,7 @@ def register(app, an) -> dict:
         nummern = [an.device_number(str(n).strip()) for n in nummern]
 
         def aendern(e: dict, alle: dict) -> None:
-            leitungen_setzen(alle, next(k for k, v in alle.items() if v is e), nummern, mobil()["new_pw"])
+            leitungen_setzen(alle, next(k for k, v in alle.items() if v is e), nummern)
 
         key = mobil()["aendern"](name, aendern, neustart=True)
         print(f"Cisco: {key} hat {len(nummern) + 1} Leitung(en)", flush=True)

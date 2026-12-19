@@ -37,6 +37,7 @@ from pathlib import Path
 from flask import jsonify, request, send_file
 
 import cisco_dialog
+from cisco_geraete import zusatzleitungen
 from db import open_db
 
 BASE = Path(__file__).resolve().parent
@@ -910,7 +911,10 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     def credentials(name: str) -> dict:
         """Mobilgerät (z.B. MOBIphone) -> {number, password}"""
         mc = mobile_cfg()
-        return mc["account"](name) if mc and "account" in mc else {}
+        if not mc or "account" not in mc:
+            return {}
+        return mc["account"](name) or next(           # weitere Leitung eines Cisco-Telefons
+            ({"number": l["nummer"]} for _, l in zusatzleitungen(mc["mobiles"]()) if l["name"].lower() == name.lower()), {})
 
     def notify(kind: str, number: str, d: dict, holder: str) -> None:
         """Gehaltenes Gespräch an die Mobilgeräte dieser Nummer melden (phoneapp: Push über den Relay)."""

@@ -3,9 +3,10 @@
 
 Eingabe (eine Zeile je Gerät und From-Domain, erste Zeile "version:1"):
     +4961874191283@cme.local md5:<HA1 aus Anmeldename:Realm:Passwort> ; MOBiPhone
+    @l TestL2 Test 23         weitere Leitung eines Cisco-Telefons: Konto Test darf auch die 23, Leitung heißt TestL2
 Ausgabe im db_text-Verzeichnis (htable "ha1" und "num", Schlüssel = Anmeldename in Kleinbuchstaben):
     subs_ha1:  mobiphone -> <HA1>
-    subs_num:  mobiphone -> +4961874191283
+    subs_num:  mobiphone -> +4961874191283, test/23 -> TestL2
 
 Aufruf: passwd2htable.py <passwd-datei> <db_text-verzeichnis>
 Exit 0 = geschrieben (oder unverändert), 1 = Eingabe fehlt/ungültig (alte Tabellen bleiben).
@@ -56,6 +57,7 @@ import sys
 from pathlib import Path
 
 LINE = re.compile(r"^([^@\s]+)@\S+ md5:([0-9a-f]{32}) ; ([A-Za-z0-9._-]+)$")
+LEITUNG = re.compile(r"^@l ([A-Za-z0-9]+) ([A-Za-z0-9]+) (\+?[0-9]+)$")
 HEADER = "key_name(str) key_type(int) value_type(int) key_value(str) expires(int)\n"
 
 
@@ -320,6 +322,9 @@ def main() -> int:
     for raw in lines[1:]:
         raw = raw.strip()
         if not raw:
+            continue
+        if l := LEITUNG.match(raw):
+            num[f"{l[2].lower()}/{l[3]}"] = l[1]
             continue
         m = LINE.match(raw)
         if not m:

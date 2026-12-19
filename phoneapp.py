@@ -370,9 +370,9 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             # die App aber mit ihrem Anmeldenamen -> "Passwords did not match", 403
             if num and (h := ha1(name, pw, realm)):
                 lines += [f"{num}@{d} md5:{h} ; {name}" for d in domains]
-        for _, l in zusatzleitungen(m):          # weitere Leitungen eines Cisco-Telefons: je ein eigenes Konto
-            if h := ha1(l["name"], l["password"], realm):
-                lines += [f"{l['nummer']}@{d} md5:{h} ; {l['name']}" for d in domains]
+        # weitere Leitungen eines Cisco-Telefons: Das 8845 benutzt für alle Leitungen dieselben Zugangsdaten (19.12.),
+        # deshalb darf das Konto des Geräts auch diese Nummern anmelden
+        lines += [f"@l {l['name']} {g} {l['nummer']}" for g, l in zusatzleitungen(m)]
         try:
             _write(flexisip_passwd, "\n".join(lines) + "\n", 0o600)
         except OSError as e:
@@ -1414,7 +1414,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:  # noqa: ARG001
             mobile_save(m, (key,) if neustart else ())
             return key
 
-    app.config["PHONEAPP_MOBILE"] = {"mobiles": mobiles, "aendern": aendern, "new_pw": new_pw, "prefix": MOBILE_PREFIX, "pools": app_pools, "credentials": device_credentials,
+    app.config["PHONEAPP_MOBILE"] = {"mobiles": mobiles, "aendern": aendern, "prefix": MOBILE_PREFIX, "pools": app_pools, "credentials": device_credentials,
                                      "account": mobile_account, "notify_held": notify_held, "app_registered": app_registered,
                                      "notify_event": notify_event}
 

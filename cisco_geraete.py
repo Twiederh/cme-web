@@ -141,19 +141,19 @@ def _vorlage(modell):
 
 
 def zusatzleitungen(geraete):
-    """Weitere Leitungen aller Cisco-Telefone: (Gerätename, {"nummer", "name", "password"}). Die erste Leitung ist
-    das Gerät selbst; jede weitere hat eine eigene Nummer und ein eigenes Konto."""
+    """Weitere Leitungen aller Cisco-Telefone: (Gerätename, {"nummer", "name"}). Die erste Leitung ist
+    das Gerät selbst; jede weitere hat eine eigene Nummer und einen eigenen Namen, aber dasselbe Konto."""
     for name, g in sorted(geraete.items()):
         for l in ((g.get("cisco") or {}).get("leitungen") or [])[1:]:
-            if l.get("name") and l.get("password") and l.get("nummer"):
+            if l.get("name") and l.get("nummer"):
                 yield name, l
 
 
 def telefondatei(modell, geraet, leitungen, umgebung):
     """Telefondatei eines Geräts als Text.
 
-    geraet = {"name", "password", "mac", "port"}; leitungen = [{"nummer", "anzeige"}], weitere
-    Leitungen dazu mit eigenem Konto "name" und "password" (ohne: das des Geräts);
+    geraet = {"name", "password", "mac", "port"}; leitungen = [{"nummer", "anzeige"}], alle mit dem Konto
+    des Geräts (das 8845 benutzt für alle Leitungen die Zugangsdaten der letzten);
     umgebung = {"host", "tz", "firmware", "sprache", "regeln"}: `firmware` ist hier der Name (str) der Firmware
     dieses Geräts oder None (dann bleibt loadInformation leer); `sprache` = (Ordnername, langCode) oder None
     (Deutsch); `regeln` = Anpassungen aus dem Tab (phonecfg-Regeln), angewandt vor der Prüfsumme."""
@@ -168,8 +168,7 @@ def telefondatei(modell, geraet, leitungen, umgebung):
     for i, ln in enumerate(leitungen, 1):
         zeilen.append(_einsetzen(block, {"INDEX": str(i), "NAME": ln["nummer"], "LABEL": ln["nummer"],
                                          "ANZEIGE": ln.get("anzeige", ""),
-                                         "AUTHNAME": ln.get("name") or geraet["name"],
-                                         "KENNWORT": ln.get("password") or geraet["password"]}))
+                                         "AUTHNAME": geraet["name"], "KENNWORT": geraet["password"]}))
     x = _einsetzen(x[:a], werte) + "\n" + "\n".join(zeilen) + "\n" + _einsetzen(x[b:], werte)
     if umgebung.get("regeln"):
         import phonecfg                  # erst hier: Flask und db nur, wenn es Anpassungen gibt
@@ -225,8 +224,7 @@ def dateien(geraete, anzeige, umgebung):
         if not c:
             continue
         modell = c["modell"]
-        leit = [{"nummer": str(l["nummer"]), "anzeige": anzeige(str(l["nummer"])),
-                 "name": l.get("name"), "password": l.get("password")}
+        leit = [{"nummer": str(l["nummer"]), "anzeige": anzeige(str(l["nummer"]))}
                 for l in (c.get("leitungen") or [{"nummer": g["number"]}])]
         datei = dateiname(modell, c["mac"], c.get("port") or 1)
         text = telefondatei(modell, {"name": name, "password": g["password"], "mac": c["mac"],

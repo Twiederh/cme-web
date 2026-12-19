@@ -608,6 +608,14 @@ route[REGISTER] {
 		www_challenge("${SIP_DOMAIN}", "0");
 		exit;
 	}
+#!ifdef WITH_ASTERISK
+	# weitere Leitungen eines Cisco-Telefons: dasselbe Konto, $var(gn) = Name der Leitung (num: <Gerät>/<Nummer>)
+	$var(gn) = $au;
+	$var(gl) = $(au{s.tolower}) + "/" + $tU;
+	if ($sht(num=>$var(gl)) != $null) {
+		$var(gn) = $sht(num=>$var(gl));
+	} else
+#!endif
 	if ($sht(num=>$(au{s.tolower})) != $tU) {
 		xlog("L_WARN", "REGISTER: $au gehört nicht zu $tU\n");
 		$var(f2b) = "Anmeldename passt nicht zur Nummer";
@@ -636,9 +644,10 @@ route[REGISTER] {
 #!ifdef WITH_ASTERISK
 	$sht(adr=>$(au{s.tolower})) = $var(gadr);
 	$sht(adr=>@$var(gadr)) = $(au{s.tolower});
-	# mehrere Leitungen eines Telefons kommen von derselben Adresse, jede mit eigenem Konto: auch je Nummer merken
+	# mehrere Leitungen eines Telefons kommen von derselben Adresse: auch je Nummer merken
 	$var(gl) = "@" + $var(gadr) + "/" + $tU;
-	$sht(adr=>$var(gl)) = $(au{s.tolower});
+	$sht(adr=>$var(gl)) = $(var(gn){s.tolower});
+	$sht(adr=>$(var(gn){s.tolower})) = $var(gadr);
 	# Cisco-Tischtelefone ohne NTP stellen ihre Uhr nach dem Date der Antwort auf REGISTER (wie bei der CME);
 	# ohne die Kopfzeile zeigte das 8845 eine falsche Uhrzeit (17.12.)
 	append_to_reply("Date: $utimef(%a, %d %b %Y %H:%M:%S GMT)\r\n");
@@ -746,7 +755,7 @@ route[REGISTER] {
 	# hinter einem Standort-Proxy: Adresse des Geräts mit Port (die IP allein ist an mehreren Standorten gleich)
 	if ($var(quelle) == 1) $var(qsrc) = $var(qadr);
 #!endif
-	$uac_req(hdrs) = "Event: x-cme-app\r\nX-CME-Device: " + $au + "\r\nX-CME-Number: " + $tU
+	$uac_req(hdrs) = "Event: x-cme-app\r\nX-CME-Device: " + $var(gn) + "\r\nX-CME-Number: " + $tU
 		+ "\r\nX-CME-Expires: " + $var(exp) + "\r\nX-CME-Source: " + $var(qsrc) + "\r\nX-CME-UA: " + $ua + "\r\n";
 #!ifdef WITH_STANDORTE
 	if ($var(tunnel) == 1) {
@@ -1143,6 +1152,13 @@ route[FROM_APP] {
 		proxy_challenge("${SIP_DOMAIN}", "0");
 		exit;
 	}
+#!ifdef WITH_ASTERISK
+	$var(geraet) = $au;
+	$var(gl) = $(au{s.tolower}) + "/" + $fU;            # weitere Leitung eines Cisco-Telefons (wie in REGISTER)
+	if ($sht(num=>$var(gl)) != $null) {
+		$var(geraet) = $sht(num=>$var(gl));
+	} else
+#!endif
 	if ($sht(num=>$(au{s.tolower})) != $fU) {
 		xlog("L_WARN", "$rm: $au gehört nicht zu $fU\n");
 		$var(f2b) = "Anmeldename passt nicht zur Nummer";
@@ -1151,7 +1167,6 @@ route[FROM_APP] {
 		exit;
 	}
 #!ifdef WITH_ASTERISK
-	$var(geraet) = $au;
 	if ($sht(adr=>$(var(geraet){s.tolower})) == $null) {
 		$sht(adr=>$(var(geraet){s.tolower})) = $var(gadr);   # Kamailio neu gestartet, Anmeldung gilt noch
 		$sht(adr=>@$var(gadr)) = $(var(geraet){s.tolower});

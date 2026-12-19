@@ -562,7 +562,7 @@ class AsteriskAnlage:
                 for k, v in sorted(self.db.get("cme-phoneapp-mobile", {}).items()) if v.get("number") == nummer]
 
     def telefone(self) -> dict[str, str]:
-        """Tischtelefon -> Nummer; weitere Leitungen eines Cisco-Telefons unter ihrem eigenen Konto"""
+        """Tischtelefon -> Nummer; weitere Leitungen eines Cisco-Telefons unter ihrem eigenen Namen"""
         m = self.db.get("cme-phoneapp-mobile", {})
         return {**{k: v.get("number", "") for k, v in m.items() if v.get("art") == "telefon"},
                 **{l["name"]: l["nummer"] for _, l in zusatzleitungen(m)}}
