@@ -253,7 +253,8 @@ def register(app, ctx: dict) -> None:
                 except OSError:
                     pass
             fw.append({"load": l, "typen": list(cisco_web.firmware_typen(l + ".loads")), "dateien": len(dateien),
-                       "groesse": groesse, "zugewiesen": [t for t, v in roh.items() if v == l]})
+                       "groesse": groesse, "zugewiesen": [t for t, v in roh.items() if v == l],
+                       "templates": [t["name"] for t in doc().get("templates", []) if t.get("firmware") == l]})
         try:
             frei = shutil.disk_usage(o).free
         except OSError:
@@ -295,6 +296,8 @@ def register(app, ctx: dict) -> None:
                 raise AppError("Diese Firmware gibt es nicht.")
             if load in doc().get("firmware", {}).values():
                 raise AppError("Die Firmware ist noch zugewiesen.")
+            if t := next((t for t in doc().get("templates", []) if t.get("firmware") == load), None):
+                raise AppError(f"Wird noch benutzt: Template „{t['name']}“.")
             andere = set()
             for l in loads(o):
                 if l != load:
@@ -424,6 +427,8 @@ def register(app, ctx: dict) -> None:
                 raise AppError("Dieses Sprachpaket ist nicht installiert.")
             if x.get("sprache", cisco_geraete.SPRACHE_STANDARD) == code:
                 raise AppError("Die Sprache ist eingestellt. Erst eine andere wählen.")
+            if t := next((t for t in x.get("templates", []) if t.get("sprache") == code), None):
+                raise AppError(f"Wird noch benutzt: Template „{t['name']}“.")
             x["sprachen"] = [y for y in x["sprachen"] if y["code"] != code]
             db.put("cisco", x)
             p = ordner() / ("SIP_" + s["name"])
@@ -447,6 +452,7 @@ def register(app, ctx: dict) -> None:
         for datei, d in sorted(fassungen(regeln=False).items()):
             r = regeln_von(datei)
             aus.append({"datei": datei, "geraet": d["geraet"], "typ": d["typ"], "nummern": d["nummern"],
+                        "template": d["template"],
                         "regeln": [phonecfg.describe(x) for x in r]})
         return jsonify(ok=True, dateien=aus)
 

@@ -445,6 +445,11 @@ async function api(path, opts = {}) {
     const geraete = D.anschluesse.flatMap(a => a.geraete.filter(g => g.cisco).map(g => ({ ...g, nummer: a.nummer })));
     const telefone = D.anschluesse.flatMap(a => a.geraete.filter(g => g.art === "telefon" && !g.cisco).map(g => g.name));
     const modellName = (c) => c.modell === "ata" ? "Cisco ATA" : `Cisco ${c.typ || c.modell}`;
+    const templateWahl = (g) => {
+      const passend = (CISCO.templates || []).filter(t => t.modell === g.cisco.modell);
+      return passend.length ? `<select data-ct-geraet="${esc(g.name)}" aria-label="Template von ${esc(g.name)}">${wahl([["", "keins"], ...passend.map(t => [t.id, t.name])], g.cisco.template || "")}</select>`
+        : '<span class="muted">–</span>';
+    };
     const gesehen = (g) => {
       const id = esc(g.mac), vor = g.datei.startsWith("ATA") ? "ata" : "8845";
       // Port 2 eines ATA fragt ATA<MAC ohne die ersten zwei Ziffern>01 an: echte MAC aus Port 1 (angelegt oder gesehen)
@@ -474,15 +479,15 @@ async function api(path, opts = {}) {
       <div class="hint">Taste 1 ist die Nummer des Telefons (${esc(g.nummer)}). Nach dem Speichern startet das Telefon neu.</div>
       <div class="actions"><button class="primary" type="submit">Speichern und neu starten</button></div><div class="msg"></div></form>`;
     k.innerHTML = `<h2>Cisco-Telefone <span class="count">(${geraete.length})</span></h2>
-      <table><thead><tr><th>Name</th><th>Modell</th><th>MAC</th><th>Nummer</th><th>Weitere Leitungen</th><th>Zustand</th><th></th></tr></thead><tbody>
+      <table><thead><tr><th>Name</th><th>Modell</th><th>MAC</th><th>Nummer</th><th>Template</th><th>Weitere Leitungen</th><th>Zustand</th><th></th></tr></thead><tbody>
       ${geraete.map(g => `<tr><td class="mono">${esc(g.name)}</td><td>${esc(modellName(g.cisco))}${g.cisco.port ? ` Port ${esc(g.cisco.port)}` : ""}</td>
-        <td class="mono">${esc(g.cisco.mac)}</td><td>${nummerWahl(g, g.nummer)}</td>
+        <td class="mono">${esc(g.cisco.mac)}</td><td>${nummerWahl(g, g.nummer)}</td><td>${templateWahl(g)}</td>
         <td>${g.cisco.modell !== "8845" ? '<span class="muted">–</span>' : `${g.leitungen.map((l, i) =>
             `<div>Taste ${i + 2}: ${esc(l.nummer)} ${zustand(l.name)}</div>`).join("")}
           <button class="small" data-act="auf" data-id="leitungen/${esc(g.name)}">${offen === `leitungen/${g.name}` ? "Schließen" : "Leitungen ändern"}</button>`}</td>
         <td>${zustand(g.name)}</td>
-        <td><button class="small" data-act="cisco-neustart" data-name="${esc(g.name)}" title="Das Telefon lädt seine Einstellungen neu">Neu starten</button></td></tr>${offen === `leitungen/${g.name}` ? `<tr><td colspan="7">${formLeitungen(g)}</td></tr>` : ""}`).join("")
-        || `<tr><td colspan="7" class="empty">Noch kein Cisco-Telefon. Unter Anschlüsse mit „+ Gerät“ anlegen.</td></tr>`}</tbody></table>
+        <td><button class="small" data-act="cisco-neustart" data-name="${esc(g.name)}" title="Das Telefon lädt seine Einstellungen neu">Neu starten</button></td></tr>${offen === `leitungen/${g.name}` ? `<tr><td colspan="8">${formLeitungen(g)}</td></tr>` : ""}`).join("")
+        || `<tr><td colspan="8" class="empty">Noch kein Cisco-Telefon. Unter Anschlüsse mit „+ Gerät“ anlegen.</td></tr>`}</tbody></table>
       ${GESEHEN.length ? `<div class="body">${GESEHEN.map(gesehen).join("")}</div>` : ""}
       <div class="body hint" style="border-top:1px solid var(--line)">DHCP-Option 150 = Adresse dieses Servers setzen. Firmware, Sprache, Klingeltöne,
         Hintergründe und Anpassungen der Telefondateien stehen in den Karten darunter.</div>`;

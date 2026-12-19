@@ -219,7 +219,7 @@ window.CISCO_FELDER = (() => {
 
   // ---------------- Ansicht ----------------
   // box: Element für die Felder; ta: Textfeld mit dem XML; original: erzeugte Fassung; typ: Telefontyp; geaendert(): nach jeder Änderung
-  function anzeigen({ box, ta, original, typ, geaendert }) {
+  function anzeigen({ box, ta, original, typ, geaendert, gesperrt = [] }) {      // gesperrt: Orte ohne [n], die nicht angeboten werden (Template)
     const auf = new Set([LEITUNG]);
     let suche = "", nurNeu = false, orig = {};
     try { for (const e of zerlegen(original)) if (!e.kinder) orig[e.pfad] = e.wert; } catch { orig = {}; }
@@ -256,7 +256,7 @@ window.CISCO_FELDER = (() => {
         const ort = p.slice(0, p.lastIndexOf("/")), tag = p.slice(p.lastIndexOf("/") + 1).replace(/\[1\]$/, "");
         if (!da.has(p) && da.has(ort) && p.endsWith("[1]") && !aus.some(a => a.ort === ort && a.tag === tag)) aus.push({ ort, tag, i: info(p), v: w });
       }
-      return aus;
+      return aus.filter(a => { const p = `${a.ort}/${a.tag}`.replace(/\[\d+\]/g, ""); return !gesperrt.some(g => p === g || p.startsWith(g + "/")); });
     }
     function filtern() {
       const q = suche.trim().toLowerCase();
@@ -346,17 +346,17 @@ window.CISCO_FELDER = (() => {
   }
 
   const stil = document.createElement("style");
-  stil.textContent = `#ck-felder details{border:1px solid var(--line);border-radius:8px;margin:8px 0}
-    #ck-felder summary{cursor:pointer;padding:9px 12px;font-weight:600}
-    #ck-felder .cf-zahl{font-weight:400;font-size:12px;color:var(--warn,#b26a00);margin-left:6px}
-    #ck-felder .cf-zeile{display:grid;grid-template-columns:minmax(180px,1fr) minmax(200px,1.2fr) 110px;gap:4px 14px;align-items:center;padding:7px 12px;border-top:1px solid var(--line)}
-    #ck-felder [hidden]{display:none!important}
-    #ck-felder .cf-neu{box-shadow:inset 3px 0 0 var(--warn,#b26a00)}
-    #ck-felder .cf-name{font-size:13px;overflow-wrap:anywhere}#ck-felder .cf-name .mono{display:block;font-size:11px}
-    #ck-felder .cf-wert input,#ck-felder .cf-wert select{width:100%;box-sizing:border-box;margin:0}#ck-felder .cf-wert .hint,#ck-felder .cf-kopf .hint{margin:3px 0 0;font-size:12px;border:0;background:none;padding:0}
-    #ck-felder .cf-kopf{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:8px 0}
-    #ck-felder .cf-kopf input[type=search],#ck-felder .cf-kopf select{flex:1 1 220px;max-width:420px;margin:0}#ck-felder .cf-kopf .check{margin:0}
-    @media(max-width:640px){#ck-felder .cf-zeile{grid-template-columns:1fr}}`;
+  stil.textContent = `.cf-box details{border:1px solid var(--line);border-radius:8px;margin:8px 0}
+    .cf-box summary{cursor:pointer;padding:9px 12px;font-weight:600}
+    .cf-box .cf-zahl{font-weight:400;font-size:12px;color:var(--warn,#b26a00);margin-left:6px}
+    .cf-box .cf-zeile{display:grid;grid-template-columns:minmax(180px,1fr) minmax(200px,1.2fr) 110px;gap:4px 14px;align-items:center;padding:7px 12px;border-top:1px solid var(--line)}
+    .cf-box [hidden]{display:none!important}
+    .cf-box .cf-neu{box-shadow:inset 3px 0 0 var(--warn,#b26a00)}
+    .cf-box .cf-name{font-size:13px;overflow-wrap:anywhere}.cf-box .cf-name .mono{display:block;font-size:11px}
+    .cf-box .cf-wert input,.cf-box .cf-wert select{width:100%;box-sizing:border-box;margin:0}.cf-box .cf-wert .hint,.cf-box .cf-kopf .hint{margin:3px 0 0;font-size:12px;border:0;background:none;padding:0}
+    .cf-box .cf-kopf{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:8px 0}
+    .cf-box .cf-kopf input[type=search],.cf-box .cf-kopf select{flex:1 1 220px;max-width:420px;margin:0}.cf-box .cf-kopf .check{margin:0}
+    @media(max-width:640px){.cf-box .cf-zeile{grid-template-columns:1fr}}`;
   document.head.appendChild(stil);
   return { anzeigen, zerlegen, setzen, entfernen, einfuegen };
 })();

@@ -34,17 +34,18 @@
     const ed = $("#ckonfig-editor");
     const edOffen = ed && !ed.hidden ? ed : null;
     k.innerHTML = `<h2>Telefon-Konfiguration <span class="count">${liste.length ? `(${liste.length})` : ""}</span></h2>
-      <div class="body"><div class="hint">Die Telefondateien (SEP&lt;MAC&gt;.cnf.xml, ATA…) erzeugt cme-web aus den Geräten. Was du hier änderst,
-        merkt sich die Seite als Anpassung (Wert setzen, Element entfernen, Attribut ändern) und schreibt sie bei jedem Erzeugen
+      <div class="body"><div class="hint">Die Telefondateien (SEP&lt;MAC&gt;.cnf.xml, ATA…) erzeugt cme-web aus den Geräten und ihren Templates. Was mehrere Telefone betrifft, gehört ins Template. Was du hier änderst,
+        gilt nur für dieses eine Telefon:
+        Die Seite merkt es sich als Abweichung (Wert setzen, Element entfernen, Attribut ändern) und schreibt es bei jedem Erzeugen
         wieder hinein. „Felder“ zeigt die Optionen als Text- und Auswahlfelder, „XML“ die ganze Datei. Das Telefon übernimmt eine geänderte Datei erst nach einem Neustart.</div></div>
-      <table><thead><tr><th>Datei</th><th>Telefon</th><th>Anpassungen</th><th></th></tr></thead><tbody>
+      <table><thead><tr><th>Datei</th><th>Telefon</th><th>Abweichungen</th><th></th></tr></thead><tbody>
       ${!K ? `<tr><td colspan="4" class="empty">Lädt …</td></tr>` : K.ok === false ? fehlerZeile(4, K.error) :
         liste.map(f => `<tr><td class="mono" style="font-size:12px">${esc(f.datei)}</td>
-          <td>${esc(f.geraet)} <span class="muted mono">${esc(f.nummern.join(", "))} · ${esc(f.typ === "ata" ? "ATA" : f.typ)}</span></td>
+          <td>${esc(f.geraet)} <span class="muted mono">${esc(f.nummern.join(", "))} · ${esc(f.typ === "ata" ? "ATA" : f.typ)}</span>${f.template ? `<br><span class="muted">Template ${esc(f.template)}</span>` : ""}</td>
           <td class="mono" style="font-size:12px">${f.regeln.length ? f.regeln.slice(0, 6).map(esc).join("<br>") + (f.regeln.length > 6 ? `<br><span class="muted">… und ${f.regeln.length - 6} weitere</span>` : "")
             : '<span class="muted">keine</span>'}</td>
           <td><div class="actions"><button class="small" data-ck-edit="${esc(f.datei)}">Bearbeiten</button>
-            ${f.regeln.length ? `<button class="small danger" data-ck-reset="${esc(f.datei)}">Anpassungen entfernen</button>` : ""}</div></td></tr>`).join("")
+            ${f.regeln.length ? `<button class="small danger" data-ck-reset="${esc(f.datei)}">Abweichungen entfernen</button>` : ""}</div></td></tr>`).join("")
         || `<tr><td colspan="4" class="empty">Noch kein Cisco-Telefon.</td></tr>`}</tbody></table>
       <div class="body" id="ckonfig-editor" style="border-top:1px solid var(--line)" hidden></div>`;
     if (edOffen) k.replaceChild(edOffen, $("#ckonfig-editor"));
@@ -63,7 +64,7 @@
           <span class="muted" style="font-weight:400">${esc(j.geraet)}</span></label>
         <div class="actions" style="margin-bottom:8px"><button type="button" class="small" data-ck-ansicht="felder">Felder</button>
           <button type="button" class="small" data-ck-ansicht="xml">XML</button></div>
-        <div id="ck-felder"></div>
+        <div id="ck-felder" class="cf-box"></div>
         <div id="ck-xml">
         <div style="display:flex;gap:6px;align-items:center;margin-bottom:6px">
           <input type="search" id="ck-q" placeholder="Suchen … (Enter: nächster, Umschalt+Enter: vorheriger)" autocomplete="off" style="flex:1;max-width:420px">
@@ -233,8 +234,8 @@
       ${F.firmware.map(f => `<tr><td class="mono" style="font-size:12px">${esc(f.load)}</td>
         <td>${f.typen.length ? f.typen.map(name).map(esc).join(", ") : '<span class="muted">unbekannt</span>'}</td>
         <td>${esc(f.dateien)} Dateien, ${esc(groesse(f.groesse))}</td>
-        <td>${f.zugewiesen.length ? f.zugewiesen.map(name).map(esc).join(", ") : '<span class="muted">–</span>'}</td>
-        <td>${f.zugewiesen.length ? "" : `<button class="small danger" data-cf-weg="${esc(f.load)}">Löschen</button>`}</td></tr>`).join("")
+        <td>${f.zugewiesen.length || f.templates.length ? [...f.zugewiesen.map(name), ...f.templates.map(t => `Template ${t}`)].map(esc).join(", ") : '<span class="muted">–</span>'}</td>
+        <td>${f.zugewiesen.length || f.templates.length ? "" : `<button class="small danger" data-cf-weg="${esc(f.load)}">Löschen</button>`}</td></tr>`).join("")
         || `<tr><td colspan="5" class="empty">Noch keine Firmware hochgeladen.</td></tr>`}</tbody></table>
       <div class="body" style="border-top:1px solid var(--line)">
         <form id="f-cfw-hoch" class="geraet"><input type="file" name="datei" required multiple accept=".zip,.loads,.sgn,.zz,.sbn,.bin">
@@ -302,6 +303,7 @@
     if (!geladen) { geladen = true; renderKonfig(); renderSprache(); renderFirmware(); renderMedien(); }
     laden();
   };
+  addEventListener("cisco-geaendert", () => laden(["konfig", "fw"]));      // Template geändert (cisco_templates.js)
   addEventListener("hashchange", oeffnen);
   oeffnen();
 

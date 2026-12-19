@@ -156,7 +156,8 @@ def telefondatei(modell, geraet, leitungen, umgebung):
     des Geräts (das 8845 benutzt für alle Leitungen die Zugangsdaten der letzten);
     umgebung = {"host", "tz", "firmware", "sprache", "regeln"}: `firmware` ist hier der Name (str) der Firmware
     dieses Geräts oder None (dann bleibt loadInformation leer); `sprache` = (Ordnername, langCode) oder None
-    (Deutsch); `regeln` = Anpassungen aus dem Tab (phonecfg-Regeln), angewandt vor der Prüfsumme."""
+    (Deutsch); `template` = Regeln des Templates, `regeln` = Anpassungen des Geräts (phonecfg-Regeln), in dieser
+    Reihenfolge vor der Prüfsumme angewandt."""
     x = _vorlage(modell)
     a, b = x.index("<sipLines>") + len("<sipLines>"), x.index("</sipLines>")
     block = x[a:b].strip("\n")
@@ -170,12 +171,30 @@ def telefondatei(modell, geraet, leitungen, umgebung):
                                          "ANZEIGE": ln.get("anzeige", ""),
                                          "AUTHNAME": geraet["name"], "KENNWORT": geraet["password"]}))
     x = _einsetzen(x[:a], werte) + "\n" + "\n".join(zeilen) + "\n" + _einsetzen(x[b:], werte)
-    if umgebung.get("regeln"):
+    teile = [t for t in (auf_leitungen(umgebung.get("template") or [], len(leitungen)),
+                         umgebung.get("regeln")) if t]
+    if teile:
         import phonecfg                  # erst hier: Flask und db nur, wenn es Anpassungen gibt
-        x, _ = phonecfg.patch(x.replace(_STAMP, "0"), [r for r in umgebung["regeln"] if not ohne_stand(r)])
+        x = x.replace(_STAMP, "0")
+        for teil in teile:               # erst das Template, dann die Abweichungen des Geräts
+            x, _ = phonecfg.patch(x, [r for r in teil if not ohne_stand(r)])
         x = x.replace("<versionStamp>0</versionStamp>", "<versionStamp>" + _STAMP + "</versionStamp>", 1)
     # Stand der Datei: ändert sich mit dem Inhalt
     return x.replace(_STAMP, str(zlib.crc32(x.replace(_STAMP, "{{STAMP}}").encode("utf-8"))))
+
+
+LEITUNG_1 = "device/sipProfile[1]/sipLines[1]/line[1]"
+
+
+def auf_leitungen(regeln, anzahl):
+    """Regeln eines Templates beschreiben die erste Leitung und gelten für alle Leitungen des Telefons"""
+    aus = []
+    for r in regeln:
+        aus.append(r)
+        if str(r.get("path", "")).startswith(LEITUNG_1 + "/"):
+            aus += [{**r, "path": LEITUNG_1[:-2] + f"{i}]" + r["path"][len(LEITUNG_1):]}
+                    for i in range(2, anzahl + 1)]
+    return aus
 
 
 def ohne_stand(regel):
@@ -214,7 +233,8 @@ def _atomar(pfad, text, modus):
 def dateien(geraete, anzeige, umgebung):
     """Telefondateien aller Cisco-Geräte: Liste von dict(datei, geraet, modell, typ, nummern, text).
 
-    umgebung wie bei schreiben(); `regeln` ist dort {datei: [Regeln]}. Mit umgebung["regeln"] = None entsteht die
+    umgebung wie bei schreiben(), dazu `templates` {id: {"name", "modell", "regeln", "firmware", "typen",
+    "sprache"}} (siehe cisco_templates.umgebung); `regeln` ist dort {datei: [Regeln]}. Mit umgebung["regeln"] = None entsteht die
     Fassung ohne Anpassungen (für den Editor)."""
     firm = umgebung.get("firmware") or {}
     regeln = umgebung.get("regeln") or {}
@@ -227,12 +247,18 @@ def dateien(geraete, anzeige, umgebung):
         leit = [{"nummer": str(l["nummer"]), "anzeige": anzeige(str(l["nummer"]))}
                 for l in (c.get("leitungen") or [{"nummer": g["number"]}])]
         datei = dateiname(modell, c["mac"], c.get("port") or 1)
+        t = (umgebung.get("templates") or {}).get(c.get("template")) or {}
+        if t.get("modell") != modell:
+            t = {}
+        eigene = t.get("firmware") if typ(c) in (t.get("typen") or ()) else None
         text = telefondatei(modell, {"name": name, "password": g["password"], "mac": c["mac"],
                                      "port": c.get("port") or 1}, leit,
-                            {"host": umgebung["host"], "tz": umgebung.get("tz"), "firmware": firm.get(typ(c)),
-                             "sprache": umgebung.get("sprache"), "regeln": regeln.get(datei)})
+                            {"host": umgebung["host"], "tz": umgebung.get("tz"),
+                             "firmware": eigene or firm.get(typ(c)),
+                             "sprache": t.get("sprache") or umgebung.get("sprache"),
+                             "template": t.get("regeln"), "regeln": regeln.get(datei)})
         aus.append({"datei": datei, "geraet": name, "modell": modell, "typ": typ(c),
-                    "nummern": [l["nummer"] for l in leit], "text": text})
+                    "template": t.get("name", ""), "nummern": [l["nummer"] for l in leit], "text": text})
     return aus
 
 
