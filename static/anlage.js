@@ -599,7 +599,7 @@ async function api(path, opts = {}) {
   }
 
   // Zugangsdaten gibt der Server nur einmal heraus
-  async function zugang(name) {
+  async function zugang(name, app = false) {
     const z = await api(geraetUrl(name, "/zugang"));
     if (!z.ok) { alert(z.error || "Fehler"); return; }
     const zeilen = [["Registrar / Server", z.server], ["Port", z.port], ["Transport", "UDP"], ["Domain", z.domain],
@@ -608,12 +608,21 @@ async function api(path, opts = {}) {
     box.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;z-index:1000";
     box.innerHTML = `<div role="dialog" style="background:var(--card);padding:20px;border-radius:10px;max-width:520px">
       <h3 style="margin-top:0">${esc(name)} einrichten</h3>
-      <div class="hint">Diese Werte am Telefon eintragen. Das Kennwort erscheint nur dieses eine Mal, danach hilft <b>Neues Kennwort</b>.</div>
+      ${app ? `<div class="hint"><b>App „CME Phone“:</b> nichts zu tun, sie holt sich das Kennwort beim nächsten Abruf selbst.</div>
+      <div class="hint"><b>Anderes Gerät</b> (z. B. Gigaset): diese Werte dort eintragen und das Gerät als Telefon führen.</div>` : ""}
+      <div class="hint">${app ? "" : "Diese Werte am Telefon eintragen. "}Nach bis zu 20 Sekunden gilt das neue Kennwort. Das Kennwort erscheint nur dieses eine Mal, danach hilft <b>Neues Kennwort</b>.</div>
       <table class="zugang">${zeilen.map(([t, w]) => `<tr><td class="muted">${t}</td><td class="mono">${esc(w)}</td>
         <td><button class="small" data-kopie="${esc(w)}">Kopieren</button></td></tr>`).join("")}</table>
-      <div class="actions" style="margin-top:12px"><button class="primary" data-zu>Fertig</button></div></div>`;
+      <div class="actions" style="margin-top:12px"><button class="primary" data-zu>Fertig</button>
+        ${app ? `<button data-telefon>Als Telefon führen</button>` : ""}</div></div>`;
     box.addEventListener("click", async (e) => {
       if ("zu" in e.target.dataset) box.remove();
+      else if ("telefon" in e.target.dataset) {
+        const r = await api(geraetUrl(name, "/art"), { method: "POST", body: JSON.stringify({ art: "telefon" }) });
+        if (!r.ok) { alert(r.error || "Fehler"); return; }
+        e.target.disabled = true; e.target.textContent = "Wird als Telefon geführt";
+        await load();
+      }
       else if (e.target.dataset.kopie !== undefined) {
         e.target.textContent = await kopieren(e.target.dataset.kopie) ? "Kopiert" : "Bitte markieren";
       }
@@ -658,9 +667,9 @@ async function api(path, opts = {}) {
       if (confirm(`${name} entfernen? Das Gerät kann sich danach nicht mehr anmelden.`)) r = await api(geraetUrl(name), { method: "DELETE" });
     } else if (act === "kennwort") {
       if (confirm(art === "telefon" ? `Neues Kennwort für ${name}? Das Telefon kann sich erst damit wieder anmelden.`
-                                    : `Neues Kennwort für ${name}? Die App holt es sich beim nächsten Abruf.`)) {
+                                    : `Neues Kennwort für ${name}? Das alte gilt dann nicht mehr. Die neuen Zugangsdaten erscheinen danach.`)) {
         r = await api(geraetUrl(name, "/password"), { method: "POST", body: "{}" });
-        if (r.ok && art === "telefon") await zugang(name);
+        if (r.ok) await zugang(name, art !== "telefon");
       }
     } else if (act === "menue-ansage") {
       const vorher = b.textContent;

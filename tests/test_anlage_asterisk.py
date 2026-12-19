@@ -135,6 +135,32 @@ z2 = c.get(G + "/LABgig/zugang").get_json()
 check(z2["ok"] and z2["password"] != z["password"], "nach neuem Kennwort wieder einmal")
 check(c.get(G + "/LABa/zugang").status_code == 400, "Apps bekommen einen QR-Code statt Zugangsdaten")
 check(c.post(G + "/LABgig/onboarding", json={}).status_code == 400, "Telefone bekommen keinen QR-Code")
+# Fremdgerät, das als App angelegt ist (Gigaset auf „telefon“, 19.12.): Nach einem neuen Kennwort gibt es die Daten einmal
+check(c.post(G + "/LABa/password", json={}).get_json()["ok"], "neues Kennwort für eine App")
+z = c.get(G + "/LABa/zugang").get_json()
+check(z["ok"] and z["username"] == "LABa" and len(z["password"]) == 12, "Zugangsdaten auch für als App angelegte Geräte")
+check(c.get(G + "/LABa/zugang").status_code == 400, "auch dort nur einmal")
+check(c.post(G + "/LABa/art", json={"art": "fax"}).status_code == 400, "unbekannte Art abgelehnt")
+check(c.post(G + "/LABa/art", json={"art": "telefon"}).get_json()["ok"]
+      and {x["name"]: x["art"] for x in c.get(G).get_json()["devices"]}["LABa"] == "telefon", "App als Telefon führen")
+check(c.get(G + "/LABa/zugang").status_code == 400, "die Art zu ändern zeigt das Kennwort nicht noch einmal")
+check(c.post(G + "/LABa/art", json={"art": "app"}).get_json()["ok"]
+      and {x["name"]: x["art"] for x in c.get(G).get_json()["devices"]}["LABa"] == "app", "und zurück zur App")
+check(c.post(G + "/gibtsnicht/art", json={"art": "app"}).status_code == 400, "Art: unbekanntes Gerät")
+# Einrichtungs-Link: ohne Zertifikat mit der IP des Servers, http zu einem Namen lassen iOS und macOS nicht zu
+from urllib.parse import urlparse, parse_qs
+def link_url(basis):
+    with contextlib.redirect_stdout(io.StringIO()):
+        r = c.post(G + "/LABa/onboarding", json={}, base_url=basis).get_json()
+    return parse_qs(urlparse(r["link"]).query)["url"][0]
+check(link_url("http://telefon.example.com:8080") == "http://192.168.1.110:8080", "Link über http: IP statt Name")
+check(link_url("http://192.168.1.50:8080") == "http://192.168.1.50:8080", "Link über http: IP bleibt")
+check(link_url("https://telefon.example.com") == "https://telefon.example.com", "Link über https: Name bleibt")
+os.environ["CME_PUBLIC_URL"] = "https://cme.example.com/"
+check(link_url("http://telefon.example.com:8080") == "https://cme.example.com", "CME_PUBLIC_URL gilt vor allem")
+os.environ["CME_PUBLIC_URL"] = "http://cme.example.com:8080"
+check(link_url("http://telefon.example.com:8080") == "http://192.168.1.110:8080", "auch CME_PUBLIC_URL mit http: IP")
+del os.environ["CME_PUBLIC_URL"]
 check(c.post(G + "/LABa/number", json={"dn": "22"}).get_json()["number"] == "22", "Nummer ändern")
 c.post(G + "/LABa/number", json={"dn": "21"})
 pw = Path(d + "/push/flexisip-passwd").read_text()
