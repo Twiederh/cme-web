@@ -356,6 +356,13 @@ final class PhoneSettings: ObservableObject {
         #endif
     }
 
+    /// Alles vergessen, was der bisherige Server für die Anmeldung geliefert hat (Serverwechsel)
+    func zugangVerwerfen() {
+        cmeHost = ""; cmeIP = ""; poolDeviceName = ""
+        password = ""; authUser = ""
+        gatewayHost = ""; publicDomain = ""; otherDomains = []
+    }
+
     /// Host für Request-URIs (Anmeldung, Anrufe, Abos): im Jabber-Modus die CME-IP, sonst die SIP-Domain.
     var sipHost: String { jabberMode ? cmeIP : cmeHost }
 

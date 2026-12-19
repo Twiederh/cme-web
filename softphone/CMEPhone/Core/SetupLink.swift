@@ -39,7 +39,6 @@ struct SetupLink {
         #if os(macOS)
         s.ciscoLineMode = false
         #endif
-        s.provisioningStatus = "Wird von cme-web geholt …"
-        Provisioning.refresh(forceApply: true)
+        Provisioning.anmelden()
     }
 }
