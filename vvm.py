@@ -151,6 +151,8 @@ def register(app, router, demo: bool, ctx: dict) -> None:
     players: dict[str, subprocess.Popen] = {}
     plock = threading.Lock()
     cache = {"t": 0.0, "map": {}}
+    anlage = "lookup" in ctx            # Betrieb ohne CME (telefondienst.py): kein Router, eigener Port dort
+    waehlbar = ctx.get("dial", dial_number)
 
     # ------------- Telefon -> Mailboxen -------------
 
@@ -162,7 +164,7 @@ def register(app, router, demo: bool, ctx: dict) -> None:
             cache["t"] = time.time()
         return cache["map"]
 
-    def lookup(ip: str) -> tuple[str | None, list[str], list[str]]:
+    def cme_lookup(ip: str) -> tuple[str | None, list[str], list[str]]:
         """-> (pool, Rufnummern des Telefons, davon mit Mailbox)"""
         ips, nums = phone_map()
         pool = ips.get(ip)
@@ -171,6 +173,8 @@ def register(app, router, demo: bool, ctx: dict) -> None:
         numbers = list(dict.fromkeys(nums.get(pool, []))) if pool else []
         have = {mbid(k): k for k in settings()["mailboxes"]}
         return pool, numbers, [have[mbid(n)] for n in numbers if mbid(n) in have]
+
+    lookup = ctx.get("lookup", cme_lookup)
 
     def my_boxes(ip: str) -> list[str]:
         return lookup(ip)[2]
@@ -254,8 +258,8 @@ def register(app, router, demo: bool, ctx: dict) -> None:
                   f"Dauer: {fmt_dur(m['duration'])}",
                   "Status: " + ("neu" if m["folder"] == "INBOX" else "gehört")]
         keys = [("Abspielen", f"{u}/play"), ("Stopp", f"{u}/stop")]
-        if dial_number(m["caller"]):
-            keys.append(("Rückruf", f"Dial:{dial_number(m['caller'])}"))
+        if waehlbar(m["caller"]):
+            keys.append(("Rückruf", f"Dial:{waehlbar(m['caller'])}"))
         keys += [("Löschen", f"{u}/delete"),
                  ("Ungehört" if m["folder"] == "Old" else "Gehört", f"{u}/toggle"),
                  ("Zurück", f"{base()}/{box}")]
@@ -269,7 +273,7 @@ def register(app, router, demo: bool, ctx: dict) -> None:
         pool, numbers, boxes = lookup(phone_ip())
         # weitere Eintraege anderer Module (z. B. Gespraechsaufnahme ein/aus aus recording.py)
         extra = []
-        for fn in app.config.get("PHONE_MENU", []):
+        for fn in app.config.get("PHONE_MENU", []) if request.args.get("nur") != "voicemail" else []:
             try:
                 it = fn(phone_ip())
             except Exception:
@@ -286,11 +290,11 @@ def register(app, router, demo: bool, ctx: dict) -> None:
             return xml_resp(xml_menu("Dienste", "Auswahl", items, [("Auswahl", "SoftKey:Select"), ("Beenden", EXIT)]))
         if not boxes:
             if pool is None:
-                why = f"Kein registriertes Telefon mit der Adresse {phone_ip()} gefunden."
+                why = f"Kein {'angemeldetes' if anlage else 'registriertes'} Telefon mit der Adresse {phone_ip()} gefunden."
             elif not numbers:
-                why = f"Telefon {phone_ip()} (Pool {pool}) hat keine Rufnummern."
+                why = f"Telefon {phone_ip()} ({'' if anlage else 'Pool '}{pool}) hat keine Rufnummern."
             else:
-                why = f"Telefon {phone_ip()} (Pool {pool}): für {', '.join(numbers)} ist keine Mailbox eingerichtet."
+                why = f"Telefon {phone_ip()} ({'' if anlage else 'Pool '}{pool}): für {', '.join(numbers)} ist keine Mailbox eingerichtet."
             return xml_resp(xml_text("Voicemail", "", why, [("Beenden", EXIT)]))
         if len(boxes) == 1:
             return box_menu(boxes[0])
@@ -322,7 +326,8 @@ def register(app, router, demo: bool, ctx: dict) -> None:
         m = find(box, mid) if RE_ID.match(mid) else None
         if not m:
             return box_menu(box, "Nachricht nicht mehr vorhanden")
-        wav = spool / "default" / mbid(box) / m["folder"] / (m["file"] + ".wav")
+        wav = ctx["msg_path"](box, m["folder"], m["file"]) if anlage \
+            else spool / "default" / mbid(box) / m["folder"] / (m["file"] + ".wav")
         if not wav.exists():
             return msg_page(box, m, "Keine Aufnahme gefunden")
         ip = phone_ip()
@@ -370,6 +375,9 @@ def register(app, router, demo: bool, ctx: dict) -> None:
             return msg_page(box, m, f"Fehler: {e}"[:60])
         m2 = find(box, mid) or m
         return msg_page(box, m2, "Als gehört markiert" if to == "Old" else "Als neu markiert")
+
+    if anlage:
+        return
 
     # ------------- Weboberflaeche -------------
 

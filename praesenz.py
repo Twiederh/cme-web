@@ -121,6 +121,12 @@ class Praesenz:
         """Normalisierte Nummern aller Anschlüsse (für die Quellen)"""
         return {normal(e.get("number")) for e in self._nummern()}
 
+    def abonnierbar(self, nummer: str) -> bool:
+        """Anschluss der Anlage und nicht verborgen (BLF-Tasten der Cisco-Telefone)"""
+        n = normal(nummer)
+        with self._lock:
+            return n in self.anschluss_nummern() and not (self._doc()["admin"].get(n) or {}).get("verborgen")
+
     # ---- Dokument ----------------------------------------------------
     def _doc(self) -> dict:
         d = self.db.get("praesenz", {})

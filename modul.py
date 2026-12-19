@@ -93,6 +93,8 @@ def fuer_waehlplan(d: waehlplan.Daten, weg: set[str]) -> waehlplan.Daten:
         neu["konferenzen"] = ()
     if "aufzeichnung" in weg:
         neu["aufnahme"] = {}
+    if "telefonbuch" in weg:
+        neu["telefonbuch"] = ()
     if "fax" in weg:
         nummern = {f["nummer"] for f in d.faxe}
         neu.update(faxe=(), rufnummern=[r for r in d.rufnummern if r["ziel"] not in nummern])

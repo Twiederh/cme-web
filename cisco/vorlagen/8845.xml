@@ -51,7 +51,7 @@
 <remotePartyID>true</remotePartyID>
 </sipStack>
 <sipLines>
-<line button="{{INDEX}}" lineIndex="{{INDEX}}">
+<line button="{{TASTE}}" lineIndex="{{INDEX}}">
 <featureID>9</featureID>
 <featureLabel>{{LABEL}}</featureLabel>
 <speedDialNumber></speedDialNumber>
@@ -157,11 +157,11 @@
 </networkLocaleInfo>
 <idleTimeout>0</idleTimeout>
 <authenticationURL></authenticationURL>
-<directoryURL></directoryURL>
+<directoryURL>http://{{HOST}}:6970/ipphone/dir</directoryURL>
 <idleURL></idleURL>
-<servicesURL></servicesURL>
+<servicesURL>http://{{HOST}}:6970/ipphone/vvm</servicesURL>
 <dscpForSCCPPhoneServices>0</dscpForSCCPPhoneServices>
 <dscpForCm2Dvce>96</dscpForCm2Dvce>
 <transportLayerProtocol>{{TRANSPORT}}</transportLayerProtocol>
-<messagesURL></messagesURL>
+<messagesURL>http://{{HOST}}:6970/ipphone/vvm?nur=voicemail</messagesURL>
 </device>

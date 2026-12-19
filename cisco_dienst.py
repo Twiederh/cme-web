@@ -11,6 +11,7 @@ Aufruf: python3 cisco_dienst.py
 """
 from __future__ import annotations
 
+import http.client
 import http.server
 import ipaddress
 import json
@@ -29,6 +30,8 @@ MELDEPAUSE = 60          # Sekunden je MAC zwischen zwei Meldungen
 GESEHEN_MAX = 200        # höchstens so viele Meldungen in gesehen/ (die ältesten fallen weg)
 HTTP_TIMEOUT = 10        # Sekunden je HTTP-Verbindung ohne Daten (sonst hält ein stummer Client einen Faden)
 GERAET = re.compile(r"^(?:SEP|ATA)([0-9A-Fa-f]{12})\.cnf\.xml$")
+TELEFONDIENST = ".telefondienst"   # schreibt cme-web (telefondienst.py): Adresse für /ipphone/…
+WEITER = ("Content-Type", "Refresh", "Cache-Control", "Expires")
 TEXT = {".xml": "text/xml"}
 
 
@@ -84,9 +87,25 @@ class Dienst:
             rel = p.relative_to(wurzel)
         except (ValueError, OSError, RuntimeError):
             return None
-        if rel.parts and rel.parts[0] == "gesehen":
+        if rel.parts and (rel.parts[0] == "gesehen" or rel.parts[0].startswith(".")):
             return None
         return p if p.is_file() else None
+
+    def telefondienst(self, pfad: str, adresse: str, host: str) -> tuple[int, dict, bytes]:
+        """/ipphone/… (Voicemail, Aufnahme, Telefonbuch am Display) an cme-web weiterreichen; Adresse des Telefons in
+        X-CME-Telefon. Wo cme-web lauscht, steht in .telefondienst."""
+        try:
+            ziel, port = (self.ordner / TELEFONDIENST).read_text().strip().rsplit(":", 1)
+            c = http.client.HTTPConnection(ziel, int(port), timeout=8)
+            try:
+                c.request("GET", pfad, headers={"Host": host or f"{self.host}:{self.http_port}", "X-CME-Telefon": adresse})
+                r = c.getresponse()
+                body = r.read(1_000_000)
+                return r.status, {k: r.headers[k] for k in WEITER if r.headers.get(k)}, body
+            finally:
+                c.close()
+        except (OSError, ValueError, http.client.HTTPException):
+            return 502, {"Content-Type": "text/plain"}, b"cme-web nicht erreichbar\n"
 
     def melden(self, name: str, adresse: str, weg: str) -> None:
         m = GERAET.match(name)
@@ -227,6 +246,17 @@ class Dienst:
             def _antwort(self, kopf: bool):
                 roh = urlsplit(self.path).path
                 name = unquote(roh)
+                if roh.startswith("/ipphone/"):
+                    status, kopfzeilen, body = dienst.telefondienst(self.path, self.client_address[0], self.headers.get("Host", ""))
+                    self.send_response(status)
+                    for k, v in kopfzeilen.items():
+                        self.send_header(k, v)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    if not kopf:
+                        self.wfile.write(body)
+                    dienst._protokoll("http", self.client_address[0], name.lstrip("/"), status)
+                    return
                 p = dienst.datei(name)
                 if p is None:
                     body = b"Not found\n"

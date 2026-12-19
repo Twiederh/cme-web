@@ -106,14 +106,44 @@ _SETS = [
 ]
 
 
-def softkeys():
-    """softkey_cme.xml: Standardtasten ohne Aufschalten, Umleiten, Konferenz und Parken."""
-    o = ["<softKeyCfg>", "<versionStamp>1</versionStamp>", "<typeSoftKey>"]
-    for k, tag, ev, hlp in _SOFTKEYS:
+# Nur in eigenen Softkey-Templates wählbar (Kennungen aus der Datei der CME, softkey1_kpml.xml)
+_SOFTKEYS_MEHR = [("Confrn", 13, 104, 313), ("Park", 14, 14, 314), ("iDivert", 80, 31, 331)]
+
+
+def softkey_namen():
+    """Alle Tasten, die ein Softkey-Template benutzen darf"""
+    return [k.replace("&lt;", "<") for k, *_ in _SOFTKEYS + _SOFTKEYS_MEHR]
+
+
+def softkey_wahl(sk, mac):
+    """id des Softkey-Templates eines Telefons (zugeordnet, sonst Standard) oder "" (softkey_cme.xml)"""
+    sk = sk or {}
+    tid = (sk.get("geraete") or {}).get(mac) or sk.get("standard") or ""
+    return tid if tid in (sk.get("sets") or {}) else ""
+
+
+def tasten_wahl(umg, mac):
+    """Tasten des Phone-Button-Templates eines Telefons (zugeordnet, sonst Standard) oder None"""
+    return ((umg or {}).get("sets") or {}).get(softkey_wahl(umg, mac))
+
+
+def softkeys(sets=None):
+    """softkey_cme.xml: Standardtasten ohne Aufschalten, Umleiten, Konferenz und Parken; mit `sets`
+    ({Zustand: [keyID]}) die Datei eines Softkey-Templates (cisco_softkeys.py)."""
+    if sets is None:
+        return _softkeys(_SOFTKEYS, _SETS, 1)
+    wahl = [(z, [escape(t) for t in sets.get(z, [])]) for z, _ in _SETS]
+    text = _softkeys(_SOFTKEYS + _SOFTKEYS_MEHR, wahl, 0)
+    return _softkeys(_SOFTKEYS + _SOFTKEYS_MEHR, wahl, zlib.crc32(text.encode("utf-8")))
+
+
+def _softkeys(tasten_def, zustaende, stand):
+    o = ["<softKeyCfg>", "<versionStamp>%d</versionStamp>" % stand, "<typeSoftKey>"]
+    for k, tag, ev, hlp in tasten_def:
         o.append('<softKeyDef keyID="%s">\n<tag>%d</tag>\n<eventID>%d</eventID>\n<helpID>%d</helpID>\n</softKeyDef>'
                  % (k, tag, ev, hlp))
     o += ["</typeSoftKey>", "<softKeySets>"]
-    for name, tasten in _SETS:
+    for name, tasten in zustaende:
         o.append('<softKeySet id="%s">' % name)
         o += ['<softKey keyID="%s"></softKey>' % t for t in tasten]
         o.append("</softKeySet>")
@@ -161,16 +191,26 @@ def telefondatei(modell, geraet, leitungen, umgebung):
     x = _vorlage(modell)
     a, b = x.index("<sipLines>") + len("<sipLines>"), x.index("</sipLines>")
     block = x[a:b].strip("\n")
+    plan, tasten = tastenplan(umgebung.get("tasten"), len(leitungen), umgebung.get("kurzwahl"))
+    leitungen = leitungen[:len(plan)]
     # Ein Durchgang je Teil: eingesetzte Werte werden nie erneut als Platzhalter gelesen (Name "{{KENNWORT}}")
     werte = {"HOST": umgebung["host"], "TRANSPORT": _TRANSPORT[modell], "CODEC": _CODEC[modell],
              "ZEITZONE": zeitzone(umgebung.get("tz")), "LOAD": umgebung.get("firmware") or "", "STAMP": _STAMP}
+    # Kurzwahl- und BLF-Tasten stehen in der Datei nach allen Leitungen (line[n] der Anpassungen bleibt die n-te Leitung)
+    zeilen_kw = [_einsetzen(KURZWAHL if k["art"] == "kurzwahl" else BLF,
+                            {"INDEX": str(i), "LABEL": k.get("label") or k["number"], "NUMMER": k["number"],
+                             "MASKE": "1" if k["art"] == "blf_holen" else "0"}) for i, k in tasten]
     werte["LOCALE"], werte["LANGCODE"] = umgebung.get("sprache") or sprache(SPRACHE_STANDARD)
     zeilen = []
-    for i, ln in enumerate(leitungen, 1):
-        zeilen.append(_einsetzen(block, {"INDEX": str(i), "NAME": ln["nummer"], "LABEL": ln["nummer"],
+    for i, (taste, ln) in enumerate(zip(plan, leitungen), 1):
+        zeilen.append(_einsetzen(block, {"TASTE": str(taste), "INDEX": str(i), "NAME": ln["nummer"], "LABEL": ln["nummer"],
                                          "ANZEIGE": ln.get("anzeige", ""),
                                          "AUTHNAME": geraet["name"], "KENNWORT": geraet["password"]}))
-    x = _einsetzen(x[:a], werte) + "\n" + "\n".join(zeilen) + "\n" + _einsetzen(x[b:], werte)
+    x = _einsetzen(x[:a], werte) + "\n" + "\n".join(zeilen + zeilen_kw) + "\n" + _einsetzen(x[b:], werte)
+    if max(plan + [i for i, _ in tasten], default=0) > 5:     # rechte Tasten sind sonst Gesprächstasten
+        x = x.replace("</vendorConfig>", "<lineMode>1</lineMode>\n</vendorConfig>", 1)
+    if umgebung.get("softkeys"):         # eigenes Softkey-Template statt der Standardtasten
+        x = x.replace("<softKeyFile>softkey_cme.xml<", "<softKeyFile>softkey_%s.xml<" % umgebung["softkeys"])
     teile = [t for t in (auf_leitungen(umgebung.get("template") or [], len(leitungen)),
                          umgebung.get("regeln")) if t]
     if teile:
@@ -181,6 +221,29 @@ def telefondatei(modell, geraet, leitungen, umgebung):
         x = x.replace("<versionStamp>0</versionStamp>", "<versionStamp>" + _STAMP + "</versionStamp>", 1)
     # Stand der Datei: ändert sich mit dem Inhalt
     return x.replace(_STAMP, str(zlib.crc32(x.replace(_STAMP, "{{STAMP}}").encode("utf-8"))))
+
+
+TASTEN = 10                              # Leitungstasten am 8845 (fünf links, fünf rechts)
+KURZWAHL = ("<line button=\"{{INDEX}}\">\n<featureID>2</featureID>\n<featureLabel>{{LABEL}}</featureLabel>\n"
+            "<speedDialNumber>{{NUMMER}}</speedDialNumber>\n</line>")
+BLF = ("<line button=\"{{INDEX}}\">\n<featureID>21</featureID>\n<featureLabel>{{LABEL}}</featureLabel>\n"
+       "<featureOptionMask>{{MASKE}}</featureOptionMask>\n<speedDialNumber>{{NUMMER}}</speedDialNumber>\n"
+       "<contact>{{NUMMER}}</contact>\n</line>")
+
+
+def tastenplan(tasten, anzahl, kurzwahl):
+    """Belegung der Leitungstasten -> ([Taste der 1., 2. … Leitung], [(Taste, Eintrag)]).
+
+    tasten = Phone-Button-Template (cisco_tasten.py) oder None: dann erst die Leitungen, danach die Kurzwahlen. Die n-te
+    Leitungstaste bekommt die n-te Leitung des Telefons; hat es weniger, bleibt sie leer, hat es mehr, fehlen die
+    übrigen am Gerät. Die Kurzwahlen des Telefons (Tab Telefonbuch) kommen auf die Tasten hinter dem Template."""
+    if not tasten:
+        plan, belegt, rest = list(range(1, min(anzahl, TASTEN) + 1)), [], min(anzahl, TASTEN)
+    else:
+        plan = [i for i, t in enumerate(tasten, 1) if t["art"] == "leitung"][:anzahl]
+        belegt = [(i, t) for i, t in enumerate(tasten, 1) if t["art"] not in ("leitung", "leer")]
+        rest = len(tasten)
+    return plan, belegt + [(i, {**k, "art": "kurzwahl"}) for i, k in enumerate((kurzwahl or [])[:TASTEN - rest], rest + 1)]
 
 
 LEITUNG_1 = "device/sipProfile[1]/sipLines[1]/line[1]"
@@ -256,6 +319,9 @@ def dateien(geraete, anzeige, umgebung):
                             {"host": umgebung["host"], "tz": umgebung.get("tz"),
                              "firmware": eigene or firm.get(typ(c)),
                              "sprache": t.get("sprache") or umgebung.get("sprache"),
+                             "kurzwahl": (umgebung.get("kurzwahl") or {}).get(c["mac"]) if modell == "8845" else None,
+                             "softkeys": softkey_wahl(umgebung.get("softkeys"), c["mac"]) if modell == "8845" else "",
+                             "tasten": tasten_wahl(umgebung.get("tasten"), c["mac"]) if modell == "8845" else None,
                              "template": t.get("regeln"), "regeln": regeln.get(datei)})
         aus.append({"datei": datei, "geraet": name, "modell": modell, "typ": typ(c),
                     "template": t.get("name", ""), "nummern": [l["nummer"] for l in leit], "text": text})
@@ -279,10 +345,16 @@ def schreiben(ordner, geraete, anzeige, umgebung, intern=()):
         fertig.add(d["datei"])
     _atomar(ordner / "dialplan.xml", dialplan(nummern + [str(n) for n in intern]), 0o644)
     _atomar(ordner / "softkey_cme.xml", softkeys(), 0o644)
+    eigene = {"softkey_%s.xml" % i: s for i, s in ((umgebung.get("softkeys") or {}).get("sets") or {}).items()}
+    for datei, sets in eigene.items():
+        _atomar(ordner / datei, softkeys(sets), 0o644)
+    fertig |= set(eigene)
     _atomar(ordner / "SIP_Germany" / "g3-tones.xml", TOENE.read_bytes(), 0o644)
     fertig |= {"dialplan.xml", "softkey_cme.xml", "SIP_Germany/g3-tones.xml"}
     for p in ordner.iterdir():
         if p.is_file() and p.name.endswith(".cnf.xml") and p.name.startswith(("SEP", "ATA")) \
                 and p.name not in fertig:
             p.unlink()
+        elif re.fullmatch(r"softkey_[0-9a-f]{8}\.xml", p.name) and p.name not in fertig:
+            p.unlink()                   # gelöschtes Softkey-Template
     return fertig

@@ -52,6 +52,7 @@ class Daten:
     musik_halten: str = ""          # Wartemusik beim Halten (id), leer = mitgelieferte
     umleitungen: dict = field(default_factory=dict)     # Rufumleitung je Anschluss (umleitung.py)
     wahlrechte: dict = field(default_factory=dict)      # Wahlberechtigung je Anschluss, fehlt = unbeschränkt
+    telefonbuch: list | tuple = ()  # (Rufnummer, Name) aus dem Telefonbuch für „Namen beim Klingeln“
     ki_rueckfall: str = ""          # Anschluss der Rückfall-Person (Postfach, auch wenn cme-web nicht antwortet)
 
 
@@ -313,6 +314,17 @@ def von_jitsi(d: Daten) -> list[str]:
     return out + ["exten => _X!,1,Hangup(1)", "exten => s,1,Hangup(1)", "exten => jitsi,1,Hangup(1)"]
 
 
+def telefonbuch(d: Daten) -> dict[str, str]:
+    """Rufnummer +49… -> Name; nicht lesbare Nummern fallen weg, bei doppelten gilt der erste Eintrag"""
+    vorwahl = next((s["vorwahl"] for s in d.standorte if s["vorwahl"]), "")
+    out: dict[str, str] = {}
+    for nummer, name in d.telefonbuch:
+        nr, name = e164(re.sub(r"[^0-9+]", "", str(nummer)), vorwahl), text(name)
+        if nr and name:
+            out.setdefault(nr, name)
+    return out
+
+
 def extensions(d: Daten) -> str:
     faecher = _postfaecher(d)
 
@@ -369,6 +381,10 @@ def extensions(d: Daten) -> str:
     out += von_adresse(d)
     if d.jitsi:
         out += von_jitsi(d)
+    buch = telefonbuch(d)
+    if buch:
+        out += ["", "; Namen beim Klingeln (Telefonbuch), angesprungen aus [herein]", "[telefonbuch]",
+                *(f"exten => {nr},1,Set(CALLERID(name)={name})\n same => n,Return()" for nr, name in buch.items())]
     out += ["", "; eingeschaltete Postfächer", "[postfach]", *(f"exten => {n},1,Return()" for n in faecher)]
     out += ["", "; Nummer und Name am Kanal eines Anschlusses, für den Anrufer und den Angerufenen", "[anschluss]"]
     for a in d.anschluesse:

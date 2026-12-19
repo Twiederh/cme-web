@@ -4,7 +4,7 @@
   let B = { entries: [], settings: {}, peers: [] };
   let SD = { pools: [] };
   let filter = "", onlyEmpty = false;
-  const ohneCme = typeof META !== "undefined" && META.anlage === "asterisk";      // kein Router, keine Cisco-Telefone
+  const ohneCme = typeof META !== "undefined" && META.anlage === "asterisk";      // kein Router
 
   let card = document.getElementById("phonebook-card");
   if (!card) {
@@ -15,7 +15,8 @@
   }
   card.innerHTML = `<h2>Telefonbuch <span class="count" id="c-pb"></span></h2>
     <div class="body">
-      <div class="hint">${ohneCme ? "Rufnummern mit Namen." : `Rufnummern mit Namen. Eingehende Anrufe sammelt die Seite jede Minute aus der Anrufliste des Routers;
+      <div class="hint">${ohneCme ? `Rufnummern mit Namen. Wer von draußen anruft, erscheint hier ohne Namen – Name eintragen, fertig. Die Namen erscheinen
+        in der Voicemail, im Verzeichnis am Cisco-Telefon und – wenn eingeschaltet – beim Klingeln.` : `Rufnummern mit Namen. Eingehende Anrufe sammelt die Seite jede Minute aus der Anrufliste des Routers;
         neue Nummern erscheinen hier ohne Namen – Name eintragen, fertig. Die Namen erscheinen in der Voicemail (Web und Telefon),
         im Verzeichnis am Telefon und – wenn eingeschaltet – beim Klingeln.`}</div>
       <form id="f-pb-add" class="row" style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin:10px 0">
@@ -33,8 +34,8 @@
     </div>
     <table><thead><tr><th>Name</th><th>Rufnummer</th><th>Herkunft</th><th>Anrufe</th><th>Zuletzt</th><th></th></tr></thead>
       <tbody id="t-pb"><tr><td colspan="6" class="empty">Lädt …</td></tr></tbody></table>
-    <div class="body" style="border-top:1px solid var(--line)" id="pb-settings" ${ohneCme ? "hidden" : ""}></div>
-    <div class="body" style="border-top:1px solid var(--line)" id="pb-sd" ${ohneCme ? "hidden" : ""}></div>`;
+    <div class="body" style="border-top:1px solid var(--line)" id="pb-settings"></div>
+    <div class="body" style="border-top:1px solid var(--line)" id="pb-sd"></div>`;
 
   const SRC = { manual: ["neutral", "von Hand"], router: ["neutral", "Anrufliste"], lookup: ["ok", "Telefonbuch"] };
   const when = (t) => t ? new Date(t * 1000).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short" }) : "–";
@@ -69,7 +70,26 @@
     dl.innerHTML = B.entries.filter(e => e.name).map(e => `<option value="${esc(e.number)}">${esc(e.name)}</option>`).join("");
   }
 
+  function renderSettingsAnlage() {
+    const s = B.settings;
+    $("#pb-settings").innerHTML = `<form id="f-pb-set">
+      <h3 style="margin:0 0 8px;font-size:14px">Einstellungen</h3>
+      <label class="check"><input type="checkbox" name="collect" ${s.collect ? "checked" : ""}> Anrufer von draußen ins Telefonbuch aufnehmen (zunächst ohne Namen)</label>
+      <label class="check"><input type="checkbox" name="ring_names" ${s.ring_names ? "checked" : ""}> Namen beim Klingeln anzeigen</label>
+      <div class="hint">Gilt für alle Telefone und Apps. Der Name aus dem Telefonbuch ersetzt den, den der Anbieter schickt.</div>
+      <label class="check"><input type="checkbox" name="lookup" ${s.lookup ? "checked" : ""}> Neue Nummern im öffentlichen Telefonbuch suchen (Rückwärtssuche)</label>
+      <div class="hint">Fragt für jede neue deutsche Nummer einmal die Rückwärtssuche ab. Adresse
+        (<span class="mono">{number}</span> = Nummer national mit 0):<br>
+        <input name="lookup_url" value="${esc(s.lookup_url)}" style="width:100%;max-width:560px" class="mono"></div>
+      <div class="actions"><button class="primary" type="submit">Einstellungen speichern</button></div>
+      <div class="msg" id="m-pb-set"></div>
+    </form>
+    <div class="hint" style="margin-top:10px">Am Cisco 8845 öffnet die Taste <b>Kontakte</b> dieses Telefonbuch. Adresse:
+      <span class="mono">${esc(B.dir_url)}</span></div>`;
+  }
+
   function renderSettings() {
+    if (ohneCme) return renderSettingsAnlage();
     const s = B.settings;
     const peers = B.peers.filter(p => p.target || p.incoming);
     $("#pb-settings").innerHTML = `<form id="f-pb-set">
@@ -112,11 +132,12 @@
   function renderSD() {
     const pools = SD.pools.filter(p => p.type || p.lines.length);
     $("#pb-sd").innerHTML = `<h3 style="margin:0 0 8px;font-size:14px">Kurzwahltasten</h3>
-      <div class="hint">Freie Tasten am Telefon (nach den Leitungen) mit einer Nummer belegen. Die Nummer so eintragen, wie das Telefon
+      <div class="hint">${ohneCme ? `Freie Tasten am Cisco 8845 (nach den Leitungen, zusammen höchstens 10) mit einer Nummer belegen; aus dem
+        Telefonbuch auswählbar. Das Telefon übernimmt sie beim Neustart.` : `Freie Tasten am Telefon (nach den Leitungen) mit einer Nummer belegen. Die Nummer so eintragen, wie das Telefon
         sie wählen würde (mit Amtsholung); aus dem Telefonbuch auswählbar. Danach <span class="mono">create profile</span>
-        und Neustart des Telefons.</div>
+        und Neustart des Telefons.`}</div>
       ${pools.map(p => `<details data-sd-pool="${esc(p.tag)}" style="margin:8px 0">
-        <summary><b>${esc(p.desc || "Pool " + p.tag)}</b> <span class="muted mono">#${esc(p.tag)}${p.type ? " · " + esc(p.type) : ""}</span>
+        <summary><b>${esc(p.desc || "Pool " + p.tag)}</b> <span class="muted mono">${ohneCme ? esc(p.lines.join(", ")) : "#" + esc(p.tag)}${p.type ? " · " + esc(p.type) : ""}</span>
           – ${p.speed.length ? `${p.speed.length} Kurzwahl${p.speed.length > 1 ? "en" : ""}` : '<span class="muted">keine Kurzwahlen</span>'}</summary>
         <form data-sd-form="${esc(p.tag)}" style="margin:8px 0 0 16px">
           <table style="width:auto"><thead><tr><th>#</th><th>Nummer</th><th>Beschriftung</th><th></th></tr></thead>
@@ -147,7 +168,7 @@
     else $("#pb-sd").innerHTML = `<div class="msg bad" style="display:block">${esc(j.error || "Fehler")}</div>`;
   }
 
-  const routerNote = (r) => r ? (r.ok ? ` Router: ${r.rules} Name(n) im SIP-Profil.` : ` Router: ${r.error || "Fehler"}`) : "";
+  const routerNote = (r) => r && !(ohneCme && r.ok) ? (r.ok ? ` Router: ${r.rules} Name(n) im SIP-Profil.` : ` ${ohneCme ? "Anlage" : "Router"}: ${r.error || "Fehler"}`) : "";
 
   card.addEventListener("input", (e) => {
     if (e.target.id === "pb-q") { filter = e.target.value; renderTable(); }
@@ -180,15 +201,16 @@
       await load();
       showMsg($("#m-pb"), !j.router || j.router.ok, "Hinzugefügt." + routerNote(j.router));
     } else if (f.id === "f-pb-set") {
-      const body = { collect: f.collect.checked, ring_names: f.ring_names.checked, profile: f.profile.value,
+      const body = ohneCme ? { collect: f.collect.checked, ring_names: f.ring_names.checked, lookup: f.lookup.checked,
+        lookup_url: f.lookup_url.value } : { collect: f.collect.checked, ring_names: f.ring_names.checked, profile: f.profile.value,
         lookup: f.lookup.checked, lookup_url: f.lookup_url.value,
         peers: [...f.querySelectorAll("input[name=peer]:checked")].map(i => i.value) };
-      if (body.ring_names && !body.peers.length) { showMsg($("#m-pb-set"), false, "Für die Anzeige beim Klingeln mindestens einen Dial-Peer wählen."); return; }
+      if (!ohneCme && body.ring_names && !body.peers.length) { showMsg($("#m-pb-set"), false, "Für die Anzeige beim Klingeln mindestens einen Dial-Peer wählen."); return; }
       const btn = f.querySelector("button[type=submit]"); btn.disabled = true;
       const j = await api("/api/phonebook/settings", { method: "PUT", body: JSON.stringify(body) });
       btn.disabled = false;
       await load();
-      showMsg($("#m-pb-set"), j.ok, j.ok ? "Gespeichert." + (j.rules !== undefined ? ` ${j.rules} Name(n) im SIP-Profil.` : "") : (j.error || "Fehler"));
+      showMsg($("#m-pb-set"), j.ok, j.ok ? "Gespeichert." + (j.rules !== undefined && j.rules !== null ? ` ${j.rules} Name(n) im SIP-Profil.` : "") : (j.error || "Fehler"));
     } else if (f.id === "f-pb-dir") {
       const btn = f.querySelector("button[type=submit]"); btn.disabled = true;
       const j = await api("/api/phonebook/directory", { method: "POST", body: JSON.stringify({ enabled: f.enabled.checked, restart: f.restart.checked }) });
@@ -204,7 +226,7 @@
         number: tr.querySelector("input[name=sd-number]").value.trim(), label: tr.querySelector("input[name=sd-label]").value.trim() }))
         .filter(s => s.number);
       const btn = f.querySelector("button[type=submit]"); btn.disabled = true;
-      const j = await api(`/api/phonebook/speeddials/${pool}`, { method: "PUT", body: JSON.stringify({ speed, restart: f.restart.checked }) });
+      const j = await api(`/api/phonebook/speeddials/${encodeURIComponent(pool)}`, { method: "PUT", body: JSON.stringify({ speed, restart: f.restart.checked }) });
       btn.disabled = false;
       if (!j.ok) { showMsg(f.querySelector(".msg"), false, j.error || "Fehler"); return; }
       await loadSD();

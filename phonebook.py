@@ -288,7 +288,7 @@ def register(app, router, apply, demo: bool, cfgdir: Path, host_ip: str) -> None
     # ---------------- Anrufliste sammeln ----------------
 
     def collect_once() -> int:
-        if ohne_cme or not load()["settings"]["collect"]:
+        if ohne_cme or not load()["settings"]["collect"]:       # ohne CME meldet der Wählplan jeden Anruf (anruf)
             return 0
         legs = parse_history(router.show("show call history voice brief"))
         own = {key(x["number"]) for x in dns_cache()}
@@ -324,6 +324,37 @@ def register(app, router, apply, demo: bool, cfgdir: Path, host_ip: str) -> None
                 if name:
                     set_name(e["id"], name, "lookup")
         return len(new_entries)
+
+    def anruf(nummer: str) -> None:
+        """Ohne CME: ein Anruf von draussen (UserEvent AnrufVonDraussen). Eigener Faden, der AMI-Strom wartet nicht."""
+        if not RE_NUM.match(nummer or "") or len(key(nummer)) < 6 or "telefonbuch" in _aus():
+            return
+        neu = None
+        with lock:
+            d = load()
+            s = d["settings"]
+            if not s["collect"]:
+                return
+            e = find(d["entries"], nummer)
+            if not e:
+                neu = e = {"id": uuid.uuid4().hex[:10], "number": nummer, "name": "", "source": "router",
+                           "calls": 0, "answered": 0, "last": 0}
+                d["entries"].append(e)
+            e["calls"] = e.get("calls", 0) + 1
+            e["last"] = int(time.time())
+            save(d)
+        if neu and s["lookup"]:
+            name, _ = reverse_lookup(nummer, s["lookup_url"])
+            if name:
+                set_name(neu["id"], name, "lookup")
+                maybe_sync()
+
+    def _aus() -> set:
+        import modul
+        return modul.aus(db) if ohne_cme else set()
+
+    app.config["PHONEBOOK"]["anruf"] = lambda nummer: threading.Thread(
+        target=anruf, args=(nummer,), daemon=True, name="phonebook-anruf").start()
 
     def poller():
         while True:
@@ -367,8 +398,9 @@ def register(app, router, apply, demo: bool, cfgdir: Path, host_ip: str) -> None
         return rules, tag
 
     def sync_router() -> dict:
-        if ohne_cme:
-            return {"ok": True, "rules": 0, "config": []}
+        if ohne_cme:                    # Kontext [telefonbuch] im Wählplan (waehlplan.extensions)
+            app.config["ANLAGE"].schreiben()
+            return {"ok": True, "config": []}
         d = load()
         s = d["settings"]
         rules, tag = profile_lines(d)
@@ -420,6 +452,9 @@ def register(app, router, apply, demo: bool, cfgdir: Path, host_ip: str) -> None
                     out[(dn["name"], dn["number"])] = 1
         except Exception:
             pass
+        if ohne_cme:                    # +49… wie am Telefon gewählt: 0… bzw. 00…
+            import waehlplan
+            out = {(n, waehlplan.format_nummer("national", nr) if nr.startswith("+") else nr): 1 for n, nr in out}
         return sorted(out, key=lambda x: x[0].lower())
 
     def xml(body: str) -> Response:
@@ -432,6 +467,8 @@ def register(app, router, apply, demo: bool, cfgdir: Path, host_ip: str) -> None
     def phone_dir():
         if not phone_only():
             return Response("Nicht gefunden", status=404)
+        if "telefonbuch" in _aus():
+            return xml("<CiscoIPPhoneText><Title>Telefonbuch</Title><Text>Das Telefonbuch ist ausgeschaltet.</Text></CiscoIPPhoneText>")
         q = (request.args.get("q") or "").strip().lower()
         try:
             page = max(0, int(request.args.get("p") or 0))
@@ -478,6 +515,8 @@ def register(app, router, apply, demo: bool, cfgdir: Path, host_ip: str) -> None
         return send_file(BASE / "static" / "phonebook.js", mimetype="text/javascript", max_age=0)
 
     def dir_url() -> str:
+        if ohne_cme:
+            return f"http://{host_ip or '<HOST_IP>'}:6970/ipphone/dir"         # Dienst „cisco“ (telefondienst.py)
         import vvm
         return f"http://{host_ip or '<docker-host>'}:{vvm.URL_PORT}/ipphone/dir"
 
@@ -545,7 +584,7 @@ def register(app, router, apply, demo: bool, cfgdir: Path, host_ip: str) -> None
 
     def maybe_sync():
         s = load()["settings"]
-        if not s["ring_names"] or not s["peers"]:
+        if not s["ring_names"] or (not s["peers"] and not ohne_cme):
             return None
         try:
             r = sync_router()
@@ -605,6 +644,8 @@ def register(app, router, apply, demo: bool, cfgdir: Path, host_ip: str) -> None
         name, info = reverse_lookup(number, load()["settings"]["lookup_url"])
         if name and b.get("id"):
             set_name(str(b["id"]), name, "lookup")
+            if ohne_cme:
+                maybe_sync()
         return jsonify(ok=True, name=name, info=info, national=national(number))
 
     @app.post("/api/phonebook/directory")
@@ -622,28 +663,44 @@ def register(app, router, apply, demo: bool, cfgdir: Path, host_ip: str) -> None
 
     @app.get("/api/phonebook/speeddials")
     def sd_get():
+        if ohne_cme:
+            c = app.config.get("CISCO")         # fehlt in der Demo ohne Cisco-Teil
+            return jsonify(ok=True, pools=c["kurzwahl_telefone"]() if c else [])
         return jsonify(ok=True, pools=pools())
 
-    @app.put("/api/phonebook/speeddials/<pool>")
-    def sd_put(pool):
-        if not pool.isdigit():
-            raise PBError("Ungültiger Pool.")
-        if ohne_cme:
-            raise PBError(f"Pool {pool} gibt es nicht.")
-        b = request.get_json(force=True) or {}
-        cfg = router.show("show running-config | section voice register")
-        p = next((x for x in parse_pools(cfg, parse_dns(cfg)) if x["tag"] == pool), None)
-        if not p:
-            raise PBError(f"Pool {pool} gibt es nicht.")
+    def sd_items(b: dict) -> list[tuple[str, str]]:
         items = []
         for it in (b.get("speed") or [])[:24]:
             n = re.sub(r"[\s/()-]", "", str(it.get("number") or ""))
             if not n:
                 continue
-            if not RE_NUM.match(n):
+            if not (RE_NUM.match(n) or (ohne_cme and re.fullmatch(r"[0-9*#+]{1,30}", n))):      # ohne CME auch *8, **22
                 raise PBError(f"Ungültige Nummer: {n}")
             label = re.sub(r'["\\?]', "", str(it.get("label") or "")).strip()[:30]
             items.append((n, label))
+        return items
+
+    def sd_put_cisco(name: str):
+        """Kurzwahltasten eines Cisco 8845/88xx ohne CME: stehen in der Telefondatei nach den Leitungen"""
+        b = request.get_json(force=True) or {}
+        try:
+            app.config["CISCO"]["kurzwahl_setzen"](name, [{"number": n, "label": l} for n, l in sd_items(b)], bool(b.get("restart")))
+        except (KeyError, ValueError) as e:
+            raise PBError(str(e.args[0]) if e.args else "Fehler")
+        return jsonify(ok=True)
+
+    @app.put("/api/phonebook/speeddials/<pool>")
+    def sd_put(pool):
+        if ohne_cme:
+            return sd_put_cisco(pool)
+        if not pool.isdigit():
+            raise PBError("Ungültiger Pool.")
+        b = request.get_json(force=True) or {}
+        cfg = router.show("show running-config | section voice register")
+        p = next((x for x in parse_pools(cfg, parse_dns(cfg)) if x["tag"] == pool), None)
+        if not p:
+            raise PBError(f"Pool {pool} gibt es nicht.")
+        items = sd_items(b)
         lines = [f"voice register pool {pool}"] + [f" no speed-dial {s['slot']}" for s in p["speed"]]
         for i, (n, label) in enumerate(items, 1):
             lines.append(f' speed-dial {i} {n}' + (f' label "{label}"' if label else ""))

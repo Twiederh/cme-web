@@ -766,11 +766,8 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
         return jsonify(ok=True, on=on)
 
     # ---------------- Telefondienst: Aufnahme am Telefon ein-/ausschalten ----------------
-    # Ueber den Telefon-Port (vvm.py, /ipphone/...). Das Telefon wird an seiner IP erkannt und sieht nur
-    # Gespraeche, an denen eine seiner Rufnummern beteiligt ist.
 
     import vvm as _vvm
-    PH = "/ipphone/rec"
     pcache = {"t": 0.0, "map": ({}, {})}
 
     def phone_numbers(ip: str) -> list[str]:
@@ -781,6 +778,32 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
         ips, nums = pcache["map"]
         pool = ips.get(ip) or (next(iter(ips.values()), None) if demo else None)
         return nums.get(pool, []) if pool else []
+
+    telefonseiten(app, phone_numbers, active_calls, set_control,
+                  lambda: ctx["enabled"] and settings().get("enabled", True))
+
+    # ---------------- Benutzerseite (portal.py) ----------------
+
+    app.config["RECORDING"] = {"enabled": lambda: bool(ctx["enabled"]), "list": ab.user_recordings, "may": ab.user_may,
+                               # fuer die Apps (phoneapp.py): laufende Gespraeche, Aufnahme ein/aus, Einstellungen,
+                               # Aufnahmen anhoeren und loeschen
+                               "active": active_calls, "set": set_control, "settings": settings,
+                               "audio": ab.audio_path, "delete": ab.delete_rec}
+
+    # Asterisk-Datei beim Start neu schreiben (z. B. nach einem Update)
+    if ctx["enabled"]:
+        try:
+            save(settings(), refresh=False)
+        except Exception:
+            pass
+
+
+def telefonseiten(app, phone_numbers, active_calls, set_control, an) -> None:
+    """Telefondienst: Aufnahme am Telefon ein-/ausschalten, mit und ohne CME. Ueber den Telefon-Port (/ipphone/...).
+    Das Telefon wird an seiner IP erkannt (phone_numbers) und sieht nur Gespraeche, an denen eine seiner Rufnummern
+    beteiligt ist. an(): Aufzeichnung eingeschaltet (Eintrag im Menue)."""
+    import vvm as _vvm
+    PH = "/ipphone/rec"
 
     def calls_for(ip: str) -> list[dict]:
         mine = {tail(n) for n in phone_numbers(ip) if tail(n)}
@@ -842,13 +865,16 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
         a = next((x for x in calls_for(request.remote_addr or "") if x["id"] == rid), None) if RE_ID.match(rid) else None
         if not a or act not in ("on", "off"):
             return phone_page("Gespräch beendet")
-        set_control(rid, act == "on")
+        try:
+            set_control(rid, act == "on")
+        except RecError as e:                # ohne CME: Konferenzraum, keine Verbindung zu Asterisk
+            return call_page(a, str(e)[:60])
         a["recording"] = act == "on"
         return call_page(a, "Aufnahme eingeschaltet" if act == "on" else "Aufnahme ausgeschaltet")
 
     def phone_menu_item(ip: str):
         """Eintrag im Menue des Telefondienstes (vvm.py)."""
-        if not ctx["enabled"] or not settings().get("enabled", True):
+        if not an():
             return None
         calls = calls_for(ip)
         url = request.host_url.rstrip("/") + PH
@@ -859,26 +885,11 @@ def register(app, router, apply, demo: bool, ctx: dict) -> None:
 
     app.config.setdefault("PHONE_MENU", []).append(phone_menu_item)
 
-    # ---------------- Benutzerseite (portal.py) ----------------
-
-    app.config["RECORDING"] = {"enabled": lambda: bool(ctx["enabled"]), "list": ab.user_recordings, "may": ab.user_may,
-                               # fuer die Apps (phoneapp.py): laufende Gespraeche, Aufnahme ein/aus, Einstellungen,
-                               # Aufnahmen anhoeren und loeschen
-                               "active": active_calls, "set": set_control, "settings": settings,
-                               "audio": ab.audio_path, "delete": ab.delete_rec}
-
-    # Asterisk-Datei beim Start neu schreiben (z. B. nach einem Update)
-    if ctx["enabled"]:
-        try:
-            save(settings(), refresh=False)
-        except Exception:
-            pass
-
 
 def register_anlage(app, demo: bool, ctx: dict) -> None:
     """Aufzeichnung im Betrieb ohne CME: derselbe Tab, dieselbe API, dieselbe App-Schnittstelle.
     Den Rest erledigt der Treiber (aufnahme.py): Status, laufende Gespraeche, Ein/Aus, Leitungen, Ansage, Waehlplan.
-    Es gibt keine Vorwahl fuer die Ansage, keinen Router, keinen Telefondienst und kein Hochladen der Ansage."""
+    Es gibt keine Vorwahl fuer die Ansage, keinen Router und kein Hochladen der Ansage."""
     cfgdir: Path = ctx["cfgdir"]
     db = ctx.get("db") or open_db(cfgdir)
     t = ctx["treiber"]
@@ -1008,6 +1019,9 @@ def register_anlage(app, demo: bool, ctx: dict) -> None:
         on = bool((request.get_json(force=True) or {}).get("on"))
         t.set(rid, on)
         return jsonify(ok=True, on=on)
+
+    telefonseiten(app, lambda ip: app.config["TELEFON_NUMMERN"](ip), t.active, t.set,      # telefondienst.py
+                  lambda: bool(settings().get("enabled") and settings().get("leitungen")))
 
     app.config["RECORDING"] = {"enabled": lambda: True, "list": ab.user_recordings, "may": ab.user_may,
                                "active": t.active, "set": t.set, "settings": settings,

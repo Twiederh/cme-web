@@ -146,6 +146,8 @@ class Abo:
 
 
 class Abos:
+    EVENT, TYP = "dialog", "application/dialog-info+xml"
+
     def __init__(self, nummer_von: Callable[[str], str], host: str, port: int, domain: str,
                  uhr: Callable[[], float] = time.time, datei: Path | None = None):
         self.nummer_von, self.host, self.port, self.domain, self.uhr = nummer_von, host, port, domain, uhr
@@ -222,9 +224,9 @@ class Abos:
                   f"Via: SIP/2.0/UDP {self.host}:{self.port};branch=z9hG4bK{_rnd(12)};rport"]
         zeilen += [f"Route: {r}" for r in abo.route]
         zeilen += [f"From: {abo.an}", f"To: {abo.von}", f"Call-ID: {abo.call_id}", f"CSeq: {abo.cseq} NOTIFY",
-                   "Max-Forwards: 70", "Event: dialog", f"Subscription-State: {zustand}",
+                   "Max-Forwards: 70", f"Event: {self.EVENT}", f"Subscription-State: {zustand}",
                    f"Contact: <sip:cme-web@{self.host}:{self.port}>",
-                   "Content-Type: application/dialog-info+xml", f"Content-Length: {len(inhalt.encode())}", "", inhalt]
+                   f"Content-Type: {self.TYP}", f"Content-Length: {len(inhalt.encode())}", "", inhalt]
         return "\r\n".join(zeilen)
 
     def _body(self, abo: Abo, gespraeche: list[Gespraech], ende: list[Gespraech], voll: bool) -> str:
@@ -239,6 +241,11 @@ class Abos:
         if g is not None and not g.geraet and g.call_id in self.angenommen_von:
             return Gespraech(**{**g.__dict__, "geraet": self.angenommen_von[g.call_id][0]})
         return g
+
+    def _darf(self, geraet: str, nummer: str) -> bool:
+        """Darf das Gerät die Nummer abonnieren? Nur die eigene."""
+        soll = str(self.nummer_von(geraet) or "").strip()
+        return bool(soll) and normal(soll) == normal(nummer)
 
     def _fremd(self, abo: Abo, g: Gespraech) -> bool:
         """Gespräch eines anderen Geräts derselben Nummer (unbekanntes Gerät: für alle)"""
@@ -267,9 +274,8 @@ class Abos:
             geraet = re.sub(r"[^A-Za-z0-9]", "", _header(msg, "X-CME-Geraet"))
             m = re.search(r"sips?:([^@;>]+)@", _header(msg, "To"))
             nummer = m.group(1) if m else ""
-            soll = str(self.nummer_von(geraet) or "").strip() if geraet else ""
-            if not geraet or not nummer or not soll or normal(soll) != normal(nummer) or not _tag(_header(msg, "From")):
-                print(f"Leitungsanzeige: dialog-Abo von {geraet or '?'} für {nummer or '?'} abgelehnt", flush=True)
+            if not geraet or not nummer or not self._darf(geraet, nummer) or not _tag(_header(msg, "From")):
+                print(f"Leitungsanzeige: {self.EVENT}-Abo von {geraet or '?'} für {nummer or '?'} abgelehnt", flush=True)
                 return self._antwort(msg, "403 Forbidden"), []
             abo = Abo(geraet, nummer, _header(msg, "Call-ID"), _header(msg, "From"),
                       f"{_header(msg, 'To')};tag={_rnd(10)}", _uri(_header(msg, "Contact")) or f"sip:{nummer}@{self.domain}",
@@ -379,10 +385,10 @@ class Abos:
                 grund = "timeout" if abo.ablauf <= jetzt else ""
                 if not grund:
                     try:
-                        soll = str(self.nummer_von(abo.geraet) or "").strip()
+                        darf = self._darf(abo.geraet, abo.nummer)
                     except Exception:  # noqa: BLE001   Geräteliste nicht lesbar: Abo bleibt
-                        soll = abo.nummer
-                    if not soll or normal(soll) != normal(abo.nummer):
+                        darf = True
+                    if not darf:
                         grund = "deactivated"
                 if grund:
                     del self.abos[k]

@@ -48,7 +48,7 @@ def pfad_pruefen(name: str) -> tuple[str, ...]:
     if not teile[-1].lower().endswith(ENDUNGEN) or any(re.search(r"[*?\[\]]", t) for t in teile):
         raise ValueError(name)
     low = "/".join(teile).lower()
-    if teile[0].lower() == "gesehen" or low in GESCHUETZT \
+    if teile[0].lower() == "gesehen" or low in GESCHUETZT or re.fullmatch(r"softkey_[0-9a-f]{8}\.xml", low) \
             or (len(teile) == 1 and low.endswith(".cnf.xml") and low.startswith(("sep", "ata"))):
         raise ValueError(name)
     return teile
@@ -211,7 +211,9 @@ def pruefen(m: dict, name: str, number: str, cisco) -> dict:
 
 
 def register(app, an) -> dict:
-    import cisco_templates          # erst hier: es benutzt dieses Modul
+    import cisco_tasten
+    import cisco_softkeys           # erst hier: beide benutzen dieses Modul
+    import cisco_templates
     db = an.db
     sperre = threading.Lock()
     zustand = {"letzter_fehler": ""}
@@ -239,7 +241,8 @@ def register(app, an) -> dict:
         doc = db.get("cisco", {})
         return {"host": os.environ.get("VM_HOST_IP", "").strip(), "tz": os.environ.get("TZ", ""),
                 "templates": cisco_templates.umgebung(doc, cisco_dir()),
-                "firmware": firmware(), "sprache": sprache(),
+                "firmware": firmware(), "sprache": sprache(), "kurzwahl": doc.get("kurzwahl", {}),
+                "softkeys": cisco_softkeys.umgebung(doc), "tasten": cisco_tasten.umgebung(doc),
                 "regeln": doc.get("anpassungen", {}) if regeln else None}
 
     def intern() -> list[str]:
@@ -316,7 +319,36 @@ def register(app, an) -> dict:
     app.config["MAX_CONTENT_LENGTH"] = max(app.config.get("MAX_CONTENT_LENGTH") or 0, MAX_HOCHLADEN)
     app.config["CISCO_PRUEFEN"] = pruefen_mit_template
     app.config["CISCO_NEU"] = neu
-    app.config["CISCO"] = {"dateien_neu": dateien_neu, "sperre": sperre}
+    def kurzwahl_telefone() -> list[dict]:
+        """8845/88xx mit ihren Kurzwahltasten, im Format der Pools der CME (Tab Telefonbuch)"""
+        kw = db.get("cisco", {}).get("kurzwahl", {})
+        return [{"tag": n, "desc": n, "type": cisco_geraete.typ(g["cisco"]),
+                 "lines": [str(l["nummer"]) for l in g["cisco"].get("leitungen") or []], "speed": kw.get(g["cisco"]["mac"], [])}
+                for n, g in sorted(app.config["PHONEAPP_MOBILE"]["mobiles"]().items())
+                if (g.get("cisco") or {}).get("modell") == "8845"]
+
+    def kurzwahl_setzen(name: str, eintraege: list[dict], neustart: bool) -> None:
+        t = next((x for x in kurzwahl_telefone() if x["tag"] == name), None)
+        if t is None:
+            raise ValueError(f"Ein Telefon {name} mit Kurzwahltasten gibt es nicht.")
+        mac = app.config["PHONEAPP_MOBILE"]["mobiles"]()[name]["cisco"]["mac"]
+        tpl = cisco_geraete.tasten_wahl(cisco_tasten.umgebung(db.get("cisco", {})), mac)
+        frei = cisco_geraete.TASTEN - (len(tpl) if tpl else max(1, len(t["lines"])))
+        if len(eintraege) > frei:
+            raise ValueError(f"An {name} sind nur {frei} Tasten frei.")
+        with sperre:
+            doc = db.get("cisco", {})
+            kw = doc.setdefault("kurzwahl", {})
+            kw[mac] = eintraege
+            if not eintraege:
+                del kw[mac]
+            db.put("cisco", doc)
+        dateien_neu()
+        if neustart:
+            neustarten([name])
+
+    app.config["CISCO"] = {"dateien_neu": dateien_neu, "sperre": sperre, "kurzwahl_telefone": kurzwahl_telefone,
+                           "kurzwahl_setzen": kurzwahl_setzen}
 
     def mobil():
         return app.config["PHONEAPP_MOBILE"]
@@ -488,6 +520,10 @@ def register(app, an) -> dict:
 
     cisco_templates.register(app, {"db": db, "sperre": sperre, "dateien_neu": dateien_neu, "umgebung": umgebung,
                                    "anzeige_fn": anzeige_fn, "neustarten": neustarten, "mobil": mobil})
+    cisco_softkeys.register(app, {"db": db, "sperre": sperre, "dateien_neu": dateien_neu, "umgebung": umgebung,
+                                   "anzeige_fn": anzeige_fn, "neustarten": neustarten, "mobil": mobil})
+    cisco_tasten.register(app, {"db": db, "sperre": sperre, "dateien_neu": dateien_neu, "neustarten": neustarten, "mobil": mobil,
+                                "anschluesse": lambda: [{"nummer": str(n["number"]), "name": n["name"]} for n in an.numbers()]})
     import cisco_medien             # Hintergründe, Klingeltöne, Firmware je Telefontyp, Sprache, Anpassungen
     cisco_medien.register(app, {"db": db, "sperre": sperre, "dateien_neu": dateien_neu, "firmware": firmware,
                                 "umgebung": umgebung, "anzeige_fn": anzeige_fn, "neustarten": neustarten,

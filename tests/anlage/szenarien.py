@@ -4916,6 +4916,52 @@ def z7_neustart(lab):
         check(": 400 " in str(e), str(e))
 
 
+@scenario
+def z8_blf(lab):
+    """BLF-Taste: B (Cisco, 21) abonniert 22 (Event presence): frei, klingelt, spricht, frei; Druck auf die Taste holt den
+    klingelnden Anruf heran. Unbekannter Anschluss 403, ohne Anmeldung 407"""
+    b, c, d = cisco_telefon(lab), lab.phone("LABc"), lab.phone("LABd")
+    r = b.subscribe("presence", 3600, nummer="99")
+    check(r and r.status == 403, f"Abo auf 99: {r.start if r else 'keine Antwort'}")
+    r = b.subscribe("presence", 3600, nummer="22", auth=False)
+    check(r and r.status == 407, f"Abo ohne Anmeldung: {r.start if r else 'keine Antwort'}")
+    pz_ist("22", "frei")
+    r = b.subscribe("presence", 3600, nummer="22")
+    check(r and r.status == 200, f"Abo auf 22: {r.start if r else 'keine Antwort'}")
+
+    def zeigt(soll: str) -> None:
+        ende, m = time.time() + 5, None
+        while time.time() < ende:
+            m = b.wait_notify(1, "presence") or m
+            if m:
+                ist = ("klingelt" if "<ce:alerting/>" in m.body else "spricht" if "on-the-phone" in m.body
+                       else "frei" if "<basic>Open</basic>" in m.body else "unbekannt")
+                if ist == soll:
+                    check(m.header("content-type").startswith("application/pidf+xml"), m.header("content-type"))
+                    return
+        raise Fehler(f"BLF zeigt nicht {soll}: {m.body if m else 'kein NOTIFY'}")
+
+    zeigt("frei")
+    out = d.call("22")
+    inc = c.wait_incoming()
+    check(inc, "LABc klingelt nicht")
+    zeigt("klingelt")
+    inc.answer()
+    check(out.wait_state("up"), "LABd nicht verbunden")
+    zeigt("spricht")
+    out.hangup()
+    check(inc.wait_state("ended"), "LABc spricht weiter")
+    zeigt("frei")
+    out = d.call("22")
+    inc = c.wait_incoming()
+    check(inc, "LABc klingelt nicht")
+    hol = b.call("x-cisco-serviceuri-blfpickup-22")
+    check(hol.wait_state("up", 8) and out.wait_state("up", 5), f"BLF-Heranholen: {hol.state}, Status {hol.status}")
+    check(inc.wait_state("ended", 3), "LABc klingelt weiter")
+    hoeren_sich(hol, out, "nach BLF-Heranholen: ")
+    hol.hangup()
+
+
 
 # --- Rand-Proxy (Abläufe RP): nur mit RAND_PUB (los.sh koppelt den Rand). Draußen im Netz RAND_NETZ: Amt (amt.test),
 # Gegenstelle, Push-Attrappe und die Apps LABr (21) und LABr2 (22) über TLS am Rand. Die Zentrale erreicht draußen nur

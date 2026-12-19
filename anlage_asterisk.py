@@ -405,7 +405,10 @@ class AsteriskAnlage:
         ws = warteschlange.dokument(self.db)
         raeume = [{**json.loads(z["inhalt"]), "id": z["id"], "name": z["name"], "number": z["nummer"]}
                   for z in alle("SELECT * FROM konferenz ORDER BY id")]
-        return dataclasses.replace(d, konferenzen=raeume, aufnahme=self.aufnahme_daten(), ersatz=self.ersatz.angemeldet() | self._direkt,
+        pb = self.db.get("phonebook", {})
+        buch = [(e.get("number"), e.get("name")) for e in pb.get("entries") or [] if e.get("name")] \
+            if (pb.get("settings") or {}).get("ring_names") else []
+        return dataclasses.replace(d, konferenzen=raeume, telefonbuch=buch, aufnahme=self.aufnahme_daten(), ersatz=self.ersatz.angemeldet() | self._direkt,
                                    jitsi=self.jitsi_raeume(), warteschlangen=ws["queues"], musik=ws["music"], musik_halten=ws["halten"],
                                    umleitungen=umleitung.dokument(self.db, umleitung.DOK), wahlrechte=umleitung.dokument(self.db, umleitung.RECHTE),
                                    menues=[self._menue_zeile(m, namen) for m in alle("SELECT * FROM menue ORDER BY id")])
@@ -1313,7 +1316,9 @@ class AsteriskAnlage:
                 self._vorhanden(liste, "nummer", key, was)
                 eigene = next((self.eigene_rufnummer(d, a) for a in d.anschluesse if a["nummer"] == key), None) if art == "anschluss" else None
                 stoert = ([f"Rufnummer {r['e164']}" for r in d.rufnummern if r["ziel"] == key and r is not eigene] + self.menue_nutzer(d, key)
-                          + (self._abgehend_nutzer(d, eigene["e164"], key) if eigene else []))
+                          + (self._abgehend_nutzer(d, eigene["e164"], key) if eigene else [])
+                          + [f"Warteschlange {q['name']} (Ausweichziel)" for q in d.warteschlangen
+                             if q["fallback"]["action"] in ("dial", "voicemail") and q["fallback"]["target"] == key])
                 if art == "anschluss":       # auch als Ersatzziel im Notbetrieb des Rands
                     stoert += [f"Rufnummer {r['e164']} (im Notbetrieb)" for r in d.rufnummern
                                if r.get("notbetrieb_an") == key and r["ziel"] != key]
@@ -1375,7 +1380,8 @@ class Mithoerer:
     """Gibt die Ereignisse des gemeinsamen AMI-Stroms (halten.py) an Nachrichtenanzeige, Aufnahmen und den Echotest
     des Einrichtungsassistenten weiter"""
 
-    def __init__(self, lampe: Lampe, aufnahmen, echo=None, praesenz=None, leitungsanzeige=None, umleitungen=None):
+    def __init__(self, lampe: Lampe, aufnahmen, echo=None, praesenz=None, leitungsanzeige=None, umleitungen=None, anruf=None):
+        self.anruf = anruf                          # phonebook: Anruf von draussen
         self.umleitungen = umleitungen              # umleitung.Umleitungen (Stern-Codes)
         self.lampe, self.aufnahmen, self.echo, self.praesenz = lampe, aufnahmen, echo, praesenz
         self.leitungsanzeige = leitungsanzeige      # cisco_dialog.Quelle
@@ -1397,6 +1403,8 @@ class Mithoerer:
                 print(f"Besetztanzeige: {type(e).__name__}: {e}", flush=True)
         if self.umleitungen:
             self.umleitungen.handle(event)
+        if self.anruf and event.get("Event") == "UserEvent" and event.get("UserEvent") == "AnrufVonDraussen":
+            self.anruf(str(event.get("Nummer") or ""))
         if self.leitungsanzeige:
             try:
                 self.leitungsanzeige.handle(event)
@@ -1546,6 +1554,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     cisco_web.register(app, an)["starten"]()
     import sip_trace_web                 # SIP-Trace je Gerät oder Leitung (Kamailio spiegelt per HEP, nur während eines Traces)
     sip_trace_web.register(app, an, cfgdir, demo)
+    import telefondienst                 # Voicemail, Aufnahme und Telefonbuch am Display der Cisco-Telefone
+    telefondienst.register(app, open_db(cfgdir), demo)
 
     @app.errorhandler(404)
     def nicht_da(_e):
@@ -1564,6 +1574,14 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     @app.get("/static/cisco_felder.js")
     def cisco_felder_js():
         return send_file(BASE / "static" / "cisco_felder.js", mimetype="text/javascript", max_age=0)
+
+    @app.get("/static/cisco_tasten.js")
+    def cisco_tasten_js():
+        return send_file(BASE / "static" / "cisco_tasten.js", mimetype="text/javascript", max_age=0)
+
+    @app.get("/static/cisco_softkeys.js")
+    def cisco_softkeys_js():
+        return send_file(BASE / "static" / "cisco_softkeys.js", mimetype="text/javascript", max_age=0)
 
     @app.get("/static/cisco_templates.js")
     def cisco_templates_js():
@@ -1790,7 +1808,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         an.halten = Halten(verbindung, app.config["PHONEAPP_MOBILE"]["notify_held"], os.environ.get("SIP_DOMAIN", "").strip(),
                            host, klingeln=lambda: an.einstellungen()["hinweis_ruf"], ohne=mit_abo, auch=Mithoerer(an.lampe, an.aufnahmen, einrichtung.Echotest(assistent),
                                           praesenz_ami.PraesenzAmi(app.config["PRAESENZ"], verbindung) if app.config.get("PRAESENZ") else None,
-                                          leitungsanzeige(verbindung), umleitungen))
+                                          leitungsanzeige(verbindung), umleitungen,
+                                          anruf=lambda nr: app.config["PHONEBOOK"]["anruf"](nr)))
         an.halten.start()
         import ki_empfang                # KI-Empfang: ARI-App ki-empfang (nur mit ARI_URL und ARI_PASS)
         if not demo:

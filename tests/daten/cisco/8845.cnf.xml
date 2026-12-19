@@ -146,7 +146,7 @@
 <version />
 </phoneService>
 </phoneServices>
-<versionStamp>1653239414</versionStamp>
+<versionStamp>1009408073</versionStamp>
 <userLocale>
 <name>SIP_German_Germany</name>
 <langCode>de_DE</langCode>
@@ -157,11 +157,11 @@
 </networkLocaleInfo>
 <idleTimeout>0</idleTimeout>
 <authenticationURL></authenticationURL>
-<directoryURL></directoryURL>
+<directoryURL>http://192.0.2.10:6970/ipphone/dir</directoryURL>
 <idleURL></idleURL>
-<servicesURL></servicesURL>
+<servicesURL>http://192.0.2.10:6970/ipphone/vvm</servicesURL>
 <dscpForSCCPPhoneServices>0</dscpForSCCPPhoneServices>
 <dscpForCm2Dvce>96</dscpForCm2Dvce>
 <transportLayerProtocol>1</transportLayerProtocol>
-<messagesURL></messagesURL>
+<messagesURL>http://192.0.2.10:6970/ipphone/vvm?nur=voicemail</messagesURL>
 </device>

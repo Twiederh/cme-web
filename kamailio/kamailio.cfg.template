@@ -1190,8 +1190,16 @@ route[FROM_APP] {
 	if (is_method("SUBSCRIBE") && $(hdr(Event){s.trim}{s.tolower}) =~ "^dialog *(;|$)") {
 		route(DIALOG_ABO);
 	}
+	if (is_method("SUBSCRIBE") && $(hdr(Event){s.trim}{s.tolower}) =~ "^presence *(;|$)") {
+		route(BLF_ABO);
+	}
 	if (is_method("INVITE")) {
 		$sht(own=>$ci) = $fU;
+		# BLF-Taste eines klingelnden Anschlusses (featureOptionMask 1): heranholen wie **<Nummer>
+		if ($rU =~ "^x-cisco-serviceuri-blfpickup-[0-9]+$") {
+			$rU = "**" + $(rU{s.substr,29,0});
+			xlog("L_INFO", "Cisco-Heranholen von $var(geraet): $rU\n");
+		}
 		# Cisco ATA/6901 schicken *<Ziffern> als Kurzwahl (sip:x-cisco-serviceuri-abbrdial-43@…); die CME übersetzt
 		# das selbst, Asterisk kennt es nicht (404). Zurück auf *<Ziffern>, nur Ziffern, * und #.
 		if ($rU =~ "^x-cisco-serviceuri-abbrdial-[0-9*#]+$") {
@@ -2112,6 +2120,23 @@ route[DIALOG_ABO] {
 	$du = "sip:${HOST_IP}:${SHARED_LINE_PORT};transport=udp";
 	force_send_socket(udp:${HOST_IP}:${APP_PORT});
 	xlog("L_INFO", "dialog-Abo von $var(geraet) ($fU) an cme-web\n");
+	route(RELAY);
+}
+
+# BLF-Tasten der Tischtelefone: SUBSCRIBE Event: presence auf einen anderen Anschluss geht an cme-web (cisco_blf.py).
+# Dort wird geprüft, ob es den Anschluss gibt; den Zustand liefert die Besetztanzeige. Apps: wie bisher.
+route[BLF_ABO] {
+	if ($ct =~ "pn-provider=|cme-srtp=1") return;
+	if ($rU != $tU || !($rU =~ "^[0-9]+$")) {
+		sl_send_reply("404", "Not Found");
+		exit;
+	}
+	record_route();
+	route(GERAET_HDR);
+	append_hf("X-CME-Geraet: $var(geraet)\r\n");
+	$du = "sip:${HOST_IP}:${SHARED_LINE_PORT};transport=udp";
+	force_send_socket(udp:${HOST_IP}:${APP_PORT});
+	xlog("L_INFO", "BLF-Abo von $var(geraet) auf $rU an cme-web\n");
 	route(RELAY);
 }
 

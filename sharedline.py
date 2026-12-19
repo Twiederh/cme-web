@@ -36,6 +36,7 @@ from pathlib import Path
 
 from flask import jsonify, request, send_file
 
+import cisco_blf
 import cisco_dialog
 from cisco_geraete import zusatzleitungen
 from db import open_db
@@ -253,6 +254,7 @@ class Agent:
         # Gespräche der Apps an Adressen (Kamailio meldet Beginn und Ende): Call-ID -> (Nummer, Beginn)
         self.gespraeche: dict[str, tuple[str, float]] = {}
         self.on_gespraech = None    # (nummer, call_id, "spricht" | None)
+        self.blf = None             # cisco_blf.BlfAbos: BLF-Tasten (teilt die Sperre mit self.cisco)
         self.cisco = None           # cisco_dialog.Abos: dialog-Abos der Tischtelefone (nur ohne CME)
         # Erstes NOTIFY eines neuen dialog-Abos geht erst nach DIALOG_NOTIFY_PAUSE (Timer, nicht im Empfangsthread);
         # bis dahin warten weitere NOTIFYs desselben Abos (Call-ID) dahinter. Kommt es mit 404 zurück, einmal neu.
@@ -285,6 +287,9 @@ class Agent:
                 else:
                     self._senden_jetzt(addr, text)
 
+    def _abo_voll(self, call_id: str) -> list:
+        return self.cisco.voll(call_id) or (self.blf.voll(call_id) if self.blf else [])
+
     def _erst_senden(self, call_id: str) -> None:
         """Timer nach DIALOG_NOTIFY_PAUSE: das erste NOTIFY eines Abos und alles, was dahinter wartet. Wartet mehr als
         eins, geht stattdessen ein einziges volles NOTIFY mit dem jetzigen Stand hinaus: Kurz hintereinander gesendete
@@ -292,7 +297,7 @@ class Agent:
         with self.cisco.lock, self._wlock:      # Reihenfolge wie cisco_dialog: Abos.lock vor _wlock
             liste = self._wartend.pop(call_id, [])
             if len(liste) > 1:
-                liste = self.cisco.voll(call_id) or liste
+                liste = self._abo_voll(call_id) or liste
             jetzt = time.time()
             for k in [k for k, t in self._erst.items() if t + 30 < jetzt]:
                 del self._erst[k]
@@ -313,7 +318,7 @@ class Agent:
         def nochmal() -> None:
             try:
                 with self.cisco.lock:
-                    self.senden(self.cisco.voll(call_id))
+                    self.senden(self._abo_voll(call_id))
             except Exception as e:  # noqa: BLE001
                 print(f"sharedline: dialog-NOTIFY nicht wiederholt ({type(e).__name__})", flush=True)
         print("sharedline: erstes dialog-NOTIFY mit 404 zurück, noch einmal", flush=True)
@@ -330,15 +335,15 @@ class Agent:
         except ValueError:
             return False
 
-    def _dialog_abo(self, msg: str, addr) -> None:
-        """SUBSCRIBE Event: dialog eines Tischtelefons, von Kamailio (X-CME-Geraet) -> cisco_dialog"""
+    def _dialog_abo(self, msg: str, addr, abos=None) -> None:
+        """SUBSCRIBE Event: dialog oder presence eines Tischtelefons, von Kamailio (X-CME-Geraet) -> cisco_dialog, cisco_blf"""
         if not self._von_kamailio(addr):
             self._reply(msg, addr, "403 Forbidden")
             return
         # unter der Sperre der Abos: NOTIFYs eines Abos gehen in der Reihenfolge ihrer Version/CSeq hinaus
         with self.cisco.lock:
             try:
-                antwort, notifies = self.cisco.subscribe(msg, addr)
+                antwort, notifies = (abos or self.cisco).subscribe(msg, addr)
             except Exception as e:  # noqa: BLE001
                 print(f"sharedline: dialog-Abo: {type(e).__name__}", flush=True)
                 self._reply(msg, addr, "500 Server Internal Error")
@@ -392,11 +397,15 @@ class Agent:
                     elif self.cisco is not None and m.group(2).upper() == "NOTIFY" and not code.startswith("1") \
                             and self._von_kamailio(addr):
                         if code == "481":
-                            self.cisco.weg(_header(msg, "Call-ID"))     # das Telefon kennt das Abo nicht mehr
+                            for abos in filter(None, (self.cisco, self.blf)):
+                                abos.weg(_header(msg, "Call-ID"))       # das Telefon kennt das Abo nicht mehr
                         self._erst_antwort(_header(msg, "Call-ID"), int(m.group(1)), code)
             elif msg.startswith("SUBSCRIBE") and self.cisco is not None \
                     and _header(msg, "Event").split(";")[0].strip().lower() == "dialog":
-                self._dialog_abo(msg, addr)
+                self._dialog_abo(msg, addr, self.cisco)
+            elif msg.startswith("SUBSCRIBE") and self.blf is not None \
+                    and _header(msg, "Event").split(";")[0].strip().lower() == "presence":
+                self._dialog_abo(msg, addr, self.blf)
             elif msg.startswith("REGISTER"):
                 try:
                     self._app_register(msg, addr)
@@ -879,7 +888,7 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
     flexisip = f"{os.environ.get('VM_HOST_IP', '').strip()}:{mob_port}" if os.environ.get("VM_HOST_IP", "").strip() else ""
     realm = os.environ.get("SIP_DOMAIN", "").strip() or "cme-web"
     info = {"agent": None, "error": "", "last": 0.0, "candidates": []}
-    abos = None
+    abos = blf = None
     if ohne_cme:
         app.config["SHAREDLINE_AGENT"] = lambda: info["agent"]   # cisco_web: Neustart der Tischtelefone
         # Leitungsanzeige der Cisco-Telefone: Abos hier, die Gespräche meldet anlage_asterisk (cisco_dialog.Quelle).
@@ -887,6 +896,15 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
         abos = app.config["CISCO_DIALOG"] = cisco_dialog.Abos(
             lambda geraet: str((credentials(geraet) or {}).get("number", "")).strip(), host, port, realm,
             datei=None if demo else Path(cfgdir) / "cisco-dialog-abos.json")
+        blf = cisco_blf.BlfAbos(abos.nummer_von, host, port, realm, datei=None if demo else Path(cfgdir) / "cisco-blf-abos.json")
+        blf.lock = abos.lock        # eine Sperre für beide: der Versand (senden, _erst_senden) läuft unter ihr
+
+        def blf_melden() -> None:
+            """Beobachter der Besetztanzeige: geänderte Zustände an die BLF-Tasten"""
+            a = info["agent"]
+            if a:
+                with blf.lock:
+                    a.senden(blf.geaendert())
 
     def mobile_cfg() -> dict:
         return app.config.get("PHONEAPP_MOBILE") or {}
@@ -977,8 +995,11 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                     a.on_gespraech = gespraech_melden
                     a.on_cme_gespraech = cme_gespraech
                     a.on_cme_quelle = cme_quelle
-                    a.cisco = abos
+                    a.cisco, a.blf = abos, blf
                     info["agent"] = a
+                if blf and blf.praesenz is None and app.config.get("PRAESENZ"):
+                    blf.praesenz = app.config["PRAESENZ"]
+                    blf.praesenz.beobachter.append(blf_melden)
                 check()
                 a = info["agent"]
                 if a:
@@ -1026,6 +1047,8 @@ def register(app, router, demo: bool, cfgdir: Path) -> None:
                 if a:
                     with abos.lock:     # senden in der Reihenfolge von Version/CSeq
                         a.senden(abos.abgelaufen(time.time()))
+                        if blf.praesenz:
+                            a.senden(blf.abgelaufen(time.time()))
             except Exception as e:  # noqa: BLE001
                 print(f"sharedline: dialog-Abos prüfen: {type(e).__name__}", flush=True)
 
